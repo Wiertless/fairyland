@@ -153,6 +153,7 @@ long lxk_syscall(struct lx_regs *r) {
 	lx_check_exiting(t);
 	v = sys_thread(nr, r, &h);
 	if (!h) v = sys_signal(nr, r, &h);
+	if (!h) v = sys_events(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_process(nr, r, &h);

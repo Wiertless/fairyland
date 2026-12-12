@@ -165,7 +165,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
+	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD) return lx_timerfd_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
@@ -254,7 +255,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		struct stat st;
 		if (fstat(H(0), &st)) return lx_err(errno);
 		int ty = lx_fd_tty((int)A(0));
-		if (ty) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
+		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -266,7 +267,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
 			if (fstat(H(0), &st)) return lx_err(errno);
 			int ty = lx_fd_tty((int)A(0));
-			if (ty) tty_stat(&st, dev_of(ty));
+			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
@@ -407,7 +408,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				int fl = fcntl(fd, F_GETFL);
 				RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
 			}
-			return lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2));
+			return ty < LX_DEV_TIMERFD ? lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2)) : -25;
 		}
 		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, req, (void *)A(2));
 		switch (req) {

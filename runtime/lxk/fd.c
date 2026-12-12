@@ -46,6 +46,7 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 }
 
 long lx_fd_close(int g) {
+	if (lx_fd_tty(g) >= LX_DEV_TIMERFD) lx_events_closed(lx_fd_host(g));  // outside our lock (events.c takes this one)
 	pthread_mutex_lock(&lock);
 	if (lx_fd_host(g) < 0) { pthread_mutex_unlock(&lock); return -9; }
 	release(&lx_files[g]);

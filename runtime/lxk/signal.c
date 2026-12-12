@@ -209,6 +209,7 @@ void lx_signal_thread(struct lx_thread *t, int sig) {
 	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
 	uint64_t h = acts[sig].handler;
 	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && !default_terminates(sig)))) return;
+	if ((t->blocked & BIT(sig)) && lx_signalfd_take(sig)) return;  // shortcut: signalfd consumes it at once
 	atomic_fetch_or(&t->pending, BIT(sig));
 	if (t != lx_self() && t->host) {
 		pthread_kill((pthread_t)t->host, KICK);
