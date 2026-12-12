@@ -132,14 +132,17 @@ int main(void) {
 	struct crtc g = {.crtc_id = crtc_id};
 	if (IO(fd, 0xC06864A1, &g) || g.fb_id != f.id) FAIL("getcrtc");
 
-	struct ev e1, e2;
+	struct ev e1, e2, e3;
+	double t0 = now();
 	int rc = flip(fd, crtc_id, f.id, 0x1234, &e1);
 	if (rc || e1.type != 2 || e1.user != 0x1234 || e1.crtc != crtc_id) FAIL("flip 1 (%d)", rc);
-	double t0 = now();
 	rc = flip(fd, crtc_id, f.id, 0x5678, &e2);
-	double dt = now() - t0;
 	if (rc || e2.user != 0x5678 || e2.seq <= e1.seq) FAIL("flip 2 (%d)", rc);
-	if (dt < 0.008 || dt > 0.2) FAIL("flip pacing %.3f s", dt);
+	rc = flip(fd, crtc_id, f.id, 0x9abc, &e3);
+	double dt = now() - t0;
+	// three completions on three distinct 60 Hz ticks: at least two periods, however late each event is read
+	if (rc || e3.seq <= e2.seq) FAIL("flip 3 (%d)", rc);
+	if (dt < 0.030 || dt > 0.5) FAIL("flip pacing %.3f s for 3 flips", dt);
 
 	uint32_t id = f.id;
 	if (IO(fd, 0xC00464AF, &id)) FAIL("rmfb");
