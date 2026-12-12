@@ -37,7 +37,7 @@ t '^[0-9]+$'         /bin/sh -c 'ls /etc | wc -l'
 t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
-t '^pg=yes$'         /bin/sh -c 'sh -c "kill -TERM 0" ; echo pg=yes'
+t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
 
 # interactive sh on the lxk tty: line editing, ^C interrupting a builtin read, ^D ending one, then exit
 tt() {  # tt WANT SCRIPT CMD...

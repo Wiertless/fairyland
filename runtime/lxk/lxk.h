@@ -152,6 +152,7 @@ long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
 void lk_exit(int pid);
+void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
 long lk_tty(unsigned long req, void *arg, size_t len);
 int lk_is_server(void);

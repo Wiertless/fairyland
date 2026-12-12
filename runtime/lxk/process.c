@@ -216,6 +216,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	if (pipe(sp)) { int er = errno; close(img); return lx_err(er); }
 	fcntl(sp[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sp[1], F_SETFD, FD_CLOEXEC);
+	lk_pending(gpid);
 	int kfd = lk_newconn();
 	int hp = kfd < 0 ? -24 : cfg->spawn(cfg, img, hfd, nfd, sp[1], kfd);
 	if (kfd >= 0) close(kfd);
