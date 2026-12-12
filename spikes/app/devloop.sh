@@ -13,8 +13,11 @@ mkdir -p "$out"
 [ -e /run/usbmuxd ] || sudo ln -sf /run/host/run/usbmuxd /run/usbmuxd
 $P developer dvt pkill --bundle "$BID" </dev/null >/dev/null 2>&1 || true  # xtool install stalls while it runs
 if [ "$install" != --no-install ]; then
-	PATH=$HOME/.local/opt/swift-6.4.2/usr/bin:/usr/bin:/bin "$HOME/.local/bin/xtool" dev run </dev/null 2>&1 |
-		sed 's/\x1b\[[0-9;]*m//g' | tr '\r' '\n' | grep -E 'rror|Verifying\] 100|not found' | sort -u
+	log=$(PATH=$HOME/.local/opt/swift-6.4.2/usr/bin:/usr/bin:/bin "$HOME/.local/bin/xtool" dev run </dev/null 2>&1 |
+		sed 's/\x1b\[[0-9;]*m//g' | tr '\r' '\n')
+	printf '%s\n' "$log" | grep -E 'rror|Verifying\] 100|not found' | sort -u | cut -c1-300
+	# a failed build would otherwise go on with the build already installed
+	printf '%s\n' "$log" | grep -q 'Verifying\] 100' || { echo "devloop: build/install failed" >&2; exit 1; }
 fi
 # Extra files for the spikes: DEVLOOP_PUSH="local1:Documents/name1 local2:Documents/name2"
 for pair in ${DEVLOOP_PUSH:-}; do

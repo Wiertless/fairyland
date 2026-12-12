@@ -27,6 +27,17 @@ int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds
 void lxproc_host_init(const char *lib, const char *docs);
 int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds);
 
+// Documents/strace switches syscall logging: on if present and not starting with '0' (pushing "0" turns it off
+// without deleting anything on the device)
+static int flag_on(const char *path) {
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return 0;
+	char c = '1';
+	if (read(fd, &c, 1) < 0) c = '1';
+	close(fd);
+	return c != '0';
+}
+
 static void copy_file(const char *src, const char *dst) {
 	int sf = open(src, O_RDONLY);
 	if (sf < 0) return;
@@ -172,7 +183,7 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 	char dflag[1100];
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn,
-	                         .strace = access(dflag, F_OK) == 0};
+	                         .strace = flag_on(dflag)};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
 	char *argv[] = {"/opt/lxtest/bench", NULL};
 	char src[1100], dst[1100];  // Documents/bench (pushed by devloop) replaces the rootfs copy, rootfs untouched
@@ -257,7 +268,7 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	char flag[1100], dflag[1100];
 	snprintf(flag, sizeof flag, "%s/../strace", cache);
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
-	int st = access(dflag, F_OK) == 0;
+	int st = flag_on(dflag);
 	if (st) close(open(flag, O_CREAT | O_WRONLY, 0644)); else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn};
