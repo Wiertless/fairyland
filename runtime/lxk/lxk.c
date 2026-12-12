@@ -10,12 +10,23 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
+#include <unistd.h>
 
 const struct lxk_config *lxk_cfg;
 char lx_exe_path[1024];
 static sigjmp_buf done;
 static int status;
 static struct lx_thread main_thr;
+static int status_wfd = -1;
+
+// Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
+static void report_status(void) {
+	if (status_wfd < 0) return;
+	int ws = status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
+	(void)!write(status_wfd, &ws, 4);
+	close(status_wfd);
+	status_wfd = -1;
+}
 struct lx_thread *lx_main_thread = &main_thr;
 void lx_thread_init(struct lx_thread *t);
 void lx_check_exiting(struct lx_thread *t);
@@ -76,6 +87,11 @@ __asm__(
 	"  add sp, sp, #" FRAME "\n  ret\n"
 	".globl _lxk_enter\n_lxk_enter:\n  mov sp, x0\n  mov x16, x1\n"
 	"  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x29, #0\n  mov x30, #0\n  br x16\n"
+	".globl _lxk_resume_q\n_lxk_resume_q:\n  add x1, x0, #272\n"
+	"  ldp q0, q1, [x1, #0]\n  ldp q2, q3, [x1, #32]\n  ldp q4, q5, [x1, #64]\n  ldp q6, q7, [x1, #96]\n"
+	"  ldp q8, q9, [x1, #128]\n  ldp q10, q11, [x1, #160]\n  ldp q12, q13, [x1, #192]\n  ldp q14, q15, [x1, #224]\n"
+	"  ldp q16, q17, [x1, #256]\n  ldp q18, q19, [x1, #288]\n  ldp q20, q21, [x1, #320]\n  ldp q22, q23, [x1, #352]\n"
+	"  ldp q24, q25, [x1, #384]\n  ldp q26, q27, [x1, #416]\n  ldp q28, q29, [x1, #448]\n  ldp q30, q31, [x1, #480]\n"
 	".globl _lxk_resume\n_lxk_resume:\n"
 	"  ldr x1, [x0, #248]\n  mov sp, x1\n"
 	"  ldr x1, [x0, #256]\n  msr nzcv, x1\n"
@@ -128,6 +144,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_signal(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
+	if (!h) v = sys_process(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
 	if (!h) v = -38;
 	if (lxk_cfg->strace || !h) {
@@ -170,3 +187,31 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	main_thr.host = NULL;
 	return status;
 }
+
+int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+	lxk_cfg = cfg;
+	status_wfd = swfd;
+	status = -1;
+	lx_fs_init();
+	memset(&main_thr, 0, sizeof main_thr);
+	main_thr.syscall = (uint64_t)lxk_entry;
+	lx_thread_init(&main_thr);
+	pthread_key_t key = LX_IOS_TSD_SLOT;
+	static struct { struct lx_regs r; uint8_t q[512]; } regs;
+	if (pthread_setspecific(key, &main_thr) || lx_fork_restore(img, fds, nfds, &main_thr, &regs)) {
+		LOG("[lxk] fork child setup failed");
+		close(img);
+		report_status();
+		return -1;
+	}
+	close(img);
+	main_thr.host = (void *)pthread_self();
+	lx_signal_init();
+	if (!sigsetjmp(done, 1)) lxk_resume_q(&regs.r);
+	lx_signal_fini();
+	lx_fd_fini();
+	main_thr.host = NULL;
+	report_status();
+	return status;
+}
+

@@ -26,7 +26,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 99: return 0;         // set_robust_list
 	case 172: return getpid();
-	case 173: return 1;        // getppid: init
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
 	case 154: case 157: return 0;          // setpgid, setsid
@@ -98,7 +97,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;
 	}
-	case 260: return -10;  // wait4: ECHILD (no processes yet)
 	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq
 	case 198: return -97;  // socket: EAFNOSUPPORT until networking (M4)

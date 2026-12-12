@@ -1,4 +1,6 @@
 // macOS arm64 test driver: lxkrun [-s] ROOT CACHE GUEST_PATH [ARGS...]. Ad-hoc signs wrappers (no dev cert).
+// fork: the guest's child is this binary again (posix_spawn), as `lxkrun --fork-child ROOT CACHE NFDS STRACE`
+// with the image on fd 3, the status pipe on fd 4, stderr on 2 and guest fd i on host fd 10+i.
 #include "lxk.h"
 #include "macho.h"
 #include <stdarg.h>
@@ -8,6 +10,13 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+
+extern char **environ;
+static char self[1024];
 
 __attribute__((constructor(101))) static void claim(void) {
 	if (lxk_claim_slot()) fprintf(stderr, "lxkrun: could not claim TSD slot %d\n", LX_IOS_TSD_SLOT);
@@ -60,7 +69,47 @@ static void *reader(void *p) {
 	return NULL;
 }
 
+static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
+	int hi[LX_MAXFD + 2], n = 0, r;
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
+	hi[n] = fcntl(img, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 3);
+	hi[n] = fcntl(swfd, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 4);
+	posix_spawn_file_actions_adddup2(&fa, 2, 2);
+	for (int i = 0; i < nfds; i++) {
+		if (fds[i] < 0) continue;
+		hi[n] = fcntl(fds[i], F_DUPFD_CLOEXEC, 2048);
+		posix_spawn_file_actions_adddup2(&fa, hi[n++], 10 + i);
+	}
+	char nf[16], st[4];
+	snprintf(nf, sizeof nf, "%d", nfds);
+	snprintf(st, sizeof st, "%d", cfg->strace);
+	char *argv[] = {self, "--fork-child", (char *)cfg->root, (char *)cfg->cache, nf, st, NULL};
+	pid_t pid;
+	r = posix_spawn(&pid, self, &fa, &at, argv, environ);
+	while (n) close(hi[--n]);
+	posix_spawn_file_actions_destroy(&fa);
+	posix_spawnattr_destroy(&at);
+	return r ? -r : pid;  // shortcut: Darwin and Linux errno values agree for posix_spawn's failures
+}
+
 int main(int argc, char **argv) {
+	uint32_t sl = sizeof self;
+	if (_NSGetExecutablePath(self, &sl)) return 2;
+	static struct lx_signer adhoc_;
+	adhoc_.ident = "fairyland.lx";
+	if (argc == 6 && !strcmp(argv[1], "--fork-child")) {
+		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[5]), .log = logf_,
+		                         .signer = &adhoc_, .spawn = spawn_child};
+		int nfds = atoi(argv[4]), fds[LX_MAXFD];
+		for (int i = 0; i < nfds && i < LX_MAXFD; i++) fds[i] = fcntl(10 + i, F_GETFD) < 0 ? -1 : 10 + i;
+		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4);
+		return st < 0 ? 128 + (st <= -1000 ? -1000 - st : 1) : st;
+	}
 	int strace = argc > 1 && !strcmp(argv[1], "-s");
 	if (strace) argv++, argc--;
 	if (argc > 2 && !strcmp(argv[1], "-T")) { script = argv[2]; argv += 2; argc -= 2; }
@@ -68,7 +117,8 @@ int main(int argc, char **argv) {
 	mkdir(argv[2], 0755);
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
-	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc};
+	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
+	                         .spawn = spawn_child};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];
 	if (script) {

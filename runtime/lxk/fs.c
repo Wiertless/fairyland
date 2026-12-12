@@ -85,6 +85,18 @@ static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap
 	return resolve(base, g, follow, host, cap);
 }
 
+const char *lx_fs_cwd(void) { return gcwd; }
+
+int lx_fs_set_cwd(const char *g) {
+	char hp[1200];
+	int rc = path_at(-100, g, 1, hp, sizeof hp);
+	if (rc) return rc;
+	if (chdir(hp)) return (int)lx_err(errno);
+	const char *gg = lx_guest_of_host(hp);
+	snprintf(gcwd, sizeof gcwd, "%s", gg ? gg : "/");
+	return 0;
+}
+
 int lx_path(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 1, host, cap); }
 
 const char *lx_guest_of_host(const char *hp) {

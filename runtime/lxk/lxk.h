@@ -47,6 +47,11 @@ struct lxk_config {
 	const void *signer;
 	int stdio[3];            // host fds that become guest fds 0-2 (dup'd); -1 = closed. All 0 = host 0,1,2
 	int stdio_tty;           // bit i: guest fd i is the lxk tty (lxk_tty_create)
+	// Starts a host process that runs lxk_fork_child(cfg', image_fd', fds', nfds, status_wfd') with copies of these
+	// fds (fds[i] = host fd of guest fd i, -1 = closed). Returns the new process's pid (= guest pid) or -errno.
+	// NULL: fork fails with ENOSYS.
+	int (*spawn)(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd);
+	void *spawn_ctx;
 };
 
 // Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
@@ -54,6 +59,10 @@ int lxk_claim_slot(void);
 // Runs `argv[0]` (guest path) to completion in this host thread. Returns the guest exit status, or
 // -1000-signal for a fault, -1 for a load failure.
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]);
+
+// Continues a forked guest in this (new) host process; returns like lxk_run. Writes the Linux wait status to
+// status_wfd when the guest ends. Takes ownership of the fds.
+int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd);
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
@@ -96,6 +105,18 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 int lx_thread_count(void);
+void lx_vm_add_dead(uint64_t start, uint64_t end);
+// process.c
+long sys_process(long nr, struct lx_regs *r, int *handled);
+long lx_fork(struct lx_regs *r);
+int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
+extern int lx_ppid;
+// fs.c / signal.c state for fork
+const char *lx_fs_cwd(void);
+int lx_fs_set_cwd(const char *guest);
+#define LX_SIGACTS_SIZE (65 * 32)
+void lx_signal_save(void *out);
+void lx_signal_load(const void *in);
 
 // tty.c (UI side: lxk_tty_create/input/output/resize are public API)
 int lxk_tty_create(int *guest_fd);                    // returns the UI fd; *guest_fd = the guest's end
@@ -145,6 +166,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // m
 void lxk_entry(void);
 void lxk_enter(uint64_t sp, uint64_t pc) __attribute__((noreturn));
 void lxk_resume(const struct lx_regs *r) __attribute__((noreturn));
+void lxk_resume_q(const struct lx_regs *r) __attribute__((noreturn));  // also q0-q31 from LX_REGS_V(r)
 void lx_restore(const void *linux_sigcontext) __attribute__((noreturn));
 extern char lx_asm_begin[], lx_asm_end[];
 #endif

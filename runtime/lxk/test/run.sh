@@ -29,6 +29,14 @@ t '^signals ok$'           /opt/lxtest/signals
 t 'CPU implementer.: 0x61' /bin/cat /proc/cpuinfo
 t '^Mem:'                  /usr/bin/free -m
 t '^execd$'                /bin/sh -c 'exec /bin/echo execd'
+# processes: fork (a new host process), exec in the child, wait4 status, pipes between processes
+t 'forked'           /bin/sh -c '/bin/echo forked'
+t '^rc=3$'           /bin/sh -c '/bin/sh -c "exit 3"; echo rc=$?'
+t '^sub=hi$'         /bin/sh -c 'x=$(/bin/echo hi); echo sub=$x'
+t '^[0-9]+$'         /bin/sh -c 'ls /etc | wc -l'
+t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
+t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
+
 # interactive sh on the lxk tty: line editing, ^C interrupting a builtin read, ^D ending one, then exit
 tt() {  # tt WANT SCRIPT CMD...
   want=$1; script=$2; shift 2
@@ -40,6 +48,7 @@ tt 'x=3'      'echo x=$((1+2))\r|exit\r' /bin/sh -i
 tt 'ok'       'echo kk\x7f\x7fok\r|exit\r' /bin/sh -i
 tt 'after'    'read v\r|\x03|echo after\r|exit\r' /bin/sh -i
 tt 'eof 1'    'read v\r|\x04|echo eof $?\r|exit\r' /bin/sh -i
+tt 'passwd'   'ls /etc\r|exit\r' /bin/sh -i
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"
 exit $fail

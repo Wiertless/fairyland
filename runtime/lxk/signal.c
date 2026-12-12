@@ -31,6 +31,9 @@
 struct l_sigaction { uint64_t handler, flags, restorer, mask; };
 static struct l_sigaction acts[65];
 static pthread_mutex_t act_lock = PTHREAD_MUTEX_INITIALIZER;
+_Static_assert(sizeof acts == LX_SIGACTS_SIZE, "fork image layout");
+void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts, sizeof acts); pthread_mutex_unlock(&act_lock); }
+void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts, in, sizeof acts); pthread_mutex_unlock(&act_lock); }
 
 struct l_fpsimd { uint32_t magic, size, fpsr, fpcr; uint8_t v[512]; };
 struct l_sigcontext {

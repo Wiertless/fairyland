@@ -184,7 +184,8 @@ static void *thread_main(void *p) {
 
 static long sys_clone(struct lx_regs *r) {
 	uint64_t flags = r->x[0], newsp = r->x[1], ptid = r->x[2], tls = r->x[3], ctid = r->x[4];
-	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // processes: M4
+	if (!(flags & CLONE_VM)) return lx_fork(r);  // shortcut: fork flags (SETTID, CLEARTID...) are not applied
+	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // vfork/posix_spawn: next
 	struct lx_thread *parent = lx_self(), *t = calloc(1, sizeof *t);
 	struct start *s = malloc(sizeof *s);
 	if (!t || !s) { free(t); free(s); return -12; }

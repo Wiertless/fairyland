@@ -26,7 +26,9 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 int lx_vm_init(uint64_t want, uint64_t want_size) {
 	if (lx_arena_lo) return want && want != lx_arena_lo ? -1 : 0;
 	for (uint64_t sz = want ? want_size : 16ull << 30; sz >= (1ull << 30); sz >>= 1) {
-		void *p = mmap((void *)want, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON | (want ? MAP_FIXED : 0), -1, 0);
+		// a hint, never MAP_FIXED: in a fork child the range must be free, not taken from whatever is there
+		void *p = mmap((void *)want, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (p != MAP_FAILED && want && p != (void *)want) { munmap(p, sz); return -1; }
 		if (p == MAP_FAILED) { if (want) return -1; continue; }
 		lx_arena_lo = (uint64_t)p;
 		lx_arena_hi = lx_arena_lo + sz;
@@ -226,6 +228,12 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 		if (keep_lo > lx_arena_lo) unmap_range(lx_arena_lo, keep_lo);
 		if (keep_hi < lx_arena_hi) unmap_range(keep_hi, lx_arena_hi);
 	} else unmap_range(lx_arena_lo, lx_arena_hi);
+	pthread_mutex_unlock(&lock);
+}
+
+void lx_vm_add_dead(uint64_t s, uint64_t e) {
+	pthread_mutex_lock(&lock);
+	if (!carve(s, e)) kill_exec(s, e);
 	pthread_mutex_unlock(&lock);
 }
 
