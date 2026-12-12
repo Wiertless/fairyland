@@ -18,6 +18,9 @@ struct input_event { long sec, usec; unsigned short type, code; int value; };
 #define KEY_A 30
 #define KEY_MAX 0x2ff
 #define BTN_LEFT 0x110
+#define EV_ABS 3
+#define ABS_X 0
+#define ABS_Y 1
 #define REL_X 0
 #define REL_WHEEL 8
 #define BUS_VIRTUAL 6
@@ -25,6 +28,7 @@ struct input_event { long sec, usec; unsigned short type, code; int value; };
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGNAME(len) _IOC(_IOC_READ, 'E', 0x06, len)
 #define EVIOCGBIT(ev, len) _IOC(_IOC_READ, 'E', 0x20 + (ev), len)
+#define EVIOCGABS(a) _IOR('E', 0x40 + (a), int[6])
 #define EVIOCGRAB _IOW('E', 0x90, int)
 #define EVIOCSCLOCKID _IOW('E', 0xa0, int)
 
@@ -43,12 +47,15 @@ int main(void) {
 	if (ioctl(k, EVIOCGID, &id) || id.bustype != BUS_VIRTUAL) FAIL("id");
 	char name[64] = "";
 	if (ioctl(k, EVIOCGNAME(sizeof name), name) < 0 || strcmp(name, "Fairyland Keyboard")) FAIL("name [%s]", name);
-	unsigned char ev[8] = {0}, keys[KEY_MAX / 8 + 1] = {0}, rel[8] = {0};
+	unsigned char ev[8] = {0}, keys[KEY_MAX / 8 + 1] = {0}, rel[8] = {0}, abs[8] = {0};
 	if (ioctl(k, EVIOCGBIT(0, sizeof ev), ev) < 0 || !TEST(ev, EV_KEY) || TEST(ev, EV_REL)) FAIL("kbd ev bits");
 	if (ioctl(k, EVIOCGBIT(EV_KEY, sizeof keys), keys) < 0 || !TEST(keys, KEY_A) || !TEST(keys, KEY_ENTER)) FAIL("keys");
 	memset(ev, 0, sizeof ev);
-	if (ioctl(p, EVIOCGBIT(0, sizeof ev), ev) < 0 || !TEST(ev, EV_REL) || !TEST(ev, EV_KEY)) FAIL("ptr ev bits");
-	if (ioctl(p, EVIOCGBIT(EV_REL, sizeof rel), rel) < 0 || !TEST(rel, REL_X) || !TEST(rel, REL_WHEEL)) FAIL("rel");
+	if (ioctl(p, EVIOCGBIT(0, sizeof ev), ev) < 0 || !TEST(ev, EV_ABS) || !TEST(ev, EV_KEY)) FAIL("ptr ev bits");
+	if (ioctl(p, EVIOCGBIT(EV_REL, sizeof rel), rel) < 0 || TEST(rel, REL_X) || !TEST(rel, REL_WHEEL)) FAIL("rel");
+	if (ioctl(p, EVIOCGBIT(EV_ABS, sizeof abs), abs) < 0 || !TEST(abs, ABS_X) || !TEST(abs, ABS_Y)) FAIL("abs");
+	int ai[6] = {0};
+	if (ioctl(p, EVIOCGABS(ABS_Y), ai) || ai[2] != 32767) FAIL("absinfo max %d", ai[2]);
 	memset(keys, 0, sizeof keys);
 	if (ioctl(p, EVIOCGBIT(EV_KEY, sizeof keys), keys) < 0 || !TEST(keys, BTN_LEFT) || TEST(keys, KEY_A)) FAIL("btns");
 	int clk = 1;  // CLOCK_MONOTONIC
@@ -59,7 +66,7 @@ int main(void) {
 	FILE *f = fopen("/sys/class/input/event1/device/capabilities/rel", "r");
 	if (!f || !fgets(buf, sizeof buf, f)) FAIL("sysfs rel");
 	fclose(f);
-	if (strcmp(buf, "143\n")) FAIL("sysfs rel [%s]", buf);
+	if (strcmp(buf, "140\n")) FAIL("sysfs rel [%s]", buf);
 	f = fopen("/sys/dev/char/13:64/uevent", "r");
 	size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
 	if (f) fclose(f);

@@ -23,6 +23,11 @@ size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
 void spike_term_resize(int rows, int cols);
 // lxk child process (extension side): fetch the job from the app, then run(SPIKE_LXCHILD).
 int spike_lxchild_prepare(void *context, int job, const char *lib);  // job -1: wait as a spare, -2: as a recycled one
-int spike_lxchild_recycle(void);  // after SPIKE_LXCHILD: 0 = this process may take another job
+int spike_lxchild_recycle(void);
+// display.m: lxk_config.present for the app (kernel server), and the DRM mode from the window size.
+struct lxk_config;
+void spike_display_present(const struct lxk_config *cfg, int fd, unsigned w, unsigned h, unsigned pitch,
+                           unsigned format, unsigned offset);
+void spike_display_init(void);  // after SPIKE_LXCHILD: 0 = this process may take another job
 void spike_lxchild(spike_log_fn log, const struct spike_signer *s);
 #endif

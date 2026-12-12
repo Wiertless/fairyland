@@ -1,6 +1,7 @@
 // /dev/input/eventN: emulated evdev devices fed by the host UI (lxk_input_event, kernel server side).
 //   event0  keyboard   EV_KEY (KEY_ESC..KEY_MICMUTE)
-//   event1  pointer    EV_REL (X, Y, WHEEL, HWHEEL) + BTN_LEFT/RIGHT/MIDDLE
+//   event1  pointer    absolute EV_ABS (X, Y: 0..32767 over the display, like QEMU's usb-tablet, so the guest
+//                      cursor follows the host pointer) + EV_REL (WHEEL, HWHEEL) + BTN_LEFT/RIGHT/MIDDLE
 // Opening one asks the server for a datagram socket subscribed to that device (one struct input_event per
 // datagram); EVIOCG* ioctls are answered from the static descriptions here; sysfs entries (capabilities, uevent)
 // let libudev-zero / libinput classify the devices.
@@ -17,12 +18,13 @@
 #define NDEV 2
 #define NSUB 8
 #define BITS(n) (((n) + 63) / 64)
-enum { EV_SYN = 0, EV_KEY = 1, EV_REL = 2, EV_MSC = 4 };
+enum { EV_SYN = 0, EV_KEY = 1, EV_REL = 2, EV_ABS = 3, EV_MSC = 4 };
+#define ABS_MAX_VAL 32767
 
 struct dev {
 	const char *name;
 	uint16_t product;
-	uint64_t ev[1], key[BITS(0x300)], rel[1];
+	uint64_t ev[1], key[BITS(0x300)], rel[1], abs[1];
 };
 static struct dev devs[NDEV] = {{.name = "Fairyland Keyboard", .product = 1}, {.name = "Fairyland Pointer", .product = 2}};
 static void set(uint64_t *b, int i) { b[i / 64] |= 1ull << (i % 64); }
@@ -33,9 +35,10 @@ static void init_devs(void) {  // idempotent, before any use (constant data)
 	struct dev *k = &devs[0], *p = &devs[1];
 	set(k->ev, EV_SYN); set(k->ev, EV_KEY);
 	for (int i = 1; i <= 248; i++) set(k->key, i);  // KEY_ESC .. KEY_MICMUTE
-	set(p->ev, EV_SYN); set(p->ev, EV_KEY); set(p->ev, EV_REL);
+	set(p->ev, EV_SYN); set(p->ev, EV_KEY); set(p->ev, EV_REL); set(p->ev, EV_ABS);
 	for (int i = 0x110; i <= 0x112; i++) set(p->key, i);  // BTN_LEFT, RIGHT, MIDDLE
-	set(p->rel, 0); set(p->rel, 1); set(p->rel, 6); set(p->rel, 8);  // REL_X, REL_Y, REL_HWHEEL, REL_WHEEL
+	set(p->rel, 6); set(p->rel, 8);                         // REL_HWHEEL, REL_WHEEL
+	set(p->abs, 0); set(p->abs, 1);                         // ABS_X, ABS_Y
 	inited = 1;
 }
 
@@ -100,10 +103,17 @@ long lx_input_ioctl(int n, unsigned long req, void *arg) {
 		case 0: return copy_bits(arg, size, d->ev, sizeof d->ev);
 		case EV_KEY: return copy_bits(arg, size, d->key, sizeof d->key);
 		case EV_REL: return copy_bits(arg, size, d->rel, sizeof d->rel);
+		case EV_ABS: return copy_bits(arg, size, d->abs, sizeof d->abs);
 		default: return copy_bits(arg, size, zero, sizeof zero);
 		}
 	}
-	if (dir == 2 && nr >= 0x40 && nr < 0x80) return -22;  // EVIOCGABS: no absolute axes
+	if (dir == 2 && nr >= 0x40 && nr < 0x80) {  // EVIOCGABS(axis): value, min, max, fuzz, flat, resolution
+		int ax = (int)nr - 0x40;
+		if (ax > 63 || !(d->abs[0] >> ax & 1)) return -22;
+		int32_t a[6] = {0, 0, ABS_MAX_VAL, 0, 0, 0};
+		memcpy(arg, a, size < sizeof a ? size : sizeof a);
+		return 0;
+	}
 	switch (nr) {
 	case 0x01: *(int32_t *)arg = 0x010001; return 0;  // EVIOCGVERSION
 	case 0x02: {                                       // EVIOCGID: bustype, vendor, product, version
@@ -142,26 +152,29 @@ void lx_input_sysfs(void) {
 	init_devs();
 	for (int n = 0; n < NDEV; n++) {
 		const struct dev *d = &devs[n];
-		char dir[200], p[300], t[2048], ev[64], key[1024], rel[64];
+		char dir[200], p[300], t[2048], ev[64], key[1024], rel[64], abs[64];
 		snprintf(dir, sizeof dir, "/sys/devices/virtual/input/input%d", n);
 		caps(ev, sizeof ev, d->ev, 1);
 		caps(key, sizeof key, d->key, BITS(0x300));
 		caps(rel, sizeof rel, d->rel, 1);
+		caps(abs, sizeof abs, d->abs, 1);
 		snprintf(p, sizeof p, "%s/name", dir); snprintf(t, sizeof t, "%s\n", d->name); lx_sysfs_put(p, t);
 		snprintf(p, sizeof p, "%s/capabilities/ev", dir); lx_sysfs_put(p, ev);
 		snprintf(p, sizeof p, "%s/capabilities/key", dir); lx_sysfs_put(p, key);
 		snprintf(p, sizeof p, "%s/capabilities/rel", dir); lx_sysfs_put(p, rel);
-		static const char *none[] = {"abs", "msc", "sw", "led", "snd", "ff"};
-		for (int i = 0; i < 6; i++) { snprintf(p, sizeof p, "%s/capabilities/%s", dir, none[i]); lx_sysfs_put(p, "0\n"); }
+		snprintf(p, sizeof p, "%s/capabilities/abs", dir); lx_sysfs_put(p, abs);
+		static const char *none[] = {"msc", "sw", "led", "snd", "ff"};
+		for (int i = 0; i < 5; i++) { snprintf(p, sizeof p, "%s/capabilities/%s", dir, none[i]); lx_sysfs_put(p, "0\n"); }
 		snprintf(p, sizeof p, "%s/properties", dir); lx_sysfs_put(p, "0\n");
 		snprintf(p, sizeof p, "%s/id/bustype", dir); lx_sysfs_put(p, "0006\n");
 		snprintf(p, sizeof p, "%s/id/vendor", dir); lx_sysfs_put(p, "1d6b\n");
 		snprintf(p, sizeof p, "%s/id/product", dir); snprintf(t, sizeof t, "%04x\n", d->product); lx_sysfs_put(p, t);
 		snprintf(p, sizeof p, "%s/id/version", dir); lx_sysfs_put(p, "0001\n");
-		ev[strcspn(ev, "\n")] = key[strcspn(key, "\n")] = rel[strcspn(rel, "\n")] = 0;
+		ev[strcspn(ev, "\n")] = key[strcspn(key, "\n")] = rel[strcspn(rel, "\n")] = abs[strcspn(abs, "\n")] = 0;
 		snprintf(p, sizeof p, "%s/uevent", dir);
-		snprintf(t, sizeof t, "PRODUCT=6/1d6b/%x/1\nNAME=\"%s\"\nPROP=0\nEV=%s\nKEY=%s\n%s%s%s", d->product, d->name, ev, key,
-		         n == 1 ? "REL=" : "", n == 1 ? rel : "", n == 1 ? "\n" : "");
+		snprintf(t, sizeof t, "PRODUCT=6/1d6b/%x/1\nNAME=\"%s\"\nPROP=0\nEV=%s\nKEY=%s\n%s%s%s%s%s%s", d->product, d->name,
+		         ev, key, n == 1 ? "REL=" : "", n == 1 ? rel : "", n == 1 ? "\n" : "", n == 1 ? "ABS=" : "",
+		         n == 1 ? abs : "", n == 1 ? "\n" : "");
 		lx_sysfs_put(p, t);
 		snprintf(p, sizeof p, "%s/subsystem", dir); lx_sysfs_link(p, "../../../../class/input");
 		snprintf(p, sizeof p, "%s/event%d/uevent", dir, n);

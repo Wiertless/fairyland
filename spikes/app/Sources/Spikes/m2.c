@@ -2,6 +2,7 @@
 // rootfs/mkroot.sh) is extracted to Library/fairyland/root when it changes; signed wrappers are cached in
 // Library/fairyland/cache. Each command's stdout/stderr is captured into a file and checked against a regex.
 #include "spikes.h"
+#include "run.h"
 #include "lxk.h"
 #include "macho.h"
 #include "untar.h"
@@ -100,7 +101,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
 	memcpy(&s, ss, sizeof s);
 	lxproc_host_init(lib, docs);
-	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn};
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn,
+	                         .present = spike_display_present};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
@@ -276,7 +278,9 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	int st = flag_on(dflag);
 	if (st) close(open(flag, O_CREAT | O_WRONLY, 0644)); else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
-	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn};
+	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
+	                         .present = spike_display_present};
+	spike_display_init();  // the guest's DRM mode = this window's size in pixels
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};
 	char *argv[] = {"/bin/sh", "-l", NULL};
