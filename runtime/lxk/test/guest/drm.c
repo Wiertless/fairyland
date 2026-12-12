@@ -43,6 +43,9 @@ static int flip(int fd, uint32_t crtc, uint32_t fb, uint64_t user, struct ev *e)
 static int sysfs(void) {
 	char p[4096], buf[512];
 	if (!realpath("/sys/dev/char/226:0", p) || strcmp(strrchr(p, '/'), "/card0")) return 1;
+	DIR *blk = opendir("/sys/dev/block");  // libudev-zero enumerate scans it (empty is fine)
+	if (!blk) return 1;
+	closedir(blk);
 	FILE *f = fopen("/sys/class/drm/card0/uevent", "r");
 	size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
 	if (f) fclose(f);
