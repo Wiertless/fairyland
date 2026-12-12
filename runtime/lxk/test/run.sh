@@ -48,7 +48,7 @@ t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM
 tt() {  # tt WANT SCRIPT CMD...
   want=$1; script=$2; shift 2
   t0=$(date +%s)
-  got=$("$run" -T "$script" "$w/root" "$w/cache" "$@" 2>"$w/err"); rc=$?
+  got=$(perl -e 'alarm 60; exec @ARGV' "$run" -T "$script" "$w/root" "$w/cache" "$@" 2>"$w/err"); rc=$?  # watchdog: a hang fails, not stalls CI
   dt=$(( $(date +%s) - t0 ))
   if [ $dt -lt 20 ] && printf '%s' "$got" | tr -d '\r' | grep -qE "$want"; then echo "PASS tty: $script (${dt}s)"
   else echo "FAIL tty: $script (rc $rc, ${dt}s)"; printf '%s\n' "$got" | head -20; tail -20 "$w/err"; fail=1; fi
