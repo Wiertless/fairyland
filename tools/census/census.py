@@ -21,7 +21,7 @@ SPAN_LIMIT = 128 << 20
 
 def index(branch, repo):
     url = f"{MIRROR}/{branch}/{repo}/aarch64/APKINDEX.tar.gz"
-    with urllib.request.urlopen(url) as r:
+    with urllib.request.urlopen(url, timeout=60) as r:
         t = tarfile.open(fileobj=io.BytesIO(r.read()))
     text = t.extractfile("APKINDEX").read().decode()
     for block in text.split("\n\n"):
@@ -36,7 +36,7 @@ def scan_pkg(job):
     with tempfile.TemporaryDirectory(dir=os.path.join(OUT, "tmp")) as tmp:
         apk = os.path.join(tmp, "pkg.apk")
         try:
-            with urllib.request.urlopen(url) as r, open(apk, "wb") as f:
+            with urllib.request.urlopen(url, timeout=60) as r, open(apk, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
         except Exception as e:
             return job, None, f"download: {e}"

@@ -12,35 +12,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-@interface NSExtension : NSObject
-@property (nonatomic, strong) NSArray *preferredLanguages;
-+ (instancetype)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
-- (void)beginExtensionRequestWithInputItems:(NSArray *)items completion:(void (^)(NSUUID *))callback;
-- (int)pidForRequestIdentifier:(NSUUID *)identifier;
-- (void)_kill:(int)sig;
-- (id)_extensionContextForUUID:(NSUUID *)uuid;
-@end
-
-// FD passing over XPC (LiveContainer passes an NSXPCListenerEndpoint in userInfo the same way).
-@protocol S5Host
-- (void)hello:(int)idx reply:(void (^)(NSFileHandle *pipeWriteEnd))reply;
-@end
-
-@interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>
-@end
-
-// Auxiliary XPC connection that ExtensionFoundation sets up next to each request. Named as NSExtensionContextClass
-// and NSExtensionContextHostClass in S5-Info.plist; this file is linked into both the app and the extension.
-@interface NSExtensionContext (S5Private)
-- (NSXPCConnection *)_auxiliaryConnection;
-@end
-@protocol S5Vendor
-- (void)ping:(void (^)(void))reply;
-@end
-@interface S5Context : NSExtensionContext <S5Host, S5Vendor>
-@end
+#include "s5priv.h"
 
 #define S5_N 16
+int s5_count = S5_N, s6_mode;  // S6 reuses this launcher with one request
 #define SHM_SIZE 0x4000
 static uint32_t *shm;           // shm[0] = magic from host, shm[1 + i] = reply from extension i
 static int pipe_fds[2] = {-1, -1};
@@ -69,6 +44,7 @@ static void note(NSString *s) { spike_note(s.UTF8String); }
 static volatile int xpc_hellos;
 
 @implementation S5HostService
+- (void)surface:(IOSurface *)surface reply:(void (^)(void))reply { s6_host_got_surface(surface); reply(); }
 - (BOOL)listener:(NSXPCListener *)l shouldAcceptNewConnection:(NSXPCConnection *)c {
 	c.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(S5Host)];
 	c.exportedObject = self;
@@ -103,6 +79,7 @@ static void s5_ext_aux(int idx, NSExtensionContext *ctx) {
 		note([NSString stringWithFormat:@"%@: error %@", tag, e]);
 		dispatch_semaphore_signal(done);
 	}];
+	if (s6_mode) { s6_ext_run(idx, host); return; }
 	[host hello:idx reply:^(NSFileHandle *fh) {
 		char msg[64]; int n = snprintf(msg, sizeof msg, "hello from ext %d\n", idx);
 		ssize_t w = write(fh.fileDescriptor, msg, n);
@@ -112,7 +89,8 @@ static void s5_ext_aux(int idx, NSExtensionContext *ctx) {
 	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) note([tag stringByAppendingString:@": no reply in 5 s"]);
 }
 
-void spike_s5_ext_aux(int idx, void *context) { s5_ext_aux(idx, (__bridge NSExtensionContext *)context); }
+void spike_s5_ext_aux(int idx, void *context, int s6) {
+	s6_mode = s6; s5_ext_aux(idx, (__bridge NSExtensionContext *)context); }
 
 void spike_s5_ext_xpc(int idx, void *endpointPtr) {
 	NSXPCListenerEndpoint *ep = (__bridge NSXPCListenerEndpoint *)endpointPtr;
@@ -197,7 +175,7 @@ void spike_s5(const char *docs_dir) {
 	// No NSXPCListenerEndpoint in userInfo: the extension's decoder drops the whole request (runs 7, 8).
 	static void (^launch)(int);
 	launch = ^(int i) {
-		if (i == S5_N) return;
+		if (i == s5_count) return;
 		NSError *e = nil;
 		NSExtension *ext = [NSClassFromString(@"NSExtension") extensionWithIdentifier:extID error:&e];
 		if (!ext) { note([NSString stringWithFormat:@"  FAIL extensionWithIdentifier: %@", e]); return; }
@@ -206,6 +184,7 @@ void spike_s5(const char *docs_dir) {
 		NSExtensionItem *item = [NSExtensionItem new];
 		NSMutableDictionary *ui = [@{@"idx": @(i), @"docs": bm ?: NSData.data, @"docsPath": docs,
 		                             @"appExecutable": NSBundle.mainBundle.executablePath} mutableCopy];
+		if (s6_mode) ui[@"s6"] = @YES;
 		// No NSXPCListenerEndpoint here: the extension's decoder drops any request carrying one (runs 7, 8, 11).
 		(void)listener;
 		item.userInfo = ui;
@@ -227,6 +206,7 @@ void spike_s5(const char *docs_dir) {
 	};
 	launch(0);
 
+	if (s6_mode) return;  // S6 logs its own results (s6.m)
 	// Summarize while the extensions are still alive (they stay ~20 s). Needs the app in the foreground.
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		NSMutableSet *pids = [NSMutableSet set];

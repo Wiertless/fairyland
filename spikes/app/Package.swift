@@ -9,7 +9,9 @@ let package = Package(
         .library(name: "FairySpikesS5", targets: ["FairySpikesS5"]),   // S5 app extension
     ],
     targets: [
-        .target(name: "Spikes", cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc"])]),
+        .target(name: "Spikes", cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc"])],
+                linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
+                                 .linkedFramework("IOSurface"), .linkedFramework("UIKit")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).
         .target(name: "SpikeKit", dependencies: ["Spikes"], resources: [.copy("Resources")]),
         .target(name: "FairySpikes", dependencies: ["Spikes", "SpikeKit"],
