@@ -354,14 +354,23 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	}
 
 	// New segment: [program headers (phnum+1)] [stubs], at the next 16K boundary in file and memory.
-	uint64_t new_off = align_up(n, PAGE16K), new_vaddr = align_up(vend, PAGE16K);
+	// Loaders find program headers as load_base + e_phoff (musl's ldso does this for itself), so the new
+	// segment must keep vaddr - offset equal to that of the first PT_LOAD.
+	// shortcut: the file is zero-padded up to the new offset (grows by roughly the bss size); upgrade by placing
+	// the segment in a file hole or by moving bss if output size matters.
+	uint64_t delta = 0;
+	for (int i = 0; i < eh->e_phnum; i++)
+		if (ph[i].p_type == PT_LOAD) { delta = ph[i].p_vaddr - ph[i].p_offset; break; }
+	uint64_t new_vaddr = align_up(vend, PAGE16K);
+	if (align_up(n, PAGE16K) + delta > new_vaddr) new_vaddr = align_up(n, PAGE16K) + delta;
+	uint64_t new_off = new_vaddr - delta;
 	size_t phsz = (size_t)(eh->e_phnum + 1) * sizeof(Elf64_Phdr);
 	c.stub_base = new_vaddr + align_up(phsz, 16);
 
 	if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &c.cs) != CS_ERR_OK) { logf_(&c, "capstone init failed"); return -1; }
 	cs_option(c.cs, CS_OPT_DETAIL, CS_OPT_ON);
 
-	uint8_t *o = calloc(1, new_off);  // grows later
+	uint8_t *o = malloc(n);  // grows later
 	memcpy(o, in, n);
 	struct range r[256];
 	size_t nr = exec_ranges(in, n, eh, r, 256);

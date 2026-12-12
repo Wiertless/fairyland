@@ -28,6 +28,7 @@
 #define MAP_FIXED 0x10
 #define MAP_ANON 0x20
 #define HOST_PAGE 4096ull
+#define GUEST_PAGE 16384ull  // AT_PAGESZ we report; musl reclaims segment tails up to this boundary
 #define STOMP_SIG 40  // a realtime signal qemu-user maps through [VERIFY on real arm64 Linux]
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f) {
@@ -58,8 +59,45 @@ extern char __executable_start[], _end[];
 
 void lx_syscall_entry(void);
 void lx_stomp_handler(int, void *, void *);
+void lx_crash_handler(int, void *, uint8_t *);
 void lx_sigreturn(void);
 void lx_enter(uint64_t sp, uint64_t pc);
+
+static void puthex(uint64_t v) {
+	char b[19] = "0x"; for (int i = 0; i < 16; i++) b[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+	b[18] = 0; put(b);
+}
+
+// Fatal-signal reporter (installed with --stomp; a guest handler for the same signal replaces it).
+void lx_crash_handler(int sig, void *info, uint8_t *uc) {
+	uint64_t *regs = (uint64_t *)(uc + 184);  // uc_mcontext.regs; fault_address at 176
+	put("lxharness: signal "); putdec((uint64_t)sig); put(" pc="); puthex(regs[32]); put(" fault="); puthex(*(uint64_t *)(uc + 176));
+	put(" lr="); puthex(regs[30]); put(" x18="); puthex(regs[18]); put(" sp="); puthex(regs[31]); put("\n");
+	(void)info;
+	long fd = sys6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps", 0, 0, 0, 0);
+	char buf[4096]; long k;
+	while (fd >= 0 && (k = sys(63 /* read */, fd, buf, sizeof buf)) > 0) sys(SYS_write, 2, buf, k);
+	sys(SYS_exit_group, 128 + sig, 0, 0);
+}
+
+// mmap without an address hint: the guest believes pages are 16 KiB (musl's ldso rounds with it), so the result
+// must be 16K-aligned on a 4K host. Over-allocate and trim.
+long lx_mmap16(long addr, long len, long prot, long flags, long fd, long off) {
+	if (addr || (flags & MAP_FIXED)) return sys6(SYS_mmap, addr, len, prot, flags, fd, off);
+	long r = sys6(SYS_mmap, 0, len + (long)GUEST_PAGE, prot, flags, fd, off);
+	if (r < 0 && r > -4096) return r;
+	uint64_t a = ((uint64_t)r + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
+	if (a == (uint64_t)r) { sys(SYS_munmap, r + len, GUEST_PAGE, 0); return r; }
+	// File mappings must keep offset/address pairing: remap at the aligned address instead of trimming.
+	if (!(flags & MAP_ANON)) {
+		sys(SYS_munmap, r, len + (long)GUEST_PAGE, 0);
+		return sys6(SYS_mmap, (long)a, len, prot, flags | MAP_FIXED, fd, off);
+	}
+	sys(SYS_munmap, r, (long)(a - (uint64_t)r), 0);
+	uint64_t end = (uint64_t)r + (uint64_t)len + GUEST_PAGE, aend = a + (((uint64_t)len + HOST_PAGE - 1) & ~(HOST_PAGE - 1));
+	if (end > aend) sys(SYS_munmap, aend, end - aend, 0);
+	return (long)a;
+}
 
 // Called from lx_syscall_entry on exit/exit_group (guest stack, no TLS).
 void lx_exit_report(void) {
@@ -74,6 +112,7 @@ __asm__(
 	"  cmp x8, #139\n  b.eq 1f\n"          // rt_sigreturn
 	"  cmp x8, #220\n  b.eq 2f\n"          // clone
 	"  cmp x8, #435\n  b.eq 4f\n"          // clone3: not supported (musl does not use it)
+	"  cmp x8, #222\n  b.eq 6f\n"
 	"  cmp x8, #94\n  b.eq 5f\n"
 	"  cmp x8, #93\n  b.eq 5f\n"
 	"  svc #0\n  ret\n"
@@ -92,6 +131,12 @@ __asm__(
 	"  ldr x30, [sp, #8]\n  add sp, sp, #16\n"
 	"  svc #0\n  br x16\n"
 	"4: mov x0, #-38\n  ret\n"                  // -ENOSYS
+	"6: stp x1, x2, [sp, #-160]!\n  stp x3, x4, [sp, #16]\n  stp x5, x6, [sp, #32]\n  stp x7, x8, [sp, #48]\n"
+	"  stp x9, x10, [sp, #64]\n  stp x11, x12, [sp, #80]\n  stp x13, x14, [sp, #96]\n  stp x15, x16, [sp, #112]\n"
+	"  stp x17, x30, [sp, #128]\n  bl lx_mmap16\n"
+	"  ldp x3, x4, [sp, #16]\n  ldp x5, x6, [sp, #32]\n  ldp x7, x8, [sp, #48]\n  ldp x9, x10, [sp, #64]\n"
+	"  ldp x11, x12, [sp, #80]\n  ldp x13, x14, [sp, #96]\n  ldp x15, x16, [sp, #112]\n  ldp x17, x30, [sp, #128]\n"
+	"  ldp x1, x2, [sp], #160\n  ret\n"
 	"5: mov x19, x0\n  mov x20, x8\n  bl lx_exit_report\n  mov x0, x19\n  mov x8, x20\n  svc #0\n"
 
 	".globl lx_stomp_handler\n"
@@ -132,12 +177,13 @@ static void load(const char *path, struct image *im) {
 		if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
 		if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
 	}
-	lo &= ~(HOST_PAGE - 1);
+	lo &= ~(GUEST_PAGE - 1);
+	hi = (hi + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
 	im->bias = 0;
 	if (eh.e_type == ET_DYN) {
-		long r = sys6(SYS_mmap, 0, (long)(hi - lo), 0, MAP_PRIVATE | MAP_ANON, -1, 0);
+		long r = sys6(SYS_mmap, 0, (long)(hi - lo + GUEST_PAGE), 0, MAP_PRIVATE | MAP_ANON, -1, 0);
 		if (r < 0 && r > -4096) die("reserve failed");
-		im->bias = (uint64_t)r - lo;
+		im->bias = (((uint64_t)r + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1)) - lo;
 	}
 	im->phdr = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
@@ -146,20 +192,22 @@ static void load(const char *path, struct image *im) {
 		if (!im->phdr && eh.e_phoff >= ph[i].p_offset && eh.e_phoff < ph[i].p_offset + ph[i].p_filesz)
 			im->phdr = im->bias + ph[i].p_vaddr + (eh.e_phoff - ph[i].p_offset);
 		int prot = (ph[i].p_flags & PF_R ? PROT_READ : 0) | (ph[i].p_flags & PF_W ? PROT_WRITE : 0) | (ph[i].p_flags & PF_X ? PROT_EXEC : 0);
-		uint64_t start = (im->bias + ph[i].p_vaddr) & ~(HOST_PAGE - 1);
+		uint64_t start = (im->bias + ph[i].p_vaddr) & ~(GUEST_PAGE - 1);
 		uint64_t fend = im->bias + ph[i].p_vaddr + ph[i].p_filesz, mend = im->bias + ph[i].p_vaddr + ph[i].p_memsz;
-		uint64_t off = ph[i].p_offset & ~(HOST_PAGE - 1);
+		uint64_t off = ph[i].p_offset - ((im->bias + ph[i].p_vaddr) - start);
+		if ((ph[i].p_offset - ph[i].p_vaddr) % GUEST_PAGE) die("PT_LOAD offset/vaddr not congruent mod 16 KiB");
+		uint64_t gend = (mend + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
 		if (ph[i].p_filesz) {
 			long r = sys6(SYS_mmap, (long)start, (long)(fend - start), prot | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (long)off);
 			if (r < 0 && r > -4096) die("segment mmap failed");
 		}
 		uint64_t fpage = (fend + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
-		if (mend > fend && ph[i].p_filesz) memset((void *)fend, 0, fpage - fend);  // bss part of the last file page
-		if (mend > fpage) {
-			long r = sys6(SYS_mmap, (long)fpage, (long)(mend - fpage), prot, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+		if (ph[i].p_filesz) memset((void *)fend, 0, fpage - fend);  // tail of the last file page
+		if (gend > fpage) {
+			long r = sys6(SYS_mmap, (long)fpage, (long)(gend - fpage), prot, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
 			if (r < 0 && r > -4096) die("bss mmap failed");
 		}
-		sys(226 /* mprotect */, start, ((mend > fend ? mend : fend) + HOST_PAGE - 1 - start) & ~(HOST_PAGE - 1), prot);
+		sys(226 /* mprotect */, start, gend - start, prot);
 	}
 	im->entry = im->bias + eh.e_entry;
 	im->phnum = eh.e_phnum;
@@ -235,6 +283,10 @@ void lx_main(uint64_t *sp0) {
 		struct ksigaction sa = {lx_stomp_handler, 0x4 /*SA_SIGINFO*/ | 0x04000000 /*SA_RESTORER*/ | 0x10000000 /*SA_RESTART*/,
 		                        lx_sigreturn, 0};
 		if (sys6(SYS_rt_sigaction, STOMP_SIG, (long)&sa, 0, 8, 0, 0)) die("rt_sigaction failed");
+		struct ksigaction cr = {lx_crash_handler, 0x4 | 0x04000000, lx_sigreturn, 0};
+		sys6(SYS_rt_sigaction, 11, (long)&cr, 0, 8, 0, 0);
+		sys6(SYS_rt_sigaction, 7, (long)&cr, 0, 8, 0, 0);
+		sys6(SYS_rt_sigaction, 4, (long)&cr, 0, 8, 0, 0);
 		struct sigevent_k sev = {.signo = STOMP_SIG, .notify = 0 /*SIGEV_SIGNAL*/};
 		int tid = 0;
 		if (sys(SYS_timer_create, 1 /*CLOCK_MONOTONIC*/, &sev, &tid)) die("timer_create failed");
