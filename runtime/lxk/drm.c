@@ -212,6 +212,12 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		break;
 	}
 	case 0x641E: case 0x641F: break;  // SET_MASTER, DROP_MASTER
+	case 0x80046402: {                // GET_MAGIC: any token; every fd is authenticated (one client per card)
+		static uint32_t magic;
+		u[0] = ++magic;
+		break;
+	}
+	case 0x40046411: break;           // AUTH_MAGIC
 	case 0x40086409: {                // GEM_CLOSE
 		struct gem *g = gem(u[0]);
 		if (!g) { r = -22; break; }

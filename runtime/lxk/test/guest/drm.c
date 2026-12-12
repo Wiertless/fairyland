@@ -104,6 +104,8 @@ int main(void) {
 	if (IO(fd, 0xC02064B9, &op)) FAIL("plane props 2");
 	struct { uint64_t vals, enums; uint32_t id, flags; char name[32]; uint32_t nv, ne; } prop = {.id = pids[0]};
 	if (IO(fd, 0xC04064AA, &prop) || strcmp(prop.name, "type") || pvals[0] != 1) FAIL("plane type");
+	uint32_t magic = 0;  // wlroots' allocator reopens the card and authenticates the new fd
+	if (IO(fd, 0x80046402, &magic) || !magic || IO(fd, 0x40046411, &magic)) FAIL("magic");
 	struct obj_props any = {.obj = plane, .type = 0};  // DRM_MODE_OBJECT_ANY, as wlroots' get_drm_prop
 	if (IO(fd, 0xC02064B9, &any) || any.n != op.n) FAIL("plane props by OBJECT_ANY");
 
