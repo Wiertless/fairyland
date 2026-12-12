@@ -8,6 +8,7 @@
 struct lxconv_opts {
 	int target;               // LX_TARGET_LINUX or LX_TARGET_IOS (lx_abi.h)
 	int allow_unsupported;    // leave unsupported x18 sites as they are instead of failing
+	int verbose;              // log the x18 decision per function
 	void (*log)(void *ctx, const char *msg);  // optional diagnostics
 	void *log_ctx;
 };
@@ -15,6 +16,8 @@ struct lxconv_opts {
 struct lxconv_stats {
 	size_t scanned_insns;
 	size_t svc, mrs_tp, msr_tp, x18, x18_branch, x18_pcrel;
+	size_t x18_renamed, x18_rename_funcs;  // x18 operands rewritten to a free register (in that many functions)
+	size_t x18_spilled;                    // of those, in webs whose register is spilled around them
 	size_t unsupported;
 	size_t islands;  // far branches routed through nop padding
 	uint64_t stub_vaddr, stub_size;
@@ -26,7 +29,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
                    struct lxconv_stats *stats);
 
 // Bumped whenever converter output changes for the same input (stub shapes, layout). Part of the cache key.
-#define LXCONV_VERSION 1
+#define LXCONV_VERSION 2
 
 // Cache key for a conversion: hex SHA-256 over the input, LXCONV_VERSION, LX_ABI_VERSION and the options that
 // change output. Converted (and wrapped) images are cached under it; a new key = reconvert.

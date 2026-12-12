@@ -130,6 +130,9 @@ def main():
                 fails += 1
                 continue
             st = dict(re.findall(r"(svc|mrs tp|msr tp|x18) (\d+)", r.stdout + r.stderr))
+            ren = re.search(r"x18 renamed (\d+)", r.stdout + r.stderr)  # renamed sites are not stubs
+            if ren:
+                st["x18"] = str(int(st.get("x18", 0)) + int(ren.group(1)))
             c = census.get(os.path.relpath(p, lx))
             if c and st:
                 for key, col in (("svc", "svc0"), ("x18", "x18"), ("mrs tp", "tpidr_mrs")):

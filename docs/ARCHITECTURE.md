@@ -36,8 +36,10 @@ Steps:
    Log every uncertain region.
 2. Rewrite sites (each 4-byte instruction → `b stub_k`; `b` does not clobber LR):
    - `svc #0` → syscall stub.
-   - instructions reading/writing x18 → x18 stub (emulates the instruction with a scratch reg, virtual x18
-     lives in the guest thread context).
+   - instructions reading/writing x18 → renamed in place to a register that is free in that x18 live range
+     (function bounds from symbols / `.eh_frame_hdr`, per-instruction liveness; if no register is free, one
+     the live range never names, its value parked in `lx_thread.x18` meanwhile); otherwise x18 stub (emulates
+     the instruction with a scratch reg, virtual x18 lives in the guest thread context).
    - `mrs/msr tpidr_el0` → TLS stub, **only if** S3 shows XNU doesn't preserve user TPIDR_EL0.
    - PC-relative instructions moved into stubs (`adr`, `adrp`, `ldr literal`, `b.cond`, `cbz`, `tbz`) must
      be re-encoded relative to the stub's address.
@@ -228,3 +230,4 @@ GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; gli
 | 2026-12-12 | ptys: lxk's tty becomes a table in the kernel server (0 = the app console, 1.. = ptys); /dev/ptmx and /dev/pts/N opens are server requests returning socket ends, a pump thread per pty runs the line discipline between master and slave | Host ptys are denied (openpty EPERM); dropbear needs a pty for interactive logins, shells/editors need one |
 | 2026-12-12 | lxk implements its own tty (line discipline over a socketpair; termios/winsize ioctls answered by lxk) | iPad probe: `openpty` → EPERM in the app sandbox, so host ptys are unavailable |
 | 2026-12-12 | Strategy A' wrapper: one header page (MH_DYLIB, __TEXT r-x over header+ELF, __LINKEDIT = signature), ELF unchanged at file offset 16K; guest file offsets +16K in lxk | S4 PASS on device (signed on device, mapped by us) |
+| 2026-12-12 | x18 renaming in lxconv (format v2): within a function (bounds: STT_FUNC symbols + `.eh_frame_hdr` FDEs), each x18 web (connected live range, backward liveness per instruction) is rewritten in place to a non-interfering register; if none is free, to a register the web never names, whose own value is parked in `lx_thread.x18` from the web's defining entries to its exits (stubs only there). Stubs remain the fallback: x18 live at an entry the CFG cannot see (function start, landing pad, branch from another function), indirect branches, data in the function, webs with a call/svc that need a spill, no function bounds. Assumes AAPCS64: x18 not an argument or return value, callees read x0–x8 and may write x0–x17; `ret` reads every register the function is not seen to clobber (GCC `-fipa-ra` callers may rely on it) | fp-matmul's inner loop had an x18 stub (3.6 vs 12.7 GFLOP/s native on iPad); under the harness the converted matmul now runs at native qemu speed [VERIFY on iPad: BENCH]. Alpine sample (4767 ELF, 1038 with x18): 334k of 514k x18 sites (65%) renamed, 162k of them via spill; stub bytes 19.3→10.5 MB; 48/48 differential run with --stomp. Conversion ~3–5× slower (Capstone over whole functions) |

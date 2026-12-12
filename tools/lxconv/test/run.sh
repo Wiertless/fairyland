@@ -34,6 +34,22 @@ for args in "" "--stomp=50"; do
 done
 # Negative control: the unconverted binary under stomp must break (proves the stomper works).
 if $q "$h" --stomp=50 "$out/sites" >/dev/null 2>&1; then echo "WARN: stomp did not break the unconverted binary"; fi
+# x18 renaming: per-function decision (lxconv -v) by symbol prefix, then run (spill paths included) with stomp
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/rename" "$here/rename.S"
+"$lx" -v "$out/rename" "$out/rename.lx" 2> "$out/rename.log"
+llvm-nm "$out/rename" | while read -r a t n; do
+  l=$(grep "x18: 0x$(printf %x $((0x$a)))-" "$out/rename.log" || true)
+  case $n in
+    ren_*) echo "$l" | grep -qE ': ([0-9]+)/\1 webs renamed \(0 spilled\)$' ;;
+    spill_*) echo "$l" | grep -qE ' \([1-9][0-9]* spilled\)' ;;
+    stub_*|xedge_src) echo "$l" | grep -qE 'stubs' && ! echo "$l" | grep -qE ': [1-9][0-9]*/' ;;
+    *) continue ;;
+  esac && echo "PASS rename decision $n" || { echo "FAIL rename decision $n: $l"; echo 1 > "$out/rename.fail"; }
+done
+[ -e "$out/rename.fail" ] && { fail=1; rm -f "$out/rename.fail"; }
+for args in "" "--stomp=50"; do
+  if r=$($q "$h" $args "$out/rename.lx" 2>&1); then echo "PASS rename $args: $r" | head -1; else echo "FAIL rename $args (exit $?): $r"; fail=1; fi
+done
 # SVE (harness only)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"
