@@ -12,6 +12,11 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   PC-relative re-encoding, 16K congruence fixer, CS blob + CMS signer, deterministic output, cache by hash.
 - Linux-arm64 passthrough harness + x18-stomp tester.
 - **Exit (CI):** static busybox + Alpine `musl` + 50 random Alpine binaries pass harness and x18-stomp.
+- **Status 2026-12-12: exit met locally, CI pending (needs a GitHub remote).** `make -C tools/lxconv test` (golden
+  stubs, sites/sve/far fixtures under stomp, wrap+sign checks); `tools/lxconv/test/alpine.py`: seed 1 48/50 (the 2
+  misses are documented exclusions: GHC output → rebuild with x18 reserved; `add sp, sp, x18`), seed 2 48/48.
+  On device: S4 PASS (busybox + sites.S signed on the iPad, mapped by us). 16K congruence: refused (firmware only)
+  instead of fixed. Cache: `lxconv key` (input hash + LXCONV_VERSION + LX_ABI_VERSION + target).
 
 ## M2 — lxk core, single process
 - ELF loading (static + PT_INTERP), initial stack/auxv, syscall table skeleton with strace-like logging.
