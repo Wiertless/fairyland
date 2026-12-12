@@ -22,7 +22,7 @@ static int status_wfd = -1;
 // Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
 static void report_status(void) {
 	if (status_wfd < 0) return;
-	int ws = status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
+	int ws = lx_wait_status(status);
 	(void)!write(status_wfd, &ws, 4);
 	close(status_wfd);
 	status_wfd = -1;
@@ -198,7 +198,8 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_thread_init(&main_thr);
 	pthread_key_t key = LX_IOS_TSD_SLOT;
 	static struct { struct lx_regs r; uint8_t q[512]; } regs;
-	if (pthread_setspecific(key, &main_thr) || lx_fork_restore(img, fds, nfds, &main_thr, &regs)) {
+	int mode = pthread_setspecific(key, &main_thr) ? -1 : lx_fork_restore(img, fds, nfds, &main_thr, &regs);
+	if (mode < 0) {
 		LOG("[lxk] fork child setup failed");
 		close(img);
 		report_status();
@@ -207,7 +208,10 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	close(img);
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
-	if (!sigsetjmp(done, 1)) lxk_resume_q(&regs.r);
+	if (!sigsetjmp(done, 1)) {
+		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
+		lxk_resume_q(&regs.r);
+	}
 	lx_signal_fini();
 	lx_fd_fini();
 	main_thr.host = NULL;

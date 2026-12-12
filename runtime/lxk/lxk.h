@@ -31,6 +31,7 @@ struct lx_thread {
 	struct lx_thread *next;     // registry (thread.c)
 	void *exit_jb;              // jmp_buf in thread_main (host stack) that thread exit returns to
 	uint64_t unmap_addr, unmap_len;  // munmap of the thread's own stack, deferred to its exit
+	void *vfork, *vfork_done;   // process.c: vfork child running on this thread (stack of saved parents)
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");
@@ -109,6 +110,10 @@ void lx_vm_add_dead(uint64_t start, uint64_t end);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long lx_fork(struct lx_regs *r);
+long lx_vfork(struct lx_regs *r, uint64_t newsp);              // returns 0 in the child (does not return)
+long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], char *const envp[]);  // -errno
+void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
+int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
 extern int lx_ppid;
 // fs.c / signal.c state for fork
@@ -117,6 +122,7 @@ int lx_fs_set_cwd(const char *guest);
 #define LX_SIGACTS_SIZE (65 * 32)
 void lx_signal_save(void *out);
 void lx_signal_load(const void *in);
+void lx_signal_exec(void);  // execve: handled signals go back to SIG_DFL
 
 // tty.c (UI side: lxk_tty_create/input/output/resize are public API)
 int lxk_tty_create(int *guest_fd);                    // returns the UI fd; *guest_fd = the guest's end
@@ -139,6 +145,8 @@ long lx_fd_close(int g);
 long lx_fd_dup(int g, int min, int at, int cloexec);
 void lx_fd_exec(void);
 void lx_fd_fini(void);
+void lx_fd_snapshot(struct lx_file *out);  // dup of every guest fd
+void lx_fd_restore(struct lx_file *in);    // replaces the table (takes ownership)
 void lx_signal_process(int sig);
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);

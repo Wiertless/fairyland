@@ -69,6 +69,21 @@ void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory stream
 	pthread_mutex_unlock(&lock);
 }
 
+void lx_fd_snapshot(struct lx_file *out) {
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++)
+		out[i] = lx_files[i].host < 0 ? (struct lx_file){.host = -1}
+		                              : (struct lx_file){.host = fcntl(lx_files[i].host, F_DUPFD_CLOEXEC, 3),
+		                                                 .cloexec = lx_files[i].cloexec, .tty = lx_files[i].tty};
+	pthread_mutex_unlock(&lock);
+}
+
+void lx_fd_restore(struct lx_file *in) {
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) { release(&lx_files[i]); lx_files[i] = in[i]; }
+	pthread_mutex_unlock(&lock);
+}
+
 void lx_fd_fini(void) {
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < LX_MAXFD; i++) if (lx_files[i].host >= 0) release(&lx_files[i]);

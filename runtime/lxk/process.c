@@ -22,7 +22,7 @@ int lx_ppid = 1;
 
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
-	int32_t ppid, nvma, umask_, nfd, ss_flags, pad;
+	int32_t ppid, nvma, umask_, nfd, ss_flags, exec;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
 	char cwd[1024], exe[1024];
 	uint8_t fdfl[LX_MAXFD];  // bit 0 cloexec, bit 1 tty
@@ -49,6 +49,10 @@ static int read_all(int fd, void *p, size_t n, off_t off) {
 		b += k; n -= (size_t)k; off += k;
 	}
 	return 0;
+}
+
+int lx_wait_status(int status) {
+	return status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
 }
 
 // ---- children and wait4 ----
@@ -100,26 +104,46 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 	}
 }
 
-// ---- fork (parent side) ----
-long lx_fork(struct lx_regs *r) {
+// ---- fork / exec images (parent side) ----
+static void add_child(int pid, int sfd, int done, int ws) {
+	struct child *c = calloc(1, sizeof *c);
+	c->pid = pid; c->sfd = sfd; c->done = done; c->ws = ws;
+	pthread_mutex_lock(&cl);
+	c->next = children;
+	children = c;
+	pthread_mutex_unlock(&cl);
+	if (done) { lx_signal_process(17); return; }
+	pthread_t th;
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	pthread_create(&th, &at, watch, c);
+	pthread_attr_destroy(&at);
+}
+
+// Writes an image to a new unlinked file and starts a process from it. r: fork (memory + registers); else exec of
+// path/argv/envp. Uses the current fd table, cwd, signal actions, mask. Returns the child's pid or -errno.
+static long spawn_image(struct lx_regs *r, const char *path, char *const argv[], char *const envp[]) {
 	const struct lxk_config *cfg = lxk_cfg;
 	if (!cfg->spawn) return -38;
 	struct lx_thread *t = lx_self();
 	static _Atomic int seq;
-	char path[1200];
-	snprintf(path, sizeof path, "%s/fork.%d.%d", cfg->cache, getpid(), atomic_fetch_add(&seq, 1));
-	int img = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	char tmp[1200];
+	snprintf(tmp, sizeof tmp, "%s/img.%d.%d", cfg->cache, getpid(), atomic_fetch_add(&seq, 1));
+	int img = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (img < 0) return lx_err(errno);
-	unlink(path);
+	unlink(tmp);
 
+	int nv = r ? lx_nvma : 0;
 	struct img_hdr *h = calloc(1, sizeof *h);
-	struct img_vma *v = calloc((size_t)lx_nvma + 1, sizeof *v);
+	struct img_vma *v = calloc((size_t)nv + 1, sizeof *v);
 	if (!h || !v) { free(h); free(v); close(img); return -12; }
 	h->magic = MAGIC;
+	h->exec = !r;
 	h->arena_lo = lx_arena_lo;
 	h->arena_hi = lx_arena_hi;
 	h->ppid = getpid();
-	h->nvma = lx_nvma;
+	h->nvma = nv;
 	mode_t um = umask(0);
 	umask(um);
 	h->umask_ = (int32_t)um;
@@ -129,13 +153,15 @@ long lx_fork(struct lx_regs *r) {
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
 	snprintf(h->cwd, sizeof h->cwd, "%s", lx_fs_cwd());
 	extern char lx_exe_path[];
-	snprintf(h->exe, sizeof h->exe, "%s", lx_exe_path);
+	snprintf(h->exe, sizeof h->exe, "%s", r ? lx_exe_path : path);
 	lx_signal_save(h->acts);
-	// Child resumes at the svc stub's `ldp x16, x30, [sp], #16`: the stub's push is still just below the guest sp.
-	struct lx_regs *cr = (struct lx_regs *)h->regs;
-	memcpy(h->regs, r, sizeof h->regs);
-	cr->x[0] = 0;
-	cr->sp = r->sp - 16;
+	if (r) {
+		// Child resumes at the svc stub's `ldp x16, x30, [sp], #16`: the stub's push is still just below the guest sp.
+		struct lx_regs *cr = (struct lx_regs *)h->regs;
+		memcpy(h->regs, r, sizeof h->regs);
+		cr->x[0] = 0;
+		cr->sp = r->sp - 16;
+	}
 	int hfd[LX_MAXFD];
 	for (int i = 0; i < LX_MAXFD; i++) {
 		hfd[i] = lx_fd_host(i);
@@ -144,14 +170,25 @@ long lx_fork(struct lx_regs *r) {
 			h->fdfl[i] = (uint8_t)((lx_files[i].cloexec ? 1 : 0) | (lx_files[i].tty ? 2 : 0));
 		}
 	}
-
-	// layout: header, vma table, paths, then 16K-aligned data
-	uint64_t off = sizeof *h + sizeof *v * (uint64_t)lx_nvma;
-	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].path) off += strlen(lx_vmas[i].path) + 1;
-	uint64_t data = (off + PG - 1) & ~(PG - 1);
-	off = sizeof *h + sizeof *v * (uint64_t)lx_nvma;
 	int e = 0;
-	for (int i = 0; i < lx_nvma && !e; i++) {
+	uint64_t off = sizeof *h + sizeof *v * (uint64_t)nv;
+	if (!r) {  // argv/envp blob: int32 argc, envc, then NUL-terminated strings
+		int32_t n[2] = {0, 0};
+		while (argv && argv[n[0]]) n[0]++;
+		while (envp && envp[n[1]]) n[1]++;
+		e = write_all(img, n, sizeof n, (off_t)off);
+		off += sizeof n;
+		for (int k = 0; k < n[0] + n[1] && !e; k++) {
+			const char *str = k < n[0] ? argv[k] : envp[k - n[0]];
+			e = write_all(img, str, strlen(str) + 1, (off_t)off);
+			off += strlen(str) + 1;
+		}
+	}
+	// fork: vma table, paths, then 16K-aligned data
+	uint64_t data = off;
+	for (int i = 0; i < nv; i++) if (lx_vmas[i].path) data += strlen(lx_vmas[i].path) + 1;
+	data = (data + PG - 1) & ~(PG - 1);
+	for (int i = 0; i < nv && !e; i++) {
 		const struct lx_vma *m = &lx_vmas[i];
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
 		                        .prot = m->prot, .kind = m->kind};
@@ -168,7 +205,7 @@ long lx_fork(struct lx_regs *r) {
 			data += m->end - m->start;
 		}
 	}
-	e = e || write_all(img, h, sizeof *h, 0) || write_all(img, v, sizeof *v * (size_t)lx_nvma, sizeof *h);
+	e = e || write_all(img, h, sizeof *h, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
 	int nfd = h->nfd;
 	free(h);
 	free(v);
@@ -178,30 +215,150 @@ long lx_fork(struct lx_regs *r) {
 	if (pipe(sp)) { int er = errno; close(img); return lx_err(er); }
 	fcntl(sp[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sp[1], F_SETFD, FD_CLOEXEC);
-	struct child *c = calloc(1, sizeof *c);
-	int pid = c ? cfg->spawn(cfg, img, hfd, nfd, sp[1]) : -12;
+	int pid = cfg->spawn(cfg, img, hfd, nfd, sp[1]);
 	close(sp[1]);
 	close(img);
-	if (pid < 0) { close(sp[0]); free(c); return pid; }
-	c->pid = pid;
-	c->sfd = sp[0];
-	pthread_mutex_lock(&cl);
-	c->next = children;
-	children = c;
-	pthread_mutex_unlock(&cl);
-	pthread_t th;
-	pthread_attr_t at;
-	pthread_attr_init(&at);
-	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	pthread_create(&th, &at, watch, c);
-	pthread_attr_destroy(&at);
+	if (pid < 0) { close(sp[0]); return pid; }
+	add_child(pid, sp[0], 0, 0);
 	return pid;
 }
 
-// ---- fork (child side) ----
+long lx_fork(struct lx_regs *r) { return spawn_image(r, NULL, NULL, NULL); }
+
+// ---- vfork: the child runs on the parent's thread and memory until execve or exit ----
+// Linux vfork without CLONE_FILES/CLONE_SIGHAND/CLONE_FS: the child gets its own copy of the fd table, signal
+// actions and cwd, so those are saved here and put back when the parent resumes.
+struct vsave {
+	uint8_t regs[784], child[784];
+	struct lx_file files[LX_MAXFD];
+	uint8_t acts[LX_SIGACTS_SIZE];
+	char cwd[1024];
+	mode_t um;
+	uint64_t blocked;
+	struct vsave *prev;
+};
+
+long lx_vfork(struct lx_regs *r, uint64_t newsp) {
+	struct lx_thread *t = lx_self();
+	free(t->vfork_done);
+	t->vfork_done = NULL;
+	struct vsave *s = malloc(sizeof *s);
+	if (!s) return -12;
+	memcpy(s->regs, r, sizeof s->regs);
+	lx_fd_snapshot(s->files);
+	lx_signal_save(s->acts);
+	snprintf(s->cwd, sizeof s->cwd, "%s", lx_fs_cwd());
+	s->um = umask(0);
+	umask(s->um);
+	s->blocked = t->blocked;
+	s->prev = t->vfork;
+	t->vfork = s;
+	struct lx_regs *c = (struct lx_regs *)s->child;
+	memcpy(s->child, r, sizeof s->child);
+	c->x[0] = 0;
+	uint64_t *top = (uint64_t *)((newsp ? newsp : r->sp) - 16);  // the stub pops guest x16/x30 first
+	top[0] = r->x[16];
+	top[1] = r->x[30];
+	c->sp = (uint64_t)top;
+	t->in_sys = 0;
+	lxk_resume_q(c);
+}
+
+static void vfork_finish(struct lx_thread *t, int pid) __attribute__((noreturn));
+static void vfork_finish(struct lx_thread *t, int pid) {
+	struct vsave *s = t->vfork;
+	t->vfork = s->prev;
+	lx_fd_restore(s->files);
+	lx_signal_load(s->acts);
+	lx_fs_set_cwd(s->cwd);
+	umask(s->um);
+	t->blocked = s->blocked;
+	struct lx_regs *p = (struct lx_regs *)s->regs;
+	p->x[0] = (uint64_t)pid;
+	uint64_t *top = (uint64_t *)(p->sp - 16);  // the child ran on this stack: put the stub's push back
+	top[0] = p->x[16];
+	top[1] = p->x[30];
+	p->sp = (uint64_t)top;
+	t->vfork_done = s;  // freed at the next vfork: lxk_resume_q still reads it
+	t->in_sys = 0;
+	lxk_resume_q(p);
+}
+
+long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], char *const envp[]) {
+	char hp[1200];
+	struct stat st;
+	int e = lx_path(-100, path, hp, sizeof hp);
+	if (e) return e;
+	if (stat(hp, &st)) return lx_err(errno);
+	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
+	lx_fd_exec();  // O_CLOEXEC fds do not reach the new image (the parent's table comes back from the save)
+	lx_signal_exec();
+	long pid = spawn_image(NULL, path, argv, envp);
+	if (pid < 0) return pid;
+	vfork_finish(t, (int)pid);
+}
+
+void lx_vfork_exit(struct lx_thread *t, int status) {
+	static _Atomic int fake = 4000000;  // shortcut: a vfork child that never exec'd gets a pid no process has
+	int pid = atomic_fetch_add(&fake, 1);
+	add_child(pid, -1, 1, lx_wait_status(status));
+	vfork_finish(t, pid);
+}
+
+// ---- fork / exec images (child side) ----
+static void common_restore(const struct img_hdr *h, const int *fds, int nfds, struct lx_thread *t) {
+	static const int none[3] = {-1, -1, -1};
+	lx_fd_init(none, 0);
+	for (int i = 0; i < nfds && i < LX_MAXFD; i++)
+		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] >> 1) & 1);
+	lx_fs_set_cwd(h->cwd);
+	umask((mode_t)h->umask_);
+	lx_signal_load(h->acts);
+	extern char lx_exe_path[];
+	snprintf(lx_exe_path, 1024, "%s", h->exe);
+	lx_ppid = h->ppid;
+	t->blocked = h->blocked;
+}
+
+// Exec image: returns 1 with regs->sp / regs->pad = initial sp / entry.
+static int exec_restore(int img, struct img_hdr *h, const int *fds, int nfds, struct lx_thread *t, void *regs) {
+	int32_t n[2];
+	struct stat st;
+	char *blob = NULL, **vec = NULL;
+	int r = -1;
+	if (fstat(img, &st) || read_all(img, n, sizeof n, sizeof *h)) goto out;
+	size_t bl = (size_t)st.st_size - sizeof *h - sizeof n;
+	blob = malloc(bl + 1);
+	vec = calloc((size_t)n[0] + (size_t)n[1] + 2, sizeof *vec);
+	if (!blob || !vec || read_all(img, blob, bl, (off_t)(sizeof *h + sizeof n))) goto out;
+	blob[bl] = 0;
+	char *p = blob;
+	for (int k = 0, j = 0; k < n[0] + n[1]; k++, j++) {
+		if (k == n[0]) j++;  // NULL between argv and envp
+		vec[j] = p;
+		p += strlen(p) + 1;
+	}
+	if (lx_vm_init(0, 0)) goto out;
+	lx_vm_reset(0, 0);
+	common_restore(h, fds, nfds, t);
+	struct lx_regs *rr = regs;
+	uint64_t entry, sp;
+	int e = lx_load(h->exe, vec, vec + n[0] + 1, &entry, &sp);
+	if (e) { LOG("[lxk] exec %s: %d", h->exe, e); goto out; }
+	rr->sp = sp;
+	rr->pad = entry;
+	r = 1;
+out:
+	free(blob);
+	free(vec);
+	free(h);
+	return r;
+}
+
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs) {
 	struct img_hdr *h = malloc(sizeof *h);
 	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); LOG("[lxk] fork image: bad header"); return -1; }
+	if (h->exec) return exec_restore(img, h, fds, nfds, t, regs);
 	if (lx_vm_init(h->arena_lo, h->arena_hi - h->arena_lo)) {
 		LOG("[lxk] fork child: arena %#llx not available", (unsigned long long)h->arena_lo);
 		free(h);
@@ -240,19 +397,9 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	free(v);
 	if (e) { free(h); LOG("[lxk] fork child: mapping failed"); return -1; }
 
-	static const int none[3] = {-1, -1, -1};
-	lx_fd_init(none, 0);
-	for (int i = 0; i < nfds && i < LX_MAXFD; i++)
-		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] >> 1) & 1);
-	lx_fs_set_cwd(h->cwd);
-	umask((mode_t)h->umask_);
-	lx_signal_load(h->acts);
-	extern char lx_exe_path[];
-	snprintf(lx_exe_path, 1024, "%s", h->exe);
-	lx_ppid = h->ppid;
+	common_restore(h, fds, nfds, t);
 	t->tp = h->tp;
 	t->x18 = h->x18;
-	t->blocked = h->blocked;
 	t->ss_sp = h->ss_sp; t->ss_size = h->ss_size; t->ss_flags = h->ss_flags;
 	memcpy(regs, h->regs, sizeof h->regs);
 	free(h);

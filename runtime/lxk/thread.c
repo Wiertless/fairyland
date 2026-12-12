@@ -185,6 +185,7 @@ static void *thread_main(void *p) {
 static long sys_clone(struct lx_regs *r) {
 	uint64_t flags = r->x[0], newsp = r->x[1], ptid = r->x[2], tls = r->x[3], ctid = r->x[4];
 	if (!(flags & CLONE_VM)) return lx_fork(r);  // shortcut: fork flags (SETTID, CLEARTID...) are not applied
+	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, newsp);
 	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // vfork/posix_spawn: next
 	struct lx_thread *parent = lx_self(), *t = calloc(1, sizeof *t);
 	struct start *s = malloc(sizeof *s);
@@ -234,6 +235,7 @@ void lxk_set_status(int);
 // shortcut: threads spinning in guest code without syscalls keep running until the host process ends.
 void lx_exit_group(int status) {
 	struct lx_thread *t = lx_self();
+	if (t->vfork) lx_vfork_exit(t, status);  // a vfork child's exit ends only the child
 	if (t == lx_main_thread) lxk_exit_main(status);
 	lxk_set_status(status);
 	atomic_store(&lx_exiting, 1);
@@ -258,6 +260,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 	case 178: return t->tid;
 	case 96: t->clear_child_tid = r->x[0]; return t->tid;
 	case 93:
+		if (t->vfork) lx_vfork_exit(t, (int)r->x[0] & 0xff);
 		if (t == lx_main_thread) lxk_exit_main((int)r->x[0] & 0xff);  // shortcut: main-thread exit ends the guest
 		thread_exit(t);
 	case 94: lx_exit_group((int)r->x[0] & 0xff);
@@ -268,6 +271,11 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		char hp[1200], *path = strdup((const char *)r->x[0]);
 		char **av = dupvec((char *const *)r->x[1]), **ev = dupvec((char *const *)r->x[2]);
 		int e = lx_path(-100, path, hp, sizeof hp);
+		if (!e && t->vfork) {  // vfork child: the new image starts in a fresh process, the parent resumes
+			e = (int)lx_vfork_exec(t, path, av, ev);
+			free(av); free(ev); free(path);
+			return e;
+		}
 		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
 		if (!e && stat(hp, &st)) e = (int)lx_err(errno);
 		else if (!e && (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))) e = -13;
@@ -283,6 +291,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		strncpy(lx_exe_path, path, 1023);
 		free(path);
 		lx_fd_exec();
+		lx_signal_exec();
 		t->tp = 0;
 		t->in_sys = 0;
 		lxk_enter(sp, entry);
