@@ -15,5 +15,6 @@ tools/lxconv/lxconv
 tools/lxconv/*.o
 runtime/harness/lxharness
 .claude/settings.local.json
+spikes/app/Sources/FairySpikes/Resources/
 CLAUDE.md
 KICKOFF.md
