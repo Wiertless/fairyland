@@ -1,0 +1,284 @@
+// Kernel server: process-wide state that spans guest processes. It lives in the root process (the one that called
+// lxk_run: the iOS app, lxkrun on macOS); every other guest process is a client over an AF_UNIX datagram socket it
+// got at spawn. The server owns guest pids (virtual: a vfork child needs its pid before its process exists),
+// process groups and sessions, kill across processes, and the tty (termios, window size, foreground group): ^C,
+// ^D and SIGWINCH go to the foreground process group wherever its processes run.
+#include "lxk.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int lx_pid;                 // this guest process's pid
+static int is_server, kfd = -1;
+
+enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
+       K_KILL, K_TTY, K_EXIT };
+struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[64]; };
+
+static int ksend(int s, const struct kmsg *m, int fd) {
+	struct iovec iov = {(void *)m, sizeof *m};
+	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+	if (fd >= 0) {
+		msg.msg_control = u.buf;
+		msg.msg_controllen = sizeof u.buf;
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cm), &fd, sizeof fd);
+	}
+	ssize_t k;
+	do k = sendmsg(s, &msg, 0); while (k < 0 && errno == EINTR);
+	return k == (ssize_t)sizeof *m ? 0 : -1;
+}
+
+static int krecv(int s, struct kmsg *m, int *fd) {
+	struct iovec iov = {m, sizeof *m};
+	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
+	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
+	ssize_t k;
+	do k = recvmsg(s, &msg, 0); while (k < 0 && errno == EINTR);
+	if (k != (ssize_t)sizeof *m) return -1;
+	if (fd) *fd = -1;
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+	if (cm && cm->cmsg_type == SCM_RIGHTS) {
+		int got;
+		memcpy(&got, CMSG_DATA(cm), sizeof got);
+		fcntl(got, F_SETFD, FD_CLOEXEC);
+		if (fd) *fd = got; else close(got);
+	}
+	return 0;
+}
+
+// ---- server ----
+struct kproc { int pid, ppid, pgid, sid, conn; };  // conn: -1 = the root process itself, -2 = not connected yet
+static struct kproc *procs;
+static int nprocs, capprocs, next_pid = 100;
+static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
+
+static struct kproc *find(int pid) {
+	for (int i = 0; i < nprocs; i++) if (procs[i].pid == pid) return &procs[i];
+	return NULL;
+}
+
+static int srv_alloc(int ppid, int thread, int conn) {
+	pthread_mutex_lock(&sl);
+	int pid = next_pid++;
+	if (!thread) {
+		if (nprocs == capprocs) {
+			capprocs = capprocs ? capprocs * 2 : 64;
+			procs = realloc(procs, sizeof *procs * (size_t)capprocs);
+		}
+		struct kproc *p = find(ppid);
+		procs[nprocs++] = (struct kproc){pid, ppid, p ? p->pgid : pid, p ? p->sid : pid, conn};
+	}
+	pthread_mutex_unlock(&sl);
+	return pid;
+}
+
+static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else every process on conn
+	pthread_mutex_lock(&sl);
+	for (int i = 0; i < nprocs; i++)
+		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) procs[i--] = procs[--nprocs];
+	pthread_mutex_unlock(&sl);
+}
+
+static void deliver(const struct kproc *p, int type, int sig) {  // caller holds sl
+	if (p->conn == -1) {
+		if (type == K_TTYEOF) lx_tty_eof_local(); else lx_signal_process(sig);
+	} else if (p->conn >= 0) {
+		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid};
+		ksend(p->conn, &m, -1);
+	}
+}
+
+static long srv_kill(int caller, int pid, int sig, int type) {
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller);
+	int n = 0;
+	for (int i = 0; i < nprocs; i++) {
+		struct kproc *p = &procs[i];
+		int hit = pid > 0 ? p->pid == pid : pid == 0 ? (c && p->pgid == c->pgid) : pid == -1 ? p->pid != caller
+		                                                                                      : p->pgid == -pid;
+		if (!hit) continue;
+		n++;
+		if (sig || type == K_TTYEOF) deliver(p, type, sig);
+	}
+	pthread_mutex_unlock(&sl);
+	return n ? 0 : -3;  // ESRCH
+}
+
+static long srv_pg(int type, int caller, int pid, int pgid) {
+	pthread_mutex_lock(&sl);
+	long r = -3;
+	struct kproc *p = find(pid > 0 ? pid : caller);
+	if (p) switch (type) {
+	case K_SETPGID: p->pgid = pgid > 0 ? pgid : p->pid; r = 0; break;
+	case K_GETPGID: r = p->pgid; break;
+	case K_SETSID: p->sid = p->pgid = p->pid; r = p->pid; break;
+	case K_GETSID: r = p->sid; break;
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+static void *serve(void *arg);
+
+static int srv_newconn(void) {
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -1;
+	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+	pthread_t th;
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	pthread_create(&th, &at, serve, (void *)(intptr_t)sv[0]);
+	pthread_attr_destroy(&at);
+	return sv[1];
+}
+
+// One request from process `caller` on connection `conn` (-1: the root process itself).
+static long srv_handle(struct kmsg *m, int conn, int *fd_out) {
+	*fd_out = -1;
+	int caller = (int)m->c;
+	switch (m->type) {
+	case K_ALLOC: return srv_alloc(caller, (int)m->a, conn);
+	case K_HELLO: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find((int)m->a);
+		if (p) p->conn = conn;
+		pthread_mutex_unlock(&sl);
+		return p ? 0 : -3;
+	}
+	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
+	case K_SETPGID: case K_GETPGID: case K_SETSID: case K_GETSID: return srv_pg((int)m->type, caller, (int)m->a, (int)m->b);
+	case K_KILL: return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL);
+	case K_TTY: return lx_tty_ioctl_local((unsigned long)m->a, m->d);
+	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
+	}
+	return -38;
+}
+
+static void *serve(void *arg) {
+	int s = (int)(intptr_t)arg;
+	struct kmsg m;
+	while (!krecv(s, &m, NULL)) {
+		int fd;
+		long r = srv_handle(&m, s, &fd);
+		m.type = K_REPLY;
+		m.a = r;
+		ksend(s, &m, fd);
+		if (fd >= 0) close(fd);
+	}
+	srv_remove_if(0, s);  // the process is gone (its last fd to us closed)
+	close(s);
+	return NULL;
+}
+
+void lx_kernel_server_init(void) {
+	is_server = 1;
+	kfd = -1;
+	pthread_mutex_lock(&sl);
+	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
+	pthread_mutex_unlock(&sl);
+	lx_pid = srv_alloc(1, 0, -1);
+	lx_tty_set_pgrp(lx_pid);
+}
+
+// ---- client ----
+#define NW 64
+static struct { int used, done, id, fd; struct kmsg m; } waits[NW];
+static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
+static _Atomic uint32_t next_id = 1;
+
+static void *reader(void *arg) {
+	(void)arg;
+	struct kmsg m;
+	int fd;
+	while (!krecv(kfd, &m, &fd)) {
+		if (m.type == K_SIGNAL) { lx_signal_process((int)m.a); continue; }
+		if (m.type == K_TTYEOF) { lx_tty_eof_local(); continue; }
+		pthread_mutex_lock(&cl);
+		for (int i = 0; i < NW; i++)
+			if (waits[i].used && waits[i].id == (int)m.id) { waits[i].m = m; waits[i].fd = fd; waits[i].done = 1; fd = -1; }
+		pthread_cond_broadcast(&cc);
+		pthread_mutex_unlock(&cl);
+		if (fd >= 0) close(fd);
+	}
+	LOG("[lxk] kernel connection lost");
+	return NULL;
+}
+
+static long request(struct kmsg *m, int *fd_out) {
+	int caller = lx_getpid();
+	m->c = caller;
+	if (fd_out) *fd_out = -1;
+	if (is_server) {
+		int fd;
+		long r = srv_handle(m, -1, &fd);
+		if (fd_out) *fd_out = fd; else if (fd >= 0) close(fd);
+		return r;
+	}
+	if (kfd < 0) return -38;
+	pthread_mutex_lock(&cl);
+	int slot = 0;
+	while (waits[slot].used) if (++slot == NW) { slot = 0; pthread_cond_wait(&cc, &cl); }
+	m->id = atomic_fetch_add(&next_id, 1);
+	waits[slot].used = 1; waits[slot].done = 0; waits[slot].id = (int)m->id;
+	pthread_mutex_unlock(&cl);
+	if (ksend(kfd, m, -1)) { pthread_mutex_lock(&cl); waits[slot].used = 0; pthread_mutex_unlock(&cl); return -5; }
+	pthread_mutex_lock(&cl);
+	while (!waits[slot].done) pthread_cond_wait(&cc, &cl);
+	*m = waits[slot].m;
+	if (fd_out) *fd_out = waits[slot].fd; else if (waits[slot].fd >= 0) close(waits[slot].fd);
+	waits[slot].used = 0;
+	pthread_cond_broadcast(&cc);
+	pthread_mutex_unlock(&cl);
+	return m->a;
+}
+
+void lx_kernel_client_init(int fd, int pid) {
+	is_server = 0;
+	kfd = fd;
+	lx_pid = pid;
+	pthread_t th;
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	pthread_create(&th, &at, reader, NULL);
+	pthread_attr_destroy(&at);
+	struct kmsg m = {.type = K_HELLO, .a = pid};
+	request(&m, NULL);
+}
+
+// ---- API (local in the server, a round trip elsewhere) ----
+int lk_alloc_pid(int thread) { struct kmsg m = {.type = K_ALLOC, .a = thread}; return (int)request(&m, NULL); }
+long lk_setpgid(int pid, int pgid) { struct kmsg m = {.type = K_SETPGID, .a = pid, .b = pgid}; return request(&m, NULL); }
+long lk_getpgid(int pid) { struct kmsg m = {.type = K_GETPGID, .a = pid}; return request(&m, NULL); }
+long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NULL); }
+long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return request(&m, NULL); }
+long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
+void lk_exit(int pid) { struct kmsg m = {.type = K_EXIT, .a = pid}; request(&m, NULL); }
+int lk_newconn(void) { struct kmsg m = {.type = K_NEWCONN}; int fd; request(&m, &fd); return fd; }
+
+long lk_tty(unsigned long req, void *arg, size_t len) {
+	if (is_server) return lx_tty_ioctl_local(req, arg);
+	struct kmsg m = {.type = K_TTY, .a = (int64_t)req};
+	if (len > sizeof m.d) return -22;
+	memcpy(m.d, arg, len);
+	long r = request(&m, NULL);
+	memcpy(arg, m.d, len);
+	return r;
+}
+
+int lk_is_server(void) { return is_server; }
+
+// From the tty (server only): signal / EOF to the foreground process group.
+void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL); }
+void lk_tty_eof(int pgrp) { srv_kill(0, -pgrp, 0, K_TTYEOF); }

@@ -41,6 +41,7 @@ static struct {
 	size_t n;
 	_Atomic int eof_pending;
 	struct lx_thread *_Atomic reader;  // guest thread blocked in read() on the tty, for ^D
+	int pgrp, sid;                     // foreground process group, session (kernel server side)
 } tty = {.guest_fd = -1, .ui_fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .rows = 24, .cols = 80};
 
 static void defaults(void) {
@@ -104,7 +105,7 @@ void lxk_tty_input(const char *buf, size_t len) {
 				if (!(lfl & NOFLSH)) tty.n = 0;
 				echo_char(c);
 				pthread_mutex_unlock(&tty.lock);
-				lx_signal_process(sig);
+				lk_tty_signal(tty.pgrp, sig);  // the foreground group, in whichever processes it runs
 				pthread_mutex_lock(&tty.lock);
 				continue;
 			}
@@ -123,11 +124,7 @@ void lxk_tty_input(const char *buf, size_t len) {
 		if (c == cc[VKILL]) { while (tty.n) erase_one(); continue; }
 		if (c == cc[VEOF]) {
 			if (tty.n) { push(tty.line, tty.n); tty.n = 0; }
-			else {  // read() must return 0 once: flag it and kick the reader out of its blocking read
-				atomic_store(&tty.eof_pending, 1);
-				struct lx_thread *r = atomic_load(&tty.reader);
-				if (r) lx_kick_thread(r);
-			}
+			else lk_tty_eof(tty.pgrp);  // read() in the foreground group returns 0 once
 			continue;
 		}
 		if (tty.n < sizeof tty.line - 1) tty.line[tty.n++] = (char)c;
@@ -153,7 +150,16 @@ size_t lxk_tty_output(const char *in, size_t n, char *out, size_t cap) {
 void lxk_tty_resize(int rows, int cols) {
 	tty.rows = (uint16_t)rows;
 	tty.cols = (uint16_t)cols;
-	if (lx_main_thread && lx_main_thread->host) lx_signal_process(28);  // SIGWINCH
+	if (tty.pgrp > 0) lk_tty_signal(tty.pgrp, 28);  // SIGWINCH
+}
+
+void lx_tty_set_pgrp(int pid) { tty.pgrp = tty.sid = pid; }
+
+// ^D on an empty line (via the kernel server, in the reading process): its read() returns 0 once.
+void lx_tty_eof_local(void) {
+	atomic_store(&tty.eof_pending, 1);
+	struct lx_thread *r = atomic_load(&tty.reader);
+	if (r) lx_kick_thread(r);
 }
 
 // read() on a tty fd: ^D on an empty line ends one read with 0.
@@ -177,7 +183,19 @@ long lx_tty_readv(int fd, const struct iovec *iov, int cnt) {
 	return k < 0 ? lx_err(e) : k;
 }
 
+// tty ioctls: FIONREAD is about this process's socket; the rest is the kernel server's tty state.
 long lx_tty_ioctl(int fd, unsigned long req, void *arg) {
+	switch (req) {
+	case 0x541b: { int v = 0; ioctl(fd, FIONREAD, &v); *(int32_t *)arg = v; return 0; }  // FIONREAD
+	case 0x5401: case 0x5402: case 0x5403: case 0x5404: return lk_tty(req, arg, sizeof(struct ltermios));
+	case 0x5413: case 0x5414: return lk_tty(req, arg, 8);
+	case 0x540f: case 0x5410: case 0x5429: return lk_tty(req, arg, 4);
+	case 0x540b: case 0x5409: case 0x540a: case 0x540e: case 0x5422: { int32_t v = 0; return lk_tty(req, &v, 0); }
+	}
+	return -25;  // ENOTTY
+}
+
+long lx_tty_ioctl_local(unsigned long req, void *arg) {
 	switch (req) {
 	case 0x5401: memcpy(arg, &tty.t, sizeof tty.t); return 0;  // TCGETS
 	case 0x5402: case 0x5403: case 0x5404:                       // TCSETS, TCSETSW, TCSETSF
@@ -191,12 +209,19 @@ long lx_tty_ioctl(int fd, unsigned long req, void *arg) {
 		memcpy(arg, w, sizeof w);
 		return 0;
 	}
-	case 0x5414: { uint16_t w[4]; memcpy(w, arg, sizeof w); tty.rows = w[0]; tty.cols = w[1]; return 0; }  // TIOCSWINSZ
-	case 0x540f: case 0x5429: *(int32_t *)arg = getpid(); return 0;  // TIOCGPGRP, TIOCGSID: one process group (M4)
-	case 0x5410: case 0x540e: case 0x5422: return 0;                // TIOCSPGRP, TIOCSCTTY, TIOCNOTTY
-	case 0x541b: { int v = 0; ioctl(fd, FIONREAD, &v); *(int32_t *)arg = v; return 0; }  // FIONREAD
-	case 0x540b: pthread_mutex_lock(&tty.lock); tty.n = 0; pthread_mutex_unlock(&tty.lock); return 0;  // TCFLSH
-	case 0x5409: case 0x540a: return 0;                             // TCSBRK, TCXONC
+	case 0x5414: {  // TIOCSWINSZ
+		uint16_t w[4];
+		memcpy(w, arg, sizeof w);
+		tty.rows = w[0]; tty.cols = w[1];
+		if (tty.pgrp > 0) lk_tty_signal(tty.pgrp, 28);
+		return 0;
 	}
-	return -25;  // ENOTTY
+	case 0x540f: *(int32_t *)arg = tty.pgrp; return 0;  // TIOCGPGRP
+	case 0x5429: *(int32_t *)arg = tty.sid; return 0;   // TIOCGSID
+	case 0x5410: tty.pgrp = *(int32_t *)arg; return 0;  // TIOCSPGRP (shortcut: no SIGTTOU / same-session check)
+	case 0x540e: case 0x5422: return 0;                // TIOCSCTTY, TIOCNOTTY
+	case 0x540b: pthread_mutex_lock(&tty.lock); tty.n = 0; pthread_mutex_unlock(&tty.lock); return 0;  // TCFLSH
+	case 0x5409: case 0x540a: return 0;                // TCSBRK, TCXONC
+	}
+	return -25;
 }

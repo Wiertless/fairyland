@@ -165,6 +165,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_fs_init();
+	lx_kernel_server_init();
 	static const int std012[3] = {0, 1, 2};
 	const int *sio = cfg->stdio[0] | cfg->stdio[1] | cfg->stdio[2] ? cfg->stdio : std012;
 	lx_fd_init(sio, cfg->stdio_tty);
@@ -188,7 +189,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	return status;
 }
 
-int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	lxk_cfg = cfg;
 	status_wfd = swfd;
 	status = -1;
@@ -206,6 +207,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 		return -1;
 	}
 	close(img);
+	lx_kernel_client_init(kfd, lx_pid);
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
 	if (!sigsetjmp(done, 1)) {

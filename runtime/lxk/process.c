@@ -22,7 +22,7 @@ int lx_ppid = 1;
 
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
-	int32_t ppid, nvma, umask_, nfd, ss_flags, exec;  // exec: no memory; start `exe` with the argv/envp blob
+	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, pad2;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
 	char cwd[1024], exe[1024];
 	uint8_t fdfl[LX_MAXFD];  // bit 0 cloexec, bit 1 tty
@@ -123,7 +123,7 @@ static void add_child(int pid, int sfd, int done, int ws) {
 
 // Writes an image to a new unlinked file and starts a process from it. r: fork (memory + registers); else exec of
 // path/argv/envp. Uses the current fd table, cwd, signal actions, mask. Returns the child's pid or -errno.
-static long spawn_image(struct lx_regs *r, const char *path, char *const argv[], char *const envp[]) {
+static long spawn_image(struct lx_regs *r, const char *path, char *const argv[], char *const envp[], int gpid) {
 	const struct lxk_config *cfg = lxk_cfg;
 	if (!cfg->spawn) return -38;
 	struct lx_thread *t = lx_self();
@@ -142,7 +142,8 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	h->exec = !r;
 	h->arena_lo = lx_arena_lo;
 	h->arena_hi = lx_arena_hi;
-	h->ppid = getpid();
+	h->ppid = r ? lx_getpid() : lx_pid;  // exec from a vfork child: its parent is this process
+	h->pid = gpid;
 	h->nvma = nv;
 	mode_t um = umask(0);
 	umask(um);
@@ -215,15 +216,23 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	if (pipe(sp)) { int er = errno; close(img); return lx_err(er); }
 	fcntl(sp[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sp[1], F_SETFD, FD_CLOEXEC);
-	int pid = cfg->spawn(cfg, img, hfd, nfd, sp[1]);
+	int kfd = lk_newconn();
+	int hp = kfd < 0 ? -24 : cfg->spawn(cfg, img, hfd, nfd, sp[1], kfd);
+	if (kfd >= 0) close(kfd);
 	close(sp[1]);
 	close(img);
-	if (pid < 0) { close(sp[0]); return pid; }
-	add_child(pid, sp[0], 0, 0);
-	return pid;
+	if (hp < 0) { close(sp[0]); return hp; }
+	add_child(gpid, sp[0], 0, 0);
+	return gpid;
 }
 
-long lx_fork(struct lx_regs *r) { return spawn_image(r, NULL, NULL, NULL); }
+long lx_fork(struct lx_regs *r) {
+	int pid = lk_alloc_pid(0);
+	if (pid < 0) return pid;
+	long e = spawn_image(r, NULL, NULL, NULL, pid);
+	if (e < 0) lk_exit(pid);
+	return e;
+}
 
 // ---- vfork: the child runs on the parent's thread and memory until execve or exit ----
 // Linux vfork without CLONE_FILES/CLONE_SIGHAND/CLONE_FS: the child gets its own copy of the fd table, signal
@@ -235,8 +244,14 @@ struct vsave {
 	char cwd[1024];
 	mode_t um;
 	uint64_t blocked;
+	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	struct vsave *prev;
 };
+
+int lx_getpid(void) {
+	struct lx_thread *t = lx_self();
+	return t && t->vfork ? ((struct vsave *)t->vfork)->pid : lx_pid;
+}
 
 long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	struct lx_thread *t = lx_self();
@@ -244,6 +259,8 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	t->vfork_done = NULL;
 	struct vsave *s = malloc(sizeof *s);
 	if (!s) return -12;
+	s->pid = lk_alloc_pid(0);  // caller = the parent (t->vfork not set yet)
+	if (s->pid < 0) { long e = s->pid; free(s); return e; }
 	memcpy(s->regs, r, sizeof s->regs);
 	lx_fd_snapshot(s->files);
 	lx_signal_save(s->acts);
@@ -293,14 +310,14 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], ch
 	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
 	lx_fd_exec();  // O_CLOEXEC fds do not reach the new image (the parent's table comes back from the save)
 	lx_signal_exec();
-	long pid = spawn_image(NULL, path, argv, envp);
+	long pid = spawn_image(NULL, path, argv, envp, ((struct vsave *)t->vfork)->pid);
 	if (pid < 0) return pid;
 	vfork_finish(t, (int)pid);
 }
 
 void lx_vfork_exit(struct lx_thread *t, int status) {
-	static _Atomic int fake = 4000000;  // shortcut: a vfork child that never exec'd gets a pid no process has
-	int pid = atomic_fetch_add(&fake, 1);
+	int pid = ((struct vsave *)t->vfork)->pid;
+	lk_exit(pid);
 	add_child(pid, -1, 1, lx_wait_status(status));
 	vfork_finish(t, pid);
 }
@@ -317,6 +334,8 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	extern char lx_exe_path[];
 	snprintf(lx_exe_path, 1024, "%s", h->exe);
 	lx_ppid = h->ppid;
+	lx_pid = h->pid;
+	t->tid = h->pid;
 	t->blocked = h->blocked;
 }
 

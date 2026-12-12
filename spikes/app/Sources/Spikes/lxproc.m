@@ -23,7 +23,7 @@ static NSString *lib_path, *docs_path;
 static id<S5Host> app_proxy;       // extension side: the app's service on our auxiliary connection
 
 // ---- job wire format: messages of {int32 count, int32 guest_fd[count]} + count fds; first message carries
-// img and status as guest fds -1 and -2; a message with count 0 ends the job ----
+// img, status and kernel connection as guest fds -1, -2, -3; a message with count 0 ends the job ----
 #define CHUNK 64
 static int send_fds(int s, const int32_t *at, const int *fds, int n) {
 	struct { int32_t n; int32_t at[CHUNK]; } m = {n};
@@ -41,9 +41,9 @@ static int send_fds(int s, const int32_t *at, const int *fds, int n) {
 	return sendmsg(s, &msg, 0) == (ssize_t)iov.iov_len ? 0 : -1;
 }
 
-static int send_job(int s, int img, int st, const int *fds, int nfds) {
-	int32_t at[CHUNK] = {-1, -2};
-	int f[CHUNK] = {img, st}, n = 2;
+static int send_job(int s, int img, int st, int kfd, const int *fds, int nfds) {
+	int32_t at[CHUNK] = {-1, -2, -3};
+	int f[CHUNK] = {img, st, kfd}, n = 3;
 	for (int i = 0; i < nfds; i++) {
 		if (fds[i] < 0) continue;
 		if (n == CHUNK) { if (send_fds(s, at, f, n)) return -1; n = 0; }
@@ -53,8 +53,8 @@ static int send_job(int s, int img, int st, const int *fds, int nfds) {
 	return send_fds(s, at, f, 0);
 }
 
-static int recv_job(int s, int *img, int *st, int *fds, int *nfds) {
-	*img = *st = -1;
+static int recv_job(int s, int *img, int *st, int *kfd, int *fds, int *nfds) {
+	*img = *st = *kfd = -1;
 	*nfds = 0;
 	for (int i = 0; i < LX_MAXFD; i++) fds[i] = -1;
 	for (;;) {
@@ -64,7 +64,7 @@ static int recv_job(int s, int *img, int *st, int *fds, int *nfds) {
 		struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
 		ssize_t k = recvmsg(s, &msg, 0);
 		if (k < 4) return -1;
-		if (m.n == 0) return *img >= 0 && *st >= 0 ? 0 : -1;
+		if (m.n == 0) return *img >= 0 && *st >= 0 && *kfd >= 0 ? 0 : -1;
 		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
 		if (!cm || cm->cmsg_type != SCM_RIGHTS || m.n > CHUNK) return -1;
 		const int *got = (const int *)CMSG_DATA(cm);
@@ -73,6 +73,7 @@ static int recv_job(int s, int *img, int *st, int *fds, int *nfds) {
 			fcntl(fd, F_SETFD, FD_CLOEXEC);
 			if (g == -1) *img = fd;
 			else if (g == -2) *st = fd;
+			else if (g == -3) *kfd = fd;
 			else if (g >= 0 && g < LX_MAXFD) { fds[g] = fd; if (g + 1 > *nfds) *nfds = g + 1; }
 			else close(fd);
 		}
@@ -80,10 +81,10 @@ static int recv_job(int s, int *img, int *st, int *fds, int *nfds) {
 }
 
 // A socket with the job already queued in it (the fds stay in flight until the receiver takes them).
-static NSFileHandle *job_socket(int img, int st, const int *fds, int nfds) {
+static NSFileHandle *job_socket(int img, int st, int kfd, const int *fds, int nfds) {
 	int sv[2];
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return nil;  // datagrams: one recvmsg per message
-	int e = send_job(sv[0], img, st, fds, nfds);
+	int e = send_job(sv[0], img, st, kfd, fds, nfds);
 	close(sv[0]);
 	if (e) { close(sv[1]); return nil; }
 	return [[NSFileHandle alloc] initWithFileDescriptor:sv[1] closeOnDealloc:YES];
@@ -145,11 +146,11 @@ static int launch(NSFileHandle *sock) {
 	int fd = fcntl(sock.fileDescriptor, F_DUPFD_CLOEXEC, 3);
 	dispatch_async(dispatch_get_global_queue(0, 0), ^{
 		// re-queue the job in a socket of our own: the requester's socket end goes away with this message
-		int img, st, n, fds[LX_MAXFD];
-		int ok = !recv_job(fd, &img, &st, fds, &n);
+		int img, st, kfd, n, fds[LX_MAXFD];
+		int ok = !recv_job(fd, &img, &st, &kfd, fds, &n);
 		close(fd);
-		NSFileHandle *own = ok ? job_socket(img, st, fds, n) : nil;
-		if (ok) { close(img); close(st); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
+		NSFileHandle *own = ok ? job_socket(img, st, kfd, fds, n) : nil;
+		if (ok) { close(img); close(st); close(kfd); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
 		reply(own ? launch(own) : -5);
 	});
 }
@@ -175,9 +176,9 @@ void lxproc_host_init(const char *lib, const char *docs) {
 }
 
 // ---- cfg->spawn, both sides ----
-int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	(void)cfg;
-	NSFileHandle *sock = job_socket(img, swfd, fds, nfds);
+	NSFileHandle *sock = job_socket(img, swfd, kfd, fds, nfds);
 	if (!sock) return -24;
 	if (!is_ext) return ext_id ? launch(sock) : -38;
 	__block int pid = -11;
@@ -193,7 +194,7 @@ int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds
 // ---- extension side ----
 // Fetches job `job` from the app. Retries: the app attaches its service to our auxiliary connection only once
 // the request has started, and a message that arrives before that is never answered.
-int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *fds, int *nfds) {
+int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds) {
 	is_ext = 1;
 	NSXPCConnection *aux = [(__bridge NSExtensionContext *)context _auxiliaryConnection];
 	if (!aux) return -1;
@@ -209,7 +210,7 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *fds, in
 		}];
 		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC))) continue;
 		if (fd < 0) return -1;
-		int r = recv_job(fd, img, status, fds, nfds);
+		int r = recv_job(fd, img, status, kfd, fds, nfds);
 		close(fd);
 		return r;
 	}

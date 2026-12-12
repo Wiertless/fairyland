@@ -112,7 +112,7 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	f->info.signo = sig;
 	f->info.code = code;
 	f->info.a = addr;  // si_addr for faults; si_pid/si_uid (0) for kill
-	if (code <= 0) f->info.a = (uint64_t)getpid();
+	if (code <= 0) f->info.a = (uint64_t)lx_getpid();
 	f->uc.uc_flags = 0;
 	f->uc.uc_link = 0;
 	f->uc.uc_stack.sp = t->ss_sp;
@@ -343,11 +343,11 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 139: return sys_rt_sigreturn(t, r);
-	case 129: {  // kill(pid, sig): only this process exists (M4: kernel server)
+	case 129: {  // kill(pid, sig)
 		long pid = (long)(int)a[0];
 		int sig = (int)a[1];
 		if (sig < 0 || sig > 64) return -22;
-		if (pid != getpid() && pid != 0 && pid != -1 && pid != -(long)getpid()) return -3;  // ESRCH
+		if (pid != lx_getpid()) return lk_kill((int)pid, sig);  // other processes / groups: kernel server
 		if (!sig) return 0;
 		// Process-directed: the calling thread unless it blocks it, else the main thread.
 		lx_signal_thread(!(t->blocked & BIT(sig)) ? t : lx_main_thread, sig);

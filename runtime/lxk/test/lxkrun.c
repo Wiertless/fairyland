@@ -1,6 +1,6 @@
 // macOS arm64 test driver: lxkrun [-s] ROOT CACHE GUEST_PATH [ARGS...]. Ad-hoc signs wrappers (no dev cert).
 // fork: the guest's child is this binary again (posix_spawn), as `lxkrun --fork-child ROOT CACHE NFDS STRACE`
-// with the image on fd 3, the status pipe on fd 4, stderr on 2 and guest fd i on host fd 10+i.
+// with the image on fd 3, the status pipe on fd 4, the kernel connection on 5, stderr on 2, guest fd i on 10+i.
 #include "lxk.h"
 #include "macho.h"
 #include <stdarg.h>
@@ -69,7 +69,7 @@ static void *reader(void *p) {
 	return NULL;
 }
 
-static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
 	int hi[LX_MAXFD + 2], n = 0, r;
 	posix_spawn_file_actions_t fa;
@@ -79,6 +79,7 @@ static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, in
 	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
 	hi[n] = fcntl(img, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 3);
 	hi[n] = fcntl(swfd, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 4);
+	hi[n] = fcntl(kfd, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 5);
 	posix_spawn_file_actions_adddup2(&fa, 2, 2);
 	for (int i = 0; i < nfds; i++) {
 		if (fds[i] < 0) continue;
@@ -107,7 +108,7 @@ int main(int argc, char **argv) {
 		                         .signer = &adhoc_, .spawn = spawn_child};
 		int nfds = atoi(argv[4]), fds[LX_MAXFD];
 		for (int i = 0; i < nfds && i < LX_MAXFD; i++) fds[i] = fcntl(10 + i, F_GETFD) < 0 ? -1 : 10 + i;
-		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4);
+		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4, 5);
 		return st < 0 ? 128 + (st <= -1000 ? -1000 - st : 1) : st;
 	}
 	int strace = argc > 1 && !strcmp(argv[1], "-s");

@@ -21,7 +21,6 @@
 #define CLONE_CHILD_CLEARTID 0x200000
 #define CLONE_CHILD_SETTID 0x1000000
 
-static atomic_int next_tid;
 atomic_int lx_exiting;  // exit_group from a non-main thread: every thread leaves at its next syscall
 
 struct lx_thread *lx_self(void) { return pthread_getspecific(LX_IOS_TSD_SLOT); }
@@ -31,8 +30,7 @@ static pthread_mutex_t reg = PTHREAD_MUTEX_INITIALIZER;
 static struct lx_thread *threads;
 
 void lx_thread_init(struct lx_thread *t) {
-	t->tid = getpid();
-	atomic_store(&next_tid, t->tid + 1);
+	t->tid = lx_pid;
 	atomic_store(&lx_exiting, 0);
 	pthread_mutex_lock(&reg);
 	threads = t;
@@ -193,7 +191,7 @@ static long sys_clone(struct lx_regs *r) {
 	t->syscall = parent->syscall;
 	t->x18 = parent->x18;
 	t->tp = flags & CLONE_SETTLS ? tls : parent->tp;
-	t->tid = atomic_fetch_add(&next_tid, 1);
+	t->tid = lk_alloc_pid(1);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
 	if (flags & CLONE_PARENT_SETTID) *(int32_t *)ptid = t->tid;
@@ -257,7 +255,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 98: return sys_futex(r);
 	case 220: return sys_clone(r);
-	case 178: return t->tid;
+	case 178: return t->vfork ? lx_getpid() : t->tid;
 	case 96: t->clear_child_tid = r->x[0]; return t->tid;
 	case 93:
 		if (t->vfork) lx_vfork_exit(t, (int)r->x[0] & 0xff);

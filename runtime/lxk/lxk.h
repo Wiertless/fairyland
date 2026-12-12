@@ -53,7 +53,8 @@ struct lxk_config {
 	// Starts a host process that runs lxk_fork_child(cfg', image_fd', fds', nfds, status_wfd') with copies of these
 	// fds (fds[i] = host fd of guest fd i, -1 = closed). Returns the new process's pid (= guest pid) or -errno.
 	// NULL: fork fails with ENOSYS.
-	int (*spawn)(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd);
+	// kfd: the child's connection to the kernel server (lxk_fork_child's kfd).
+	int (*spawn)(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
 	void *spawn_ctx;
 };
 
@@ -65,7 +66,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 
 // Continues a forked guest in this (new) host process; returns like lxk_run. Writes the Linux wait status to
 // status_wfd when the guest ends. Takes ownership of the fds.
-int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd);
+int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
@@ -136,6 +137,26 @@ long lx_tty_read(int fd, void *buf, size_t n);
 struct iovec;
 long lx_tty_readv(int fd, const struct iovec *iov, int cnt);
 long lx_tty_ioctl(int fd, unsigned long req, void *arg);
+long lx_tty_ioctl_local(unsigned long req, void *arg);
+void lx_tty_set_pgrp(int pid);
+void lx_tty_eof_local(void);
+// kernel.c: cross-process state (server in the root process, clients elsewhere)
+extern int lx_pid;
+int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
+void lx_kernel_server_init(void);
+void lx_kernel_client_init(int fd, int pid);
+int lk_alloc_pid(int thread);
+long lk_setpgid(int pid, int pgid);
+long lk_getpgid(int pid);
+long lk_setsid(void);
+long lk_getsid(int pid);
+long lk_kill(int pid, int sig);
+void lk_exit(int pid);
+int lk_newconn(void);
+long lk_tty(unsigned long req, void *arg, size_t len);
+int lk_is_server(void);
+void lk_tty_signal(int pgrp, int sig);
+void lk_tty_eof(int pgrp);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };

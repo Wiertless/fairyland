@@ -36,19 +36,28 @@ t '^sub=hi$'         /bin/sh -c 'x=$(/bin/echo hi); echo sub=$x'
 t '^[0-9]+$'         /bin/sh -c 'ls /etc | wc -l'
 t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
+t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
+t '^pg=yes$'         /bin/sh -c 'sh -c "kill -TERM 0" ; echo pg=yes'
 
 # interactive sh on the lxk tty: line editing, ^C interrupting a builtin read, ^D ending one, then exit
 tt() {  # tt WANT SCRIPT CMD...
   want=$1; script=$2; shift 2
+  t0=$(date +%s)
   got=$("$run" -T "$script" "$w/root" "$w/cache" "$@" 2>"$w/err"); rc=$?
-  if printf '%s' "$got" | tr -d '\r' | grep -qE "$want"; then echo "PASS tty: $script"
-  else echo "FAIL tty: $script (rc $rc)"; printf '%s\n' "$got" | head -20; tail -20 "$w/err"; fail=1; fi
+  dt=$(( $(date +%s) - t0 ))
+  if [ $dt -lt 20 ] && printf '%s' "$got" | tr -d '\r' | grep -qE "$want"; then echo "PASS tty: $script (${dt}s)"
+  else echo "FAIL tty: $script (rc $rc, ${dt}s)"; printf '%s\n' "$got" | head -20; tail -20 "$w/err"; fail=1; fi
 }
 tt 'x=3'      'echo x=$((1+2))\r|exit\r' /bin/sh -i
 tt 'ok'       'echo kk\x7f\x7fok\r|exit\r' /bin/sh -i
 tt 'after'    'read v\r|\x03|echo after\r|exit\r' /bin/sh -i
 tt 'eof 1'    'read v\r|\x04|echo eof $?\r|exit\r' /bin/sh -i
 tt 'passwd'   'ls /etc\r|exit\r' /bin/sh -i
+# M2 exit: ^C stops a command in a child process, termios set by one child seen by the next, ^D to a child, vi
+tt 'after-int' 'sleep 30\r|\x03|echo after-int\r|exit\r' /bin/sh -i
+tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty echo\r|exit\r' /bin/sh -i
+tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
+tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"
 exit $fail

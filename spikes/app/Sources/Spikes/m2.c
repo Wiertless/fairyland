@@ -21,9 +21,9 @@ static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f)
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd);
+int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd);
 void lxproc_host_init(const char *lib, const char *docs);
-int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *fds, int *nfds);
+int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds);
 
 // Extracts Documents/root-ios.tar into Library/fairyland/root when the tar is newer than the last extraction.
 static int prepare_root(spike_log_fn log, const char *docs, const char *lib, char *root, char *cache) {
@@ -115,12 +115,12 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 
 // ---- lxk processes on iOS (lxproc.m) ----
 
-static struct { int img, status, nfds, fds[LX_MAXFD]; char lib[1024]; } child;
+static struct { int img, status, kfd, nfds, fds[LX_MAXFD]; char lib[1024]; } child;
 
 // Extension side, before run(SPIKE_LXCHILD): fetch the job from the app. 0 = ok.
 int spike_lxchild_prepare(void *context, int job, const char *lib) {
 	snprintf(child.lib, sizeof child.lib, "%s", lib);
-	return lxproc_ext_fetch(context, job, &child.img, &child.status, child.fds, &child.nfds);
+	return lxproc_ext_fetch(context, job, &child.img, &child.status, &child.kfd, child.fds, &child.nfds);
 }
 
 void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
@@ -134,7 +134,7 @@ void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	mkdir(ecache, 0755);
 	struct lxk_config cfg = {.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
 	                         .spawn = lxproc_spawn};
-	lxk_fork_child(&cfg, child.img, child.fds, child.nfds, child.status);
+	lxk_fork_child(&cfg, child.img, child.fds, child.nfds, child.status, child.kfd);
 }
 
 // ---- Terminal: interactive /bin/sh -l on the lxk tty, restarted when it exits ----

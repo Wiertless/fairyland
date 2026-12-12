@@ -25,11 +25,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	uint64_t *a = r->x;
 	switch (nr) {
 	case 99: return 0;         // set_robust_list
-	case 172: return getpid();
+	case 172: return lx_getpid();
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
-	case 154: case 157: return 0;          // setpgid, setsid
-	case 155: case 156: return getpid();   // getpgid, getsid
+	case 154: return lk_setpgid((int)r->x[0], (int)r->x[1]);
+	case 155: return lk_getpgid((int)r->x[0]);
+	case 156: return lk_getsid((int)r->x[0]);
+	case 157: return lk_setsid();
 	case 160: {  // uname: struct new_utsname, 6 x 65 bytes
 		static const char *f[6] = {"Linux", "fairyland", "6.6.0-fairyland", "#1 SMP", "aarch64", "(none)"};
 		char *u = (char *)a[0];
