@@ -1,0 +1,203 @@
+# Fairyland architecture
+
+Status: draft. Items marked [VERIFY] depend on M0 spikes.
+
+## 1. Overview
+
+```
+ iPad (stock iPadOS 27, sideloaded dev-signed app)
+ ┌─────────────────────────────────────────────────────────────────────┐
+ │ Host app (Swift UI + lxk "kernel server")                           │
+ │   - pid table, sessions/pgrps, signal routing, mount table, fakefs  │
+ │   - display: CAMetalLayer presenting IOSurface scanout buffers      │
+ │   - input: touch/kbd/trackpad → emulated evdev devices              │
+ │   - on-device lxconv + signer (converts packages after install)     │
+ ├─────────────────────────────────────────────────────────────────────┤
+ │ Guest process N  = app-extension process (LiveProcess-style)        │
+ │   lxk runtime (C) ── syscall dispatcher, mmap/exec-map, signals     │
+ │   guest ELF images (rewritten + code-signed) mapped MAP_FIXED       │
+ │   guest ld.so / libc (musl) run unmodified apart from rewrites      │
+ │   gfx thunks → ANGLE / MoltenVK → Metal (in-process)                │
+ └─────────────────────────────────────────────────────────────────────┘
+```
+
+Two-process-kinds model, similar to Wine's wineserver: the host app owns global kernel state; each guest
+process is its own host process (app extension), so address spaces are real and separate.
+
+## 2. Code loading (the core trick)
+
+### 2.1 Converter: `lxconv`
+Input: aarch64 Linux ELF (ET_DYN PIE or ET_EXEC, static or dynamic). Output: a *rewritten ELF* with an
+appended code-signature blob. Same file path in the rootfs (converted in place after package install).
+
+Steps:
+1. Parse ELF, collect executable PT_LOADs. Disassemble with Capstone. Use `$x`/`$d` mapping symbols and
+   symbol tables when present to avoid treating data as code; otherwise linear sweep + heuristics.
+   Log every uncertain region.
+2. Rewrite sites (each 4-byte instruction → `b stub_k`; `b` does not clobber LR):
+   - `svc #0` → syscall stub.
+   - instructions reading/writing x18 → x18 stub (emulates the instruction with a scratch reg, virtual x18
+     lives in the guest thread context).
+   - `mrs/msr tpidr_el0` → TLS stub, **only if** S3 shows XNU doesn't preserve user TPIDR_EL0.
+   - PC-relative instructions moved into stubs (`adr`, `adrp`, `ldr literal`, `b.cond`, `cbz`, `tbz`) must
+     be re-encoded relative to the stub's address.
+3. Append a new PT_LOAD (R+X) holding all stubs, placed after the highest vaddr. Program headers are moved
+   to end of file if there's no room (patchelf technique), and PT_PHDR is updated.
+   Constraint: each stub within ±128 MiB of its site. For huge text segments, emit stub islands inside
+   existing inter-segment padding or fail with a clear error.
+4. Check `p_offset ≡ p_vaddr (mod 16 KiB)` for every PT_LOAD; re-layout (pad) if not.
+5. Produce a code signature (CodeDirectory with 4 KiB page hashes over `[0, codeLimit)`, CMS-signed with
+   the user's dev certificate, team ID = host app's) and append it. Record the blob offset in a small trailer.
+
+Output must be deterministic (same input + cert → same bytes) so it can be cached by content hash.
+
+### 2.2 Loader strategies
+- **Strategy A (preferred): "signed-file mmap".** Guest `ld.so` (musl's `libc.so`) runs as-is. When it calls
+  `mmap(fd, PROT_EXEC, MAP_FIXED, addr)`, lxk registers the file's signature once with
+  `fcntl(fd, F_ADDFILESIGS_RETURN, …)` (+ `F_CHECK_LV`) — exactly what dyld does for Mach-O — then performs
+  the real mmap. No custom dynamic linker needed. [VERIFY S2: XNU accepts a signature blob on a non-Mach-O
+  file from app code; if it requires Mach-O, see A'.]
+- **Strategy A'.** Wrap the rewritten ELF in a minimal Mach-O container that keeps ELF segment file offsets
+  (henge uses `vmaddr = elf_vaddr + 0x4000`), still mapped by lxk itself via F_ADDFILESIGS + mmap.
+- **Strategy B (fallback, proven).** Convert to a Mach-O dylib, load via `dlopen` (LiveContainer path), and
+  replace guest `ld.so` with our own mini dynamic linker (relocations, TLS setup, `dlopen` API for guests).
+  Much more work for musl because `libc.so` *is* the dynamic linker.
+
+Main executable: lxk acts as the kernel's ELF loader (maps PT_LOADs or PT_INTERP, builds the initial stack
+with argv/envp/auxv including `AT_PAGESZ=16384`, `AT_HWCAP`, `AT_RANDOM`, `AT_PHDR`, `AT_ENTRY`, `AT_BASE`),
+then jumps to the entry point on a guest stack.
+
+Runtime-generated code (anon `PROT_EXEC`): refused with `EACCES` in default mode. Optional JIT mode
+(M1 is pre-TXM: StikDebug attach/detach is enough) allows it, scanning and rewriting svc/x18 at
+`mprotect(PROT_EXEC)` time.
+
+## 3. Stubs and the guest thread context
+
+Per guest thread: `struct lx_thread` holds the saved GPRs, virtual x18, guest TP (if virtualized), FP/SIMD
+state, signal mask, alt stack, and a host stack pointer.
+
+Locating it from a stub (no free registers) — pick one in M0:
+1. TPIDR_EL0 if XNU preserves it and we don't need it for guest TLS (unlikely to be free: guest uses it).
+2. A fixed Darwin TSD slot read via `mrs xT, tpidrro_el0; ldr xT, [xT, #SLOT*8]`. SLOT must be a compile-time
+   constant (stubs are signed and immutable) → create the pthread key first thing at startup and assert its
+   value, or use a reserved-but-unused libpthread slot. [VERIFY]
+
+x18 stub shape (instruction `I` uses x18; T,U are scratch registers not used by `I`):
+```
+stp  xT, xU, [sp, #-32]!          ; Linux has no red zone guarantees; host handlers use sigaltstack
+mrs  xT, tpidrro_el0
+ldr  xT, [xT, #SLOT*8]            ; lx_thread*
+ldr  xU, [xT, #LX_X18]
+I'   (I with x18→xU; sp-relative offsets +32)
+str  xU, [xT, #LX_X18]            ; only if I writes x18
+ldp  xT, xU, [sp], #32
+b    site+4                       ; branches/ret via x18 handled specially
+```
+Syscall stub: save x0–x30, sp, NZCV, q0–q31 into `lx_thread` (the Linux syscall ABI preserves SIMD
+registers), switch to the host stack, call `lx_syscall(lx_thread*)`, restore, `b site+4`. `rt_sigreturn`
+and `execve` return paths are special-cased.
+
+Host-call gates for gfx thunks use a distinct immediate (e.g. `svc #0x4C58`) that the converter routes to a
+host-call table instead of the syscall table.
+
+## 4. lxk (syscall layer)
+Reference implementations to read before writing: iSH `kernel/` (GPL), ios-linuxkit, gVisor (design),
+LinuxRunner's documented scope.
+
+- **Memory**: mmap/munmap/mprotect/brk/mremap/madvise over host mmap at 16 KiB granularity. Track 4 KiB-level
+  requests for apps that ask; round up. MAP_FIXED_NOREPLACE, guard pages. `/proc/self/maps` synthesized.
+- **Files**: rootfs under the app container. Ownership/modes/device nodes/hardlink metadata via a fakefs
+  sidecar DB (iSH fakefs approach). `openat2`, `statx`, `getdents64`, xattrs (fake), inotify → kqueue/FSEvents subset.
+- **TTY/PTY**: pty pairs implemented in lxk; terminal UI in the host app (SwiftTerm).
+- **Threads**: `clone(CLONE_VM|CLONE_THREAD|…)` → host pthread with guest stack + TP; `set_tid_address`,
+  robust futex list; `futex` (private) via `__ulock_wait`/`os_sync_wait_on_address`; shared futexes across
+  processes go through the kernel server.
+- **Signals**: Darwin handler (on sigaltstack) translates to Linux `siginfo_t` + aarch64 `ucontext`
+  (with `fpsimd_context` record), builds the frame on the guest stack, redirects PC to the guest handler with
+  LR = `sa_restorer`. Signals arriving inside stubs/lxk are deferred until return to guest.
+- **Processes**: see §5. **Time**: clock_* direct. **Random**: getrandom → arc4random_buf.
+- **Networking**: AF_INET/INET6 → host BSD sockets (sockopt/flags translation). AF_UNIX → host AF_UNIX with paths
+  inside the shared container; abstract namespace mapped to hidden paths. Fake minimal rtnetlink for interface
+  listing. No raw sockets.
+- **Devices**: /dev/null, zero, random, urandom, tty*, pts/*, dri/card0 (§6), input/event* (§7), snd (later), shm.
+- **/proc, /sys**: synthesized subsets (enough for musl, busybox, glib, Qt, wlroots, libinput, Mesa probes).
+
+## 5. Processes
+- Each guest process = one app-extension process (LiveContainer's LiveProcess model: ExtensionFoundation /
+  NSExtension multi-process). [VERIFY S5: concurrency limit, memory limit per extension, signed-code loading
+  inside extensions, shared memory and FD passing between them.]
+- Kernel server (host app) owns pids, parent/child, pgrp/session, controlling tty, wait status, signal delivery
+  between processes, and pipes/socketpairs (created host-side, passed as FDs via XPC).
+- `execve` = start a fresh extension process (or reuse the current one after tearing down the address space)
+  and load the new image.
+- `vfork` / `clone(CLONE_VM|CLONE_VFORK)` / `posix_spawn`: run the child on a host thread sharing the parent
+  address space until `execve`/`_exit` (correct vfork semantics, parent blocked). musl's posix_spawn and
+  busybox already use this path.
+- Full `fork()`: spawn an extension process, eagerly copy all private guest mappings (via shared-memory
+  transfer buffers), re-map signed code at identical addresses, clone FD table and thread state of the calling
+  thread. Slow but correct. Optimize later (fork+exec detection, lazy copy).
+- Lifecycle: iOS suspends backgrounded apps → extensions die. The DE only runs while the app is foreground.
+  Persist state; make shells/terminals restartable.
+
+## 6. Display and GPU
+- **G1, software**: emulate DRM/KMS on `/dev/dri/card0` (GETRESOURCES, GETCONNECTOR, GETENCODER, GETCRTC,
+  MODE_CREATE_DUMB/MAP_DUMB/DESTROY_DUMB, ADDFB2, RMFB, SETCRTC, PAGE_FLIP + vblank events; atomic later).
+  Dumb buffers = IOSurfaces. Page flip → host presents the IOSurface in a CAMetalLayer. Session: seatd builtin
+  or `LIBSEAT_BACKEND=noop`. udev: libudev-zero (Alpine). Compositor: labwc or sway using the wlroots **pixman** renderer.
+- **G2, GLES via ANGLE**: guest `libEGL.so` / `libGLESv2.so` / `libgbm.so` are our thunk libraries
+  (built as aarch64 Linux ELFs, converted like everything else) forwarding through host-call gates to ANGLE
+  (Metal backend) in-process. dma-buf FDs in the guest = lxk objects backed by IOSurface; import via
+  `EGL_ANGLE_iosurface_client_buffer`. Cross-process sharing: IOSurface mach port over XPC.
+- **G3, Vulkan via MoltenVK** (KosmicKrisp once it supports iOS): guest Vulkan ICD thunk → MoltenVK. Zink for
+  desktop GL where MoltenVK features allow it.
+- Thunk generator: generate marshalling code from Khronos XML (gl.xml, egl.xml, vk.xml). It must handle Apple
+  vs AAPCS64 calling convention differences: Apple packs stack arguments to natural alignment (Linux uses
+  8-byte slots), and variadics go on the stack on Apple. Functions with >8 integer args (e.g. glTexImage2D) hit this.
+- No llvmpipe (it JITs). softpipe/pixman only as fallback.
+- Shader compilation is fine: Metal compiles shaders in Apple's own processes, not under our code-signing limits.
+
+## 7. Input
+Emulated evdev devices (`/dev/input/eventN` with EVIOCG* ioctls) for keyboard, pointer (trackpad/mouse),
+and multitouch, fed from UIKit / GameController / pointer interactions. libinput runs unmodified in the guest.
+
+## 8. Guest software config (no-JIT mode)
+Firefox: disable baseline/ion/wasm JITs via prefs. Node: `--jitless`. Qt/QML: `QV4_FORCE_INTERPRETER=1`.
+GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; glibc distros later.
+
+## 9. Testing (off-device first)
+1. **Golden tests** (x86 Linux CI): converter output disassembly diffs for fixtures.
+2. **Linux-arm64 passthrough harness** (GitHub `ubuntu-24.04-arm` runner or qemu-aarch64): run rewritten
+   binaries natively; the stub dispatcher forwards syscalls to the real Linux kernel. Validates rewriting
+   without Apple hardware.
+3. **x18-stomp test**: the harness zeroes/garbles x18 from a periodic signal handler (via ucontext).
+   Any surviving x18 dependency crashes or diverges → rewrite coverage bug.
+4. **Darwin host mode** (macOS arm64 runner): lxk + converted binaries on macOS with ad-hoc signing and the
+   F_ADDFILESIGS mmap path. Closest analogue to iOS; real x18 behavior.
+5. **Device** (manual): IPA built with xtool, installed via SideStore, results recorded in docs/SPIKES.md or a test log.
+
+## 10. Risks / open questions
+- S2 fails for non-Mach-O files and A' also fails → Strategy B (big extra cost).
+- Disassembly false positives/negatives in stripped binaries (data in .text). Mitigation: mapping symbols,
+  debug symbols (Alpine -dbg packages), validation by the passthrough harness + x18-stomp across the whole rootfs.
+- Extension process limits/memory caps may make a multi-process DE infeasible → fall back to a single-process,
+  multi-address-space-less model (guest processes as threads; breaks fork semantics; iSH-like).
+- Apple changes (iOS 27 already needed a LiveContainer compatibility fix). Free Apple ID: 7-day re-signing,
+  limited App IDs/week (each extension needs one).
+- Guest JIT-dependent apps unusable without JIT mode.
+- GPU feature gaps in ANGLE/MoltenVK for some desktops.
+
+## Decision log
+| Date | Decision | Why |
+|------|----------|-----|
+| 2026-12-12 | Alpine aarch64 (musl) first | small, iSH ecosystem, simple ld.so |
+| 2026-12-12 | Native execution via on-device signing, no JIT by default | only route to native speed on stock iOS |
+| 2026-12-12 | iOS builds use xtool in the `dev` toolbox on Fedora; no macOS CI for now | user choice; macOS runner stays the fallback |
+| 2026-12-12 | One combined spike app (`spikes/app`, FairySpikes) with a button per spike, not one app per spike | free Apple ID: 3 sideloaded apps, 10 App IDs/week |
+| 2026-12-12 | Spike test images (Mach-O dylib, ELF) are generated byte-by-byte in C at runtime | no Darwin linker needed; same code is unit-tested on Linux |
+| 2026-12-12 | Code signing = our own C (CodeDirectory + hand-built CMS DER); the RSA signature comes from a callback (Security.framework `SecKeyCreateSignature` on iOS, OpenSSL in tests) | no OpenSSL on iOS; same code can move into `lxconv` |
+| 2026-12-12 | CMS omits signingTime | deterministic output (§2.1). [VERIFY] AMFI accepts it (S1/S2) |
+| 2026-12-12 | Census (S8): C + Capstone scanner, Python driver that streams packages without keeping them | Python Capstone too slow for ~10^9 instructions |
+| 2026-12-12 | No SideStore: sign + install with xtool (free Apple ID, separate dev account) over USB. Spikes sign with xtool's dev identity, bundled into the app as a .p12 | user has no SideStore; same team ID as the app, so library validation should pass [VERIFY] |
+| 2026-12-12 | Loader strategy **A'**: lxconv wraps each rewritten ELF in a Mach-O container signed with the host app's entitlements + identifier; lxk registers it with `F_ADDFILESIGS_RETURN` + `F_CHECK_LV` and maps segments itself with `mmap(MAP_FIXED)` | S2' PASS on iPadOS 27.0.1; S2 (raw ELF) FAIL: amfid only validates Mach-O bodies or xattr signatures, and the xattr route returned -67061 |
+| 2026-12-12 | lx_thread locator = fixed **TSD slot** via `tpidrro_el0` (key created in an early constructor; 262 on this device, asserted at startup) | S3c PASS; TPIDR_EL0 is clobbered by XNU (S3b) |
+| 2026-12-12 | Yes: rewrite every `mrs/msr tpidr_el0` to read/write a virtual TP in `lx_thread` | S3b: XNU rewrites TPIDR_EL0 on context switch |

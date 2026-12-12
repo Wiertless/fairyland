@@ -1,0 +1,11 @@
+.venv/
+build/
+*.o
+tools/census/census
+tools/census/out/
+.build/
+xtool/
+*.ipa
+.sourcekit-lsp/
+.bsp/
+spikes/app/Sources/FairySpikes/Resources/

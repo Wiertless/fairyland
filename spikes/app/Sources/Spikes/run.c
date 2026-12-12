@@ -1,0 +1,51 @@
+// Logging + dispatch for Swift (Swift cannot call or implement C variadic functions).
+#include "spikes.h"
+#include "run.h"
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int log_fd = -1;
+static spike_sink_fn sink;
+
+void spike_log_init(const char *path, spike_sink_fn fn) {
+	log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	sink = fn;
+}
+
+__attribute__((format(printf, 1, 2))) static void spike_log(const char *fmt, ...) {
+	char line[1200];
+	time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+	int n = (int)strftime(line, 16, "%H:%M:%S ", &tm);
+	va_list ap; va_start(ap, fmt); vsnprintf(line + n, sizeof line - n - 1, fmt, ap); va_end(ap);
+	size_t len = strlen(line);
+	line[len] = '\n';
+	if (log_fd >= 0) { write(log_fd, line, len + 1); fsync(log_fd); }  // fsync: the next step may kill us
+	line[len] = 0;
+	if (sink) sink(line);
+}
+
+void spike_run(enum spike_id id, const struct spike_signer *signer, const char *workdir) {
+	char path[1024];
+	struct spike_signer copy = *signer, *s = &copy;
+	if (id == SPIKE_S1 || id == SPIKE_S2 || id == SPIKE_S2M) spike_borrow_own_entitlements(spike_log, s);
+	switch (id) {
+	case SPIKE_S3A: spike_s3a(spike_log); break;
+	case SPIKE_S3B: spike_s3b(spike_log); break;
+	case SPIKE_S3C: spike_s3c(spike_log); break;
+	case SPIKE_S1:
+		// Unique name per run: dyld caches images by path.
+		snprintf(path, sizeof path, "%s/s1-%u.dylib", workdir, arc4random());
+		spike_s1(spike_log, s, path);
+		break;
+	case SPIKE_S2:  snprintf(path, sizeof path, "%s/s2-%u.elf", workdir, arc4random()); spike_s2(spike_log, s, path, 0); break;
+	case SPIKE_S2M: snprintf(path, sizeof path, "%s/s2m-%u.bin", workdir, arc4random()); spike_s2(spike_log, s, path, 1); break;
+	}
+	spike_log("---- done ----");
+}
+
+void spike_note(const char *msg) { spike_log("%s", msg); }

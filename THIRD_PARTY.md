@@ -1,0 +1,18 @@
+# Third-party code
+
+Nothing is vendored yet. Check each license before vendoring and add a row.
+
+| Component | Use | License | How obtained | Vendored? |
+|-----------|-----|---------|--------------|-----------|
+| Capstone 5.x | disassembly in `tools/census` (later `lxconv`) | BSD-3-Clause | distro package (`capstone-devel`) | no |
+| Alpine Linux packages | census input only (downloaded, scanned, deleted) | per package | dl-cdn.alpinelinux.org | no |
+
+## Licenses to check before use
+| Candidate | License (to confirm at vendoring time) | Note |
+|-----------|----------------------------------------|------|
+| iSH | GPL-3.0 | reference only; copying code makes the project GPL-3.0 |
+| zsign | [VERIFY] | signing reference |
+| ldid | [VERIFY] | signing reference |
+| LiveContainer | [VERIFY] | reference for JIT-less signing and LiveProcess |
+| ANGLE | BSD-3-Clause [VERIFY] | G2 |
+| MoltenVK | Apache-2.0 [VERIFY] | G3 |
