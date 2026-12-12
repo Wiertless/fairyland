@@ -69,6 +69,19 @@ static void *reader(void *p) {
 	return NULL;
 }
 
+// Display: count frames; log the first and every 60th with a checksum of the middle row (the test greps these).
+static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
+                    uint32_t offset) {
+	(void)cfg;
+	static int frames;
+	if (frames++ % 60) return;
+	uint32_t sum = 0, row[4096];
+	size_t n = w < 4096 ? w : 4096;
+	if (pread(fd, row, n * 4, (off_t)offset + (off_t)pitch * (h / 2)) == (ssize_t)(n * 4))
+		for (size_t i = 0; i < n; i++) sum = sum * 31 + row[i];
+	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x", frames, w, h, format, sum);
+}
+
 static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
 	int hi[LX_MAXFD + 2], n = 0, r;
@@ -119,7 +132,7 @@ int main(int argc, char **argv) {
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
 	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
-	                         .spawn = spawn_child};
+	                         .spawn = spawn_child, .present = present};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];
 	if (script) {

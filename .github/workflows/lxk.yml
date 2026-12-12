@@ -14,7 +14,10 @@ jobs:
           cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON \
             -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON -DCMAKE_INSTALL_PREFIX=/usr/local
           cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
-      - run: make -C tools/lxconv lxconv && FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 sh rootfs/mkroot.sh root-ios.tar
+      # labwc + foot: the desktop smoke test (wlroots on lxk's DRM/evdev; libudev-zero: device properties from sysfs)
+      - run: |
+          make -C tools/lxconv lxconv
+          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_PKGS="labwc foot font-dejavu libudev-zero" sh rootfs/mkroot.sh root-ios.tar
       - uses: actions/upload-artifact@v4
         with: {name: root-ios, path: root-ios.tar, retention-days: 3}
 

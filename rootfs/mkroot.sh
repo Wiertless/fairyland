@@ -14,6 +14,13 @@ echo "$SHA  $tgz" | sha256sum -c - >/dev/null
 rm -rf "$work/root" && mkdir "$work/root"
 tar -xzf "$tgz" -C "$work/root" --no-same-owner
 [ "${FAIRY_TESTS:-}" = 1 ] && sh "$here/../runtime/lxk/test/guest/build.sh" "$work/root"
+# FAIRY_PKGS="pkg ...": install aarch64 packages from the pinned release's repositories with an x86_64 Alpine apk
+# (docker; package scripts are skipped: they would run aarch64 code). Converted below like everything else.
+if [ -n "${FAIRY_PKGS:-}" ]; then
+  docker run --rm -v "$work/root:/mnt" "alpine:${VER%.*}" sh -c "apk --root /mnt --arch aarch64 --no-scripts \
+    --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
+    && chown -R $(id -u):$(id -g) /mnt"
+fi
 n=0
 find "$work/root" -type f -size +64c | while read -r f; do
   # aarch64 (183 = 0xb7) ET_EXEC/ET_DYN only

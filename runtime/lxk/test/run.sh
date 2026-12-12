@@ -67,6 +67,18 @@ tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty
 tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -i
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
+# Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (pixman renderer, legacy KMS),
+# libseat noop, libudev-zero over lxk's /sys; foot starts inside it. Pass: frames reached present, foot ran.
+if [ -x "$w/root/usr/bin/labwc" ]; then
+  got=$("$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
+    export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 HOME=/root;
+    timeout 20 labwc -d -s "foot sh -c \"echo foot-up > /tmp/foot-up; sleep 8\""; cat /tmp/foot-up' 2>"$w/err")
+  if grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -q foot-up; then
+    echo "PASS desktop: $(grep -c '\[lxkrun\] present' "$w/err") present log lines, foot started"
+  else
+    echo "FAIL desktop"; printf '%s\n' "$got" | tail -5; grep -vE '^\[lxk\] (lxconv|arena)' "$w/err" | tail -60; fail=1
+  fi
+fi
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"
 exit $fail
