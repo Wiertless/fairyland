@@ -145,6 +145,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_process(nr, r, &h);
+	if (!h) v = sys_net(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
 	if (!h) v = -38;
 	if (lxk_cfg->strace || !h) {
@@ -165,6 +166,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_fs_init();
+	lx_net_resolv_conf();
 	lx_kernel_server_init();
 	static const int std012[3] = {0, 1, 2};
 	const int *sio = cfg->stdio[0] | cfg->stdio[1] | cfg->stdio[2] ? cfg->stdio : std012;

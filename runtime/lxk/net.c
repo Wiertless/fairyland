@@ -1,0 +1,533 @@
+// Sockets: Linux socket syscalls on host (Darwin) sockets. Translated: address families and sockaddr layout
+// (Linux has no sa_len; AF_INET6 is 10 vs 30; unix paths live under the guest root), SOCK_* type flags, MSG_*
+// flags, msghdr and cmsg layout (SCM_RIGHTS fds go through the guest fd table), and socket option numbers.
+#include "lxk.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <resolv.h>
+
+#define L_AF_UNIX 1
+#define L_AF_INET 2
+#define L_AF_INET6 10
+#define L_SOCK_NONBLOCK 04000
+#define L_SOCK_CLOEXEC 02000000
+#define L_SOL_SOCKET 1
+#define L_MSG_CMSG_CLOEXEC 0x40000000
+
+#define A(i) (r->x[i])
+
+// ---- sockaddr ----
+
+// Darwin takes AF_UNIX addresses longer than struct sockaddr_un (sun_len up to 255): app container paths are
+// often past its 104-byte sun_path. [VERIFY] on iOS for bind/connect with ~150-byte paths.
+union hsa { struct sockaddr_storage ss; uint8_t big[256]; };  // room for a long AF_UNIX name
+struct haddr {
+	union { struct sockaddr_storage ss; uint8_t big[256]; };
+	socklen_t len;
+};
+
+// Linux abstract unix names (leading NUL) have no Darwin equivalent: they become files in one directory.
+// shortcut: abstract names are not freed when the socket closes (a later bind gets EADDRINUSE until unlinked
+// here, so bind removes a stale one first); fine for one guest tree.
+static int abstract_dir(char *out, size_t cap) {
+	snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache);
+	mkdir(out, 0700);
+	return 0;
+}
+
+static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
+	memset(h, 0, sizeof *h);
+	if (!g || glen < 2) return -22;
+	uint16_t fam;
+	memcpy(&fam, g, 2);
+	switch (fam) {
+	case 0:  // AF_UNSPEC (UDP connect: dissolve the association)
+		h->ss.ss_family = AF_UNSPEC;
+		h->ss.ss_len = h->len = 16;
+		return 0;
+	case L_AF_INET: {
+		if (glen < 16) return -22;
+		struct sockaddr_in *s = (struct sockaddr_in *)&h->ss;
+		memcpy(s, g, 16);
+		s->sin_len = sizeof *s;
+		s->sin_family = AF_INET;
+		h->len = sizeof *s;
+		return 0;
+	}
+	case L_AF_INET6: {
+		if (glen < 24) return -22;
+		struct sockaddr_in6 *s = (struct sockaddr_in6 *)&h->ss;
+		memcpy(s, g, glen < 28 ? glen : 28);
+		s->sin6_len = sizeof *s;
+		s->sin6_family = AF_INET6;
+		h->len = sizeof *s;
+		return 0;
+	}
+	case L_AF_UNIX: {
+		struct sockaddr_un *s = (struct sockaddr_un *)&h->ss;
+		s->sun_family = AF_UNIX;
+		size_t n = glen - 2;
+		if (n > 108) n = 108;
+		const char *p = (const char *)g + 2;
+		char host[1024];
+		if (n == 0) return -22;  // shortcut: Linux autobind (bind with only the family) unsupported
+		if (p[0] == 0) {  // abstract: name = the n-1 bytes after the NUL, any bytes
+			char dir[900];
+			abstract_dir(dir, sizeof dir);
+			uint64_t hsh = 1469598103934665603ull;
+			for (size_t i = 1; i < n; i++) hsh = (hsh ^ (uint8_t)p[i]) * 1099511628211ull;
+			snprintf(host, sizeof host, "%s/%016llx", dir, (unsigned long long)hsh);
+			if (for_bind) unlink(host);
+		} else {
+			char gp[110];
+			memcpy(gp, p, n);
+			gp[n] = 0;
+			long e = lx_path(-100, gp, host, sizeof host);
+			if (e < 0) return e;
+		}
+		size_t hl = strlen(host), off = offsetof(struct sockaddr_un, sun_path);
+		if (off + hl + 1 > sizeof h->big - 1) return -36;  // ENAMETOOLONG
+		memcpy(h->big + off, host, hl + 1);
+		s->sun_len = (unsigned char)(off + hl + 1);
+		h->len = s->sun_len;
+		return 0;
+	}
+	default: return -97;  // EAFNOSUPPORT (AF_NETLINK, AF_PACKET, ...)
+	}
+}
+
+// Host sockaddr -> guest buffer; *glen in: capacity, out: full Linux length (truncating like Linux).
+static void sa_out(const struct sockaddr *h, socklen_t hl, uint8_t *g, uint32_t *glen) {
+	if (!g || !glen) return;
+	uint8_t tmp[112] = {0};  // a Linux sockaddr_un is 110 bytes
+	uint32_t n = 2;
+	uint16_t fam = 0;
+	if (hl >= 2) switch (h->sa_family) {
+	case AF_INET: fam = L_AF_INET; memcpy(tmp, h, 16); n = 16; break;
+	case AF_INET6: fam = L_AF_INET6; memcpy(tmp, h, 28); n = 28; break;
+	case AF_UNIX: {
+		fam = L_AF_UNIX;
+		const struct sockaddr_un *s = (const void *)h;
+		// shortcut: only a host path that maps back into the guest root is reported; abstract names and names
+		// bound relative to a directory come back unnamed.
+		char path[256];
+		size_t pl = hl > offsetof(struct sockaddr_un, sun_path) ? hl - offsetof(struct sockaddr_un, sun_path) : 0;
+		if (pl > sizeof path - 1) pl = sizeof path - 1;
+		memcpy(path, s->sun_path, pl);
+		path[pl] = 0;
+		const char *gp = path[0] == '/' ? lx_guest_of_host(path) : NULL;
+		if (gp) { size_t l = strlen(gp); if (l > 107) l = 107; memcpy(tmp + 2, gp, l); n = (uint32_t)(2 + l + 1); }
+		break;
+	}
+	default: fam = h->sa_family; break;
+	}
+	memcpy(tmp, &fam, 2);
+	memcpy(g, tmp, *glen < n ? *glen : n);
+	*glen = n;
+}
+
+// ---- flags ----
+
+static int msg_in(long f) {
+	int o = (int)(f & 7);  // OOB, PEEK, DONTROUTE
+	if (f & 0x80) o |= MSG_EOR;
+	if (f & 0x40) o |= MSG_DONTWAIT;
+	if (f & 0x100) o |= MSG_WAITALL;
+	if (f & 0x4000) o |= MSG_NOSIGNAL;
+	return o;
+}
+static int msg_out(int f) {
+	int o = f & 7;
+	if (f & MSG_TRUNC) o |= 0x20;
+	if (f & MSG_CTRUNC) o |= 0x8;
+	if (f & MSG_EOR) o |= 0x80;
+	return o;
+}
+
+static long pipe_check(long v, long linux_flags) {  // send on a broken stream raises SIGPIPE unless MSG_NOSIGNAL
+	if (v == -32 && !(linux_flags & 0x4000)) lx_signal_thread(lx_self(), 13);
+	return v;
+}
+
+static long install(int h, long lflags) {
+	if (lflags & L_SOCK_NONBLOCK) fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
+	int one = 1;
+	setsockopt(h, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // lxk raises the guest's SIGPIPE itself
+	long g = lx_fd_install(h, 0, -1, !!(lflags & L_SOCK_CLOEXEC), 0);
+	return g;
+}
+
+// ---- socket options ----
+
+enum { OPT_NONE, OPT_INT, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_IGNORE, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED };
+struct opt { int level, name, kind; };
+
+static struct opt opt_of(long level, long name) {
+	switch (level) {
+	case L_SOL_SOCKET:
+		switch (name) {
+		case 1: return (struct opt){SOL_SOCKET, SO_DEBUG, OPT_INT};
+		case 2: return (struct opt){SOL_SOCKET, SO_REUSEADDR, OPT_INT};
+		case 3: return (struct opt){SOL_SOCKET, SO_TYPE, OPT_INT};
+		case 4: return (struct opt){SOL_SOCKET, SO_ERROR, OPT_ERROR};
+		case 5: return (struct opt){SOL_SOCKET, SO_DONTROUTE, OPT_INT};
+		case 6: return (struct opt){SOL_SOCKET, SO_BROADCAST, OPT_INT};
+		case 7: case 32: return (struct opt){SOL_SOCKET, SO_SNDBUF, OPT_INT};
+		case 8: case 33: return (struct opt){SOL_SOCKET, SO_RCVBUF, OPT_INT};
+		case 9: return (struct opt){SOL_SOCKET, SO_KEEPALIVE, OPT_INT};
+		case 10: return (struct opt){SOL_SOCKET, SO_OOBINLINE, OPT_INT};
+		case 13: return (struct opt){SOL_SOCKET, SO_LINGER_SEC, OPT_LINGER};
+		case 15: return (struct opt){SOL_SOCKET, SO_REUSEPORT, OPT_INT};
+		case 17: return (struct opt){0, 0, OPT_PEERCRED};
+		case 18: return (struct opt){SOL_SOCKET, SO_RCVLOWAT, OPT_INT};
+		case 19: return (struct opt){SOL_SOCKET, SO_SNDLOWAT, OPT_INT};
+		case 20: return (struct opt){SOL_SOCKET, SO_RCVTIMEO, OPT_TV};
+		case 21: return (struct opt){SOL_SOCKET, SO_SNDTIMEO, OPT_TV};
+		case 30: return (struct opt){SOL_SOCKET, SO_ACCEPTCONN, OPT_INT};
+		case 38: return (struct opt){0, 0, OPT_PROTOCOL};
+		case 39: return (struct opt){0, 0, OPT_DOMAIN};
+		case 11: case 12: case 14: case 16: return (struct opt){0, 0, OPT_IGNORE};  // NO_CHECK PRIORITY BSDCOMPAT PASSCRED
+		}
+		break;
+	case IPPROTO_IP:
+		switch (name) {
+		case 1: return (struct opt){IPPROTO_IP, IP_TOS, OPT_INT};
+		case 2: return (struct opt){IPPROTO_IP, IP_TTL, OPT_INT};
+		case 3: return (struct opt){IPPROTO_IP, IP_HDRINCL, OPT_INT};
+		case 33: return (struct opt){IPPROTO_IP, IP_MULTICAST_TTL, OPT_INT};
+		case 34: return (struct opt){IPPROTO_IP, IP_MULTICAST_LOOP, OPT_INT};
+		case 10: case 11: return (struct opt){0, 0, OPT_IGNORE};  // MTU_DISCOVER, RECVERR
+		}
+		break;
+	case IPPROTO_IPV6:
+		switch (name) {
+		case 26: return (struct opt){IPPROTO_IPV6, IPV6_V6ONLY, OPT_INT};
+		case 16: return (struct opt){IPPROTO_IPV6, IPV6_UNICAST_HOPS, OPT_INT};
+		case 18: return (struct opt){IPPROTO_IPV6, IPV6_MULTICAST_HOPS, OPT_INT};
+		case 19: return (struct opt){IPPROTO_IPV6, IPV6_MULTICAST_LOOP, OPT_INT};
+		case 67: return (struct opt){IPPROTO_IPV6, IPV6_TCLASS, OPT_INT};
+		case 23: case 25: return (struct opt){0, 0, OPT_IGNORE};  // MTU_DISCOVER, RECVERR
+		}
+		break;
+	case IPPROTO_TCP:
+		switch (name) {
+		case 1: return (struct opt){IPPROTO_TCP, TCP_NODELAY, OPT_INT};
+		case 2: return (struct opt){IPPROTO_TCP, TCP_MAXSEG, OPT_INT};
+		case 3: return (struct opt){IPPROTO_TCP, TCP_NOPUSH, OPT_INT};  // TCP_CORK
+		case 4: return (struct opt){IPPROTO_TCP, TCP_KEEPALIVE, OPT_INT};  // TCP_KEEPIDLE
+		case 5: return (struct opt){IPPROTO_TCP, TCP_KEEPINTVL, OPT_INT};
+		case 6: return (struct opt){IPPROTO_TCP, TCP_KEEPCNT, OPT_INT};
+		case 25: return (struct opt){IPPROTO_TCP, TCP_NOTSENT_LOWAT, OPT_INT};
+		case 9: case 12: case 13: case 18: return (struct opt){0, 0, OPT_IGNORE};  // DEFER_ACCEPT QUICKACK CONGESTION USER_TIMEOUT
+		}
+		break;
+	}
+	return (struct opt){0, 0, OPT_NONE};
+}
+
+static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp) {
+	struct opt o = opt_of(level, name);
+	if (!lenp) return -14;
+	int iv = 0;
+	socklen_t l = sizeof iv;
+	switch (o.kind) {
+	case OPT_NONE: return -92;
+	case OPT_IGNORE: iv = 0; break;
+	case OPT_INT: if (getsockopt(h, o.level, o.name, &iv, &l)) return lx_err(errno); break;
+	case OPT_ERROR:
+		if (getsockopt(h, SOL_SOCKET, SO_ERROR, &iv, &l)) return lx_err(errno);
+		iv = iv ? (int)-lx_err(iv) : 0;
+		break;
+	case OPT_DOMAIN: case OPT_PROTOCOL: {
+		struct sockaddr_storage ss;
+		socklen_t sl = sizeof ss;
+		int type = 0;
+		if (getsockname(h, (struct sockaddr *)&ss, &sl)) return lx_err(errno);
+		getsockopt(h, SOL_SOCKET, SO_TYPE, &type, &l);
+		int fam = ss.ss_family == AF_INET6 ? L_AF_INET6 : ss.ss_family == AF_INET ? L_AF_INET : L_AF_UNIX;
+		if (o.kind == OPT_DOMAIN) iv = fam;
+		else iv = fam == L_AF_UNIX ? 0 : type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? IPPROTO_UDP : 0;
+		break;
+	}
+	case OPT_TV: {
+		struct timeval tv;
+		socklen_t tl = sizeof tv;
+		if (getsockopt(h, o.level, o.name, &tv, &tl)) return lx_err(errno);
+		int64_t out[2] = {tv.tv_sec, tv.tv_usec};
+		uint32_t n = *lenp < 16 ? *lenp : 16;
+		memcpy(val, out, n);
+		*lenp = 16;
+		return 0;
+	}
+	case OPT_LINGER: {
+		struct linger lg;
+		socklen_t ll = sizeof lg;
+		if (getsockopt(h, o.level, o.name, &lg, &ll)) return lx_err(errno);
+		uint32_t n = *lenp < 8 ? *lenp : 8;
+		memcpy(val, &lg, n);
+		*lenp = 8;
+		return 0;
+	}
+	case OPT_PEERCRED: {  // shortcut: the peer's guest pid is unknown (it may be in another process): pid 0, root
+		int32_t cred[3] = {0, 0, 0};
+		uint32_t n = *lenp < 12 ? *lenp : 12;
+		memcpy(val, cred, n);
+		*lenp = 12;
+		return 0;
+	}
+	}
+	uint32_t n = *lenp < 4 ? *lenp : 4;
+	memcpy(val, &iv, n);
+	*lenp = 4;
+	return 0;
+}
+
+static long setsockopt_(int h, long level, long name, const void *val, uint32_t len) {
+	struct opt o = opt_of(level, name);
+	switch (o.kind) {
+	case OPT_NONE: return -92;
+	case OPT_IGNORE: return 0;
+	case OPT_INT: {
+		if (len < 4 && !(level == IPPROTO_IP && len == 1)) return -22;
+		int iv = 0;
+		memcpy(&iv, val, len < 4 ? len : 4);
+		return setsockopt(h, o.level, o.name, &iv, sizeof iv) ? lx_err(errno) : 0;
+	}
+	case OPT_TV: {
+		if (len < 16) return -22;
+		int64_t in[2];
+		memcpy(in, val, 16);
+		struct timeval tv = {.tv_sec = in[0], .tv_usec = (int)in[1]};
+		return setsockopt(h, o.level, o.name, &tv, sizeof tv) ? lx_err(errno) : 0;
+	}
+	case OPT_LINGER: {
+		if (len < 8) return -22;
+		struct linger lg;
+		memcpy(&lg, val, 8);
+		return setsockopt(h, o.level, o.name, &lg, sizeof lg) ? lx_err(errno) : 0;
+	}
+	default: return -92;  // read-only: ERROR, DOMAIN, PROTOCOL, PEERCRED
+	}
+}
+
+// ---- msghdr ----
+
+struct l_msghdr { void *name; uint32_t namelen, pad0; struct iovec *iov; uint64_t iovlen; void *control;
+                  uint64_t controllen; int32_t flags, pad1; };
+struct l_cmsg { uint64_t len; int32_t level, type; };
+#define L_CMSG_ALIGN(n) (((n) + 7) & ~(uint64_t)7)
+
+static long sendmsg_(int h, const struct l_msghdr *lm, long lflags) {
+	struct haddr a;
+	struct msghdr m = {0};
+	if (lm->name && lm->namelen) {
+		long e = sa_in(lm->name, lm->namelen, &a, 0);
+		if (e < 0) return e;
+		m.msg_name = &a.ss;
+		m.msg_namelen = a.len;
+	}
+	m.msg_iov = lm->iov;
+	m.msg_iovlen = (int)lm->iovlen;
+	uint8_t cbuf[1024];
+	socklen_t cl = 0;
+	if (lm->control && lm->controllen >= sizeof(struct l_cmsg)) {
+		for (uint64_t off = 0; off + sizeof(struct l_cmsg) <= lm->controllen;) {
+			struct l_cmsg lc;
+			memcpy(&lc, (uint8_t *)lm->control + off, sizeof lc);
+			if (lc.len < sizeof lc || off + lc.len > lm->controllen) break;
+			const uint8_t *data = (uint8_t *)lm->control + off + sizeof lc;
+			size_t dl = lc.len - sizeof lc;
+			if (lc.level == L_SOL_SOCKET && lc.type == 1) {  // SCM_RIGHTS
+				size_t nfd = dl / 4;
+				if (cl + CMSG_SPACE(nfd * 4) > sizeof cbuf) return -105;
+				struct cmsghdr *c = (struct cmsghdr *)(cbuf + cl);
+				c->cmsg_len = CMSG_LEN(nfd * 4);
+				c->cmsg_level = SOL_SOCKET;
+				c->cmsg_type = SCM_RIGHTS;
+				for (size_t i = 0; i < nfd; i++) {
+					int32_t gfd;
+					memcpy(&gfd, data + i * 4, 4);
+					int hf = lx_fd_host(gfd);
+					if (hf < 0) return -9;
+					memcpy(CMSG_DATA(c) + i * 4, &hf, 4);
+				}
+				cl += CMSG_SPACE(nfd * 4);
+			}
+			// shortcut: other control messages (SCM_CREDENTIALS, IP_PKTINFO, ...) are dropped
+			off += L_CMSG_ALIGN(lc.len);
+		}
+	}
+	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
+	ssize_t v = sendmsg(h, &m, msg_in(lflags));
+	return pipe_check(v < 0 ? lx_err(errno) : v, lflags);
+}
+
+static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
+	union hsa ss;
+	struct msghdr m = {0};
+	if (lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
+	m.msg_iov = lm->iov;
+	m.msg_iovlen = (int)lm->iovlen;
+	uint8_t cbuf[1024];
+	if (lm->control && lm->controllen) {
+		m.msg_control = cbuf;
+		m.msg_controllen = (socklen_t)(lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf);
+	}
+	ssize_t v = recvmsg(h, &m, msg_in(lflags));
+	if (v < 0) return lx_err(errno);
+	if (lm->name) sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
+	int fl = msg_out(m.msg_flags);
+	uint64_t used = 0;
+	if (m.msg_control && m.msg_controllen) {
+		for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+			if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+			size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / 4;
+			int32_t *hfds = (int32_t *)CMSG_DATA(c);
+			uint64_t need = sizeof(struct l_cmsg) + nfd * 4;
+			size_t fit = nfd;
+			if (used + need > lm->controllen) {
+				fit = lm->controllen > used + sizeof(struct l_cmsg) ? (lm->controllen - used - sizeof(struct l_cmsg)) / 4 : 0;
+				fl |= 0x8;  // MSG_CTRUNC
+			}
+			uint8_t *out = (uint8_t *)lm->control + used;
+			for (size_t i = 0; i < nfd; i++) {
+				int32_t hf;
+				memcpy(&hf, hfds + i, 4);
+				if (i >= fit) { close(hf); continue; }
+				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), 0);
+				int32_t gi = (int32_t)g;
+				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
+			}
+			if (fit) {
+				struct l_cmsg lc = {sizeof(struct l_cmsg) + fit * 4, L_SOL_SOCKET, 1};
+				memcpy(out, &lc, sizeof lc);
+				used += L_CMSG_ALIGN(lc.len);
+			}
+		}
+	}
+	lm->controllen = used;
+	lm->flags = fl;
+	return v;
+}
+
+// ---- syscalls ----
+
+long sys_net(long nr, struct lx_regs *r, int *handled) {
+	*handled = 1;
+	int h = -1;
+	if ((nr >= 200 && nr <= 212) || nr == 242) {
+		h = lx_fd_host((int)A(0));
+		if (h < 0) return -9;
+	}
+	switch (nr) {
+	case 198: {  // socket(domain, type, protocol)
+		int dom = A(0) == L_AF_UNIX ? AF_UNIX : A(0) == L_AF_INET ? AF_INET : A(0) == L_AF_INET6 ? AF_INET6 : -1;
+		if (dom < 0) return -97;
+		int s = socket(dom, (int)(A(1) & 0xf), (int)A(2));
+		if (s < 0) return lx_err(errno);
+		return install(s, (long)A(1));
+	}
+	case 199: {  // socketpair(domain, type, protocol, sv)
+		if (A(0) != L_AF_UNIX) return -97;
+		int sv[2];
+		if (socketpair(AF_UNIX, (int)(A(1) & 0xf), (int)A(2), sv)) return lx_err(errno);
+		long a = install(sv[0], (long)A(1));
+		if (a < 0) { close(sv[1]); return a; }
+		long b = install(sv[1], (long)A(1));
+		if (b < 0) { lx_fd_close((int)a); return b; }
+		((int32_t *)A(3))[0] = (int32_t)a;
+		((int32_t *)A(3))[1] = (int32_t)b;
+		return 0;
+	}
+	case 200: case 203: {  // bind, connect
+		struct haddr a;
+		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
+		if (e < 0) return e;
+		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
+		return v ? lx_err(errno) : 0;
+	}
+	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;
+	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
+		union hsa ss;
+		socklen_t sl = sizeof ss;
+		int c = accept(h, (struct sockaddr *)&ss, &sl);
+		if (c < 0) return lx_err(errno);
+		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
+		return install(c, nr == 242 ? (long)A(3) : 0);
+	}
+	case 204: case 205: {  // getsockname, getpeername
+		union hsa ss;
+		socklen_t sl = sizeof ss;
+		if ((nr == 204 ? getsockname : getpeername)(h, (struct sockaddr *)&ss, &sl)) return lx_err(errno);
+		sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
+		return 0;
+	}
+	case 206: {  // sendto(fd, buf, len, flags, addr, alen)
+		struct iovec iov = {(void *)A(1), A(2)};
+		struct l_msghdr lm = {.name = (void *)A(4), .namelen = (uint32_t)A(5), .iov = &iov, .iovlen = 1};
+		return sendmsg_(h, &lm, (long)A(3));
+	}
+	case 207: {  // recvfrom(fd, buf, len, flags, addr, alen)
+		struct iovec iov = {(void *)A(1), A(2)};
+		struct l_msghdr lm = {.name = (void *)A(4), .namelen = A(5) ? *(uint32_t *)A(5) : 0, .iov = &iov, .iovlen = 1};
+		if (!A(5)) lm.name = NULL;
+		long v = recvmsg_(h, &lm, (long)A(3));
+		if (v >= 0 && A(5)) *(uint32_t *)A(5) = lm.namelen;
+		return v;
+	}
+	case 208: return setsockopt_(h, (long)A(1), (long)A(2), (const void *)A(3), (uint32_t)A(4));
+	case 209: return getsockopt_(h, (long)A(1), (long)A(2), (void *)A(3), (uint32_t *)A(4));
+	case 210: return shutdown(h, (int)A(1)) ? lx_err(errno) : 0;
+	case 211: return sendmsg_(h, (const struct l_msghdr *)A(1), (long)A(2));
+	case 212: return recvmsg_(h, (struct l_msghdr *)A(1), (long)A(2));
+	case 243: case 269: return -38;  // recvmmsg, sendmmsg: callers fall back to the single-message calls
+	}
+	*handled = 0;
+	return 0;
+}
+
+// /etc/resolv.conf from the host's DNS servers, rewritten at every start like a container runtime does. A file
+// the user wrote (first line not lxk's marker) is kept.
+void lx_net_resolv_conf(void) {
+	char p[1024];
+	if (lx_path(-100, "/etc/resolv.conf", p, sizeof p) < 0) return;
+	FILE *f = fopen(p, "r");
+	if (f) {
+		char l[16] = {0};
+		int mine = fgets(l, sizeof l, f) && !strncmp(l, "# lxk", 5);
+		fclose(f);
+		if (!mine) return;
+	}
+	struct __res_state st;
+	memset(&st, 0, sizeof st);
+	if (res_ninit(&st)) { LOG("[lxk] dns: no host resolver config"); return; }
+	union res_sockaddr_union sv[8];
+	int n = res_getservers(&st, sv, 8);
+	res_ndestroy(&st);
+	char out[1024];
+	int k = snprintf(out, sizeof out, "# lxk: host DNS servers, rewritten at start; remove this line to keep your own\n");
+	int got = 0;
+	for (int i = 0; i < n && k < (int)sizeof out - 64; i++) {
+		char a[64];
+		if (sv[i].sin.sin_family == AF_INET) inet_ntop(AF_INET, &sv[i].sin.sin_addr, a, sizeof a);
+		else if (sv[i].sin6.sin6_family == AF_INET6 && !IN6_IS_ADDR_LINKLOCAL(&sv[i].sin6.sin6_addr))
+			inet_ntop(AF_INET6, &sv[i].sin6.sin6_addr, a, sizeof a);
+		else continue;  // link-local v6 needs a scope id musl cannot resolve here
+		k += snprintf(out + k, sizeof out - (size_t)k, "nameserver %s\n", a);
+		got++;
+	}
+	if (!got) { LOG("[lxk] dns: host resolver lists no usable servers"); return; }
+	if ((f = fopen(p, "w"))) { fputs(out, f); fclose(f); }
+}

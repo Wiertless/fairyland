@@ -280,6 +280,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_ioctl(fd, A(1), (void *)A(2));
 		switch (A(1)) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
+		case 0x5421: {  // FIONBIO
+			int fl = fcntl(fd, F_GETFL);
+			RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+		}
+		case 0x541b: { int n = 0; if (ioctl(fd, FIONREAD, &n)) return lx_err(errno); *(int *)A(2) = n; return 0; }  // FIONREAD
 		case 0x5401:  // TCGETS: only "is a tty" matters for now
 			if (!isatty(fd)) return -25;
 			memset((void *)A(2), 0, 60);

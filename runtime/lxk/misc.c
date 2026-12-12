@@ -101,7 +101,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq
-	case 198: return -97;  // socket: EAFNOSUPPORT until networking (M4)
 	}
 	*handled = 0;
 	return 0;
