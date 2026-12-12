@@ -62,6 +62,8 @@ int main(void) {
 	struct stat st;
 	if (stat(name, &st) || !S_ISCHR(st.st_mode)) FAIL("stat %s", name);
 	if (!isatty(s) || !isatty(m)) FAIL("isatty");
+	const char *tn = ttyname(s);  // dropbear: /proc/self/fd/N link + stat must match the fd
+	if (!tn || strcmp(tn, name)) FAIL("ttyname %s vs %s", tn ? tn : strerror(errno), name);
 	struct winsize ws = {.ws_row = 40, .ws_col = 100};
 	if (ioctl(m, TIOCSWINSZ, &ws)) FAIL("TIOCSWINSZ");
 	struct winsize w2 = {0};

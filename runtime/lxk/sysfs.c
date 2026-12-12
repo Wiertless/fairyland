@@ -68,6 +68,7 @@ void lx_sysfs_init(const char *root) {
 	lx_sysfs_link("/sys/class/drm/card0-eDP-1", "../../devices/platform/lxkdrm/drm/card0/card0-eDP-1");
 	lx_sysfs_link("/sys/dev/char/226:0", "../../devices/platform/lxkdrm/drm/card0");
 	lx_sysfs_touch("/dev/dri/card0");
+	mkdirs("/dev/pts");        // pty nodes themselves are lxk's (opened by name), the directory is for scans
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
 	lx_input_sysfs();
 }

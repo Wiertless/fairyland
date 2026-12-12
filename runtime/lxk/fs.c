@@ -291,6 +291,24 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			memcpy((void *)A(2), lx_exe_path, n);
 			return (long)n;
 		}
+		int pfd;  // /proc/self/fd/N (ttyname, realpath of an fd): the guest path of what fd N is
+		char tail;
+		if (sscanf(S(1), "/proc/self/fd/%d%c", &pfd, &tail) == 1 && lx_fd_host(pfd) >= 0) {
+			char g[1100];
+			int ty = lx_fd_tty(pfd);
+			if (ty == 1) strcpy(g, "/dev/console");
+			else if (ty > 1 && ty < LX_DEV_DRM) snprintf(g, sizeof g, "/dev/pts/%d", ty - 2);
+			else if (ty < 0) strcpy(g, "/dev/ptmx");
+			else if (ty == LX_DEV_DRM) strcpy(g, "/dev/dri/card0");
+			else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, sizeof g, "/dev/input/event%d", ty - LX_DEV_INPUT);
+			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : "socket");
+			else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
+				snprintf(g, sizeof g, "%s", hp[rootlen] ? hp + rootlen : "/");
+			else snprintf(g, sizeof g, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
+			size_t n = strlen(g); if (n > A(3)) n = A(3);
+			memcpy((void *)A(2), g, n);
+			return (long)n;
+		}
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
