@@ -431,9 +431,29 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
 	}
+	if (h >= 0 && lx_fd_tty((int)A(0)) == LX_DEV_NETLINK) switch (nr) {
+	case 200: case 208: return 0;  // bind (groups), setsockopt (SO_PASSCRED, buffer sizes)
+	case 204: {                    // getsockname: struct sockaddr_nl {family, pad, pid, groups}
+		uint8_t nl[12] = {16, 0};
+		uint32_t pid = (uint32_t)lx_getpid(), *len = (uint32_t *)A(2);
+		memcpy(nl + 4, &pid, 4);
+		memcpy((void *)A(1), nl, *len < 12 ? *len : 12);
+		*len = 12;
+		return 0;
+	}
+	}
 	switch (nr) {
 	case 198: {  // socket(domain, type, protocol)
 		int dom = A(0) == L_AF_UNIX ? AF_UNIX : A(0) == L_AF_INET ? AF_INET : A(0) == L_AF_INET6 ? AF_INET6 : -1;
+		if (A(0) == 16 && A(2) == 15) {  // AF_NETLINK, NETLINK_KOBJECT_UEVENT (udev monitors): devices are static
+			// shortcut: a datagram socket that never gets a uevent (no hotplug); its peer end is never closed
+			int sv[2];
+			if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
+			long g = lx_fd_install(sv[0], 0, -1, (A(1) & 02000000) != 0, LX_DEV_NETLINK);
+			if (g < 0) { close(sv[1]); return g; }
+			if (A(1) & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
+			return g;
+		}
 		if (dom < 0) return -97;
 		int s = socket(dom, (int)(A(1) & 0xf), (int)A(2));
 		if (s < 0) return lx_err(errno);

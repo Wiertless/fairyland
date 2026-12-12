@@ -201,6 +201,7 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 // events.c: epoll (kqueue), timerfd, signalfd, memfd
 #define LX_DEV_TIMERFD 100  // lx_file.tty of a timerfd (reads sum expirations)
 #define LX_DEV_SIGNALFD 101
+#define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (net.c)
 long sys_events(long nr, struct lx_regs *r, int *handled);
 long lx_timerfd_read(int host, void *buf, size_t n);
 int lx_signalfd_take(int sig);  // 1: a signalfd took the (blocked) signal
