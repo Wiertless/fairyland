@@ -20,7 +20,7 @@ struct FairySpikesApp: App {
         if let i = args.firstIndex(of: "--run"), i + 1 < args.count {
             let ids: [String: spike_id] = ["S1": SPIKE_S1, "S2": SPIKE_S2, "S2M": SPIKE_S2M,
                                            "S3A": SPIKE_S3A, "S3B": SPIKE_S3B, "S3C": SPIKE_S3C,
-                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7]
+                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9]
             let todo = args[i + 1].uppercased().split(separator: ",").compactMap { ids[String($0)] }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 spike_note("auto-run: \(args[i + 1])")
@@ -79,6 +79,7 @@ struct ContentView: View {
                     Button("S2'  signed Mach-O + our mmap") { run(SPIKE_S2M, identity: identity) }.disabled(identity == nil)
                     Button("S5   16 extension processes (~25 s)") { run(SPIKE_S5, identity: nil) }
                     Button("S6   Metal in extension -> host layer (~15 s)") { run(SPIKE_S6, identity: nil) }
+                    Button("S9   ANGLE GLES3 triangle (~12 s)") { run(SPIKE_S9, identity: nil) }
                     Button("S7   memory limit") { run(SPIKE_S7, identity: nil) }
                 }
                 Section("Log (also in Files → On My iPad → FairySpikes → spike.log)") {

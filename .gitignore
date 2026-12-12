@@ -9,3 +9,4 @@ xtool/
 .sourcekit-lsp/
 .bsp/
 spikes/app/Sources/SpikeKit/Resources/
+spikes/app/Vendor/

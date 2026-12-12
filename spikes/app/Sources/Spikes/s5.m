@@ -15,7 +15,7 @@
 #include "s5priv.h"
 
 #define S5_N 16
-int s5_count = S5_N, s6_mode;  // S6 reuses this launcher with one request
+int s5_count = S5_N, s6_mode, s9_mode;  // S6 reuses this launcher with one request
 #define SHM_SIZE 0x4000
 static uint32_t *shm;           // shm[0] = magic from host, shm[1 + i] = reply from extension i
 static int pipe_fds[2] = {-1, -1};
@@ -185,6 +185,7 @@ void spike_s5(const char *docs_dir) {
 		NSMutableDictionary *ui = [@{@"idx": @(i), @"docs": bm ?: NSData.data, @"docsPath": docs,
 		                             @"appExecutable": NSBundle.mainBundle.executablePath} mutableCopy];
 		if (s6_mode) ui[@"s6"] = @YES;
+		if (s9_mode) ui[@"s9"] = @YES;
 		// No NSXPCListenerEndpoint here: the extension's decoder drops any request carrying one (runs 7, 8, 11).
 		(void)listener;
 		item.userInfo = ui;
@@ -206,7 +207,7 @@ void spike_s5(const char *docs_dir) {
 	};
 	launch(0);
 
-	if (s6_mode) return;  // S6 logs its own results (s6.m)
+	if (s6_mode || s9_mode) return;  // S6/S9 log their own results
 	// Summarize while the extensions are still alive (they stay ~20 s). Needs the app in the foreground.
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		NSMutableSet *pids = [NSMutableSet set];

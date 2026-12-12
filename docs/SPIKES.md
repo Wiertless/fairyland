@@ -17,7 +17,7 @@ The agent builds the artifact and writes the exact steps; the **user** runs it o
 | S6 | Metal from an extension process; IOSurface created in extension, shown in host app's CAMetalLayer via mach port | frame visible at 60 Hz | **PASS** | 2026-12-12 run 16. Extension: `MTLCreateSystemDefaultDevice` = Apple M1 GPU, `IOSurface` 512×512 BGRA wrapped by `newTextureWithDescriptor:iosurface:plane:`, cleared to a new colour each frame: 720 frames in 12.0 s (60.0 fps), 0 GPU errors (no background-GPU refusal). The IOSurface goes to the host as an object over the auxiliary XPC connection (NSSecureCoding, carries the mach port). Host: blits it into a `CAMetalLayer` per `CADisplayLink` tick: 601 ticks in 10 s (60.1 Hz), 574 distinct extension frames seen (57.4 fps), 0 missing drawables. Screenshot confirms the surface on screen. |
 | S7 | Memory: `os_proc_available_memory()` in app and extension; with/without `increased-memory-limit` entitlement (available on this account type?) | record numbers | **~5 GB / process** | 2026-12-12, iPad13,16 (M1, 8 GB). With `com.apple.developer.kernel.increased-memory-limit` in app + extension (accepted by free-account provisioning): app 5089 MiB available, touched 4992 MiB (64 MiB chunks, random-free memset) without a kill; each extension 5115 MiB. Without the entitlement: not measured. Several processes share the device's RAM (see S5). |
 | S8 | Census (off-device): over Alpine edge aarch64 main+community binaries, count svc sites, x18 uses, tpidr_el0 accesses, stub-distance violations (>128 MiB text), non-16K-congruent PT_LOADs, TEXTREL, binaries without mapping symbols | report table | | Runs in the code session (`tools/census`). Tells how big the rewriting problem really is. |
-| S9 | Is ANGLE (Metal backend) buildable/usable in an iOS app from Linux toolchain (xtool) or prebuilt? | triangle renders | | Gate for G2. |
+| S9 | Is ANGLE (Metal backend) buildable/usable in an iOS app from Linux toolchain (xtool) or prebuilt? | triangle renders | **PASS** | 2026-12-12 runs 18–23. Prebuilt ANGLE `chromium-7151_rev1` from kivy/angle-builder (iphoneos-arm64 `libEGL`/`libGLESv2` frameworks, minos 16, sha256-pinned in `spikes/app/fetch_angle.sh`), wrapped as xcframeworks → SwiftPM `binaryTarget`; xtool embeds and re-signs them. `GL_RENDERER = ANGLE (Apple, ANGLE Metal Renderer: Apple M1 GPU ...)`, `OpenGL ES 3.0.0`, EGL 1.5. Host: GLES3 rotating triangle on an EGL window surface = **`CAMetalLayer`** (a plain `CALayer` swapped frames but showed nothing): 601 frames in 10 s (60 fps), visible in screenshot. Extension: pbuffer, pixel check PASS, 600 draws + glFinish 2–11 ms, shaders link in 1–21 ms (GLSL→MSL at runtime, no JIT needed). **Gotcha:** xtool embeds the frameworks in both the app and the appex, so the extension has two `libGLESv2` copies; libEGL loads the appex one, direct `gl*` imports bound to the app one → no current context (`GL_RENDERER` NULL). Fix: resolve GL through `eglGetProcAddress` (what guest thunks will do anyway). Building ANGLE ourselves from Linux not attempted. |
 
 ## Procedure notes
 - S1/S2 signing: start from zsign-style signing (or LiveContainer's code); cert = SideStore "Export Signing Certificate" .p12.
@@ -28,6 +28,8 @@ The agent builds the artifact and writes the exact steps; the **user** runs it o
 
 ## Results log
 _(newest first)_
+
+### 2026-12-12 runs 18–23: S9 PASS (details in the table)
 
 ### 2026-12-12 runs 16–17: S6 PASS, S5 fd passing PASS
 - Fix that made auxiliary XPC work: the extension handler returns at once and works on a background queue.

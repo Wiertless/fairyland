@@ -10,6 +10,7 @@ import os
         let info = (context.inputItems.first as? NSExtensionItem)?.userInfo ?? [:]
         let idx = info["idx"] as? Int ?? -1
         let s6 = info["s6"] as? Bool ?? false
+        let s9 = info["s9"] as? Bool ?? false
         var stale = false
         let docsURL = (info["docs"] as? Data).flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
         let access = docsURL?.startAccessingSecurityScopedResource() ?? false
@@ -19,7 +20,10 @@ import os
                    + " available=\(os_proc_available_memory() >> 20) MiB")
         // Return at once: runs 13-15 blocked this thread and the auxiliary XPC connection never delivered.
         DispatchQueue.global().async {
-            if s6 {
+            if s9 {
+                spike_s9_ext(Int32(idx))
+                DispatchQueue.main.sync { spike_s9_ext(Int32(idx)) }
+            } else if s6 {
                 spike_s5_ext_aux(Int32(idx), Unmanaged.passUnretained(context).toOpaque(), 1)
             } else {
                 spike_s5_ext(Int32(idx), docs)

@@ -15,5 +15,6 @@ Nothing is vendored yet. Check each license before vendoring and add a row.
 | ldid | [VERIFY] | signing reference |
 | LiveContainer | AGPL-3.0 | reference only (read, not copied): LiveProcess extension setup (Info.plist keys, private NSExtension API) reimplemented in `spikes/app` |
 | pymobiledevice3 | GPL-3.0 [VERIFY] | dev tool only (not shipped): launch/kill apps, push/pull files, mount the DDI over USB |
-| ANGLE | BSD-3-Clause [VERIFY] | G2 |
+| ANGLE | BSD-3-Clause (LICENSE shipped in the prebuilt archive) | G2; S9 uses prebuilt `libEGL`/`libGLESv2` (ANGLE chromium/7151) fetched by `spikes/app/fetch_angle.sh`, not vendored in git |
+| kivy/angle-builder | MIT | build scripts + CI that produced the prebuilt ANGLE iOS frameworks we download |
 | MoltenVK | Apache-2.0 [VERIFY] | G3 |

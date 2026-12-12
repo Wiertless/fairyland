@@ -58,6 +58,12 @@ void spike_run(enum spike_id id, const struct spike_signer *signer, const char *
 		spike_s6(realpath(path, real) ? real : path);
 		return;
 	}
+	case SPIKE_S9: {
+		snprintf(path, sizeof path, "%s/../../Documents", workdir);
+		char real[1024];
+		spike_s9(realpath(path, real) ? real : path);
+		return;
+	}
 	case SPIKE_S7: spike_mem_probe("S7 app"); break;
 	}
 	spike_log("---- done ----");
