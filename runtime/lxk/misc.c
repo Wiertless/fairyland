@@ -25,6 +25,11 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	uint64_t *a = r->x;
 	switch (nr) {
 	case 99: return 0;         // set_robust_list
+	case 167:                  // prctl: thread name accepted and dropped; a full capability bounding set
+		if (a[0] == 15 || a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // SET_NAME, PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
+		if (a[0] == 16) { strcpy((char *)a[1], "lxk"); return 0; }  // PR_GET_NAME
+		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
+		return -22;
 	case 172: return lx_getpid();
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
