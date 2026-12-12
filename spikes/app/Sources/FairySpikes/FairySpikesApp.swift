@@ -17,7 +17,25 @@ struct FairySpikesApp: App {
             try? FileManager.default.removeItem(at: autorun)
             args += ["--run", list.trimmingCharacters(in: .whitespacesAndNewlines)]
         }
-        if let i = args.firstIndex(of: "--run"), i + 1 < args.count {
+        // "TERM" in the list opens the terminal; Documents/termscript.txt (if present) is typed into it after 3 s.
+        if let i = args.firstIndex(of: "--run"), i + 1 < args.count, args[i + 1].uppercased().contains("TERM") {
+            let script = documents.appendingPathComponent("termscript.txt")
+            let text = (try? String(contentsOf: script, encoding: .utf8)) ?? ""
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                spike_note("auto-run: TERM")
+                AppState.shared.terminal = true
+                if !text.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        for (n, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 * Double(n)) {
+                                TermController.shared.type(line.replacingOccurrences(of: "^C", with: "\u{3}")
+                                    .replacingOccurrences(of: "^D", with: "\u{4}") + "\r")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let i = args.firstIndex(of: "--run"), i + 1 < args.count {
             let ids: [String: spike_id] = ["S1": SPIKE_S1, "S2": SPIKE_S2, "S2M": SPIKE_S2M,
                                            "S3A": SPIKE_S3A, "S3B": SPIKE_S3B, "S3C": SPIKE_S3C,
                                            "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9, "S4": SPIKE_S4, "M2": SPIKE_M2]
@@ -30,6 +48,11 @@ struct FairySpikesApp: App {
         }
     }
     var body: some Scene { WindowGroup { ContentView() } }
+}
+
+@MainActor final class AppState: ObservableObject {
+    static let shared = AppState()
+    @Published var terminal = false
 }
 
 // C log sink -> UI. Lines also go to Documents/spike.log (written and fsync'd on the C side).
@@ -49,6 +72,7 @@ private let sink: spike_sink_fn = { cLine in
 
 struct ContentView: View {
     @ObservedObject var log = LogModel.shared
+    @ObservedObject var state = AppState.shared
     @State private var identity: SecIdentity? = loadIdentity() ?? bundledIdentity()
     @State private var importing = false
     @State private var p12: Data?
@@ -69,6 +93,9 @@ struct ContentView: View {
                             p12 = nil; password = ""
                         }
                     }
+                }
+                Section("Linux") {
+                    Button("Terminal (Alpine sh on lxk)") { state.terminal = true }.disabled(identity == nil)
                 }
                 Section("Spikes (a crash = result too: reopen the app, the log is kept)") {
                     Button("S3a  x18 preserved?") { run(SPIKE_S3A, identity: nil) }
@@ -95,6 +122,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Fairyland spikes")
+            .fullScreenCover(isPresented: $state.terminal) { TerminalScreen(identity: identity, shown: $state.terminal) }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.pkcs12, .data]) { result in
                 guard case .success(let url) = result else { return }
                 let ok = url.startAccessingSecurityScopedResource()

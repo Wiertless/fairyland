@@ -15,6 +15,8 @@ let package = Package(
         // Vendor/ comes from fetch_angle.sh (S9, gitignored).
         .binaryTarget(name: "libEGL", path: "Vendor/libEGL.xcframework"),
         .binaryTarget(name: "libGLESv2", path: "Vendor/libGLESv2.xcframework"),
+        // Vendor/SwiftTerm comes from fetch_swiftterm.sh (MIT, gitignored).
+        .target(name: "SwiftTerm", path: "Vendor/SwiftTerm", exclude: ["LICENSE.txt"]),
         .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2"],
                 cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
                                             "-I\(here)/../../tools/lxconv", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk"])],
@@ -22,7 +24,7 @@ let package = Package(
                                  .linkedFramework("IOSurface"), .linkedFramework("UIKit")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).
         .target(name: "SpikeKit", dependencies: ["Spikes"], resources: [.copy("Resources")]),
-        .target(name: "FairySpikes", dependencies: ["Spikes", "SpikeKit"],
+        .target(name: "FairySpikes", dependencies: ["Spikes", "SpikeKit", "SwiftTerm"],
                 // S5Context is named only in the extension's Info.plist (NSExtensionContextHostClass).
                 linkerSettings: [.unsafeFlags(["-Xlinker", "-u", "-Xlinker", "_OBJC_CLASS_$_S5Context"])]),
         .target(name: "FairySpikesS5", dependencies: ["Spikes", "SpikeKit"],

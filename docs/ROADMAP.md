@@ -24,8 +24,12 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
 - Host app: terminal view (SwiftTerm), rootfs import (Alpine minirootfs), on-device conversion of the rootfs.
 - **Exit (iPad):** interactive `busybox sh`, `ls`, `vi`, Ctrl-C works.
 - **Status 2026-12-12:** lxk core runs converted Alpine 3.25 minirootfs commands (dynamic musl, PT_INTERP) in one
-  process: iPad 13/13 (spike app button M2, wrappers signed on device, 2-22 ms per command), macOS CI 12/12
-  (ad-hoc wrappers). Missing: fork/exec (processes), signals, pty/terminal UI, threads, fakefs owners.
+  process: iPad 18/18 (spike app button M2, wrappers signed on device, 2-22 ms per command), macOS CI all pass
+  (ad-hoc wrappers). Threads + futex, signals (sync faults, async, altstack, sigreturn), in-process execve,
+  synthetic /proc with real iPad hardware info, lxk tty (own line discipline) + SwiftTerm terminal screen: on the
+  iPad interactive `sh` works (line editing, ^C, builtins). Blocking exit: every external command from `sh` needs
+  fork ("can't fork: Function not implemented"), so `ls`/`vi` from the shell wait on fork (vfork-style emulation
+  or M4 processes). Also missing: fakefs owners, fd-table virtualization.
 
 ## M3 — Dynamic linking + packages
 - musl ld.so via exec-mapping hook (Strategy A) or mini linker (B).

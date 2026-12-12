@@ -14,7 +14,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <util.h>
 #include <termios.h>
 #include <errno.h>
 
@@ -22,11 +21,12 @@ static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f)
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
-	char tar[1024], root[1024], cache[1024], stamp[1024], tmp[1024], err[256];
+// Extracts Documents/root-ios.tar into Library/fairyland/root when the tar is newer than the last extraction.
+static int prepare_root(spike_log_fn log, const char *docs, const char *lib, char *root, char *cache) {
+	char tar[1024], stamp[1024], tmp[1024], err[256];
 	snprintf(tar, sizeof tar, "%s/root-ios.tar", docs);
-	snprintf(root, sizeof root, "%s/fairyland/root", lib);
-	snprintf(cache, sizeof cache, "%s/fairyland/cache", lib);
+	snprintf(root, 1024, "%s/fairyland/root", lib);
+	snprintf(cache, 1024, "%s/fairyland/cache", lib);
 	snprintf(stamp, sizeof stamp, "%s/fairyland/root.stamp", lib);
 	snprintf(tmp, sizeof tmp, "%s/fairyland", lib);
 	mkdir(tmp, 0755);
@@ -38,25 +38,17 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		int fd = open(tar, O_RDONLY);
 		int n = lx_untar(fd, root, err, sizeof err);
 		close(fd);
-		if (n < 0) { log("M2 FAIL untar: %s", err); return; }
+		if (n < 0) { log("FAIL untar: %s", err); return -1; }
 		close(open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0644));
-		log("M2 extracted %d files in %.1f s", n, now() - t0);
+		log("extracted %d files in %.1f s", n, now() - t0);
 	}
-	{  // [probe] host pty inside the iOS sandbox?
-		int mfd = -1, sfd = -1;
-		char nm[128] = "";
-		int r = openpty(&mfd, &sfd, nm, NULL, NULL);
-		struct termios tio;
-		log("M2 probe openpty -> %d (%s) name %s isatty %d tcgetattr %d", r, r ? strerror(errno) : "ok", nm,
-		    r ? -1 : isatty(sfd), r ? -1 : tcgetattr(sfd, &tio));
-		if (!r) {
-			write(mfd, "hi\n", 3);
-			char b[16] = "";
-			ssize_t k = read(sfd, b, sizeof b - 1);
-			log("M2 probe pty slave read %zd \"%.*s\"", k, (int)(k > 0 ? k - 1 : 0), b);
-			close(mfd); close(sfd);
-		}
-	}
+	return 0;
+}
+
+void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
+	char root[1024], cache[1024], tmp[1024];
+	(void)tmp;
+	if (prepare_root(log, docs, lib, root, cache)) return;
 	struct lx_signer s;
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
 	memcpy(&s, ss, sizeof s);
@@ -109,4 +101,38 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		if (!ok || i < 2 || strstr(cmd, "/proc") || strstr(cmd, "free")) log("   out: %.4000s", buf);
 	}
 	log("M2 %d/%d passed -> %s", pass, total, pass == total ? "PASS" : "FAIL");
+}
+
+// ---- Terminal: interactive /bin/sh -l on the lxk tty, restarted when it exits ----
+static int term_ui = -1, term_guest = -1;
+
+int spike_term_open(void) {
+	if (term_ui < 0) term_ui = lxk_tty_create(&term_guest);
+	return term_ui;
+}
+void spike_term_input(const char *b, size_t n) { lxk_tty_input(b, n); }
+size_t spike_term_output(const char *in, size_t n, char *out, size_t cap) { return lxk_tty_output(in, n, out, cap); }
+void spike_term_resize(int rows, int cols) { lxk_tty_resize(rows, cols); }
+
+void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
+	char root[1024], cache[1024];
+	if (prepare_root(log, docs, lib, root, cache)) return;
+	spike_term_open();
+	// shortcut: the guest's fds are the host's fds (no fd table yet): the tty takes over the app's 0-2, so host
+	// stderr noise (e.g. CoreText notes) shows in the terminal; fix with the fd-table virtualization.
+	for (int fd = 0; fd < 3; fd++) { dup2(term_guest, fd); lx_fd_set_tty(fd, 1); }
+	struct lx_signer s;
+	memcpy(&s, ss, sizeof s);
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s};
+	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
+	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};
+	char *argv[] = {"/bin/sh", "-l", NULL};
+	for (;;) {
+		log("terminal: starting /bin/sh -l");
+		int st = lxk_run(&cfg, argv, envp);
+		char msg[96];
+		int n = snprintf(msg, sizeof msg, "\n[sh exited with status %d; restarting]\n", st);
+		(void)!write(term_guest, msg, (size_t)n);
+		sleep(1);
+	}
 }

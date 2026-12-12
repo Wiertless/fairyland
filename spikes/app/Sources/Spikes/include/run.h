@@ -3,7 +3,7 @@
 #include "spikes.h"
 
 typedef void (*spike_sink_fn)(const char *line);
-enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2 };
+enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM };
 
 void spike_log_init(const char *path, spike_sink_fn fn);
 void spike_note(const char *msg);
@@ -16,4 +16,9 @@ void spike_s5_ext(int idx, const char *docs);
 void spike_s5_ext_aux(int idx, void *context, int s6);  // context: the request's NSExtensionContext
 void spike_s5_ext_xpc(int idx, void *endpoint);  // endpoint: NSXPCListenerEndpoint from the host
 void spike_run(enum spike_id id, const struct spike_signer *s, const char *workdir);
+// Terminal (lxk tty): UI fd to read guest output from, keystrokes in, output post-processing, window size.
+int spike_term_open(void);
+void spike_term_input(const char *b, size_t n);
+size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
+void spike_term_resize(int rows, int cols);
 #endif
