@@ -172,6 +172,19 @@ void lx_signal_thread(struct lx_thread *t, int sig) {
 	}
 }
 
+// Process-directed signal (tty ^C, SIGWINCH): the first thread that does not block it, else the main thread.
+void lx_signal_process(int sig) {
+	struct lx_thread *m = lx_main_thread;
+	if (!m || !m->host || !lxk_cfg) return;  // no guest running
+	struct lx_thread *t = lx_find_first_unblocked(BIT(sig));
+	lx_signal_thread(t ? t : m, sig);
+}
+
+// Interrupts a blocking host call in thread t (EINTR) without a guest signal.
+void lx_kick_thread(struct lx_thread *t) {
+	if (t && t->host && t != lx_self()) pthread_kill((pthread_t)t->host, KICK);
+}
+
 // ---- host signal handlers (path A) ----
 static int in_guest_code(struct lx_thread *t, uint64_t pc) {
 	return t && !t->in_sys && !(pc >= (uint64_t)lx_asm_begin && pc < (uint64_t)lx_asm_end);

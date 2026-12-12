@@ -47,6 +47,14 @@ struct lx_thread *lx_find_thread(int tid) {
 	return t;
 }
 
+struct lx_thread *lx_find_first_unblocked(uint64_t bit) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && (t->blocked & bit)) t = t->next;
+	pthread_mutex_unlock(&reg);
+	return t;
+}
+
 static void unregister(struct lx_thread *t) {
 	pthread_mutex_lock(&reg);
 	for (struct lx_thread **p = &threads; *p; p = &(*p)->next)

@@ -78,6 +78,20 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
 
+// tty.c (UI side: lxk_tty_create/input/output/resize are public API)
+int lxk_tty_create(int *guest_fd);                    // returns the UI fd; *guest_fd = the guest's end
+void lxk_tty_input(const char *buf, size_t n);        // keystrokes from the terminal view
+size_t lxk_tty_output(const char *in, size_t n, char *out, size_t cap);  // guest output -> terminal bytes
+void lxk_tty_resize(int rows, int cols);
+long lx_tty_read(int fd, void *buf, size_t n);
+struct iovec;
+long lx_tty_readv(int fd, const struct iovec *iov, int cnt);
+long lx_tty_ioctl(int fd, unsigned long req, void *arg);
+void lx_fd_set_tty(int fd, int on);
+int lx_fd_is_tty(int fd);
+void lx_signal_process(int sig);
+void lx_kick_thread(struct lx_thread *t);
+struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
 // proc.c
 long lx_proc_open(const char *guest_path);  // fd, -errno, or 1 = not a /proc path
 void lx_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);

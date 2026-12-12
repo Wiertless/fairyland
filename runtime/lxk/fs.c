@@ -95,6 +95,11 @@ const char *lx_guest_of_host(const char *hp) {
 // ---- directories (getdents64 over readdir; one DIR* per fd) ----
 #define MAXFD 1024
 static DIR *dirs[MAXFD];
+static unsigned char istty[MAXFD];  // guest fds that are the lxk tty (dup copies the mark; any new fd clears it)
+
+void lx_fd_set_tty(int fd, int on) { if (fd >= 0 && fd < MAXFD) istty[fd] = (unsigned char)on; }
+int lx_fd_is_tty(int fd) { return fd >= 0 && fd < MAXFD && istty[fd]; }
+static long newfd(long fd, int tty) { if (fd >= 0) lx_fd_set_tty((int)fd, tty); return fd; }
 
 static long getdents64(int fd, uint8_t *buf, size_t cap) {
 	if (fd < 0 || fd >= MAXFD) return -9;
@@ -133,21 +138,23 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: RET(read((int)A(0), (void *)A(1), A(2)));
+	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read((int)A(0), (void *)A(1), A(2));
+		RET(read((int)A(0), (void *)A(1), A(2)));
 	case 64: RET(write((int)A(0), (const void *)A(1), A(2)));
-	case 65: RET(readv((int)A(0), (const struct iovec *)A(1), (int)A(2)));
+	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv((int)A(0), (const struct iovec *)A(1), (int)A(2));
+		RET(readv((int)A(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: RET(writev((int)A(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread((int)A(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: RET(pwrite((int)A(0), (const void *)A(1), A(2), (off_t)A(3)));
 	case 62: RET(lseek((int)A(0), (off_t)A(1), (int)A(2)));
-	case 57: forget_fd((int)A(0)); RET(close((int)A(0)));
+	case 57: forget_fd((int)A(0)); lx_fd_set_tty((int)A(0), 0); RET(close((int)A(0)));
 	case 56: {  // openat
 		long fl = (long)A(2);
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
 		long pv = g ? lx_proc_open(g) : 1;
-		if (pv != 1) return pv;
-		RET(open(hp, lx_open_flags(fl), (mode_t)A(3)));
+		if (pv != 1) return newfd(pv, 0);
+		{ long fd = open(hp, lx_open_flags(fl), (mode_t)A(3)); if (fd < 0) return lx_err(errno); return newfd(fd, 0); }
 	}
 	case 80: { struct stat st; if (fstat((int)A(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
 	case 79: {  // newfstatat
@@ -221,27 +228,32 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 82: case 83: RET(fsync((int)A(0)));
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
-	case 23: RET(dup((int)A(0)));
+	case 23: { long fd = dup((int)A(0)); if (fd < 0) return lx_err(errno); return newfd(fd, lx_fd_is_tty((int)A(0))); }
 	case 24: {  // dup3
 		if (A(0) == A(1)) return -22;
 		forget_fd((int)A(1));
 		long v = dup2((int)A(0), (int)A(1));
 		if (v >= 0 && (A(2) & 02000000)) fcntl((int)v, F_SETFD, FD_CLOEXEC);
-		RET(v);
+		if (v < 0) return lx_err(errno);
+		return newfd(v, lx_fd_is_tty((int)A(0)));
 	}
 	case 59: {  // pipe2
 		int p[2];
 		if (pipe(p)) return lx_err(errno);
 		if (A(1) & 02000000) { fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); }
 		if (A(1) & 04000) { fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK); }
+		newfd(p[0], 0); newfd(p[1], 0);
 		memcpy((void *)A(0), p, sizeof p);
 		return 0;
 	}
 	case 25: {  // fcntl
 		int fd = (int)A(0);
 		switch ((int)A(1)) {
-		case 0: RET(fcntl(fd, F_DUPFD, (int)A(2)));
-		case 1030: RET(fcntl(fd, F_DUPFD_CLOEXEC, (int)A(2)));
+		case 0: case 1030: {
+			long v = fcntl(fd, A(1) == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, (int)A(2));
+			if (v < 0) return lx_err(errno);
+			return newfd(v, lx_fd_is_tty(fd));
+		}
 		case 1: RET(fcntl(fd, F_GETFD));
 		case 2: RET(fcntl(fd, F_SETFD, (int)A(2)));
 		case 3: {  // F_GETFL -> Linux flags
@@ -258,6 +270,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 29: {  // ioctl
 		int fd = (int)A(0);
+		if (lx_fd_is_tty(fd)) return lx_tty_ioctl(fd, A(1), (void *)A(2));
 		switch (A(1)) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
 		case 0x5401:  // TCGETS: only "is a tty" matters for now

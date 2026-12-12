@@ -161,5 +161,6 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	status = -1;
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
 	lx_signal_fini();
+	main_thr.host = NULL;
 	return status;
 }

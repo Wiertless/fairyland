@@ -14,6 +14,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <util.h>
+#include <termios.h>
+#include <errno.h>
 
 static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f) { (void)st; (void)type; (void)f; return remove(p); }
 
@@ -38,6 +41,21 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		if (n < 0) { log("M2 FAIL untar: %s", err); return; }
 		close(open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0644));
 		log("M2 extracted %d files in %.1f s", n, now() - t0);
+	}
+	{  // [probe] host pty inside the iOS sandbox?
+		int mfd = -1, sfd = -1;
+		char nm[128] = "";
+		int r = openpty(&mfd, &sfd, nm, NULL, NULL);
+		struct termios tio;
+		log("M2 probe openpty -> %d (%s) name %s isatty %d tcgetattr %d", r, r ? strerror(errno) : "ok", nm,
+		    r ? -1 : isatty(sfd), r ? -1 : tcgetattr(sfd, &tio));
+		if (!r) {
+			write(mfd, "hi\n", 3);
+			char b[16] = "";
+			ssize_t k = read(sfd, b, sizeof b - 1);
+			log("M2 probe pty slave read %zd \"%.*s\"", k, (int)(k > 0 ? k - 1 : 0), b);
+			close(mfd); close(sfd);
+		}
 	}
 	struct lx_signer s;
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
