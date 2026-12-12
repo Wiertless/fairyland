@@ -189,7 +189,20 @@ long lx_drm_open(void);
 long lx_drm_ioctl(int host, unsigned long req, void *arg);
 long lx_drm_mmap_fd(uint64_t off, uint64_t *file_off);
 void lx_drm_set_size(uint32_t w, uint32_t h);
-void lx_sysfs_init(const char *root);  // sysfs.c: the static /sys tree (root process, at startup)  // op 0: new pty (-> id, master fd), 1: its slave fd
+void lx_sysfs_init(const char *root);  // sysfs.c: the static /sys tree (root process, at startup)
+void lx_sysfs_put(const char *guest_path, const char *text);
+void lx_sysfs_link(const char *guest_path, const char *target);
+void lx_sysfs_touch(const char *guest_path);
+// input.c
+#define LX_DEV_INPUT 65  // lx_file.tty of /dev/input/eventN: LX_DEV_INPUT + N
+long lx_input_local(int n, int *fd_out);  // K_INPUT, server side
+long lk_input(int n, int *fd_out);
+long lx_input_ioctl(int n, unsigned long req, void *arg);
+void lx_input_sysfs(void);
+int lx_input_path(const char *g);
+// Feeds an evdev event to /dev/input/eventN readers (host UI; the process that runs lxk_run). n: 0 keyboard,
+// 1 pointer. A frame ends with lxk_input_event(n, 0, 0, 0) (SYN_REPORT).
+void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);

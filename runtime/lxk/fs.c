@@ -41,14 +41,17 @@ static int pty_path(const char *g) {
 	return *end || n < 0 || n > 1000 ? -1 : (int)n;
 }
 
-// stat of a device: char device, Linux numbering (ptmx 5:2, pts 136:N, console tty 4:1, card0 226:0).
-// pts: -2 ptmx, -1 console, -3 card0.
+// stat of a device: char device, Linux numbering (ptmx 5:2, pts 136:N, console tty 4:1, card0 226:0,
+// eventN 13:64+N). pts: -2 ptmx, -1 console, -3 card0, -10-N eventN, else /dev/pts/pts.
 static void tty_stat(struct stat *st, int pts) {
-	st->st_mode = S_IFCHR | (pts == -2 ? 0666 : 0620);
-	st->st_rdev = pts == -3 ? makedev(226, 0) : pts == -2 ? makedev(5, 2) : pts == -1 ? makedev(4, 1) : makedev(136, pts);
-	st->st_ino = 0x7700 + (ino_t)(pts + 3);
+	st->st_mode = S_IFCHR | (pts == -2 ? 0666 : pts <= -10 ? 0660 : 0620);
+	st->st_rdev = pts <= -10 ? makedev(13, 64 + (-10 - pts)) : pts == -3 ? makedev(226, 0) : pts == -2 ? makedev(5, 2)
+	              : pts == -1 ? makedev(4, 1) : makedev(136, pts);
+	st->st_ino = 0x7700 + (ino_t)(pts + 100);
 }
-static int dev_of(int ty) { return ty == LX_DEV_DRM ? -3 : ty < 0 ? -2 : ty - 2; }
+static int dev_of(int ty) {
+	return ty >= LX_DEV_INPUT ? -10 - (ty - LX_DEV_INPUT) : ty == LX_DEV_DRM ? -3 : ty < 0 ? -2 : ty - 2;
+}
 
 // Guest directory of a host fd (for *at() with a real dirfd).
 static int fd_guest_dir(int fd, char *out, size_t cap) {
@@ -216,17 +219,26 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
-		if (!strcmp(S(1), "/dev/dri/card0")) {  // shortcut: absolute path only
+		// emulated devices (shortcut: absolute paths only)
+		int dk = 0, dh = -1;
+		if (!strcmp(S(1), "/dev/dri/card0")) {
 			long h = lx_drm_open();
-			return h < 0 ? h : lx_fd_install((int)h, 0, -1, (fl & 02000000) != 0, LX_DEV_DRM);
-		}
-		int pty = pty_path(S(1));
-		if (pty != -1) {  // shortcut: absolute paths only; the controlling-tty rules of O_NOCTTY are not modelled
-			int fd;
-			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &fd);
+			if (h < 0) return h;
+			dh = (int)h; dk = LX_DEV_DRM;
+		} else if (lx_input_path(S(1)) >= 0) {
+			int n = lx_input_path(S(1));
+			long e = lk_input(n, &dh);
+			if (e < 0) return e;
+			dk = LX_DEV_INPUT + n;
+		} else if (pty_path(S(1)) != -1) {  // the controlling-tty rules of O_NOCTTY are not modelled
+			int pty = pty_path(S(1));
+			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
 			if (id < 0) return id;
-			if (pty == -2) return lx_fd_install(fd, 0, -1, (fl & 02000000) != 0, -(int)id - 1);
-			return lx_fd_install(fd, 0, -1, (fl & 02000000) != 0, pty + 2);
+			dk = pty == -2 ? -(int)id - 1 : pty + 2;
+		}
+		if (dk) {
+			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
+			return lx_fd_install(dh, 0, -1, (fl & 02000000) != 0, dk);
 		}
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
@@ -249,7 +261,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
-		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3 : pty_path(S(1));
+		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3
+		          : lx_input_path(S(1)) >= 0 ? -10 - lx_input_path(S(1)) : pty_path(S(1));
 		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
 			if (fstat(H(0), &st)) return lx_err(errno);
 			int ty = lx_fd_tty((int)A(0));
@@ -389,6 +402,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
+		if (ty >= LX_DEV_INPUT) {
+			if (req == 0x5421) {  // FIONBIO
+				int fl = fcntl(fd, F_GETFL);
+				RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+			}
+			return lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2));
+		}
 		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, req, (void *)A(2));
 		switch (req) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }

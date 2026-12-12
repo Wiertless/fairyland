@@ -29,6 +29,7 @@ t '^signals ok$'           /opt/lxtest/signals
 t '^net ok$'               /opt/lxtest/net
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm
+t '^input ok$'             /opt/lxtest/input
 t '^script /tmp/s.sh arg$' /bin/sh -c 'printf "#!/bin/sh -e\necho script \$0 \$1\n" > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg'
 t '^x18 42 svc ok$'      /bin/sh -c 'gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv'
 t '^apk-tools '           /sbin/apk --version
