@@ -1,0 +1,222 @@
+// ELF loading. Executable segments come from Strategy A' wrappers (signed on first use, cached by content
+// hash in cfg->cache); lxk maps the PT_LOADs itself at 16K granularity, then builds the Linux initial stack.
+#include "lxk.h"
+#include "macho.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define PG 0x4000ull
+
+typedef struct { unsigned char e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version; uint64_t e_entry, e_phoff, e_shoff;
+                 uint32_t e_flags; uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; } Elf64_Ehdr;
+typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align; } Elf64_Phdr;
+enum { PT_LOAD = 1, PT_INTERP = 3, PT_PHDR = 6, PF_X = 1, PF_W = 2, PF_R = 4 };
+
+struct fs_sigs { off_t fs_file_start; void *fs_blob_start; size_t fs_blob_size; size_t fs_fsignatures_size;
+                 char *fs_cdhash; int fs_hash_type; };
+#ifndef F_ADDFILESIGS_RETURN
+#define F_ADDFILESIGS_RETURN 97
+#endif
+
+static uint8_t *slurp_fd(int fd, size_t *n) {
+	struct stat st;
+	if (fstat(fd, &st)) return NULL;
+	uint8_t *b = malloc((size_t)st.st_size + 1);
+	size_t got = 0;
+	while (b && got < (size_t)st.st_size) {
+		ssize_t k = pread(fd, b + got, (size_t)st.st_size - got, (off_t)got);
+		if (k <= 0) { free(b); return NULL; }
+		got += (size_t)k;
+	}
+	*n = got;
+	return b;
+}
+
+// Returns an fd of the signed wrapper of the ELF open at `fd` (registered with the kernel), or -errno.
+// shortcut: hashes the whole file on every exec/dlopen; key on (dev, ino, mtime, size) once that shows up in profiles.
+static int wrapper_fd(int fd) {
+	size_t n;
+	uint8_t *elf = slurp_fd(fd, &n), h[32];
+	if (!elf) return -5;
+	lx_sha256(elf, n, h);
+	char path[1200], tmp[1300];
+	int k = snprintf(path, sizeof path, "%s/", lxk_cfg->cache);
+	for (int i = 0; i < 32; i++) k += snprintf(path + k, sizeof path - (size_t)k, "%02x", h[i]);
+	snprintf(path + k, sizeof path - (size_t)k, ".lxw");
+	int w = open(path, O_RDONLY | O_CLOEXEC);
+	if (w < 0) {
+		char err[256];
+		size_t wn;
+		uint8_t *img = lx_wrap_sign(elf, n, lxk_cfg->signer, &wn, err, sizeof err);
+		if (!img) { LOG("[lxk] sign: %s", err); free(elf); return -8; }
+		snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, getpid());
+		int t = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int ok = t >= 0 && write(t, img, wn) == (ssize_t)wn;
+		if (t >= 0) close(t);
+		free(img);
+		if (!ok || rename(tmp, path)) { LOG("[lxk] cache write %s failed", path); unlink(tmp); free(elf); return -5; }
+		w = open(path, O_RDONLY | O_CLOEXEC);
+	}
+	free(elf);
+	if (w < 0) return -5;
+	size_t sig_off = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
+	struct stat st;
+	fstat(w, &st);
+	struct fs_sigs sg = {0, (void *)(uintptr_t)sig_off, (size_t)st.st_size - sig_off, 0, 0, 0};
+	if (fcntl(w, F_ADDFILESIGS_RETURN, &sg)) {
+		LOG("[lxk] F_ADDFILESIGS_RETURN %s: %s", path, strerror(errno));
+		close(w);
+		return -8;
+	}
+	return w;
+}
+
+long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
+	int w = wrapper_fd(fd);
+	if (w < 0) return w;
+	void *p = mmap((void *)addr, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | (fixed ? MAP_FIXED : 0), w,
+	               (off_t)(off + LXW_ELF_OFFSET));
+	int e = errno;
+	close(w);
+	return p == MAP_FAILED ? lx_err(e) : (long)p;
+}
+
+struct image { uint64_t base, entry, phdr; uint16_t phnum; char interp[256]; };
+
+// Maps the ELF at host path `hp`. Only ET_DYN (PIE / shared objects): iOS reserves the low 4 GiB
+// (__PAGEZERO) where non-PIE executables want to live.
+static int map_image(const char *hp, struct image *im) {
+	int fd = open(hp, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return (int)lx_err(errno);
+	Elf64_Ehdr eh;
+	Elf64_Phdr ph[64];
+	if (pread(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.e_ident, "\x7f" "ELF", 4) || eh.e_machine != 183) {
+		close(fd);
+		return -8;  // ENOEXEC
+	}
+	if (eh.e_type != 3) { LOG("[lxk] %s: not PIE (e_type %d)", hp, eh.e_type); close(fd); return -8; }
+	if (eh.e_phnum > 64 || pread(fd, ph, eh.e_phnum * sizeof *ph, (off_t)eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) {
+		close(fd);
+		return -8;
+	}
+	uint64_t lo = ~0ull, hi = 0;
+	im->interp[0] = 0;
+	im->phdr = 0;
+	for (int i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type == PT_INTERP && ph[i].p_filesz < sizeof im->interp) {
+			pread(fd, im->interp, ph[i].p_filesz, (off_t)ph[i].p_offset);
+			im->interp[ph[i].p_filesz] = 0;
+		}
+		if (ph[i].p_type != PT_LOAD) continue;
+		if ((ph[i].p_vaddr - ph[i].p_offset) % PG) { LOG("[lxk] %s: PT_LOAD not 16K-congruent", hp); close(fd); return -8; }
+		if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
+		if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
+	}
+	lo &= ~(PG - 1);
+	hi = (hi + PG - 1) & ~(PG - 1);
+	uint8_t *res = mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (res == MAP_FAILED) { close(fd); return -12; }
+	uint64_t base = (uint64_t)res - lo;  // mmap returns 16K-aligned addresses on iOS
+	int w = -1;
+	for (int i = 0; i < eh.e_phnum; i++) {
+		const Elf64_Phdr *p = &ph[i];
+		if (p->p_type == PT_PHDR) im->phdr = base + p->p_vaddr;
+		if (p->p_type != PT_LOAD) continue;
+		if (!im->phdr && eh.e_phoff >= p->p_offset && eh.e_phoff < p->p_offset + p->p_filesz)
+			im->phdr = base + p->p_vaddr + (eh.e_phoff - p->p_offset);
+		uint64_t start = p->p_vaddr & ~(PG - 1), fend = p->p_vaddr + p->p_filesz;
+		uint64_t mend = (p->p_vaddr + p->p_memsz + PG - 1) & ~(PG - 1);
+		uint64_t foff = p->p_offset & ~(PG - 1);
+		int prot = (p->p_flags & PF_R ? PROT_READ : 0) | (p->p_flags & PF_W ? PROT_WRITE : 0);
+		void *m;
+		if (p->p_flags & PF_X) {
+			if (p->p_flags & PF_W) { LOG("[lxk] %s: W+X segment", hp); goto fail; }
+			if (w < 0 && (w = wrapper_fd(fd)) < 0) { w = -1; goto fail; }
+			m = mmap((void *)(base + start), fend - start, prot | PROT_EXEC, MAP_FIXED | MAP_PRIVATE, w,
+			         (off_t)(foff + LXW_ELF_OFFSET));
+		} else if (p->p_filesz) {
+			m = mmap((void *)(base + start), fend - start, prot | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, (off_t)foff);
+		} else m = (void *)(base + start);
+		if (m == MAP_FAILED) { LOG("[lxk] %s: mmap segment %d: %s", hp, i, strerror(errno)); goto fail; }
+		if (!(p->p_flags & PF_X)) {
+			uint64_t fpage = (fend + PG - 1) & ~(PG - 1);
+			if (p->p_filesz) memset((void *)(base + fend), 0, fpage - fend);  // bss start inside the last file page
+			if (mend > fpage && mmap((void *)(base + fpage), mend - fpage, prot | PROT_WRITE,
+			                         MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) goto fail;
+			if (!(p->p_flags & PF_W)) mprotect((void *)(base + start), mend - start, prot);
+		}
+	}
+	if (w >= 0) close(w);
+	close(fd);
+	im->base = base;
+	im->entry = base + eh.e_entry;
+	im->phnum = eh.e_phnum;
+	return 0;
+fail:
+	if (w >= 0) close(w);
+	close(fd);
+	munmap(res, hi - lo);
+	return -8;
+}
+
+enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,
+       AT_UID = 11, AT_EUID = 12, AT_GID = 13, AT_EGID = 14, AT_HWCAP = 16, AT_CLKTCK = 17, AT_SECURE = 23,
+       AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31 };
+
+int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *spp) {
+	char hp[1200];
+	struct image main, interp;
+	int e = lx_path(-100, guest_path, hp, sizeof hp);
+	if (e || (e = map_image(hp, &main))) return e;
+	uint64_t at_base = 0;
+	*entry = main.entry;
+	if (main.interp[0]) {
+		if ((e = lx_path(-100, main.interp, hp, sizeof hp)) || (e = map_image(hp, &interp))) {
+			LOG("[lxk] interpreter %s: %d", main.interp, e);
+			return e ? e : -2;
+		}
+		at_base = interp.base;
+		*entry = interp.entry;
+	}
+
+	// Stack: 8 MiB + guard. Strings at the top, then the auxv/envp/argv vectors.
+	size_t ssz = 8 << 20;
+	uint8_t *stk = mmap(NULL, ssz + PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (stk == MAP_FAILED) return -12;
+	mprotect(stk, PG, PROT_NONE);
+	char *top = (char *)stk + PG + ssz;
+	int argc = 0, envc = 0;
+	while (argv[argc]) argc++;
+	while (envp[envc]) envc++;
+	uint64_t *ptrs = malloc(sizeof *ptrs * (size_t)(argc + envc + 1));
+	char *s = top;
+#define PUSH_STR(str) (s -= strlen(str) + 1, memcpy(s, (str), strlen(str) + 1), (uint64_t)s)
+	uint64_t execfn = PUSH_STR(guest_path);
+	for (int i = 0; i < argc; i++) ptrs[i] = PUSH_STR(argv[i]);
+	for (int i = 0; i < envc; i++) ptrs[argc + i] = PUSH_STR(envp[i]);
+	s -= 16;
+	arc4random_buf(s, 16);
+	uint64_t rnd = (uint64_t)s;
+	size_t words = 1 + (size_t)argc + 1 + (size_t)envc + 1 + 2 * 20;
+	uint64_t *sp = (uint64_t *)(((uint64_t)s - words * 8) & ~15ull), *q = sp;
+	*q++ = (uint64_t)argc;
+	for (int i = 0; i < argc; i++) *q++ = ptrs[i];
+	*q++ = 0;
+	for (int i = 0; i < envc; i++) *q++ = ptrs[argc + i];
+	*q++ = 0;
+	free(ptrs);
+#define AUX(k, v) (*q++ = (k), *q++ = (uint64_t)(v))
+	AUX(AT_PHDR, main.phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main.phnum); AUX(AT_PAGESZ, PG);
+	AUX(AT_BASE, at_base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main.entry); AUX(AT_UID, 0); AUX(AT_EUID, 0);
+	AUX(AT_GID, 0); AUX(AT_EGID, 0); AUX(AT_SECURE, 0); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
+	AUX(AT_HWCAP, 0); AUX(AT_HWCAP2, 0); AUX(AT_EXECFN, execfn); AUX(AT_NULL, 0);
+#undef AUX
+	*spp = (uint64_t)sp;
+	return 0;
+}

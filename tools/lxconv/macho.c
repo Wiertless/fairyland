@@ -190,12 +190,13 @@ static int cs_blob(const uint8_t *file, size_t code_limit, const char *ident, co
 	if (s->ident) ident = s->ident;
 	int has_ents = s->ents && s->ents_der;
 	uint32_t nslots = (code_limit + CS_PAGE - 1) / CS_PAGE, nspecial = has_ents ? 7 : 2;
-	size_t hdr = 88, idlen = strlen(ident) + 1, tlen = strlen(team) + 1;
-	uint32_t ident_off = hdr, team_off = hdr + idlen;
-	uint32_t hash_off = team_off + tlen + nspecial * 32;
+	int adhoc = !s->sign;  // ad-hoc: no CMS, no team (macOS hosts, tests)
+	size_t hdr = 88, idlen = strlen(ident) + 1, tlen = adhoc ? 0 : strlen(team) + 1;
+	uint32_t ident_off = hdr, team_off = adhoc ? 0 : hdr + idlen;
+	uint32_t hash_off = hdr + idlen + tlen + nspecial * 32;
 	uint32_t cdlen = hash_off + nslots * 32;
 	struct buf cd = {0};
-	be32(&cd, 0xfade0c02); be32(&cd, cdlen); be32(&cd, 0x20400); be32(&cd, 0 /* flags */);
+	be32(&cd, 0xfade0c02); be32(&cd, cdlen); be32(&cd, 0x20400); be32(&cd, adhoc ? 2 /* CS_ADHOC */ : 0);
 	be32(&cd, hash_off); be32(&cd, ident_off); be32(&cd, nspecial); be32(&cd, nslots); be32(&cd, code_limit);
 	uint8_t hb[4] = {32, 2 /* SHA-256 */, 0, 12 /* 4 KiB */}; put(&cd, hb, 4);
 	be32(&cd, 0); be32(&cd, 0); be32(&cd, team_off); be32(&cd, 0); be64(&cd, 0);
@@ -216,7 +217,7 @@ static int cs_blob(const uint8_t *file, size_t code_limit, const char *ident, co
 		lx_sha256(file + o, n, h); put(&cd, h, 32);
 	}
 	struct buf cms = {0};
-	if (cms_sign(s, cd.p, cd.n, &cms, err, errlen)) { free(cd.p); free(req.p); return -1; }
+	if (!adhoc && cms_sign(s, cd.p, cd.n, &cms, err, errlen)) { free(cd.p); free(req.p); return -1; }
 	uint32_t n = has_ents ? 5 : 3, off = 12 + 8 * n;
 	size_t el = has_ents ? s->ents_len + s->ents_der_len : 0;
 	uint32_t total = off + cd.n + req.n + el + 8 + cms.n, o = off;
@@ -305,8 +306,8 @@ static void header(uint8_t *f, size_t sig_off, size_t sig_size, const uint8_t uu
 }
 
 uint8_t *lx_wrap_sign(const uint8_t *elf, size_t n, const struct lx_signer *s, size_t *outn, char *err, size_t errlen) {
-	char team[32];
-	if (lx_team_id(s->certs[0], s->cert_len[0], team, sizeof team)) { snprintf(err, errlen, "no team ID (OU) in cert"); return NULL; }
+	char team[32] = "";
+	if (s->sign && lx_team_id(s->certs[0], s->cert_len[0], team, sizeof team)) { snprintf(err, errlen, "no team ID (OU) in cert"); return NULL; }
 	if (n < 4 || memcmp(elf, "\x7f" "ELF", 4)) { snprintf(err, errlen, "not an ELF file"); return NULL; }
 	size_t sig_off = (HDR + n + PAGE - 1) & ~(size_t)(PAGE - 1);
 	if (sig_off > 0xffffffffu - (64u << 20)) { snprintf(err, errlen, "file too large for a 32-bit code limit"); return NULL; }

@@ -1,0 +1,70 @@
+// lxk: Linux syscall layer for converted guests on Darwin (iOS; macOS for CI). ARCHITECTURE §3-4.
+// One guest process per host process (extension processes later, M2+). Single-threaded for now.
+#ifndef LXK_H
+#define LXK_H
+#include "lx_abi.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+// Guest register frame saved by lxk_entry (see lxk.c). x[16], x[30] hold the guest's values.
+struct lx_regs {
+	uint64_t x[31];
+	uint64_t sp, nzcv, pad;
+};
+
+struct lx_thread {
+	uint64_t x18, tp, syscall, pad[5];  // ABI prefix: lx_abi.h, read by signed stubs
+	// lxk-private from here
+	int tid;
+	uint64_t clear_child_tid;
+};
+_Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
+_Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");
+_Static_assert(offsetof(struct lx_thread, syscall) == LX_THREAD_SYSCALL, "abi");
+
+typedef void (*lxk_log_fn)(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+struct lxk_config {
+	const char *root;        // host directory that is the guest's "/"
+	const char *cache;       // host directory for signed images (Strategy A' wrappers)
+	int strace;              // log every syscall
+	lxk_log_fn log;
+	// Signs wrapped images on device: same layout as lx_signer (tools/lxconv/macho.h)
+	const void *signer;
+};
+
+// Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
+int lxk_claim_slot(void);
+// Runs `argv[0]` (guest path) to completion in this host thread. Returns the guest exit status, or
+// -1000-signal for a fault, -1 for a load failure.
+int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]);
+
+// ---- internal ----
+extern const struct lxk_config *lxk_cfg;
+#define LOG(...) (lxk_cfg && lxk_cfg->log ? lxk_cfg->log(__VA_ARGS__) : (void)0)
+
+long lxk_syscall(struct lx_regs *r);  // dispatcher (lxk.c)
+
+// xlate.c: Darwin <-> Linux
+long lx_err(int darwin_errno);                 // -> -linux_errno
+int lx_open_flags(long linux_flags);           // Linux O_* -> Darwin
+int lx_at_flags(long linux_flags);             // Linux AT_* -> Darwin
+int lx_dirfd(long linux_dirfd);                // AT_FDCWD mapping
+struct stat;
+void lx_stat_out(const struct stat *st, void *linux_stat);  // -> struct stat (aarch64, 128 bytes)
+
+// fs.c: guest paths -> host paths (root prefix). Returns 0 or -ENAMETOOLONG.
+int lx_path(long dirfd, const char *guest, char *host, size_t cap);
+long sys_fs(long nr, struct lx_regs *r, int *handled);
+
+// mem.c / load.c
+long sys_mem(long nr, struct lx_regs *r, int *handled);
+// Maps a converted ELF's executable segment from its signed wrapper (signs + caches on first use).
+// Returns the mapped address or -errno.
+long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
+int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
+
+// misc.c
+long sys_misc(long nr, struct lx_regs *r, int *handled);
+#endif

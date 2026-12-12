@@ -1,0 +1,266 @@
+// Files, directories, paths. Guest paths live under cfg->root; lxk resolves every component itself because
+// absolute symlinks in the rootfs (/bin/ls -> /bin/busybox) must resolve against the guest root, not the host's.
+#include "lxk.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <termios.h>
+#include <unistd.h>
+
+static char root[1024];  // realpath of cfg->root, no trailing slash
+static size_t rootlen;
+static char gcwd[1024] = "/";  // guest cwd
+
+void lx_fs_init(void) {
+	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
+	rootlen = strlen(root);
+	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
+	strcpy(gcwd, "/");
+}
+
+// Host passthrough for a few device paths.
+static int host_dev(const char *g) {
+	return !strcmp(g, "/dev/null") || !strcmp(g, "/dev/zero") || !strcmp(g, "/dev/urandom") ||
+	       !strcmp(g, "/dev/random") || !strcmp(g, "/dev/tty");
+}
+
+// Guest directory of a host fd (for *at() with a real dirfd).
+static int fd_guest_dir(int fd, char *out, size_t cap) {
+	char hp[1024];
+	if (fcntl(fd, F_GETPATH, hp) < 0) return -1;
+	if (strncmp(hp, root, rootlen) || (hp[rootlen] && hp[rootlen] != '/')) return -1;
+	snprintf(out, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
+	return 0;
+}
+
+// Resolves guest path `g` (relative to guest dir `base`) to a host path. follow: resolve a final symlink too.
+static int resolve(const char *base, const char *g, int follow, char *host, size_t cap) {
+	char work[2048], comp[256];
+	char out[1024] = "";  // canonical guest path being built, "" = "/"
+	snprintf(work, sizeof work, "%s%s%s", g[0] == '/' ? "" : base, g[0] == '/' ? "" : "/", g);
+	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
+	int links = 0;
+	const char *p = work;
+	while (*p) {
+		while (*p == '/') p++;
+		if (!*p) break;
+		size_t n = strcspn(p, "/");
+		if (n >= sizeof comp) return -36;
+		memcpy(comp, p, n); comp[n] = 0;
+		p += n;
+		int last = !*p || !p[strspn(p, "/")];
+		if (!strcmp(comp, ".")) continue;
+		if (!strcmp(comp, "..")) { char *s = strrchr(out, '/'); if (s) *s = 0; continue; }
+		size_t ol = strlen(out);
+		if (ol + 1 + n >= sizeof out) return -36;
+		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
+		if (last && !follow) break;
+		char hp[1200], tgt[1024];
+		snprintf(hp, sizeof hp, "%s%s", root, out);
+		ssize_t k = readlink(hp, tgt, sizeof tgt - 1);
+		if (k < 0) continue;  // not a symlink (or missing: the host call reports it)
+		if (++links > 40) return -40;
+		tgt[k] = 0;
+		out[ol] = 0;  // drop the link itself; splice its target in front of the rest
+		char rest[2048];
+		snprintf(rest, sizeof rest, "%s%s%s", tgt, *p ? "/" : "", p);
+		if (tgt[0] == '/') out[0] = 0;
+		snprintf(work, sizeof work, "%s", rest);
+		p = work;
+	}
+	if (snprintf(host, cap, "%s%s", root, out[0] ? out : "/") >= (int)cap) return -36;
+	return 0;
+}
+
+static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
+	char base[1024];
+	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", gcwd);
+	else if (fd_guest_dir((int)dirfd, base, sizeof base)) return -9;  // EBADF / outside root
+	return resolve(base, g, follow, host, cap);
+}
+
+int lx_path(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 1, host, cap); }
+
+const char *lx_guest_of_host(const char *hp) {
+	if (strncmp(hp, root, rootlen)) return NULL;
+	return hp[rootlen] ? hp + rootlen : "/";
+}
+
+// ---- directories (getdents64 over readdir; one DIR* per fd) ----
+#define MAXFD 1024
+static DIR *dirs[MAXFD];
+
+static long getdents64(int fd, uint8_t *buf, size_t cap) {
+	if (fd < 0 || fd >= MAXFD) return -9;
+	if (!dirs[fd]) {
+		int d = dup(fd);
+		if (d < 0 || !(dirs[fd] = fdopendir(d))) { if (d >= 0) close(d); return lx_err(errno); }
+	}
+	size_t used = 0;
+	for (;;) {
+		long pos = telldir(dirs[fd]);
+		struct dirent *e = readdir(dirs[fd]);
+		if (!e) break;
+		size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
+		if (used + rl > cap) { seekdir(dirs[fd], pos); if (!used) return -22; break; }
+		uint8_t *d = buf + used;
+		uint64_t ino = e->d_ino; int64_t off = telldir(dirs[fd]); uint16_t r16 = (uint16_t)rl;
+		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
+		d[18] = e->d_type;  // DT_* values match
+		memcpy(d + 19, e->d_name, nl + 1);
+		memset(d + 19 + nl + 1, 0, rl - 19 - nl - 1);
+		used += rl;
+	}
+	return (long)used;
+}
+
+static void forget_fd(int fd) {
+	if (fd >= 0 && fd < MAXFD && dirs[fd]) { closedir(dirs[fd]); dirs[fd] = NULL; }
+}
+
+#define A(i) (r->x[i])
+#define S(i) ((const char *)r->x[i])
+#define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
+
+long sys_fs(long nr, struct lx_regs *r, int *handled) {
+	char hp[1200], hp2[1200];
+	int rc;
+	*handled = 1;
+	switch (nr) {
+	case 63: RET(read((int)A(0), (void *)A(1), A(2)));
+	case 64: RET(write((int)A(0), (const void *)A(1), A(2)));
+	case 65: RET(readv((int)A(0), (const struct iovec *)A(1), (int)A(2)));
+	case 66: RET(writev((int)A(0), (const struct iovec *)A(1), (int)A(2)));
+	case 67: RET(pread((int)A(0), (void *)A(1), A(2), (off_t)A(3)));
+	case 68: RET(pwrite((int)A(0), (const void *)A(1), A(2), (off_t)A(3)));
+	case 62: RET(lseek((int)A(0), (off_t)A(1), (int)A(2)));
+	case 57: forget_fd((int)A(0)); RET(close((int)A(0)));
+	case 56: {  // openat
+		long fl = (long)A(2);
+		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
+		RET(open(hp, lx_open_flags(fl), (mode_t)A(3)));
+	}
+	case 80: { struct stat st; if (fstat((int)A(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
+	case 79: {  // newfstatat
+		struct stat st;
+		long fl = (long)A(3);
+		if ((fl & 0x1000) && !S(1)[0]) { if (fstat((int)A(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
+		else {
+			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
+			if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+		}
+		lx_stat_out(&st, (void *)A(2));
+		return 0;
+	}
+	case 291: return -38;  // statx: musl falls back to fstatat
+	case 61: return getdents64((int)A(0), (uint8_t *)A(1), A(2));
+	case 78: {  // readlinkat
+		if (!strcmp(S(1), "/proc/self/exe")) {
+			extern char lx_exe_path[];
+			size_t n = strlen(lx_exe_path); if (n > A(3)) n = A(3);
+			memcpy((void *)A(2), lx_exe_path, n);
+			return (long)n;
+		}
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		RET(readlink(hp, (char *)A(2), A(3)));
+	}
+	case 48: case 439: {  // faccessat(2)
+		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+		RET(access(hp, (int)A(2)));
+	}
+	case 17: {  // getcwd
+		size_t n = strlen(gcwd) + 1;
+		if (n > A(1)) return -34;
+		memcpy((void *)A(0), gcwd, n);
+		return (long)n;
+	}
+	case 49: {  // chdir
+		struct stat st;
+		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
+		if (stat(hp, &st)) return lx_err(errno);
+		if (!S_ISDIR(st.st_mode)) return -20;
+		if (chdir(hp)) return lx_err(errno);
+		const char *g = lx_guest_of_host(hp);
+		snprintf(gcwd, sizeof gcwd, "%s", g ? g : "/");
+		return 0;
+	}
+	case 50: {  // fchdir
+		char g[1024];
+		if (fd_guest_dir((int)A(0), g, sizeof g)) return -9;
+		if (fchdir((int)A(0))) return lx_err(errno);
+		snprintf(gcwd, sizeof gcwd, "%s", g);
+		return 0;
+	}
+	case 34: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc; RET(mkdir(hp, (mode_t)A(2)));
+	case 35: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		RET((A(2) & 0x200) ? rmdir(hp) : unlink(hp));
+	case 38: case 276:  // renameat, renameat2 (flags ignored)
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
+		RET(rename(hp, hp2));
+	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; RET(symlink(S(0), hp));
+	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
+		RET(link(hp, hp2));
+	case 53: if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc; RET(chmod(hp, (mode_t)A(2)));
+	case 52: RET(fchmod((int)A(0), (mode_t)A(1)));
+	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
+	case 88: return 0;           // utimensat: shortcut, timestamps not settable yet
+	case 46: RET(ftruncate((int)A(0), (off_t)A(1)));
+	case 82: case 83: RET(fsync((int)A(0)));
+	case 81: sync(); return 0;
+	case 166: return (long)umask((mode_t)A(0));
+	case 23: RET(dup((int)A(0)));
+	case 24: {  // dup3
+		if (A(0) == A(1)) return -22;
+		forget_fd((int)A(1));
+		long v = dup2((int)A(0), (int)A(1));
+		if (v >= 0 && (A(2) & 02000000)) fcntl((int)v, F_SETFD, FD_CLOEXEC);
+		RET(v);
+	}
+	case 59: {  // pipe2
+		int p[2];
+		if (pipe(p)) return lx_err(errno);
+		if (A(1) & 02000000) { fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); }
+		if (A(1) & 04000) { fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK); }
+		memcpy((void *)A(0), p, sizeof p);
+		return 0;
+	}
+	case 25: {  // fcntl
+		int fd = (int)A(0);
+		switch ((int)A(1)) {
+		case 0: RET(fcntl(fd, F_DUPFD, (int)A(2)));
+		case 1030: RET(fcntl(fd, F_DUPFD_CLOEXEC, (int)A(2)));
+		case 1: RET(fcntl(fd, F_GETFD));
+		case 2: RET(fcntl(fd, F_SETFD, (int)A(2)));
+		case 3: {  // F_GETFL -> Linux flags
+			int f = fcntl(fd, F_GETFL);
+			if (f < 0) return lx_err(errno);
+			long l = f & 3;
+			if (f & O_APPEND) l |= 02000;
+			if (f & O_NONBLOCK) l |= 04000;
+			return l;
+		}
+		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
+		default: return -22;
+		}
+	}
+	case 29: {  // ioctl
+		int fd = (int)A(0);
+		switch (A(1)) {
+		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
+		case 0x5401:  // TCGETS: only "is a tty" matters for now
+			if (!isatty(fd)) return -25;
+			memset((void *)A(2), 0, 60);
+			return 0;
+		default: return -25;  // ENOTTY
+		}
+	}
+	}
+	*handled = 0;
+	return 0;
+}

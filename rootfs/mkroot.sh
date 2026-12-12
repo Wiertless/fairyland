@@ -1,0 +1,27 @@
+#!/bin/sh
+# Builds a converted Alpine aarch64 minirootfs for lxk: fetch (pinned, sha256-checked), extract, convert every
+# aarch64 ET_EXEC/ET_DYN in place with `lxconv -t ios`, tar the result (symlinks preserved).
+# Usage: sh rootfs/mkroot.sh OUT.tar   (needs tools/lxconv/lxconv built; work dir $FAIRY_WORK or ~/.cache/fairyland)
+set -eu
+VER=3.25.0
+SHA=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
+here=$(cd "$(dirname "$0")" && pwd); lx=$here/../tools/lxconv/lxconv
+out=$(realpath -m "$1"); work=${FAIRY_WORK:-$HOME/.cache/fairyland}/mkroot
+tgz=$work/alpine-minirootfs-$VER-aarch64.tar.gz
+mkdir -p "$work"
+[ -f "$tgz" ] || curl -fsSL -o "$tgz" "https://dl-cdn.alpinelinux.org/alpine/v${VER%.*}/releases/aarch64/alpine-minirootfs-$VER-aarch64.tar.gz"
+echo "$SHA  $tgz" | sha256sum -c - >/dev/null
+rm -rf "$work/root" && mkdir "$work/root"
+tar -xzf "$tgz" -C "$work/root" --no-same-owner
+n=0
+find "$work/root" -type f -size +64c | while read -r f; do
+  # aarch64 (183 = 0xb7) ET_EXEC/ET_DYN only
+  h=$(od -An -tx1 -N20 "$f" | tr -d ' \n')
+  case $h in 7f454c46*) ;; *) continue;; esac
+  t=$(echo "$h" | cut -c33-34); m=$(echo "$h" | cut -c37-38)
+  [ "$m" = b7 ] && { [ "$t" = 02 ] || [ "$t" = 03 ]; } || continue
+  "$lx" -q -t ios "$f" "$f.lx" && mv "$f.lx" "$f" && chmod 755 "$f"
+  n=$((n + 1)); echo "converted ${f#$work/root}"
+done | tail -n 3
+tar -cf "$out" -C "$work/root" .
+echo "rootfs: $out"

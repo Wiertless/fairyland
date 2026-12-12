@@ -14,7 +14,7 @@
 typedef int (*lx_sign_fn)(void *ctx, const uint8_t *msg, size_t n, uint8_t *sig, size_t *siglen);
 
 struct lx_signer {
-	lx_sign_fn sign;
+	lx_sign_fn sign;  // NULL: ad-hoc signature (no CMS, no team; accepted by macOS without library validation)
 	void *ctx;
 	const uint8_t *certs[4];  // DER: certs[0] = leaf (signing) cert, then chain
 	size_t cert_len[4];
