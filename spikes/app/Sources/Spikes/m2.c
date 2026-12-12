@@ -78,6 +78,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$", {"/opt/lxtest/threads"}},
 		{"^signals ok$", {"/opt/lxtest/signals"}},
 		{"^net ok$", {"/opt/lxtest/net"}},
+		{"^apk-tools ", {"/sbin/apk", "--version"}},
+		{"^script /tmp/s.sh arg$", {"/bin/sh", "-c", "printf '#!/bin/sh -e\\necho script $0 $1\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg"}},
 		{"^Example Domain$", {"/bin/sh", "-c", "wget -q -O - http://example.com/ | grep -o 'Example Domain' | head -1"}},
 		{"^Model\t+: Apple", {"/bin/grep", "-E", "^(processor|Features|CPU part|Model)", "/proc/cpuinfo"}},
 		{"^Mem:", {"/usr/bin/free", "-m"}},
@@ -141,7 +143,10 @@ void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	snprintf(ecache, sizeof ecache, "%s/Library/Caches/fairyland-lxw", getenv("HOME") ? getenv("HOME") : "/tmp");
 	mkdir(ecache, 0755);
 	static struct lxk_config cfg;
+	char flag[1100];
+	snprintf(flag, sizeof flag, "%s/../strace", cache);
 	cfg = (struct lxk_config){.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
+	                          .strace = access(flag, F_OK) == 0,
 	                          .spawn = lxproc_spawn};
 	// A plain pthread, not the GCD worker this request runs on: pthread_kill (lxk's signal kick) is refused for
 	// workqueue threads, so a guest there could not be interrupted by signals.
@@ -172,7 +177,13 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	spike_term_open();
 	struct lx_signer s;
 	memcpy(&s, ss, sizeof s);
-	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s,
+	// Documents/strace present: log every syscall, in the terminal and (via cache/../strace) its child processes
+	char flag[1100], dflag[1100];
+	snprintf(flag, sizeof flag, "%s/../strace", cache);
+	snprintf(dflag, sizeof dflag, "%s/strace", docs);
+	int st = access(dflag, F_OK) == 0;
+	if (st) close(open(flag, O_CREAT | O_WRONLY, 0644)); else unlink(flag);
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};

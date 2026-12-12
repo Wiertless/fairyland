@@ -129,7 +129,31 @@ long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
 	uint64_t sigoff;
 	int w = wrapper_fd(fd, wpath, &sigoff);
 	if (w < 0) return w;
-	long a = map_code(w, wpath, sigoff, addr, len, off, fixed);
+	// musl's ld.so maps a whole library at once with the first LOAD's protection (r-x for GNU ld output), then
+	// MAP_FIXEDs the other segments over that span. Signed code cannot be replaced on iOS, so only the executable
+	// segment's pages become code; the rest of the span is reserved for those MAP_FIXEDs.
+	uint64_t code = len;
+	if (!fixed) {
+		Elf64_Ehdr eh;
+		Elf64_Phdr ph[64];
+		if (pread(w, &eh, sizeof eh, LXW_ELF_OFFSET) == sizeof eh && eh.e_phnum <= 64 &&
+		    pread(w, ph, eh.e_phnum * sizeof *ph, (off_t)(LXW_ELF_OFFSET + eh.e_phoff)) == (ssize_t)(eh.e_phnum * sizeof *ph))
+			for (int i = 0; i < eh.e_phnum; i++) {
+				uint64_t lo = ph[i].p_offset & ~(uint64_t)(PG - 1), hi = ph[i].p_offset + ph[i].p_filesz;
+				if (ph[i].p_type != 1 || !(ph[i].p_flags & 1) || off < lo || off >= hi) continue;
+				hi = (hi + PG - 1) & ~(uint64_t)(PG - 1);
+				if (hi - off < code) code = hi - off;
+				break;
+			}
+	}
+	long a;
+	if (code < len) {
+		a = lx_vm_map(addr, len, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+		if (a > 0) {
+			long c = map_code(w, wpath, sigoff, (uint64_t)a, code, off, 1);
+			if (c < 0) { lx_vm_unmap((uint64_t)a, len); a = c; }
+		}
+	} else a = map_code(w, wpath, sigoff, addr, len, off, fixed);
 	close(w);
 	return a;
 }

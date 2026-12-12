@@ -1,6 +1,7 @@
 // Threads (clone with CLONE_VM|CLONE_THREAD on a host pthread), futex, thread exit, in-process execve.
 #include "lxk.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -54,6 +55,54 @@ static char **dupvec(char *const *v) {
 	for (size_t i = 0; i < n; i++) { out[i] = s; s = stpcpy(s, v[i]) + 1; }
 	out[n] = NULL;
 	return out;
+}
+
+// execve's checks before the point of no return: path, permission, format. A "#!interp [arg]" script becomes
+// interp [arg] script argv[1..] (Linux drops the script's argv[0]), up to 4 levels deep like Linux.
+static int exec_prepare(char **path, char ***av, char *hp, size_t cap) {
+	for (int depth = 0;; depth++) {
+		int e = lx_path(-100, *path, hp, cap);
+		if (e) return e;
+		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
+		if (stat(hp, &st)) return (int)lx_err(errno);
+		if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
+		char head[256] = {0};
+		int fd = open(hp, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return (int)lx_err(errno);
+		ssize_t k = read(fd, head, sizeof head - 1);
+		close(fd);
+		if (k >= 4 && !memcmp(head, "\x7f" "ELF", 4)) return 0;
+		if (k < 2 || head[0] != '#' || head[1] != '!' || depth == 4) return -8;  // ENOEXEC (ELOOP past 4 on Linux)
+		char *p = head + 2, *nl = strchr(p, '\n');
+		if (!nl) return -8;  // first line longer than we read
+		*nl = 0;
+		while (*p == ' ' || *p == '\t') p++;
+		char *interp = p;
+		while (*p && *p != ' ' && *p != '\t') p++;
+		char *arg = NULL;
+		if (*p) {  // Linux passes the rest of the line (trailing blanks trimmed) as one argument
+			*p++ = 0;
+			while (*p == ' ' || *p == '\t') p++;
+			char *end = p + strlen(p);
+			while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
+			if (*p) arg = p;
+		}
+		if (!*interp) return -8;
+		size_t n = 0;
+		while ((*av)[n]) n++;
+		char **v = malloc(sizeof *v * (n + 3)), **o = v;
+		*o++ = interp;
+		if (arg) *o++ = arg;
+		*o++ = *path;
+		for (size_t i = 1; i < n; i++) *o++ = (*av)[i];
+		*o = NULL;
+		char **nv = dupvec(v);
+		free(v);
+		free(*av);
+		*av = nv;
+		free(*path);
+		*path = strdup(interp);
+	}
 }
 
 int lx_thread_count(void) {
@@ -269,15 +318,12 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		extern char lx_exe_path[];
 		char hp[1200], *path = strdup((const char *)r->x[0]);
 		char **av = dupvec((char *const *)r->x[1]), **ev = dupvec((char *const *)r->x[2]);
-		int e = lx_path(-100, path, hp, sizeof hp);
+		int e = exec_prepare(&path, &av, hp, sizeof hp);
 		if (!e && t->vfork) {  // vfork child: the new image starts in a fresh process, the parent resumes
 			e = (int)lx_vfork_exec(t, path, av, ev);
 			free(av); free(ev); free(path);
 			return e;
 		}
-		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
-		if (!e && stat(hp, &st)) e = (int)lx_err(errno);
-		else if (!e && (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))) e = -13;
 		if (!e) {
 			// past the point of no return: the old image goes, except the stack lxk is running on right now
 			const struct lx_vma *stk = lx_vm_find(r->sp);

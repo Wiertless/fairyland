@@ -87,6 +87,44 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		((uint32_t *)a[0])[26] = 1;            // mem_unit
 		return 0;
 	}
+	case 72: {  // pselect6(n, rd, wr, ex, timeout, sigmask): as ppoll over the set bits (guest fds -> host fds)
+		// shortcut: the sigmask argument is ignored and the timeout is not updated, as in ppoll here
+		int n = (int)a[0];
+		uint64_t *set[3] = {(uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3]};
+		if (n < 0 || n > 1024) return -22;
+		static const short ev[3] = {POLLIN, POLLOUT, POLLPRI};
+		struct pollfd hp[256];
+		int gfd[256], k = 0;
+		for (int fd = 0; fd < n; fd++) {
+			short e = 0;
+			for (int i = 0; i < 3; i++) if (set[i] && (set[i][fd / 64] >> (fd % 64) & 1)) e |= ev[i];
+			if (!e) continue;
+			if (k == 256) return -22;
+			int h = lx_fd_host(fd);
+			if (h < 0) return -9;
+			hp[k] = (struct pollfd){.fd = h, .events = e};
+			gfd[k++] = fd;
+		}
+		const struct timespec *t = (const struct timespec *)a[4];
+		int ms = t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
+		int v = poll(hp, (nfds_t)k, ms);
+		if (v < 0) return lx_err(errno);
+		for (int i = 0; i < 3; i++) if (set[i]) memset(set[i], 0, (size_t)(n + 63) / 64 * 8);
+		int count = 0;
+		for (int j = 0; j < k; j++) {
+			short r = hp[j].revents;
+			int fd = gfd[j];
+			// select reports errors and hangups as readable/writable so the next call sees them
+			if ((hp[j].events & POLLIN) && (r & (POLLIN | POLLHUP | POLLERR))) { set[0][fd / 64] |= 1ull << (fd % 64); count++; }
+			if ((hp[j].events & POLLOUT) && (r & (POLLOUT | POLLERR | POLLHUP))) { set[1][fd / 64] |= 1ull << (fd % 64); count++; }
+			if ((hp[j].events & POLLPRI) && (r & POLLPRI)) { set[2][fd / 64] |= 1ull << (fd % 64); count++; }
+		}
+		return count;
+	}
+	case 103: case 102:  // setitimer, getitimer
+		// shortcut: interval timers never fire (no SIGALRM); old/current value reads as disarmed
+		if (a[nr == 103 ? 2 : 1]) memset((void *)a[nr == 103 ? 2 : 1], 0, 32);
+		return 0;
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		int ms = t ? (int)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1;

@@ -1,6 +1,8 @@
 // Files, directories, paths. Guest paths live under cfg->root; lxk resolves every component itself because
 // absolute symlinks in the rootfs (/bin/ls -> /bin/busybox) must resolve against the guest root, not the host's.
 #include "lxk.h"
+#include <sys/mount.h>
+#include <sys/file.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -152,6 +154,45 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
+	case 32: RET(flock(H(0), (int)A(1)));
+	case 71: {  // sendfile(out, in, offset*, count): copy through a buffer (Darwin sendfile only does file -> socket)
+		int out = H(0), in = H(1);
+		int64_t *offp = (int64_t *)A(2);
+		size_t left = A(3), done = 0;
+		char buf[65536];
+		while (left) {
+			size_t want = left < sizeof buf ? left : sizeof buf;
+			ssize_t k = offp ? pread(in, buf, want, (off_t)(*offp + (int64_t)done)) : read(in, buf, want);
+			if (k < 0) { if (done) break; return lx_err(errno); }
+			if (k == 0) break;
+			ssize_t w = write(out, buf, (size_t)k);
+			if (w < 0) {
+				if (!offp && done == 0) return lx_err(errno);
+				break;  // shortcut: bytes read but not written are lost from a non-seekable input
+			}
+			done += (size_t)w;
+			left -= (size_t)w;
+			if (w < k) { if (!offp) lseek(in, (off_t)(w - k), SEEK_CUR); break; }
+		}
+		if (offp) *offp += (int64_t)done;
+		return (long)done;
+	}
+	case 43: case 44: {  // statfs(path, buf), fstatfs(fd, buf): Linux aarch64 struct statfs (120 bytes)
+		struct statfs d;
+		if (nr == 44) { if (fstatfs(H(0), &d)) return lx_err(errno); }
+		else {
+			char hp[PATH_MAX];
+			long e = lx_path(-100, S(0), hp, sizeof hp);
+			if (e < 0) return e;
+			if (statfs(hp, &d)) return lx_err(errno);
+		}
+		uint64_t *o = (uint64_t *)A(1);
+		memset(o, 0, 120);
+		o[0] = 0xef53;  // EXT4_SUPER_MAGIC: the guest sees an ordinary local disk
+		o[1] = d.f_bsize; o[2] = d.f_blocks; o[3] = d.f_bfree; o[4] = d.f_bavail; o[5] = d.f_files; o[6] = d.f_ffree;
+		o[8] = 255; o[9] = d.f_bsize;  // f_namelen, f_frsize (f_fsid stays 0)
+		return 0;
+	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
@@ -272,6 +313,21 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return l;
 		}
 		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
+		case 5: case 6: case 7: case 36: case 37: case 38: {  // F_GETLK/SETLK/SETLKW, OFD variants
+			// Linux struct flock: short type, whence; off_t start, len; pid_t pid. Types RD 0, WR 1, UN 2.
+			// shortcut: OFD locks are taken as process (POSIX) locks; lock holders' pids are host pids.
+			struct { int16_t type, whence; int32_t pad; int64_t start, len; int32_t pid, pad2; } *l = (void *)A(2);
+			static const short to_d[3] = {F_RDLCK, F_WRLCK, F_UNLCK};
+			if (l->type < 0 || l->type > 2) return -22;
+			struct flock d = {.l_start = l->start, .l_len = l->len, .l_type = to_d[l->type], .l_whence = l->whence};
+			long c = A(1), cmd = c == 5 || c == 36 ? F_GETLK : c == 6 || c == 37 ? F_SETLK : F_SETLKW;
+			if (fcntl(fd, (int)cmd, &d)) return lx_err(errno);
+			if (cmd == F_GETLK) {
+				l->type = d.l_type == F_RDLCK ? 0 : d.l_type == F_WRLCK ? 1 : 2;
+				l->whence = d.l_whence; l->start = d.l_start; l->len = d.l_len; l->pid = d.l_pid;
+			}
+			return 0;
+		}
 		default: return -22;
 		}
 	}
