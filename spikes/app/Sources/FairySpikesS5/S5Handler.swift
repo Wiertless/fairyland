@@ -5,9 +5,34 @@ import SpikeKit
 import Spikes
 import os
 
+/// A guest process (lxk fork/exec child): job from the app over the auxiliary connection, then lxk until it exits.
+private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtensionContext) {
+    var stale = false
+    let lib = (info["lib"] as? Data).flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
+    _ = lib?.startAccessingSecurityScopedResource()
+    let docs = (info["docs"] as? Data).flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
+    _ = docs?.startAccessingSecurityScopedResource()
+    spike_log_init((docs?.path ?? (info["docsPath"] as? String ?? "")) + "/spike.log", nil)
+    let libPath = lib.map { $0.deletingLastPathComponent().path } ?? (info["libPath"] as? String ?? "")  // bookmark = Library/fairyland
+    let ctx = Unmanaged.passUnretained(context).toOpaque()
+    DispatchQueue.global().async {
+        if spike_lxchild_prepare(ctx, Int32(job), libPath) != 0 {
+            spike_note("[lxproc pid \(getpid())] job \(job): fetch failed (lib \(lib != nil))")
+        } else if let app = info["appExecutable"] as? String {
+            app.withCString { p in
+                spike_ents_source = p  // code signed here must carry the app's entitlements + identifier (S5)
+                run(SPIKE_LXCHILD, identity: loadIdentity() ?? bundledIdentity())
+            }
+        }
+        context.completeRequest(returningItems: nil)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { exit(0) }
+    }
+}
+
 @objc(S5Handler) final class S5Handler: NSObject, NSExtensionRequestHandling {
     func beginRequest(with context: NSExtensionContext) {
         let info = (context.inputItems.first as? NSExtensionItem)?.userInfo ?? [:]
+        if let job = info["lxjob"] as? Int { lxChild(job, info, context); return }
         let idx = info["idx"] as? Int ?? -1
         let s6 = info["s6"] as? Bool ?? false
         let s9 = info["s9"] as? Bool ?? false

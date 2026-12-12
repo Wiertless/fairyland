@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/clonefile.h>
 
 #define PG 0x4000ull
 
@@ -36,6 +37,32 @@ static uint8_t *slurp_fd(int fd, size_t *n) {
 	}
 	*n = got;
 	return b;
+}
+
+// Opens the wrapper `src` (any cache) from this process's exec cache, cloning or copying it there first.
+int lx_exec_open(const char *src, char *own) {
+	const char *dir = lxk_cfg->exec_cache ? lxk_cfg->exec_cache : lxk_cfg->cache;
+	const char *base = strrchr(src, '/');
+	base = base ? base + 1 : src;
+	snprintf(own, 1200, "%s/%s", dir, base);
+	int w = open(own, O_RDONLY | O_CLOEXEC);
+	if (w >= 0 || !strcmp(own, src)) return w >= 0 ? w : -2;
+	char tmp[1300];
+	snprintf(tmp, sizeof tmp, "%s.%d.tmp", own, getpid());
+	unlink(tmp);
+	if (clonefile(src, tmp, 0)) {  // copy-on-write clone where the volume allows it, else a plain copy
+		size_t n;
+		int s = open(src, O_RDONLY | O_CLOEXEC);
+		uint8_t *b = s >= 0 ? slurp_fd(s, &n) : NULL;
+		if (s >= 0) close(s);
+		int t = b ? open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+		int ok = t >= 0 && write(t, b, n) == (ssize_t)n;
+		if (t >= 0) close(t);
+		free(b);
+		if (!ok) { LOG("[lxk] exec cache copy %s failed", own); unlink(tmp); return -5; }
+	}
+	if (rename(tmp, own)) { unlink(tmp); return -5; }
+	return open(own, O_RDONLY | O_CLOEXEC);
 }
 
 // Returns an fd of the signed wrapper of the ELF open at `fd` (registered with the kernel), or -errno.
@@ -66,6 +93,12 @@ static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
 	free(elf);
 	if (w < 0) return -5;
 	*sigoff = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
+	if (lxk_cfg->exec_cache) {
+		close(w);
+		char own[1200];
+		if ((w = lx_exec_open(path, own)) < 0) return w;
+		snprintf(path, 1200, "%s", own);
+	}
 	return lx_wrapper_register(w, path, *sigoff);
 }
 

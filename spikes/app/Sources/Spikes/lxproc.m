@@ -1,0 +1,217 @@
+// lxk process backend on iOS (cfg->spawn): every guest process after the first is an app-extension process.
+// Only the app starts extensions (NSExtension, as S5). A spawn from the app is direct; a spawn from inside an
+// extension goes to the app over the request's auxiliary XPC connection. The new extension then fetches its job
+// from the app over its own auxiliary connection and runs lxk_fork_child. A job = one AF_UNIX socket handed over
+// XPC; the image fd, status pipe and guest fds come through it with SCM_RIGHTS.
+// Linked into both the app and the extension.
+#import <Foundation/Foundation.h>
+#include "lxk.h"
+#include "run.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "s5priv.h"
+
+static int is_ext;                 // this process is an extension (guest child)
+static NSString *ext_id;           // app side: our extension's bundle id
+static NSData *lib_bookmark, *docs_bookmark;
+static NSString *lib_path, *docs_path;
+static id<S5Host> app_proxy;       // extension side: the app's service on our auxiliary connection
+
+// ---- job wire format: messages of {int32 count, int32 guest_fd[count]} + count fds; first message carries
+// img and status as guest fds -1 and -2; a message with count 0 ends the job ----
+#define CHUNK 64
+static int send_fds(int s, const int32_t *at, const int *fds, int n) {
+	struct { int32_t n; int32_t at[CHUNK]; } m = {n};
+	memcpy(m.at, at, sizeof(int32_t) * (size_t)n);
+	struct iovec iov = {&m, sizeof(int32_t) * (size_t)(n + 1)};
+	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int) * CHUNK)]; } u;
+	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+	if (n) {
+		msg.msg_control = u.buf;
+		msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * (size_t)n);
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * (size_t)n);
+		memcpy(CMSG_DATA(cm), fds, sizeof(int) * (size_t)n);
+	}
+	return sendmsg(s, &msg, 0) == (ssize_t)iov.iov_len ? 0 : -1;
+}
+
+static int send_job(int s, int img, int st, const int *fds, int nfds) {
+	int32_t at[CHUNK] = {-1, -2};
+	int f[CHUNK] = {img, st}, n = 2;
+	for (int i = 0; i < nfds; i++) {
+		if (fds[i] < 0) continue;
+		if (n == CHUNK) { if (send_fds(s, at, f, n)) return -1; n = 0; }
+		at[n] = i; f[n++] = fds[i];
+	}
+	if (n && send_fds(s, at, f, n)) return -1;
+	return send_fds(s, at, f, 0);
+}
+
+static int recv_job(int s, int *img, int *st, int *fds, int *nfds) {
+	*img = *st = -1;
+	*nfds = 0;
+	for (int i = 0; i < LX_MAXFD; i++) fds[i] = -1;
+	for (;;) {
+		struct { int32_t n; int32_t at[CHUNK]; } m;
+		struct iovec iov = {&m, sizeof m};
+		union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int) * CHUNK)]; } u;
+		struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
+		ssize_t k = recvmsg(s, &msg, 0);
+		if (k < 4) return -1;
+		if (m.n == 0) return *img >= 0 && *st >= 0 ? 0 : -1;
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		if (!cm || cm->cmsg_type != SCM_RIGHTS || m.n > CHUNK) return -1;
+		const int *got = (const int *)CMSG_DATA(cm);
+		for (int i = 0; i < m.n; i++) {
+			int g = m.at[i], fd = got[i];
+			fcntl(fd, F_SETFD, FD_CLOEXEC);
+			if (g == -1) *img = fd;
+			else if (g == -2) *st = fd;
+			else if (g >= 0 && g < LX_MAXFD) { fds[g] = fd; if (g + 1 > *nfds) *nfds = g + 1; }
+			else close(fd);
+		}
+	}
+}
+
+// A socket with the job already queued in it (the fds stay in flight until the receiver takes them).
+static NSFileHandle *job_socket(int img, int st, const int *fds, int nfds) {
+	int sv[2];
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return nil;  // datagrams: one recvmsg per message
+	int e = send_job(sv[0], img, st, fds, nfds);
+	close(sv[0]);
+	if (e) { close(sv[1]); return nil; }
+	return [[NSFileHandle alloc] initWithFileDescriptor:sv[1] closeOnDealloc:YES];
+}
+
+// ---- app side ----
+@interface LXHostService : NSObject <S5Host>
+@end
+
+static NSMutableDictionary<NSNumber *, NSFileHandle *> *jobs;
+static LXHostService *service;
+static dispatch_queue_t launchq;
+
+static int launch(NSFileHandle *sock) {
+	static int next_job;
+	if (NSThread.isMainThread) { spike_note("[lxproc] spawn from the main thread: refused (would deadlock)"); return -11; }
+	if (!sock) return -24;
+	__block int pid = -38;
+	dispatch_sync(launchq, ^{  // one start at a time: concurrent starts shared one process (S5 run 6)
+		int job;
+		@synchronized (jobs) { job = ++next_job; jobs[@(job)] = sock; }
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSError *e = nil;
+			NSExtension *ext = [NSClassFromString(@"NSExtension") extensionWithIdentifier:ext_id error:&e];
+			if (!ext) { spike_note([NSString stringWithFormat:@"[lxproc] extension: %@", e].UTF8String); dispatch_semaphore_signal(done); return; }
+			ext.preferredLanguages = @[];
+			NSExtensionItem *item = [NSExtensionItem new];
+			item.userInfo = @{@"lxjob": @(job), @"lib": lib_bookmark ?: NSData.data, @"libPath": lib_path,
+			                  @"docs": docs_bookmark ?: NSData.data, @"docsPath": docs_path,
+			                  @"appExecutable": NSBundle.mainBundle.executablePath};
+			static NSMutableArray *keep;  // shortcut: NSExtension objects are kept forever (one per process started)
+			if (!keep) keep = [NSMutableArray array];
+			[keep addObject:ext];
+			[ext beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *uuid) {
+				if (uuid) {
+					pid = [ext pidForRequestIdentifier:uuid];
+					NSExtensionContext *hc = [ext _extensionContextForUUID:uuid];
+					hc._auxiliaryConnection.exportedObject = service;
+				}
+				dispatch_semaphore_signal(done);
+			}];
+		});
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) pid = -11;
+		if (pid <= 0) @synchronized (jobs) { [jobs removeObjectForKey:@(job)]; }
+	});
+	return pid;
+}
+
+@implementation LXHostService
+- (void)hello:(int)idx reply:(void (^)(NSFileHandle *))reply { reply(nil); }
+- (void)surface:(IOSurface *)surface reply:(void (^)(void))reply { reply(); }
+- (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *))reply {
+	NSFileHandle *h;
+	@synchronized (jobs) { h = jobs[@(job)]; [jobs removeObjectForKey:@(job)]; }
+	reply(h);
+}
+- (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int))reply {
+	int fd = fcntl(sock.fileDescriptor, F_DUPFD_CLOEXEC, 3);
+	dispatch_async(dispatch_get_global_queue(0, 0), ^{
+		// re-queue the job in a socket of our own: the requester's socket end goes away with this message
+		int img, st, n, fds[LX_MAXFD];
+		int ok = !recv_job(fd, &img, &st, fds, &n);
+		close(fd);
+		NSFileHandle *own = ok ? job_socket(img, st, fds, n) : nil;
+		if (ok) { close(img); close(st); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
+		reply(own ? launch(own) : -5);
+	});
+}
+@end
+void lxproc_host_init(const char *lib, const char *docs) {
+	if (service) return;
+	service = [LXHostService new];
+	jobs = [NSMutableDictionary dictionary];
+	launchq = dispatch_queue_create("lxproc.launch", DISPATCH_QUEUE_SERIAL);
+	lib_path = @(lib);
+	docs_path = @(docs);
+	NSError *e = nil;
+	// 1 << 11: security-scoped bookmark, so extension processes can reach the rootfs and cache (as S5 Documents)
+	// Library/fairyland, not Library: a bookmark of a standard container directory resolves to the extension's own
+	lib_bookmark = [[NSURL fileURLWithPath:[lib_path stringByAppendingPathComponent:@"fairyland"]] bookmarkDataWithOptions:(1 << 11) includingResourceValuesForKeys:nil
+	                                                         relativeToURL:nil error:&e];
+	if (!lib_bookmark) spike_note([NSString stringWithFormat:@"[lxproc] Library bookmark: %@", e].UTF8String);
+	docs_bookmark = [[NSURL fileURLWithPath:docs_path] bookmarkDataWithOptions:(1 << 11) includingResourceValuesForKeys:nil
+	                                                           relativeToURL:nil error:nil];
+	NSString *plugins = NSBundle.mainBundle.builtInPlugInsPath;
+	for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:plugins error:nil])
+		if ([name hasSuffix:@".appex"]) ext_id = [NSBundle bundleWithPath:[plugins stringByAppendingPathComponent:name]].bundleIdentifier;
+}
+
+// ---- cfg->spawn, both sides ----
+int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd) {
+	(void)cfg;
+	NSFileHandle *sock = job_socket(img, swfd, fds, nfds);
+	if (!sock) return -24;
+	if (!is_ext) return ext_id ? launch(sock) : -38;
+	__block int pid = -11;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	[app_proxy lxSpawn:sock reply:^(int p) {
+		pid = p;
+		dispatch_semaphore_signal(done);
+	}];
+	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+	return pid;
+}
+
+// ---- extension side ----
+// Fetches job `job` from the app. Retries: the app attaches its service to our auxiliary connection only once
+// the request has started, and a message that arrives before that is never answered.
+int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *fds, int *nfds) {
+	is_ext = 1;
+	NSXPCConnection *aux = [(__bridge NSExtensionContext *)context _auxiliaryConnection];
+	if (!aux) return -1;
+	app_proxy = [aux remoteObjectProxyWithErrorHandler:^(NSError *e) {
+		spike_note([NSString stringWithFormat:@"[lxproc] aux XPC error: %@", e].UTF8String);
+	}];
+	for (int tries = 0; tries < 50; tries++) {
+		__block int fd = -2;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		[app_proxy lxFetchJob:job reply:^(NSFileHandle *h) {
+			fd = h ? fcntl(h.fileDescriptor, F_DUPFD_CLOEXEC, 3) : -1;
+			dispatch_semaphore_signal(done);
+		}];
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC))) continue;
+		if (fd < 0) return -1;
+		int r = recv_job(fd, img, status, fds, nfds);
+		close(fd);
+		return r;
+	}
+	return -1;
+}

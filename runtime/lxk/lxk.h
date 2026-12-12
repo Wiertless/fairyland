@@ -42,6 +42,8 @@ typedef void (*lxk_log_fn)(const char *fmt, ...) __attribute__((format(printf, 1
 struct lxk_config {
 	const char *root;        // host directory that is the guest's "/"
 	const char *cache;       // host directory for signed images (Strategy A' wrappers)
+	const char *exec_cache;  // where this process maps code from; NULL = cache. iOS extensions may map executable
+	                         // pages only from files in their own container, so theirs is there (filled from cache)
 	int strace;              // log every syscall
 	lxk_log_fn log;
 	// Signs wrapped images on device: same layout as lx_signer (tools/lxconv/macho.h)
@@ -88,6 +90,7 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 // Maps a converted ELF's executable segment from its signed wrapper (signs + caches on first use).
 // Returns the mapped address or -errno.
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
+int lx_exec_open(const char *wrapper_path, char *own_path);  // the wrapper's copy in exec_cache (made if missing)
 int lx_wrapper_register(int w, const char *path, uint64_t sig_off);
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
 

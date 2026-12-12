@@ -3,7 +3,7 @@
 #include "spikes.h"
 
 typedef void (*spike_sink_fn)(const char *line);
-enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM };
+enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM, SPIKE_LXCHILD };
 
 void spike_log_init(const char *path, spike_sink_fn fn);
 void spike_note(const char *msg);
@@ -21,4 +21,7 @@ int spike_term_open(void);
 void spike_term_input(const char *b, size_t n);
 size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
 void spike_term_resize(int rows, int cols);
+// lxk child process (extension side): fetch the job from the app, then run(SPIKE_LXCHILD).
+int spike_lxchild_prepare(void *context, int job, const char *lib);
+void spike_lxchild(spike_log_fn log, const struct spike_signer *s);
 #endif

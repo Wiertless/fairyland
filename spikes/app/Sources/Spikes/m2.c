@@ -21,6 +21,10 @@ static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f)
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
+int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd);
+void lxproc_host_init(const char *lib, const char *docs);
+int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *fds, int *nfds);
+
 // Extracts Documents/root-ios.tar into Library/fairyland/root when the tar is newer than the last extraction.
 static int prepare_root(spike_log_fn log, const char *docs, const char *lib, char *root, char *cache) {
 	char tar[1024], stamp[1024], tmp[1024], err[256];
@@ -52,7 +56,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	struct lx_signer s;
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
 	memcpy(&s, ss, sizeof s);
-	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s};
+	lxproc_host_init(lib, docs);
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
@@ -74,6 +79,11 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^Model\t+: Apple", {"/bin/grep", "-E", "^(processor|Features|CPU part|Model)", "/proc/cpuinfo"}},
 		{"^Mem:", {"/usr/bin/free", "-m"}},
 		{"^execd$", {"/bin/sh", "-c", "exec /bin/echo execd"}},
+		// processes: each external command from sh is an extension process (vfork+exec / fork)
+		{"^rc=3$", {"/bin/sh", "-c", "/bin/sh -c 'exit 3'; echo rc=$?"}},
+		{"^sub=hi$", {"/bin/sh", "-c", "x=$(/bin/echo hi); echo sub=$x"}},
+		{"^[0-9]+$", {"/bin/sh", "-c", "ls /etc | wc -l"}},
+		{"^ok 1 2$", {"/bin/sh", "-c", "(echo ok; echo 1) | (read a; read b; echo $a $b 2)"}},
 	};
 	int pass = 0, total = (int)(sizeof T / sizeof *T);
 	char out[1024];
@@ -103,6 +113,30 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	log("M2 %d/%d passed -> %s", pass, total, pass == total ? "PASS" : "FAIL");
 }
 
+// ---- lxk processes on iOS (lxproc.m) ----
+
+static struct { int img, status, nfds, fds[LX_MAXFD]; char lib[1024]; } child;
+
+// Extension side, before run(SPIKE_LXCHILD): fetch the job from the app. 0 = ok.
+int spike_lxchild_prepare(void *context, int job, const char *lib) {
+	snprintf(child.lib, sizeof child.lib, "%s", lib);
+	return lxproc_ext_fetch(context, job, &child.img, &child.status, child.fds, &child.nfds);
+}
+
+void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
+	char root[1100], cache[1100];
+	snprintf(root, sizeof root, "%s/fairyland/root", child.lib);
+	snprintf(cache, sizeof cache, "%s/fairyland/cache", child.lib);
+	struct lx_signer s;
+	memcpy(&s, ss, sizeof s);
+	char ecache[1100];  // our own container: extensions map code only from there
+	snprintf(ecache, sizeof ecache, "%s/Library/Caches/fairyland-lxw", getenv("HOME") ? getenv("HOME") : "/tmp");
+	mkdir(ecache, 0755);
+	struct lxk_config cfg = {.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
+	                         .spawn = lxproc_spawn};
+	lxk_fork_child(&cfg, child.img, child.fds, child.nfds, child.status);
+}
+
 // ---- Terminal: interactive /bin/sh -l on the lxk tty, restarted when it exits ----
 static int term_ui = -1, term_guest = -1;
 
@@ -117,11 +151,12 @@ void spike_term_resize(int rows, int cols) { lxk_tty_resize(rows, cols); }
 void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
 	char root[1024], cache[1024];
 	if (prepare_root(log, docs, lib, root, cache)) return;
+	lxproc_host_init(lib, docs);
 	spike_term_open();
 	struct lx_signer s;
 	memcpy(&s, ss, sizeof s);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s,
-	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7};
+	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};
 	char *argv[] = {"/bin/sh", "-l", NULL};

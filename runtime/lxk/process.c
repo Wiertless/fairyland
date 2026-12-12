@@ -379,10 +379,11 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 		long a;
 		switch (v[i].kind) {
 		case LX_VMA_EXEC: {
-			int w = open(path, O_RDONLY | O_CLOEXEC);
-			if (w < 0 || (w = lx_wrapper_register(w, path, v[i].sigoff)) < 0) { LOG("[lxk] fork child: %s", path); e = -1; break; }
+			char own[1200];
+			int w = lx_exec_open(path, own);
+			if (w < 0 || (w = lx_wrapper_register(w, own, v[i].sigoff)) < 0) { LOG("[lxk] fork child: %s", path); e = -1; break; }
+			snprintf(path, sizeof path, "%s", own);
 			a = lx_vm_map(v[i].start, len, v[i].prot, 0, w, (int64_t)v[i].off, 1, LX_VMA_EXEC, path);
-			if (a > 0) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sigoff = v[i].sigoff;
 			close(w);
 			if (a < 0) e = -1;
 			break;

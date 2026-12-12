@@ -58,7 +58,9 @@ static volatile int xpc_hellos;
 @end
 
 @implementation S5Context
-+ (NSXPCInterface *)_extensionAuxiliaryHostProtocol { return [NSXPCInterface interfaceWithProtocol:@protocol(S5Host)]; }
++ (NSXPCInterface *)_extensionAuxiliaryHostProtocol {
+	return [NSXPCInterface interfaceWithProtocol:@protocol(S5Host)];
+}
 // Run 12: with only a host protocol the framework made no aux listener (endpoint null). Try declaring a vendor side too.
 + (NSXPCInterface *)_extensionAuxiliaryVendorProtocol { return [NSXPCInterface interfaceWithProtocol:@protocol(S5Vendor)]; }
 - (void)ping:(void (^)(void))reply { reply(); }

@@ -16,6 +16,11 @@
 - (void)hello:(int)idx reply:(void (^)(NSFileHandle *pipeWriteEnd))reply;
 // S6: the extension hands the host an IOSurface it renders into with Metal.
 - (void)surface:(IOSurface *)surface reply:(void (^)(void))reply;
+@optional
+// lxk processes (lxproc.m). A job travels as one socket: its fds come over it with SCM_RIGHTS (XPC rejected
+// replies carrying arrays of NSFileHandle: error 4101).
+- (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *sock))reply;
+- (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int pid))reply;
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>
