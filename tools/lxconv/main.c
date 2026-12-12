@@ -1,7 +1,11 @@
 // lxconv CLI: lxconv [-t linux|ios] [-k] [-q] IN OUT
+//        lxconv wrap -K KEY.pem -c CERT.der [-c CHAIN.der]... [-e HOST_MACHO] IN.elf OUT   (strategy A' wrapper)
 //   -t  stub target (how stubs find lx_thread); default linux (the passthrough harness)
 //   -k  keep going: leave unsupported x18 sites unrewritten instead of failing
 #include "lxconv.h"
+#include "macho.h"
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include "../../runtime/include/lx_abi.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +25,47 @@ static uint8_t *slurp(const char *path, size_t *n) {
 	return b;
 }
 
+static int rsa_sign(void *ctx, const uint8_t *m, size_t n, uint8_t *sig, size_t *siglen) {
+	EVP_MD_CTX *c = EVP_MD_CTX_new();
+	int ok = EVP_DigestSignInit(c, NULL, EVP_sha256(), NULL, ctx) == 1 && EVP_DigestSign(c, sig, siglen, m, n) == 1;
+	EVP_MD_CTX_free(c);
+	return ok ? 0 : -1;
+}
+
+static int wrap_main(int argc, char **argv) {
+	struct lx_signer s = {.sign = rsa_sign};
+	size_t n;
+	int ch;
+	optind = 1;
+	while ((ch = getopt(argc, argv, "K:c:e:")) != -1) {
+		if (ch == 'K') {
+			FILE *kf = fopen(optarg, "r");
+			if (!kf || !(s.ctx = PEM_read_PrivateKey(kf, NULL, NULL, NULL))) { fprintf(stderr, "lxconv: cannot read key %s\n", optarg); return 1; }
+			fclose(kf);
+		} else if (ch == 'c' && s.ncerts < 4) {
+			if (!(s.certs[s.ncerts] = slurp(optarg, &s.cert_len[s.ncerts]))) { perror(optarg); return 1; }
+			s.ncerts++;
+		} else if (ch == 'e') {
+			uint8_t *host = slurp(optarg, &n);  // stays allocated: s points into it
+			if (!host || lx_borrow_entitlements(host, n, &s)) { fprintf(stderr, "lxconv: no entitlements in %s\n", optarg); return 1; }
+		} else {
+			fprintf(stderr, "usage: lxconv wrap -K KEY.pem -c CERT.der [-c CHAIN.der]... [-e HOST_MACHO] IN OUT\n");
+			return 2;
+		}
+	}
+	if (argc - optind != 2 || !s.ctx || !s.ncerts) { fprintf(stderr, "usage: lxconv wrap -K KEY.pem -c CERT.der [-c CHAIN.der]... [-e HOST_MACHO] IN OUT\n"); return 2; }
+	uint8_t *in = slurp(argv[optind], &n);
+	if (!in) { perror(argv[optind]); return 1; }
+	char err[256]; size_t outn;
+	uint8_t *out = lx_wrap_sign(in, n, &s, &outn, err, sizeof err);
+	if (!out) { fprintf(stderr, "lxconv: %s\n", err); return 1; }
+	FILE *f = fopen(argv[optind + 1], "wb");
+	if (!f || fwrite(out, 1, outn, f) != outn || fclose(f)) { perror(argv[optind + 1]); return 1; }
+	return 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc > 1 && !strcmp(argv[1], "wrap")) return wrap_main(argc - 1, argv + 1);
 	struct lxconv_opts o = {.target = LX_TARGET_LINUX, .log = log_stderr};
 	int ch;
 	while ((ch = getopt(argc, argv, "t:kq")) != -1) {

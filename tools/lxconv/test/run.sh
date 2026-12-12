@@ -21,6 +21,16 @@ clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/far" "$
 "$lx" "$out/far" "$out/far.lx" 2>&1 | sed 's/^/  /'
 if $q "$h" --stomp=50 "$out/far.lx" >/dev/null 2>&1; then echo "PASS far (islands)"; else echo "FAIL far (islands)"; fail=1; fi
 rm -f "$out/far" "$out/far.lx"
+# Strategy A' wrapper: sign with a throwaway key, verify CMS + page hashes + Mach-O shape, run it
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$out/key.pem" -outform DER -out "$out/cert.der" \
+	-subj "/CN=Apple Development: Test/OU=TEAMID1234/O=Test/C=US" 2>/dev/null
+"$lx" wrap -K "$out/key.pem" -c "$out/cert.der" "$out/sites.lx" "$out/sites.w"
+"$lx" wrap -K "$out/key.pem" -c "$out/cert.der" "$out/sites.lx" "$out/sites.w2"
+cmp "$out/sites.w" "$out/sites.w2" || { echo "FAIL: wrap not deterministic"; fail=1; }
+if python3 "$here/csverify.py" "$out/sites.w" "$out/sites.lx" "$out" && \
+   openssl cms -verify -binary -inform DER -in "$out/cms.der" -content "$out/cd.bin" -noverify -out /dev/null 2>/dev/null && \
+   llvm-objdump --macho --private-headers "$out/sites.w" | grep -q LC_CODE_SIGNATURE && \
+   r=$($q "$h" --stomp=50 "$out/sites.w" 2>&1); then echo "PASS wrap: $r" | head -1; else echo "FAIL wrap"; fail=1; fi
 for b in "$@"; do  # extra static binaries: run.sh /path/to/busybox.static ...
   n=$(basename "$b"); n=${n%.static}; "$lx" -q "$b" "$out/$n"
   for args in "" "--stomp"; do

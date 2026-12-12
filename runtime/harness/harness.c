@@ -192,15 +192,20 @@ struct image { uint64_t bias, entry, phdr, phnum; char interp[256]; };
 static void load(const char *path, struct image *im) {
 	long fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0, 0);
 	if (fd < 0) { put(path); die(": cannot open"); }
+	// Strategy A' wrapper (tools/lxconv/macho.h): the ELF sits unchanged at file offset 16K.
+	// shortcut: only the main program and its interpreter; libraries mmapped by ld.so must be plain ELF.
+	uint32_t magic = 0;
+	sys6(SYS_pread64, fd, (long)&magic, 4, 0, 0, 0);
+	long fb = magic == 0xfeedfacfu ? 0x4000 : 0;
 	Elf64_Ehdr eh;
-	if (sys6(SYS_pread64, fd, (long)&eh, sizeof eh, 0, 0, 0) != sizeof eh || eh.e_machine != EM_AARCH64) die("not an aarch64 ELF");
+	if (sys6(SYS_pread64, fd, (long)&eh, sizeof eh, fb, 0, 0) != sizeof eh || eh.e_machine != EM_AARCH64) die("not an aarch64 ELF");
 	Elf64_Phdr ph[64];
-	if (eh.e_phnum > 64 || sys6(SYS_pread64, fd, (long)ph, eh.e_phnum * sizeof(Elf64_Phdr), (long)eh.e_phoff, 0, 0) <= 0) die("bad phdrs");
+	if (eh.e_phnum > 64 || sys6(SYS_pread64, fd, (long)ph, eh.e_phnum * sizeof(Elf64_Phdr), (long)eh.e_phoff + fb, 0, 0) <= 0) die("bad phdrs");
 	uint64_t lo = ~0ull, hi = 0;
 	im->interp[0] = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP && ph[i].p_filesz < sizeof im->interp) {
-			sys6(SYS_pread64, fd, (long)im->interp, (long)ph[i].p_filesz, (long)ph[i].p_offset, 0, 0);
+			sys6(SYS_pread64, fd, (long)im->interp, (long)ph[i].p_filesz, (long)ph[i].p_offset + fb, 0, 0);
 			im->interp[ph[i].p_filesz] = 0;
 		}
 		if (ph[i].p_type != PT_LOAD) continue;
@@ -228,7 +233,7 @@ static void load(const char *path, struct image *im) {
 		if ((ph[i].p_offset - ph[i].p_vaddr) % GUEST_PAGE) die("PT_LOAD offset/vaddr not congruent mod 16 KiB");
 		uint64_t gend = (mend + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
 		if (ph[i].p_filesz) {
-			long r = sys6(SYS_mmap, (long)start, (long)(fend - start), prot | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (long)off);
+			long r = sys6(SYS_mmap, (long)start, (long)(fend - start), prot | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (long)off + fb);
 			if (r < 0 && r > -4096) die("segment mmap failed");
 		}
 		uint64_t fpage = (fend + HOST_PAGE - 1) & ~(HOST_PAGE - 1);
