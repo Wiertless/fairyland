@@ -1,7 +1,9 @@
 // /dev/dri/card0 (lxk DRM/KMS emulation) with raw ioctls, as libdrm + wlroots' legacy KMS path use them:
 // resources, connector/mode, plane type, dumb buffer + mmap, PRIME export/import, ADDFB2, SETCRTC, page flips
 // completing with events at ~60 Hz.
+#include <dirent.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,7 +38,29 @@ static int flip(int fd, uint32_t crtc, uint32_t fb, uint64_t user, struct ev *e)
 	return read(fd, e, sizeof *e) == (ssize_t)sizeof *e ? 0 : -3;
 }
 
+// sysfs as libudev-zero and libdrm walk it: /sys/dev/char/226:0 -> card0 (uevent, subsystem drm, device on the
+// platform bus), and /dev/dri lists card0.
+static int sysfs(void) {
+	char p[4096], buf[512];
+	if (!realpath("/sys/dev/char/226:0", p) || strcmp(strrchr(p, '/'), "/card0")) return 1;
+	FILE *f = fopen("/sys/class/drm/card0/uevent", "r");
+	size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+	if (f) fclose(f);
+	buf[n] = 0;
+	if (!strstr(buf, "DEVNAME=dri/card0") || !strstr(buf, "MAJOR=226")) return 2;
+	ssize_t k = readlink("/sys/class/drm/card0/subsystem", buf, sizeof buf - 1);
+	if (k < 0 || (buf[k] = 0, strcmp(strrchr(buf, '/'), "/drm"))) return 3;
+	if (!realpath("/sys/class/drm/card0/device/subsystem", p) || strcmp(strrchr(p, '/'), "/platform")) return 4;
+	DIR *d = opendir("/dev/dri");
+	int seen = 0;
+	for (struct dirent *e; d && (e = readdir(d));) seen |= !strcmp(e->d_name, "card0");
+	if (d) closedir(d);
+	return seen ? 0 : 5;
+}
+
 int main(void) {
+	int sr = sysfs();
+	if (sr) FAIL("sysfs step %d", sr);
 	int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	if (fd < 0) FAIL("open");
 	struct stat st;

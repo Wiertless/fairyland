@@ -188,7 +188,8 @@ long lx_drm_present_local(int fd, const uint32_t geo[5]);
 long lx_drm_open(void);
 long lx_drm_ioctl(int host, unsigned long req, void *arg);
 long lx_drm_mmap_fd(uint64_t off, uint64_t *file_off);
-void lx_drm_set_size(uint32_t w, uint32_t h);  // op 0: new pty (-> id, master fd), 1: its slave fd
+void lx_drm_set_size(uint32_t w, uint32_t h);
+void lx_sysfs_init(const char *root);  // sysfs.c: the static /sys tree (root process, at startup)  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);

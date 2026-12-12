@@ -178,6 +178,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_fs_init();
 	lx_net_resolv_conf();
+	lx_sysfs_init(cfg->root);
 	lx_kernel_server_init();
 	static const int std012[3] = {0, 1, 2};
 	const int *sio = cfg->stdio[0] | cfg->stdio[1] | cfg->stdio[2] ? cfg->stdio : std012;
