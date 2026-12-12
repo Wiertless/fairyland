@@ -163,6 +163,7 @@ struct image { uint64_t base, entry, phdr; uint16_t phnum; char interp[256]; };
 // Maps the ELF at host path `hp`. Only ET_DYN (PIE / shared objects): iOS reserves the low 4 GiB
 // (__PAGEZERO) where non-PIE executables want to live.
 static int map_image(const char *hp, struct image *im) {
+	lx_conv_maybe(hp);
 	int fd = open(hp, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return (int)lx_err(errno);
 	Elf64_Ehdr eh;

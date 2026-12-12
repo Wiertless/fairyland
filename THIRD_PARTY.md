@@ -4,7 +4,8 @@ Nothing is vendored yet. Check each license before vendoring and add a row.
 
 | Component | Use | License | How obtained | Vendored? |
 |-----------|-----|---------|--------------|-----------|
-| Capstone 5.x | disassembly in `tools/census` (later `lxconv`) | BSD-3-Clause | distro package (`capstone-devel`) | no |
+| Capstone 5.x | disassembly in `tools/census` and `lxconv` (host builds) | BSD-3-Clause | distro package (`capstone-devel`); Homebrew on the macOS CI job | no |
+| Capstone 5.0.6 (core + AArch64) | on-device conversion (lxconv inside lxk) in the iOS app | BSD-3-Clause (+ LLVM-derived tables: Apache-2.0 WITH LLVM-exception, LICENSE_LLVM.TXT) | `spikes/app/fetch_capstone.sh` (sha256-pinned) -> `Vendor/capstone` | statically linked into the app |
 | Alpine Linux packages | census input only (downloaded, scanned, deleted) | per package | dl-cdn.alpinelinux.org | no |
 
 ## Licenses to check before use

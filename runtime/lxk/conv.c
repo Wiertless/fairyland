@@ -1,0 +1,93 @@
+// On-device conversion: an aarch64 Linux ELF that reaches lxk unconverted (installed by apk, pip, a compiler...) is
+// rewritten in place with lxconv the first time a guest opens or execs it. lxconv adds a segment, and ld.so reads
+// a library's headers from the file itself, so the file on disk has to be the converted one; conversion happens
+// before the guest sees the file. A file is marked with an extended attribute (converter version, mtime, size), so
+// later opens cost one getxattr; files with nothing to rewrite (already converted, or no svc/x18/tpidr) are only
+// marked.
+#include "lxk.h"
+#include "lxconv.h"
+#include "lx_abi.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#define XA "com.fairyland.lxconv"
+#define MAX_ELF (768ull << 20)
+
+static void mark_value(const struct stat *st, char *out, size_t cap, const char *state) {
+	snprintf(out, cap, "%d %s %lld.%09ld %lld", LXCONV_VERSION, state, (long long)st->st_mtimespec.tv_sec,
+	         st->st_mtimespec.tv_nsec, (long long)st->st_size);
+}
+
+static int marked(const char *hp, const struct stat *st) {
+	char have[96] = {0}, ok[96], failed[96];
+	if (getxattr(hp, XA, have, sizeof have - 1, 0, 0) <= 0) return 0;
+	mark_value(st, ok, sizeof ok, "ok");
+	mark_value(st, failed, sizeof failed, "failed");
+	return !strcmp(have, ok) || !strcmp(have, failed);
+}
+
+static void mark(const char *hp, const char *state) {
+	struct stat st;
+	if (stat(hp, &st)) return;
+	char v[96];
+	mark_value(&st, v, sizeof v, state);
+	setxattr(hp, XA, v, strlen(v), 0, 0);
+}
+
+static void conv_log(void *ctx, const char *msg) { (void)ctx; LOG("[lxk] lxconv: %s", msg); }
+
+// One conversion at a time: the same file may be opened by several threads/processes at once; within a process this
+// avoids double work, across processes the rename keeps it consistent (both write identical output).
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+void lx_conv_maybe(const char *hp) {
+	struct stat st;
+	if (stat(hp, &st) || !S_ISREG(st.st_mode) || st.st_size < 64 || (uint64_t)st.st_size > MAX_ELF) return;
+	if (marked(hp, &st)) return;
+	int fd = open(hp, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;
+	unsigned char h[20];
+	int elf = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && !memcmp(h, "\177ELF", 4) && h[4] == 2 && h[5] == 1 &&
+	          (h[16] == 2 || h[16] == 3) && h[18] == 183 && h[19] == 0;  // ELF64 LE, EXEC/DYN, EM_AARCH64
+	if (!elf) { close(fd); return; }  // not ours: no mark (non-ELF files are opened all the time; marks cost writes)
+	pthread_mutex_lock(&lock);
+	if (marked(hp, &st)) { pthread_mutex_unlock(&lock); close(fd); return; }
+	uint8_t *in = malloc((size_t)st.st_size), *out = NULL;
+	size_t outn = 0;
+	if (!in || pread(fd, in, (size_t)st.st_size, 0) != st.st_size) { free(in); close(fd); pthread_mutex_unlock(&lock); return; }
+	close(fd);
+	struct lxconv_opts o = {.target = LX_TARGET_IOS, .log = conv_log};
+	struct lxconv_stats s = {0};
+	int r = lxconv_convert(in, (size_t)st.st_size, &o, &out, &outn, &s);
+	free(in);
+	const char *guest = lx_guest_of_host(hp);
+	if (r) {
+		LOG("[lxk] lxconv: %s: conversion failed, left as it is", guest ? guest : hp);
+		mark(hp, "failed");
+	} else if (!(s.svc + s.mrs_tp + s.msr_tp + s.x18)) {
+		mark(hp, "ok");  // nothing to rewrite (already converted, or clean code)
+	} else {
+		char tmp[1200];
+		snprintf(tmp, sizeof tmp, "%s.lxconv-%d", hp, getpid());
+		int w = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 07777);
+		int ok = w >= 0 && write(w, out, outn) == (ssize_t)outn;
+		if (w >= 0) { fchmod(w, st.st_mode & 07777); ok = !close(w) && ok; }
+		if (ok && !rename(tmp, hp)) {
+			mark(hp, "ok");
+			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu)", guest ? guest : hp, s.svc,
+			    s.mrs_tp + s.msr_tp, s.x18);
+		} else {
+			unlink(tmp);
+			LOG("[lxk] lxconv: %s: cannot write the converted file (%s)", guest ? guest : hp, strerror(errno));
+		}
+	}
+	free(out);
+	pthread_mutex_unlock(&lock);
+}

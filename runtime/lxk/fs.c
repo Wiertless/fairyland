@@ -200,6 +200,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		long pv = g ? lx_proc_open(g) : 1;
 		int cx = (fl & 02000000) != 0;
 		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, 0);
+		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
+		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
+		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
 		return lx_fd_install(open(hp, lx_open_flags(fl), (mode_t)A(3)), 0, -1, cx, 0);
 	}
 	case 80: { struct stat st; if (fstat(H(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }

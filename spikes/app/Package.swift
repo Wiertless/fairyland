@@ -17,9 +17,14 @@ let package = Package(
         .binaryTarget(name: "libGLESv2", path: "Vendor/libGLESv2.xcframework"),
         // Vendor/SwiftTerm comes from fetch_swiftterm.sh (MIT, gitignored).
         .target(name: "SwiftTerm", path: "Vendor/SwiftTerm", exclude: ["LICENSE.txt"]),
-        .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2"],
+        // Vendor/capstone comes from fetch_capstone.sh (BSD-3-Clause, gitignored): core + AArch64 only.
+        .target(name: "Capstone", path: "Vendor/capstone", exclude: ["LICENSE.TXT", "LICENSE_LLVM.TXT"],
+                publicHeadersPath: "include",
+                cSettings: [.define("CAPSTONE_HAS_ARM64"), .define("CAPSTONE_USE_SYS_DYN_MEM"),
+                            .unsafeFlags(["-O2", "-w"])]),
+        .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2", "Capstone"],
                 cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
-                                            "-I\(here)/../../tools/lxconv", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk", "-O2"])],
+                                            "-I\(here)/../../tools/lxconv", "-I\(here)/../../tools/lxconv/darwin", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk", "-O2"])],
                 linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
                                  .linkedFramework("IOSurface"), .linkedFramework("UIKit"), .linkedLibrary("resolv")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).

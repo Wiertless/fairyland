@@ -116,6 +116,7 @@ void lx_vm_add_dead(uint64_t start, uint64_t end);
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
 void lx_net_resolv_conf(void);
+void lx_conv_maybe(const char *host_path);  // conv.c: convert an unconverted aarch64 ELF in place
 long lx_fork(struct lx_regs *r);
 long lx_vfork(struct lx_regs *r, uint64_t newsp);              // returns 0 in the child (does not return)
 long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], char *const envp[]);  // -errno

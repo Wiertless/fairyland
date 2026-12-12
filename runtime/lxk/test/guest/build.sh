@@ -16,5 +16,7 @@ for c in "$here"/*.c; do
   clang --target=aarch64-linux-musl --sysroot="$work" -O2 -fPIE -mno-outline-atomics -c -o "$work/$n.o" "$c"
   ld.lld -pie --dynamic-linker /lib/ld-musl-aarch64.so.1 -z max-page-size=16384 -o "$root/opt/lxtest/$n" \
     "$work/usr/lib/Scrt1.o" "$work/usr/lib/crti.o" "$work/$n.o" -L"$work/usr/lib" -L"$work/lib" -lc "$work/usr/lib/crtn.o"
+  # raw-*: kept unconverted (mkroot converts every ELF), so lxk's on-device conversion gets tested
+  case $n in raw-*) gzip -9 -n -f "$root/opt/lxtest/$n";; esac
 done
 echo "guest tests: $(ls "$root/opt/lxtest" | tr '\n' ' ')"
