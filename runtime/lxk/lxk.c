@@ -151,6 +151,10 @@ long lxk_syscall(struct lx_regs *r) {
 	t->pad[1] = 0;  // any lx_restore before this syscall has finished
 	t->in_sys = 1;
 	lx_check_exiting(t);
+	// calls that may block: also log the entry, so a thread stuck inside one shows what it waits on
+	if (lxk_cfg->strace && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
+		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
+		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
 	v = sys_thread(nr, r, &h);
 	if (!h) v = sys_signal(nr, r, &h);
 	if (!h) v = sys_events(nr, r, &h);
