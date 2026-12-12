@@ -18,18 +18,20 @@
 static char root[1024];  // realpath of cfg->root, no trailing slash
 static size_t rootlen;
 static char gcwd[1024] = "/";  // guest cwd
+static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	strcpy(gcwd, "/");
+	ctty = 0;
 }
 
 // Host passthrough for a few device paths.
 static int host_dev(const char *g) {
 	return !strcmp(g, "/dev/null") || !strcmp(g, "/dev/zero") || !strcmp(g, "/dev/urandom") ||
-	       !strcmp(g, "/dev/random") || !strcmp(g, "/dev/tty");
+	       !strcmp(g, "/dev/random");
 }
 
 // "/dev/ptmx" -> -2, "/dev/pts/N" -> N, else -1.
@@ -233,6 +235,18 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long e = lk_input(n, &dh);
 			if (e < 0) return e;
 			dk = LX_DEV_INPUT + n;
+		} else if (!strcmp(S(1), "/dev/tty")) {
+			// the controlling terminal: the pty this process took with TIOCSCTTY, else the tty on fd 0, 1 or 2
+			// shortcut: not inherited across fork/exec as a record (children find it on their fds 0-2)
+			if (ctty > 1) {
+				long e = lk_pty(1, ctty - 1, &dh);
+				if (e < 0) return e;
+				dk = ctty;
+			} else {
+				int t = lx_fd_is_tty(0) ? 0 : lx_fd_is_tty(1) ? 1 : lx_fd_is_tty(2) ? 2 : -1;
+				if (t < 0) return -6;  // ENXIO: no controlling terminal
+				return lx_fd_dup(t, 0, -1, (fl & 02000000) != 0);
+			}
 		} else if (pty_path(S(1)) != -1) {  // the controlling-tty rules of O_NOCTTY are not modelled
 			int pty = pty_path(S(1));
 			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
@@ -429,6 +443,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
 			}
 			return ty < LX_DEV_TIMERFD ? lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2)) : -25;
+		}
+		if (ty > 0 && req == 0x540e) {  // TIOCSCTTY: remember it for /dev/tty opens in this process
+			long v = lx_tty_ioctl(ty - 1, 0, fd, req, (void *)A(2));
+			if (!v) ctty = ty;
+			return v;
 		}
 		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, req, (void *)A(2));
 		switch (req) {

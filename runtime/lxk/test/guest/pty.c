@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <pty.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -38,6 +39,9 @@ static pid_t child_on(int s, int m, int mode) {
 	close(m);
 	setsid();
 	if (ioctl(s, TIOCSCTTY, 0)) _exit(10);
+	int ct = open("/dev/tty", O_RDWR);  // the new controlling tty, before it is on fds 0-2 (as dropbear)
+	if (ct < 0 || !isatty(ct)) _exit(12);
+	close(ct);
 	dup2(s, 0); dup2(s, 1); dup2(s, 2);
 	if (s > 2) close(s);
 	char line[256];
