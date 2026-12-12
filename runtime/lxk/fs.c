@@ -179,7 +179,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 48: case 439: {  // faccessat(2)
 		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
-		RET(access(hp, (int)A(2)));
+		// Root semantics from stat, not access(): access(X_OK) is EPERM inside the iOS sandbox.
+		struct stat st;
+		if (stat(hp, &st)) return lx_err(errno);
+		if ((A(2) & 1) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return -13;
+		return 0;
 	}
 	case 17: {  // getcwd
 		size_t n = strlen(gcwd) + 1;

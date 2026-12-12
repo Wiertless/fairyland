@@ -89,6 +89,46 @@ static int insert(const struct lx_vma *nv) {  // caller holds lock; [start,end) 
 	return 0;
 }
 
+// iOS: a signed code mapping cannot be replaced (MAP_FIXED over it -> EACCES) and munmap leaves its range
+// occupied (returns 0, but neither a hint nor MAP_FIXED gets the range back; iPadOS 27). So code ranges, once
+// unmapped, stay as LX_VMA_DEAD records that the allocator skips. [VERIFY] whether this is XNU's permanent-entry
+// rule for executable mappings; on macOS the range does come back, but we treat it the same way everywhere.
+static int kill_exec(uint64_t s, uint64_t e) {  // caller holds lock; call after carve(s, e)
+	return insert(&(struct lx_vma){.start = s, .end = e, .kind = LX_VMA_DEAD, .fd = -1});
+}
+
+static int has_exec(uint64_t s, uint64_t e) {
+	for (int i = 0; i < lx_nvma; i++)
+		if ((lx_vmas[i].kind == LX_VMA_EXEC || lx_vmas[i].kind == LX_VMA_DEAD) && lx_vmas[i].start < e && lx_vmas[i].end > s)
+			return 1;
+	return 0;
+}
+
+// Unmaps [s,e): code pieces become dead ranges, the rest goes back to reservation.
+static int unmap_range(uint64_t s, uint64_t e) {
+	uint64_t (*dead)[2] = malloc(sizeof *dead * (size_t)(lx_nvma + 1));
+	int nd = 0;
+	if (!dead) return -12;
+	for (int i = 0; i < lx_nvma; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if ((v->kind != LX_VMA_EXEC && v->kind != LX_VMA_DEAD) || v->end <= s || v->start >= e) continue;
+		dead[nd][0] = v->start > s ? v->start : s;
+		dead[nd][1] = v->end < e ? v->end : e;
+		nd++;
+	}
+	// reservation over everything that is not code (MAP_FIXED over code would fail with EACCES)
+	uint64_t cur = s;
+	for (int k = 0; k <= nd; k++) {
+		uint64_t stop = k < nd ? dead[k][0] : e;
+		if (stop > cur) mmap((void *)cur, stop - cur, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (k < nd) { munmap((void *)dead[k][0], dead[k][1] - dead[k][0]); cur = dead[k][1]; }
+	}
+	int r = carve(s, e);
+	for (int k = 0; k < nd && !r; k++) r = kill_exec(dead[k][0], dead[k][1]);
+	free(dead);
+	return r;
+}
+
 static int range_free(uint64_t s, uint64_t e) {
 	if (s < lx_arena_lo || e > lx_arena_hi || e <= s) return 0;
 	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].start < e && lx_vmas[i].end > s) return 0;
@@ -114,13 +154,22 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 	pthread_mutex_lock(&lock);
 	if (!fixed) addr = addr && range_free(TRUNC(addr), TRUNC(addr) + len) ? TRUNC(addr) : find(len);
 	if (!addr || addr < lx_arena_lo || addr + len > lx_arena_hi) {
+		LOG("[lxk] vm: no room for %#llx bytes (hint %#llx fixed %d, %d mappings)", (unsigned long long)len,
+		    (unsigned long long)addr, fixed, lx_nvma);
 		pthread_mutex_unlock(&lock);
 		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
+	}
+	if (has_exec(addr, addr + len)) {  // see kill_exec
+		LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
+		pthread_mutex_unlock(&lock);
+		return -12;
 	}
 	int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
 	void *p = mmap((void *)addr, len, prot, flags, fd, (off_t)off);
 	if (p == MAP_FAILED) {
 		int e = errno;
+		LOG("[lxk] vm: mmap %#llx+%#llx prot %d fd %d: %s", (unsigned long long)addr, (unsigned long long)len, prot, fd,
+		    strerror(e));
 		pthread_mutex_unlock(&lock);
 		return lx_err(e);
 	}
@@ -140,8 +189,7 @@ long lx_vm_unmap(uint64_t addr, uint64_t len) {
 	uint64_t e = ROUND(addr + len);
 	if (addr < lx_arena_lo || e > lx_arena_hi) return 0;  // nothing of the guest's there
 	pthread_mutex_lock(&lock);
-	mmap((void *)addr, e - addr, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-	int r = carve(addr, e);
+	int r = unmap_range(addr, e);
 	pthread_mutex_unlock(&lock);
 	return r;
 }
@@ -171,17 +219,13 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 }
 
 // Drops every guest mapping except [keep_lo, keep_hi) (the stack lxk is running on during execve).
+// Drops every guest mapping except [keep_lo, keep_hi) (the stack lxk is running on during execve).
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < lx_nvma; i++) {
-		struct lx_vma *v = &lx_vmas[i];
-		if (v->start < keep_hi && v->end > keep_lo) continue;
-		mmap((void *)v->start, v->end - v->start, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-		vma_free(v);
-		memmove(v, v + 1, sizeof *v * (size_t)(lx_nvma - i - 1));
-		lx_nvma--;
-		i--;
-	}
+	if (keep_hi > keep_lo) {
+		if (keep_lo > lx_arena_lo) unmap_range(lx_arena_lo, keep_lo);
+		if (keep_hi < lx_arena_hi) unmap_range(keep_hi, lx_arena_hi);
+	} else unmap_range(lx_arena_lo, lx_arena_hi);
 	pthread_mutex_unlock(&lock);
 }
 

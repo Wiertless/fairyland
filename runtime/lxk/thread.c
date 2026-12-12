@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -266,7 +267,9 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		char hp[1200], *path = strdup((const char *)r->x[0]);
 		char **av = dupvec((char *const *)r->x[1]), **ev = dupvec((char *const *)r->x[2]);
 		int e = lx_path(-100, path, hp, sizeof hp);
-		if (!e && access(hp, X_OK)) e = (int)lx_err(errno);
+		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
+		if (!e && stat(hp, &st)) e = (int)lx_err(errno);
+		else if (!e && (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))) e = -13;
 		if (!e) {
 			// past the point of no return: the old image goes, except the stack lxk is running on right now
 			const struct lx_vma *stk = lx_vm_find(r->sp);

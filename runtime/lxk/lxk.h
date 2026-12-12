@@ -82,7 +82,8 @@ int lx_wrapper_register(int w, const char *path, uint64_t sig_off);
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
 
 // vm.c: guest address space (arena + mapping records)
-enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED };  // private (copied on fork), signed wrapper code, shared
+enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
+                                                                // shared, unusable former code (see vm.c)
 struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; };
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
