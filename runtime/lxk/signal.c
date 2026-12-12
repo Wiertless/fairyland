@@ -50,6 +50,7 @@ static int in_fork_window(void) {
 	fork_resumed.tv_sec = 0;
 	return 0;
 }
+void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; }
 void lx_signal_fork_resumed(void) { clock_gettime(CLOCK_MONOTONIC, &fork_resumed); }
 
 void lx_signal_remote(int sig) {  // a signal from another process (kernel server)

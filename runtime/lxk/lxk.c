@@ -204,6 +204,19 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	return status;
 }
 
+// After lxk_fork_child returned: can this host process take another guest process? Not while guest threads or
+// unreaped children (their watchers would signal the next guest) are left. If yes, drops what is left of this
+// guest (kernel connection, arena contents) and returns 0.
+int lxk_child_recycle(void) {
+	for (int i = 0; i < 20 && lx_thread_others(); i++) usleep(10000);  // threads leaving after exit_group
+	if (lx_thread_others() || lx_children_pending()) return -1;
+	lx_kernel_client_fini();
+	lx_tty_recycle();
+	lx_signal_recycle();
+	lx_vm_reset(0, 0);
+	return 0;
+}
+
 int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	lxk_cfg = cfg;
 	status_wfd = swfd;

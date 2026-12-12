@@ -32,6 +32,22 @@ static int host_dev(const char *g) {
 	       !strcmp(g, "/dev/random") || !strcmp(g, "/dev/tty");
 }
 
+// "/dev/ptmx" -> -2, "/dev/pts/N" -> N, else -1.
+static int pty_path(const char *g) {
+	if (!strcmp(g, "/dev/ptmx") || !strcmp(g, "/dev/pts/ptmx")) return -2;
+	if (strncmp(g, "/dev/pts/", 9) || !g[9]) return -1;
+	char *end;
+	long n = strtol(g + 9, &end, 10);
+	return *end || n < 0 || n > 1000 ? -1 : (int)n;
+}
+
+// stat of a tty: char device, Linux numbering (ptmx 5:2, pts 136:N, console tty 4:1). pts: -2 ptmx, -1 console.
+static void tty_stat(struct stat *st, int pts) {
+	st->st_mode = S_IFCHR | (pts == -2 ? 0666 : 0620);
+	st->st_rdev = pts == -2 ? makedev(5, 2) : pts == -1 ? makedev(4, 1) : makedev(136, pts);
+	st->st_ino = 0x7700 + (ino_t)(pts + 2);
+}
+
 // Guest directory of a host fd (for *at() with a real dirfd).
 static int fd_guest_dir(int fd, char *out, size_t cap) {
 	char hp[1024];
@@ -144,10 +160,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read(H(0), (void *)A(1), A(2));
+	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: RET(write(H(0), (const void *)A(1), A(2)));
-	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(H(0), (const struct iovec *)A(1), (int)A(2));
+	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
@@ -198,6 +214,14 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
+		int pty = pty_path(S(1));
+		if (pty != -1) {  // shortcut: absolute paths only; the controlling-tty rules of O_NOCTTY are not modelled
+			int fd;
+			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &fd);
+			if (id < 0) return id;
+			if (pty == -2) return lx_fd_install(fd, 0, -1, (fl & 02000000) != 0, -(int)id - 1);
+			return lx_fd_install(fd, 0, -1, (fl & 02000000) != 0, pty + 2);
+		}
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
 		long pv = g ? lx_proc_open(g) : 1;
@@ -208,12 +232,26 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
 		return lx_fd_install(open(hp, lx_open_flags(fl), (mode_t)A(3)), 0, -1, cx, 0);
 	}
-	case 80: { struct stat st; if (fstat(H(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
+	case 80: {
+		struct stat st;
+		if (fstat(H(0), &st)) return lx_err(errno);
+		int ty = lx_fd_tty((int)A(0));
+		if (ty) tty_stat(&st, ty < 0 ? -2 : ty - 2);  // a socket underneath: show the device
+		lx_stat_out(&st, (void *)A(1));
+		return 0;
+	}
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
-		if ((fl & 0x1000) && !S(1)[0]) { if (fstat(H(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
-		else {
+		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : pty_path(S(1));
+		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
+			if (fstat(H(0), &st)) return lx_err(errno);
+			int ty = lx_fd_tty((int)A(0));
+			if (ty) tty_stat(&st, ty < 0 ? -2 : ty - 2);
+		} else if (pty != -1) {
+			memset(&st, 0, sizeof st);
+			tty_stat(&st, pty);
+		} else {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 			const char *g = lx_guest_of_host(hp);
 			long pv = g ? lx_proc_open(g) : 1;
@@ -276,8 +314,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; RET(symlink(S(0), hp));
 	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		RET(link(hp, hp2));
-	case 53: if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc; RET(chmod(hp, (mode_t)A(2)));
-	case 52: RET(fchmod(H(0), (mode_t)A(1)));
+	case 53:
+		if (pty_path(S(1)) != -1) return 0;  // pty nodes: no file underneath (shortcut: mode not kept)
+		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+		RET(chmod(hp, (mode_t)A(2)));
+	case 52: if (lx_fd_tty((int)A(0))) return 0; RET(fchmod(H(0), (mode_t)A(1)));
 	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
 	case 88: return 0;           // utimensat: shortcut, timestamps not settable yet
 	case 46: RET(ftruncate(H(0), (off_t)A(1)));
@@ -339,7 +380,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 29: {  // ioctl
 		int fd = H(0);
-		if (lx_fd_is_tty((int)A(0))) return lx_tty_ioctl(fd, A(1), (void *)A(2));
+		int ty = lx_fd_tty((int)A(0));
+		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, A(1), (void *)A(2));
 		switch (A(1)) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
 		case 0x5421: {  // FIONBIO

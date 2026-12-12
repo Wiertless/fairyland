@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -18,7 +19,7 @@ int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
-       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP };
+       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -94,7 +95,7 @@ static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else e
 static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
 	if (p->conn == -2) { if (type == K_SIGNAL && sig > 0 && sig <= 64) p->queued |= 1ull << (sig - 1); return; }
 	if (p->conn == -1) {
-		if (type == K_TTYEOF) lx_tty_eof_local(); else lx_signal_process(sig);
+		if (type == K_TTYEOF) lx_tty_eof_local(sig); else lx_signal_process(sig);
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid};
 		ksend(p->conn, &m, -1);
@@ -167,7 +168,8 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
 	case K_SETPGID: case K_GETPGID: case K_SETSID: case K_GETSID: return srv_pg((int)m->type, caller, (int)m->a, (int)m->b);
 	case K_KILL: return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL);
-	case K_TTY: return lx_tty_ioctl_local((unsigned long)m->a, m->d);
+	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
+	case K_PTY: return lx_pty_local((int)m->a, (int)m->b, fd_out);
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
 	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
 		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
@@ -222,16 +224,16 @@ static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 static _Atomic uint32_t next_id = 1;
 
-static void *reader(void *arg) {
-	(void)arg;
+static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by a reused process's next one)
+	int kc = (int)(intptr_t)arg;
 	struct kmsg m;
 	int fd;
-	while (!krecv(kfd, &m, &fd)) {
+	while (!krecv(kc, &m, &fd)) {
 		if (m.type == K_SIGNAL) {
 			lx_signal_remote((int)m.a);
 			continue;
 		}
-		if (m.type == K_TTYEOF) { lx_tty_eof_local(); continue; }
+		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
 		pthread_mutex_lock(&cl);
 		for (int i = 0; i < NW; i++)
 			if (waits[i].used && waits[i].id == (int)m.id) { waits[i].m = m; waits[i].fd = fd; waits[i].done = 1; fd = -1; }
@@ -239,7 +241,8 @@ static void *reader(void *arg) {
 		pthread_mutex_unlock(&cl);
 		if (fd >= 0) close(fd);
 	}
-	LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
+	if (kc == kfd) LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
+	close(kc);
 	return NULL;
 }
 
@@ -280,7 +283,7 @@ void lx_kernel_client_init(int fd, int pid) {
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	pthread_create(&th, &at, reader, NULL);
+	pthread_create(&th, &at, reader, (void *)(intptr_t)fd);
 	pthread_attr_destroy(&at);
 	struct kmsg m = {.type = K_HELLO, .a = pid};
 	request(&m, NULL);
@@ -303,9 +306,9 @@ long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 }
 int lk_newconn(void) { struct kmsg m = {.type = K_NEWCONN}; int fd; request(&m, &fd); return fd; }
 
-long lk_tty(unsigned long req, void *arg, size_t len) {
-	if (is_server) return lx_tty_ioctl_local(req, arg);
-	struct kmsg m = {.type = K_TTY, .a = (int64_t)req};
+long lk_tty(int id, unsigned long req, void *arg, size_t len) {
+	if (is_server) return lx_tty_ioctl_local(id, req, arg, lx_getpid());
+	struct kmsg m = {.type = K_TTY, .a = (int64_t)req, .b = id};
 	if (len > sizeof m.d) return -22;
 	memcpy(m.d, arg, len);
 	long r = request(&m, NULL);
@@ -313,8 +316,19 @@ long lk_tty(unsigned long req, void *arg, size_t len) {
 	return r;
 }
 
+long lk_pty(int op, int id, int *fd_out) { struct kmsg m = {.type = K_PTY, .a = op, .b = id}; return request(&m, fd_out); }
+
 int lk_is_server(void) { return is_server; }
+
+// A reused process (lxk_child_recycle): end this guest's connection; the server forgets the process. The reader
+// thread closes the fd.
+void lx_kernel_client_fini(void) {
+	if (is_server || kfd < 0) return;
+	int k = kfd;
+	kfd = -1;
+	shutdown(k, SHUT_RDWR);
+}
 
 // From the tty (server only): signal / EOF to the foreground process group.
 void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL); }
-void lk_tty_eof(int pgrp) { srv_kill(0, -pgrp, 0, K_TTYEOF); }
+void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF); }  // id rides in the signal field

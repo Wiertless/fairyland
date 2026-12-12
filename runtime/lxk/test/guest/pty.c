@@ -1,0 +1,86 @@
+// ptys: openpty names a /dev/pts node that stats as a char device; a session child on the slave reads a line
+// (echo + ONLCR seen on the master), ^C kills its foreground group with SIGINT, ^D ends a read with 0.
+#include <errno.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#define FAIL(...) do { printf("pty FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+
+static char got[4096];
+static size_t ngot;
+
+// Reads the master until `want` shows up (or 5 s pass).
+static int expect(int m, const char *want) {
+	for (int tries = 0; tries < 500; tries++) {
+		if (strstr(got, want)) return 0;
+		fd_set r;
+		FD_ZERO(&r);
+		FD_SET(m, &r);
+		struct timeval tv = {0, 10000};
+		if (select(m + 1, &r, 0, 0, &tv) > 0) {
+			ssize_t k = read(m, got + ngot, sizeof got - 1 - ngot);
+			if (k > 0) { ngot += (size_t)k; got[ngot] = 0; }
+		}
+	}
+	return -1;
+}
+
+static pid_t child_on(int s, int m, int mode) {
+	pid_t p = fork();
+	if (p) return p;
+	close(m);
+	setsid();
+	if (ioctl(s, TIOCSCTTY, 0)) _exit(10);
+	dup2(s, 0); dup2(s, 1); dup2(s, 2);
+	if (s > 2) close(s);
+	char line[256];
+	if (mode == 0) {  // a line, then wait for ^C
+		if (!fgets(line, sizeof line, stdin)) _exit(11);
+		printf("got:%s", line);
+		fflush(stdout);
+		for (;;) pause();
+	}
+	ssize_t n = read(0, line, sizeof line);  // mode 1: ^D on an empty line
+	printf("eof:%d\n", (int)n);
+	fflush(stdout);
+	_exit(0);
+}
+
+int main(void) {
+	alarm(30);
+	int m, s;
+	char name[64];
+	if (openpty(&m, &s, name, NULL, NULL)) FAIL("openpty: %s", strerror(errno));
+	if (strncmp(name, "/dev/pts/", 9)) FAIL("name %s", name);
+	struct stat st;
+	if (stat(name, &st) || !S_ISCHR(st.st_mode)) FAIL("stat %s", name);
+	if (!isatty(s) || !isatty(m)) FAIL("isatty");
+	struct winsize ws = {.ws_row = 40, .ws_col = 100};
+	if (ioctl(m, TIOCSWINSZ, &ws)) FAIL("TIOCSWINSZ");
+	struct winsize w2 = {0};
+	if (ioctl(s, TIOCGWINSZ, &w2) || w2.ws_col != 100) FAIL("TIOCGWINSZ %d", w2.ws_col);
+
+	pid_t c = child_on(s, m, 0);
+	if (write(m, "hello\r", 6) != 6) FAIL("write");
+	if (expect(m, "got:hello\r\n")) FAIL("no line back: [%s]", got);
+	if (!strstr(got, "hello\r\n")) FAIL("no echo: [%s]", got);
+	if (write(m, "\x03", 1) != 1) FAIL("write ^C");
+	int ws_;
+	if (waitpid(c, &ws_, 0) != c || !WIFSIGNALED(ws_) || WTERMSIG(ws_) != SIGINT) FAIL("^C: status %#x", ws_);
+
+	ngot = 0; got[0] = 0;
+	c = child_on(s, m, 1);
+	usleep(200000);  // the child is reading
+	if (write(m, "\x04", 1) != 1) FAIL("write ^D");
+	if (expect(m, "eof:0")) FAIL("^D: [%s]", got);
+	waitpid(c, &ws_, 0);
+	printf("pty ok\n");
+	return 0;
+}

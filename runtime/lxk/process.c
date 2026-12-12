@@ -25,7 +25,7 @@ struct img_hdr {
 	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, pad2;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
 	char cwd[1024], exe[1024];
-	uint8_t fdfl[LX_MAXFD];  // bit 0 cloexec, bit 1 tty
+	int8_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..63)
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
 };
@@ -59,6 +59,7 @@ int lx_wait_status(int status) {
 struct child { int pid, sfd, done, ws; struct child *next; };
 static struct child *children;
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
+int lx_children_pending(void) { pthread_mutex_lock(&cl); int n = children != NULL; pthread_mutex_unlock(&cl); return n; }
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
 static void *watch(void *p) {  // one per child: its status pipe gets 4 bytes at exit, or EOF if it died
@@ -168,7 +169,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		hfd[i] = lx_fd_host(i);
 		if (hfd[i] >= 0) {
 			h->nfd = i + 1;
-			h->fdfl[i] = (uint8_t)((lx_files[i].cloexec ? 1 : 0) | (lx_files[i].tty ? 2 : 0));
+			h->fdfl[i] = (int8_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
 		}
 	}
 	int e = 0;
@@ -328,7 +329,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	static const int none[3] = {-1, -1, -1};
 	lx_fd_init(none, 0);
 	for (int i = 0; i < nfds && i < LX_MAXFD; i++)
-		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] >> 1) & 1);
+		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] - (h->fdfl[i] & 1)) / 2);
 	lx_fs_set_cwd(h->cwd);
 	umask((mode_t)h->umask_);
 	lx_signal_load(h->acts);
@@ -373,6 +374,39 @@ out:
 	free(vec);
 	free(h);
 	return r;
+}
+
+int lxk_image_is_exec(int img) {
+	struct img_hdr h;
+	return !read_all(img, &h, sizeof h, 0) && h.magic == MAGIC && h.exec;
+}
+
+int lxk_image_fits(int img) {
+	struct img_hdr *h = malloc(sizeof *h);
+	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); return 0; }
+	int ok = h->exec || (lx_arena_lo == h->arena_lo && lx_arena_hi == h->arena_hi);
+	struct img_vma *v = ok && !h->exec ? calloc((size_t)h->nvma + 1, sizeof *v) : NULL;
+	if (v && read_all(img, v, sizeof *v * (size_t)h->nvma, sizeof *h)) ok = 0;
+	uint64_t off = sizeof *h + sizeof *v * (uint64_t)h->nvma;
+	for (int i = 0; v && ok && i < h->nvma; i++) {
+		char path[1200] = "", own[1200];
+		if (v[i].pathlen) {
+			if (v[i].pathlen > (int)sizeof path || read_all(img, path, (size_t)v[i].pathlen, (off_t)off)) { ok = 0; break; }
+			off += (uint64_t)v[i].pathlen;
+		}
+		if (v[i].kind == LX_VMA_DEAD) continue;
+		uint64_t ino = 0;
+		if (v[i].kind == LX_VMA_EXEC) {
+			int w = lx_exec_open(path, own);
+			struct stat st;
+			if (w >= 0 && !fstat(w, &st)) ino = (uint64_t)st.st_ino;
+			if (w >= 0) close(w);
+		}
+		ok = lx_vm_fits(v[i].start, v[i].end, v[i].kind, own, (int64_t)v[i].off, ino);
+	}
+	free(v);
+	free(h);
+	return ok;
 }
 
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs) {

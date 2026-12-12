@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define PG 0x4000ull
@@ -92,11 +93,32 @@ static int insert(const struct lx_vma *nv) {  // caller holds lock; [start,end) 
 }
 
 // iOS: a signed code mapping cannot be replaced (MAP_FIXED over it -> EACCES) and munmap leaves its range
-// occupied (returns 0, but neither a hint nor MAP_FIXED gets the range back; iPadOS 27). So code ranges, once
+// occupied (returns 0, but neither a hint nor MAP_FIXED gets the range back, not even MAP_FIXED of a signed
+// file: EACCES; iPadOS 27). So code ranges, once
 // unmapped, stay as LX_VMA_DEAD records that the allocator skips. [VERIFY] whether this is XNU's permanent-entry
 // rule for executable mappings; on macOS the range does come back, but we treat it the same way everywhere.
 static int kill_exec(uint64_t s, uint64_t e) {  // caller holds lock; call after carve(s, e)
 	return insert(&(struct lx_vma){.start = s, .end = e, .kind = LX_VMA_DEAD, .fd = -1});
+}
+
+// So former code is never munmapped: it stays mapped (the guest no longer sees it) and its DEAD record keeps the
+// wrapper's path, offset and inode. A later MAP_FIXED of the same wrapper bytes at the same place (a fork child
+// in a reused host process, lxk_child_recycle, mapping its parent's code) takes that mapping over.
+// Returns 1 if [s,e) is entirely such a match.
+static int adopt(uint64_t s, uint64_t e, const char *path, int64_t off, uint64_t ino) {  // caller holds lock
+	for (uint64_t at = s; at < e;) {
+		int hit = 0;
+		for (int i = 0; i < lx_nvma && !hit; i++) {
+			const struct lx_vma *v = &lx_vmas[i];
+			if (v->kind != LX_VMA_DEAD || !v->path || v->start > at || v->end <= at) continue;
+			if (v->ino != ino || strcmp(v->path, path) || v->off + (int64_t)(at - v->start) != off + (int64_t)(at - s))
+				return 0;
+			at = v->end;
+			hit = 1;
+		}
+		if (!hit) return 0;
+	}
+	return 1;
 }
 
 static int has_exec(uint64_t s, uint64_t e) {
@@ -106,27 +128,33 @@ static int has_exec(uint64_t s, uint64_t e) {
 	return 0;
 }
 
-// Unmaps [s,e): code pieces become dead ranges, the rest goes back to reservation.
+// Unmaps [s,e): code pieces become dead ranges (still mapped: see adopt), the rest goes back to reservation.
 static int unmap_range(uint64_t s, uint64_t e) {
-	uint64_t (*dead)[2] = malloc(sizeof *dead * (size_t)(lx_nvma + 1));
+	struct lx_vma *dead = malloc(sizeof *dead * (size_t)(lx_nvma + 1));
 	int nd = 0;
 	if (!dead) return -12;
 	for (int i = 0; i < lx_nvma; i++) {
 		const struct lx_vma *v = &lx_vmas[i];
 		if ((v->kind != LX_VMA_EXEC && v->kind != LX_VMA_DEAD) || v->end <= s || v->start >= e) continue;
-		dead[nd][0] = v->start > s ? v->start : s;
-		dead[nd][1] = v->end < e ? v->end : e;
+		uint64_t a = v->start > s ? v->start : s;
+		dead[nd] = (struct lx_vma){.start = a, .end = v->end < e ? v->end : e, .kind = LX_VMA_DEAD, .fd = -1,
+		                           .off = v->off + (int64_t)(a - v->start), .ino = v->ino,
+		                           .path = v->path ? strdup(v->path) : NULL};
+		if (v->kind == LX_VMA_EXEC) mprotect((void *)dead[nd].start, dead[nd].end - dead[nd].start, PROT_NONE);
 		nd++;
 	}
 	// reservation over everything that is not code (MAP_FIXED over code would fail with EACCES)
 	uint64_t cur = s;
 	for (int k = 0; k <= nd; k++) {
-		uint64_t stop = k < nd ? dead[k][0] : e;
+		uint64_t stop = k < nd ? dead[k].start : e;
 		if (stop > cur) mmap((void *)cur, stop - cur, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-		if (k < nd) { munmap((void *)dead[k][0], dead[k][1] - dead[k][0]); cur = dead[k][1]; }
+		if (k < nd) cur = dead[k].end;
 	}
 	int r = carve(s, e);
-	for (int k = 0; k < nd && !r; k++) r = kill_exec(dead[k][0], dead[k][1]);
+	for (int k = 0; k < nd; k++) {
+		if (!r) r = insert(&dead[k]);
+		else free(dead[k].path);
+	}
 	free(dead);
 	return r;
 }
@@ -161,13 +189,19 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 		pthread_mutex_unlock(&lock);
 		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
 	}
+	struct stat st;
+	uint64_t ino = kind == LX_VMA_EXEC && fd >= 0 && !fstat(fd, &st) ? (uint64_t)st.st_ino : 0;
+	int adopted = 0;
 	if (has_exec(addr, addr + len)) {  // see kill_exec
-		LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
-		pthread_mutex_unlock(&lock);
-		return -12;
+		if (!(fixed && kind == LX_VMA_EXEC && path && ino && adopt(addr, addr + len, path, off, ino))) {
+			LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
+			pthread_mutex_unlock(&lock);
+			return -12;
+		}
+		adopted = !mprotect((void *)addr, len, prot);
 	}
 	int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
-	void *p = mmap((void *)addr, len, prot, flags, fd, (off_t)off);
+	void *p = adopted ? (void *)addr : mmap((void *)addr, len, prot, flags, fd, (off_t)off);
 	if (p == MAP_FAILED) {
 		int e = errno;
 		LOG("[lxk] vm: mmap %#llx+%#llx prot %d fd %d: %s", (unsigned long long)addr, (unsigned long long)len, prot, fd,
@@ -175,7 +209,7 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 		pthread_mutex_unlock(&lock);
 		return lx_err(e);
 	}
-	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1};
+	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1, .ino = ino};
 	if (kind == LX_VMA_SHARED) {
 		if (fd >= 0) v.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 	}
@@ -184,6 +218,15 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 	if (!e) e = insert(&v);
 	pthread_mutex_unlock(&lock);
 	return e ? e : (long)addr;
+}
+
+// Could lx_vm_map(s, e - s, ..., fixed, kind, path) with this file's inode succeed here (code ranges)?
+int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino) {
+	if (s < lx_arena_lo || e > lx_arena_hi) return 0;
+	pthread_mutex_lock(&lock);
+	int ok = !has_exec(s, e) || (kind == LX_VMA_EXEC && path && ino && adopt(s, e, path, off, ino));
+	pthread_mutex_unlock(&lock);
+	return ok;
 }
 
 long lx_vm_unmap(uint64_t addr, uint64_t len) {

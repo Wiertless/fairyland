@@ -16,14 +16,25 @@ private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtens
     let libPath = lib.map { $0.deletingLastPathComponent().path } ?? (info["libPath"] as? String ?? "")  // bookmark = Library/fairyland
     let ctx = Unmanaged.passUnretained(context).toOpaque()
     DispatchQueue.global().async {
-        let r = spike_lxchild_prepare(ctx, Int32(job), libPath)
-        if r != 0 {
-            spike_note("[lxproc pid \(getpid())] job \(job): fetch failed \(r) (lib \(lib != nil))")
-        } else if let app = info["appExecutable"] as? String {
+        // One guest process per job; when lxk can reset this process after one, it waits as a spare for the next
+        // (no new process launch for the app's next fork).
+        var job = Int32(job), runs = 0
+        while true {
+            let r = spike_lxchild_prepare(ctx, job, libPath)
+            if r != 0 {
+                if r != -7 { spike_note("[lxproc pid \(getpid())] job \(job): fetch failed \(r) (lib \(lib != nil))") }
+                break
+            }
+            guard let app = info["appExecutable"] as? String else { break }
             app.withCString { p in
                 spike_ents_source = p  // code signed here must carry the app's entitlements + identifier (S5)
                 run(SPIKE_LXCHILD, identity: loadIdentity() ?? bundledIdentity())
             }
+            runs += 1
+            // every reuse leaves the last guest's code ranges dead in the arena: a bound keeps it from filling
+            let rc = runs >= 32 ? -9 : spike_lxchild_recycle()
+            if rc != 0 { break }
+            job = -2
         }
         context.completeRequest(returningItems: nil)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { exit(0) }

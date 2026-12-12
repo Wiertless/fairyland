@@ -39,6 +39,14 @@ void lx_thread_init(struct lx_thread *t) {
 	pthread_mutex_unlock(&reg);
 }
 
+int lx_thread_others(void) {  // live guest threads besides the main one
+	pthread_mutex_lock(&reg);
+	int n = 0;
+	for (struct lx_thread *t = threads; t; t = t->next) n += t != lx_main_thread;
+	pthread_mutex_unlock(&reg);
+	return n;
+}
+
 struct lx_thread *lx_find_thread(int tid) {
 	pthread_mutex_lock(&reg);
 	struct lx_thread *t = threads;

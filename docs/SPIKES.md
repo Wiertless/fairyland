@@ -79,6 +79,10 @@ _(newest first)_
   Linux keeps in-flight sockets alive. [VERIFY: mechanism] Fix: the app holds dups of a job's fds until the child
   reports it received them (`lxKernelConn:job`). With that, dropbear works: `ssh` over `usbmux forward` (devssh.sh).
 - `apk fix busybox` had replaced the converted busybox with Alpine's (x18 90 sites); lxk converted it at next exec.
+- An unmapped code range cannot be mapped again even with MAP_FIXED of a validly signed file (EACCES), so a reused
+  process keeps former code mapped and reuses it only for the same wrapper at the same address. Reusing extension
+  processes: 100 × `/bin/true` from ash 9.7 s → 0.77 s; 10 × `(:)` 1.16 s → 0.10 s. M2 27/27. A long fork stress
+  (pipes, `$(...)`) stalled once: a handed-back job's fds were held by the app for 10 s (fixed); stress re-run pending.
 
 ### 2026-12-12 M2/M4 device findings (FairySpikes M2 + terminal, iPad13,16, iPadOS 27.0.1)
 - `openpty` → -1 EPERM in the app sandbox: no host ptys. lxk has its own tty (runtime/lxk/tty.c).

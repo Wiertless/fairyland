@@ -22,6 +22,7 @@ void spike_term_input(const char *b, size_t n);
 size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
 void spike_term_resize(int rows, int cols);
 // lxk child process (extension side): fetch the job from the app, then run(SPIKE_LXCHILD).
-int spike_lxchild_prepare(void *context, int job, const char *lib);
+int spike_lxchild_prepare(void *context, int job, const char *lib);  // job -1: wait as a spare, -2: as a recycled one
+int spike_lxchild_recycle(void);  // after SPIKE_LXCHILD: 0 = this process may take another job
 void spike_lxchild(spike_log_fn log, const struct spike_signer *s);
 #endif

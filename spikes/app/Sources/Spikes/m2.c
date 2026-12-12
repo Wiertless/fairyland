@@ -120,6 +120,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$", {"/opt/lxtest/threads"}},
 		{"^signals ok$", {"/opt/lxtest/signals"}},
 		{"^net ok$", {"/opt/lxtest/net"}},
+		{"^pty ok$", {"/opt/lxtest/pty"}},
 		{"^apk-tools ", {"/sbin/apk", "--version"}},
 		{"^x18 42 svc ok$", {"/bin/sh", "-c", "gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv"}},
 		{"^script /tmp/s.sh arg$", {"/bin/sh", "-c", "printf '#!/bin/sh -e\\necho script $0 $1\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg"}},
@@ -210,6 +211,8 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 static struct { int img, status, kfd, nfds, fds[LX_MAXFD]; char lib[1024]; } child;
 
 // Extension side, before run(SPIKE_LXCHILD): fetch the job from the app. 0 = ok.
+int spike_lxchild_recycle(void) { return lxk_child_recycle(); }
+
 int spike_lxchild_prepare(void *context, int job, const char *lib) {
 	snprintf(child.lib, sizeof child.lib, "%s", lib);
 	return lxproc_ext_fetch(context, job, &child.img, &child.status, &child.kfd, child.fds, &child.nfds);

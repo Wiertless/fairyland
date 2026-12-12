@@ -69,6 +69,14 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 // Continues a forked guest in this (new) host process; returns like lxk_run. Writes the Linux wait status to
 // status_wfd when the guest ends. Takes ownership of the fds.
 int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
+// After lxk_fork_child: 0 = this host process may run another lxk_fork_child (state of the last guest dropped).
+// A recycled process keeps the last guest's code ranges dead (iOS: never mappable again), so it can take only
+// images that choose their own layout: exec images, not fork images (which need the parent's addresses).
+int lxk_child_recycle(void);
+int lxk_image_is_exec(int image_fd);
+// In a recycled process: can it restore this image (its memory layout clear of the dead code ranges)?
+int lxk_image_fits(int image_fd);
+int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino);
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
@@ -100,7 +108,8 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; };
+// ino: the wrapper's inode (EXEC, and DEAD with a path: former code still mapped, see vm.c adopt)
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
 extern int lx_nvma;
@@ -117,7 +126,12 @@ void lx_vm_add_dead(uint64_t start, uint64_t end);
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
 void lx_net_resolv_conf(void);
-void lx_conv_maybe(const char *host_path);  // conv.c: convert an unconverted aarch64 ELF in place
+void lx_conv_maybe(const char *host_path);
+int lx_thread_others(void);
+int lx_children_pending(void);
+void lx_kernel_client_fini(void);
+void lx_tty_recycle(void);
+void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
 long lx_fork(struct lx_regs *r);
 long lx_vfork(struct lx_regs *r, uint64_t newsp);              // returns 0 in the child (does not return)
 long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], char *const envp[]);  // -errno
@@ -138,13 +152,14 @@ int lxk_tty_create(int *guest_fd);                    // returns the UI fd; *gue
 void lxk_tty_input(const char *buf, size_t n);        // keystrokes from the terminal view
 size_t lxk_tty_output(const char *in, size_t n, char *out, size_t cap);  // guest output -> terminal bytes
 void lxk_tty_resize(int rows, int cols);
-long lx_tty_read(int fd, void *buf, size_t n);
+long lx_tty_read(int id, int fd, void *buf, size_t n);
 struct iovec;
-long lx_tty_readv(int fd, const struct iovec *iov, int cnt);
-long lx_tty_ioctl(int fd, unsigned long req, void *arg);
-long lx_tty_ioctl_local(unsigned long req, void *arg);
+long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt);
+long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg);
+long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
+long lx_pty_local(int op, int id, int *fd_out);  // K_PTY, server side (tty.c)
 void lx_tty_set_pgrp(int pid);
-void lx_tty_eof_local(void);
+void lx_tty_eof_local(int id);
 // kernel.c: cross-process state (server in the root process, clients elsewhere)
 extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
@@ -160,17 +175,19 @@ void lk_exit(int pid);
 void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
-long lk_tty(unsigned long req, void *arg, size_t len);
+long lk_tty(int id, unsigned long req, void *arg, size_t len);
+long lk_pty(int op, int id, int *fd_out);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
-void lk_tty_eof(int pgrp);
+void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };  // tty: id + 1 (0 console, 1.. ptys); -(id + 1): a pty master
 extern struct lx_file lx_files[LX_MAXFD];
 void lx_fd_init(const int stdio[3], int tty_mask);
 int lx_fd_host(int g);  // host fd, or -1
 int lx_fd_is_tty(int g);
+int lx_fd_tty(int g);  // lx_file.tty of guest fd g (0: none)
 long lx_fd_install(int host, int min, int at, int cloexec, int tty);  // takes ownership; -> guest fd / -errno
 long lx_fd_close(int g);
 long lx_fd_dup(int g, int min, int at, int cloexec);
