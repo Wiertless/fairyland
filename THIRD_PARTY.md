@@ -13,6 +13,7 @@ Nothing is vendored yet. Check each license before vendoring and add a row.
 | iSH | GPL-3.0 | reference only; copying code makes the project GPL-3.0 |
 | zsign | [VERIFY] | signing reference |
 | ldid | [VERIFY] | signing reference |
-| LiveContainer | [VERIFY] | reference for JIT-less signing and LiveProcess |
+| LiveContainer | AGPL-3.0 | reference only (read, not copied): LiveProcess extension setup (Info.plist keys, private NSExtension API) reimplemented in `spikes/app` |
+| pymobiledevice3 | GPL-3.0 [VERIFY] | dev tool only (not shipped): launch/kill apps, push/pull files, mount the DDI over USB |
 | ANGLE | BSD-3-Clause [VERIFY] | G2 |
 | MoltenVK | Apache-2.0 [VERIFY] | G3 |

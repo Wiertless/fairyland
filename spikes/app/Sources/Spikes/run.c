@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <limits.h>
 #include <unistd.h>
 
 static int log_fd = -1;
@@ -44,6 +45,14 @@ void spike_run(enum spike_id id, const struct spike_signer *signer, const char *
 		break;
 	case SPIKE_S2:  snprintf(path, sizeof path, "%s/s2-%u.elf", workdir, arc4random()); spike_s2(spike_log, s, path, 0); break;
 	case SPIKE_S2M: snprintf(path, sizeof path, "%s/s2m-%u.bin", workdir, arc4random()); spike_s2(spike_log, s, path, 1); break;
+	case SPIKE_S5: {
+		// Host side only starts things; its summary is logged ~25 s later. Shared files live in Documents.
+		snprintf(path, sizeof path, "%s/../../Documents", workdir);  // workdir = <container>/tmp/spike
+		char real[1024];
+		spike_s5(realpath(path, real) ? real : path);
+		return;
+	}
+	case SPIKE_S7: spike_mem_probe("S7 app"); break;
 	}
 	spike_log("---- done ----");
 }

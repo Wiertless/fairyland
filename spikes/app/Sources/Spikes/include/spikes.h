@@ -31,6 +31,7 @@ void spike_s1(spike_log_fn log, const struct spike_signer *s, const char *path);
 // macho=1 runs S2': same, but the file is the S1-style Mach-O, mapped by us instead of dyld.
 void spike_s2(spike_log_fn log, const struct spike_signer *s, const char *path, int macho);
 
+extern const char *spike_ents_source;
 int spike_borrow_own_entitlements(spike_log_fn log, struct spike_signer *s);
 
 // Shared with the off-device test (sign.c).

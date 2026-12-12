@@ -4,10 +4,22 @@ import PackageDescription
 let package = Package(
     name: "FairySpikes",
     platforms: [.iOS(.v17)],
-    products: [.library(name: "FairySpikes", targets: ["FairySpikes"])],
+    products: [
+        .library(name: "FairySpikes", targets: ["FairySpikes"]),       // the app
+        .library(name: "FairySpikesS5", targets: ["FairySpikesS5"]),   // S5 app extension
+    ],
     targets: [
-        .target(name: "Spikes", cSettings: [.unsafeFlags(["-std=c17"])]),
-        .target(name: "FairySpikes", dependencies: ["Spikes"], resources: [.copy("Resources")]),  // Resources/dev.p12: make_p12.sh
+        .target(name: "Spikes", cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc"])]),
+        // Resources/dev.p12 comes from make_p12.sh (gitignored).
+        .target(name: "SpikeKit", dependencies: ["Spikes"], resources: [.copy("Resources")]),
+        .target(name: "FairySpikes", dependencies: ["Spikes", "SpikeKit"],
+                // S5Context is named only in the extension's Info.plist (NSExtensionContextHostClass).
+                linkerSettings: [.unsafeFlags(["-Xlinker", "-u", "-Xlinker", "_OBJC_CLASS_$_S5Context"])]),
+        .target(name: "FairySpikesS5", dependencies: ["Spikes", "SpikeKit"],
+                // Entry is Foundation's _NSExtensionMain and S5Handler is named only in Info.plist, so LLD dead-strips
+                // all our code (it ignores __attribute__((used)) no-dead-strip marks). -u makes the class a live root.
+                linkerSettings: [.unsafeFlags(["-Xlinker", "-u", "-Xlinker", "_OBJC_CLASS_$_S5Handler",
+                                               "-Xlinker", "-u", "-Xlinker", "_OBJC_CLASS_$_S5Context"])]),
     ],
     swiftLanguageModes: [.v5]
 )

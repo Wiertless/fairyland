@@ -5,7 +5,7 @@
 set -eu
 team=$1
 src=$HOME/.config/xtool/data/$team
-out=$(dirname "$0")/Sources/FairySpikes/Resources/dev.p12
+out=$(dirname "$0")/Sources/SpikeKit/Resources/dev.p12
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 umask 077

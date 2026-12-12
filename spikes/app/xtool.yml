@@ -1,3 +1,9 @@
 version: 1
 bundleID: com.fairyland.spikes
+product: FairySpikes
 infoPath: Info.plist
+entitlementsPath: Support/App.entitlements
+extensions:
+  - product: FairySpikesS5
+    infoPath: Support/S5-Info.plist
+    entitlementsPath: Support/S5.entitlements

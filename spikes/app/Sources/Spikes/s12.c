@@ -47,16 +47,24 @@ static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 1
 
 // Reads our own executable's SuperBlob and points s->ents/ents_der/ident at copies of its entitlements and
 // CodeDirectory identifier. Returns 0 if both entitlement blobs were found.
+const char *spike_ents_source;  // NULL = this process's executable; else another signed Mach-O (e.g. the host app)
+
 int spike_borrow_own_entitlements(spike_log_fn log, struct spike_signer *s) {
 #ifdef __APPLE__
-	const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+	const char *path = spike_ents_source ? spike_ents_source : _dyld_get_image_name(0);
+	int fd = open(path, O_RDONLY);
+	uint8_t hdr[0x8000];
+	if (fd < 0 || pread(fd, hdr, sizeof hdr, 0) < (ssize_t)sizeof(struct mach_header_64)) {
+		log("  entitlement source %s unreadable: %s", path, strerror(errno)); if (fd >= 0) close(fd); return -1;
+	}
+	const struct mach_header_64 *mh = (const struct mach_header_64 *)hdr;
 	const struct load_command *lc = (const struct load_command *)(mh + 1);
 	const struct linkedit_data_command *cs = NULL;
-	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
+	for (uint32_t i = 0; i < mh->ncmds && (const uint8_t *)lc < hdr + sizeof hdr - 8;
+	     i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
 		if (lc->cmd == LC_CODE_SIGNATURE) cs = (const struct linkedit_data_command *)lc;
-	if (!cs) { log("  own signature: no LC_CODE_SIGNATURE"); return -1; }
+	if (!cs) { log("  own signature: no LC_CODE_SIGNATURE"); close(fd); return -1; }
 	uint8_t *sb = malloc(cs->datasize);
-	int fd = open(_dyld_get_image_name(0), O_RDONLY);
 	ssize_t got = pread(fd, sb, cs->datasize, cs->dataoff);
 	close(fd);
 	if (got != (ssize_t)cs->datasize || rd32(sb) != 0xfade0cc0) { log("  own signature: unreadable"); free(sb); return -1; }
@@ -68,7 +76,8 @@ int spike_borrow_own_entitlements(spike_log_fn log, struct spike_signer *s) {
 		if (type == 7) { s->ents_der = b; s->ents_der_len = rd32(b + 4); }
 		if (type == 0) s->ident = (const char *)b + rd32(b + 20);  // CodeDirectory identOffset
 	}
-	log("  own signature: ident=%s ents=%zu der=%zu", s->ident ? s->ident : "?", s->ents_len, s->ents_der_len);
+	log("  %s signature: ident=%s ents=%zu der=%zu", spike_ents_source ? "borrowed" : "own",
+	    s->ident ? s->ident : "?", s->ents_len, s->ents_der_len);
 	return s->ents && s->ents_der ? 0 : -1;  // sb stays allocated: the signer points into it
 #else
 	(void)log; (void)s;

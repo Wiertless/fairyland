@@ -64,3 +64,8 @@ The profile expires after 7 days; re-run to renew. Don't share an IPA built with
 `sh test/run.sh` builds `Sources/Spikes/sign.c` with OpenSSL. It signs both images with a throwaway
 certificate, checks the CMS signature with `openssl cms -verify`, and checks the Mach-O with `llvm-objdump`.
 This proves the blobs are well-formed. It does **not** prove that iPadOS accepts them: that is what the spikes test.
+
+## Hands-free (no taps on the iPad)
+`sh devloop.sh S5[,S7,...] [wait-s] [--no-install]` in the `dev` toolbox: kills the app, installs, pushes
+`Documents/autorun.txt`, launches it, prints the run's log. Needs pymobiledevice3 (`~/.local/opt/pmd3`) and the DDI
+mounted once per iPad boot (`pymobiledevice3 mounter auto-mount`). The iPad must be unlocked; the app disables auto-lock.

@@ -8,4 +8,4 @@ xtool/
 *.ipa
 .sourcekit-lsp/
 .bsp/
-spikes/app/Sources/FairySpikes/Resources/
+spikes/app/Sources/SpikeKit/Resources/
