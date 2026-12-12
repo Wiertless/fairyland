@@ -162,7 +162,8 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = -38;
 	if (lxk_cfg->strace || !h) {
 		const char *n = nr >= 0 && (size_t)nr < sizeof NAMES / sizeof *NAMES && NAMES[nr] ? NAMES[nr] : "?";
-		LOG("[lxk %d] %s(%ld)(%#llx, %#llx, %#llx, %#llx) = %ld%s", lx_getpid(), n, nr, (unsigned long long)r->x[0],
+		LOG("[lxk %d/%d] %s(%ld)(%#llx, %#llx, %#llx, %#llx) = %ld%s", lx_getpid(), lx_self() ? lx_self()->tid : 0, n, nr,
+		    (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2], (unsigned long long)r->x[3], v,
 		    h ? "" : " (unimplemented)");
 	}
