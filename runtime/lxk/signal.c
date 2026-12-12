@@ -318,8 +318,11 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	    (unsigned long long)uc->uc_mcontext->__ss.__lr, (long long)(uc->uc_mcontext->__ss.__lr - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
 	const struct lx_vma *v = lx_vm_find((uint64_t)si->si_addr);
-	if (v) LOG("[lxk]   fault address in mapping %#llx-%#llx kind %d prot %d", (unsigned long long)v->start,
-	           (unsigned long long)v->end, v->kind, v->prot);
+	if (v) LOG("[lxk]   fault address in mapping %#llx-%#llx kind %d prot %d %s+%#llx", (unsigned long long)v->start,
+	           (unsigned long long)v->end, v->kind, v->prot, v->path ? v->path : "(anon)",
+	           (unsigned long long)((uint64_t)si->si_addr - v->start + (uint64_t)v->off));
+	const struct lx_vma *pv = lx_vm_find(uc->uc_mcontext->__ss.__pc);
+	if (pv && (pv->prot & 1)) LOG("[lxk]   insn at pc %08x", *(const uint32_t *)uc->uc_mcontext->__ss.__pc);
 	else LOG("[lxk]   fault address outside every mapping");
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
