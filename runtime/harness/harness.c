@@ -321,10 +321,10 @@ void lx_main(uint64_t *sp0) {
 		lx_harness_lo = (uint64_t)__executable_start;
 		lx_harness_hi = (uint64_t)_end;
 		lx_stomp_on = 1;
-		struct ksigaction sa = {lx_stomp_handler, 0x4 /*SA_SIGINFO*/ | 0x04000000 /*SA_RESTORER*/ | 0x10000000 /*SA_RESTART*/,
+		struct ksigaction sa = {lx_stomp_handler, 0x4 /*SA_SIGINFO*/ | 0x04000000 /*SA_RESTORER*/ | 0x10000000 /*SA_RESTART*/ | 0x08000000 /*SA_ONSTACK: Go stacks have no room for a frame*/,
 		                        lx_sigreturn, 0};
 		if (sys6(SYS_rt_sigaction, STOMP_SIG, (long)&sa, 0, 8, 0, 0)) die("rt_sigaction failed");
-		struct ksigaction cr = {lx_crash_handler, 0x4 | 0x04000000, lx_sigreturn, 0};
+		struct ksigaction cr = {lx_crash_handler, 0x4 | 0x04000000 | 0x08000000, lx_sigreturn, 0};
 		sys6(SYS_rt_sigaction, 11, (long)&cr, 0, 8, 0, 0);
 		sys6(SYS_rt_sigaction, 7, (long)&cr, 0, 8, 0, 0);
 		sys6(SYS_rt_sigaction, 4, (long)&cr, 0, 8, 0, 0);
