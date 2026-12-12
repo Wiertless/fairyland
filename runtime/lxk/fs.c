@@ -48,6 +48,8 @@ static void tty_stat(struct stat *st, int pts) {
 	st->st_rdev = pts <= -10 ? makedev(13, 64 + (-10 - pts)) : pts == -3 ? makedev(226, 0) : pts == -2 ? makedev(5, 2)
 	              : pts == -1 ? makedev(4, 1) : makedev(136, pts);
 	st->st_ino = 0x7700 + (ino_t)(pts + 100);
+	st->st_dev = makedev(0, 5);  // one "devtmpfs" for path stat and fd fstat alike (ttyname compares dev + ino)
+	st->st_nlink = 1;
 }
 static int dev_of(int ty) {
 	return ty >= LX_DEV_INPUT ? -10 - (ty - LX_DEV_INPUT) : ty == LX_DEV_DRM ? -3 : ty < 0 ? -2 : ty - 2;
