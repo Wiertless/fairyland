@@ -19,7 +19,7 @@ let package = Package(
         .target(name: "SwiftTerm", path: "Vendor/SwiftTerm", exclude: ["LICENSE.txt"]),
         .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2"],
                 cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
-                                            "-I\(here)/../../tools/lxconv", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk"])],
+                                            "-I\(here)/../../tools/lxconv", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk", "-O2"])],
                 linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
                                  .linkedFramework("IOSurface"), .linkedFramework("UIKit"), .linkedLibrary("resolv")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).

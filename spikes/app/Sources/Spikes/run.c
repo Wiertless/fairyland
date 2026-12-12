@@ -33,7 +33,7 @@ __attribute__((format(printf, 1, 2))) static void spike_log(const char *fmt, ...
 void spike_run(enum spike_id id, const struct spike_signer *signer, const char *workdir) {
 	char path[1024];
 	struct spike_signer copy = *signer, *s = &copy;
-	if (id == SPIKE_S1 || id == SPIKE_S2 || id == SPIKE_S2M || id == SPIKE_S4 || id == SPIKE_M2 || id == SPIKE_TERM || id == SPIKE_LXCHILD) spike_borrow_own_entitlements(spike_log, s);
+	if (id == SPIKE_S1 || id == SPIKE_S2 || id == SPIKE_S2M || id == SPIKE_S4 || id == SPIKE_M2 || id == SPIKE_TERM || id == SPIKE_LXCHILD || id == SPIKE_BENCH) spike_borrow_own_entitlements(spike_log, s);
 	switch (id) {
 	case SPIKE_S3A: spike_s3a(spike_log); break;
 	case SPIKE_S3B: spike_s3b(spike_log); break;
@@ -71,6 +71,13 @@ void spike_run(enum spike_id id, const struct spike_signer *signer, const char *
 		snprintf(docs, sizeof docs, "%s/../../Documents", workdir);
 		snprintf(lib, sizeof lib, "%s/../../Library", workdir);
 		spike_term(spike_log, s, realpath(docs, real) ? real : docs, realpath(lib, real2) ? real2 : lib);
+		break;
+	}
+	case SPIKE_BENCH: {
+		char docs[1024], lib[1024], real[1024], real2[1024];
+		snprintf(docs, sizeof docs, "%s/../../Documents", workdir);
+		snprintf(lib, sizeof lib, "%s/../../Library", workdir);
+		spike_bench(spike_log, s, realpath(docs, real) ? real : docs, realpath(lib, real2) ? real2 : lib);
 		break;
 	}
 	case SPIKE_M2: {

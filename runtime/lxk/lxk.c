@@ -72,7 +72,12 @@ __asm__(
 	"  stp q8, q9, [x9, #128]\n  stp q10, q11, [x9, #160]\n  stp q12, q13, [x9, #192]\n  stp q14, q15, [x9, #224]\n"
 	"  stp q16, q17, [x9, #256]\n  stp q18, q19, [x9, #288]\n  stp q20, q21, [x9, #320]\n  stp q22, q23, [x9, #352]\n"
 	"  stp q24, q25, [x9, #384]\n  stp q26, q27, [x9, #416]\n  stp q28, q29, [x9, #448]\n  stp q30, q31, [x9, #480]\n"
-	"  mov x0, sp\n  mov x29, sp\n  bl _lxk_syscall\n  str x0, [sp, #0]\n"
+	"  mov x0, sp\n  mov x29, sp\n"
+	"  ldr x9, [x16, #24]\n  cbz x9, 1f\n"                          // lx_thread.pad[0]: lxk stack top
+	"  mov x10, sp\n  mov sp, x9\n  stp x10, x30, [sp, #-16]!\n"     // C code on the lxk stack
+	"  bl _lxk_syscall\n  ldp x10, x30, [sp], #16\n  mov sp, x10\n  b 2f\n"
+	"1:  bl _lxk_syscall\n"
+	"2:  str x0, [sp, #0]\n"
 	"  add x9, sp, #272\n"
 	"  ldp q0, q1, [x9, #0]\n  ldp q2, q3, [x9, #32]\n  ldp q4, q5, [x9, #64]\n  ldp q6, q7, [x9, #96]\n"
 	"  ldp q8, q9, [x9, #128]\n  ldp q10, q11, [x9, #160]\n  ldp q12, q13, [x9, #192]\n  ldp q14, q15, [x9, #224]\n"
@@ -185,6 +190,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	lx_signal_reset();
 	lx_signal_init();
 	status = -1;
+	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
 	lx_signal_fini();
 	lx_fd_fini();
@@ -214,6 +220,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_signal_init();
 	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
+	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
 		lxk_resume_q(&regs.r);

@@ -130,7 +130,13 @@ static int launch(NSFileHandle *sock) {
 			}];
 		});
 		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) pid = -11;
+		if (pid <= 0) spike_note([NSString stringWithFormat:@"[lxproc] job %d: launch failed (%d)", job, pid].UTF8String);
 		if (pid <= 0) @synchronized (jobs) { [jobs removeObjectForKey:@(job)]; }
+		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+			// a child that never fetched its job: closing the socket closes the fds in flight in it, among them
+			// the status pipe's write end, so the parent's wait ends instead of hanging
+			@synchronized (jobs) { [jobs removeObjectForKey:@(job)]; }
+		});
 	});
 	return pid;
 }
@@ -139,8 +145,11 @@ static int launch(NSFileHandle *sock) {
 - (void)hello:(int)idx reply:(void (^)(NSFileHandle *))reply { reply(nil); }
 - (void)surface:(IOSurface *)surface reply:(void (^)(void))reply { reply(); }
 - (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *))reply {
+	// Not removed here: the extension gives up on a slow reply and asks again (a busy device), and the job's
+	// messages stay unread in the socket until someone receives them. Jobs expire 60 s after launch instead.
 	NSFileHandle *h;
-	@synchronized (jobs) { h = jobs[@(job)]; [jobs removeObjectForKey:@(job)]; }
+	@synchronized (jobs) { h = jobs[@(job)]; }
+	if (!h) spike_note([NSString stringWithFormat:@"[lxproc] fetch of unknown job %d", job].UTF8String);
 	reply(h);
 }
 - (void)lxKernelConn:(void (^)(NSFileHandle *))reply {
@@ -201,7 +210,9 @@ int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds
 // the request has started, and a message that arrives before that is never answered.
 int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds) {
 	is_ext = 1;
-	NSXPCConnection *aux = [(__bridge NSExtensionContext *)context _auxiliaryConnection];
+	NSXPCConnection *aux = nil;
+	for (int i = 0; i < 100 && !(aux = [(__bridge NSExtensionContext *)context _auxiliaryConnection]); i++)
+		usleep(50000);  // [VERIFY] seen missing at first under quick successive starts (11th spawn of a burst)
 	if (!aux) return -1;
 	app_proxy = [aux remoteObjectProxyWithErrorHandler:^(NSError *e) {
 		spike_note([NSString stringWithFormat:@"[lxproc] aux XPC error: %@", e].UTF8String);
@@ -213,11 +224,11 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, in
 			fd = h ? fcntl(h.fileDescriptor, F_DUPFD_CLOEXEC, 3) : -1;
 			dispatch_semaphore_signal(done);
 		}];
-		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC))) continue;
-		if (fd < 0) return -1;
+		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC))) continue;
+		if (fd < 0) return -2;  // the app does not know the job
 		int r = recv_job(fd, img, status, kfd, fds, nfds);
 		close(fd);
-		if (r) return r;
+		if (r) return -3;
 		__block int k = -1;
 		dispatch_semaphore_t kd = dispatch_semaphore_create(0);
 		[app_proxy lxKernelConn:^(NSFileHandle *h) {
@@ -226,7 +237,7 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, in
 		}];
 		dispatch_semaphore_wait(kd, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
 		*kfd = k;
-		return k >= 0 ? 0 : -1;
+		return k >= 0 ? 0 : -4;
 	}
-	return -1;
+	return -5;  // no reply at all
 }

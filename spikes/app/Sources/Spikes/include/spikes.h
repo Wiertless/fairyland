@@ -34,6 +34,7 @@ void spike_s2(spike_log_fn log, const struct spike_signer *s, const char *path, 
 // S4: lxconv-converted static busybox (Documents/s4-busybox.elf), wrapped + signed on device, run to exit.
 void spike_s4(spike_log_fn log, const struct spike_signer *s, const char *docs, const char *workdir);
 void spike_m2(spike_log_fn log, const struct spike_signer *s, const char *docs, const char *lib);
+void spike_bench(spike_log_fn log, const struct spike_signer *s, const char *docs, const char *lib);
 void spike_term(spike_log_fn log, const struct spike_signer *s, const char *docs, const char *lib);
 
 extern const char *spike_ents_source;

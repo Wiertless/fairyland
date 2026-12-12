@@ -83,6 +83,30 @@ _(newest first)_
 - NSXPC reply carrying NSArray of NSFileHandle → error 4101; one NSFileHandle (an AF_UNIX datagram socket) plus
   SCM_RIGHTS over it works.
 - Guest process start (extension launch + fork/exec image) ≈ 100-200 ms on device.
+
+### 2026-12-12 benchmark: native iOS vs Linux guest under lxk (iPad13,16, same source + clang -O2, same run)
+`runtime/lxk/test/guest/bench.c`; spike app button/autorun BENCH (native copy built in the app, guest copy
+`/opt/lxtest/bench` converted with lxconv). Native Linux cannot run on this iPad; native iOS is the same CPU.
+
+| test | native iOS | lxk guest |
+|---|---|---|
+| int-mix | 483 Mops/s | 490 Mops/s |
+| fp-matmul 384² | 12.7 GFLOP/s | 3.6 GFLOP/s (x18 rewritten in the inner loop); 12.5 with `-ffixed-x18` |
+| memcpy 32 MiB | 28.9 GB/s | 28.3 GB/s |
+| random load latency 64 MiB | 77 ns | 77 ns |
+| quicksort 4M ints | 273 ms | 272 ms |
+| getppid | 114 ns (real syscall) | 23 ns (answered in lxk) |
+| clock_gettime | 21 ns | 57 ns (no vDSO: trap into lxk) |
+| read 1 B /dev/zero | 361 ns | 386 ns |
+| pipe 1 B round trip | 462 ns | 524 ns |
+| pthread create+join | 18 µs | 25 µs |
+| mutex/condvar ping-pong | 2.7 µs | 3.1 µs |
+| fork+exit+wait | — | 111 ms (extension process start) |
+| posix_spawn /bin/true + wait | — | 104 ms |
+
+Compute and memory run at native speed. Costs: x18 rewriting in hot loops (stub calls; register renaming in
+lxconv would remove it), syscalls +5-15 %, clock_gettime 2.7× (a vDSO-like fast path would fix it), process start
+~100 ms (pre-started extension pool).
 - An extension request's handler runs on a GCD worker thread; a guest run there never saw signals (^C/kill
   delivered to the process, but lxk's pthread_kill kick did nothing; cause assumed: workqueue threads reject
   pthread_kill [VERIFY]). Running the guest on a plain pthread fixed it.

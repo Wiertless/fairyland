@@ -39,13 +39,13 @@ struct FairySpikesApp: App {
         } else if let i = args.firstIndex(of: "--run"), i + 1 < args.count {
             let ids: [String: spike_id] = ["S1": SPIKE_S1, "S2": SPIKE_S2, "S2M": SPIKE_S2M,
                                            "S3A": SPIKE_S3A, "S3B": SPIKE_S3B, "S3C": SPIKE_S3C,
-                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9, "S4": SPIKE_S4, "M2": SPIKE_M2]
+                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9, "S4": SPIKE_S4, "M2": SPIKE_M2, "BENCH": SPIKE_BENCH]
             let todo = args[i + 1].uppercased().split(separator: ",").compactMap { ids[String($0)] }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 spike_note("auto-run: \(args[i + 1])")
                 let identity = loadIdentity() ?? bundledIdentity()
                 // M2 starts extension processes, which needs the main queue free: run it on a thread
-                let main = todo.filter { $0 != SPIKE_M2 }, bg = todo.filter { $0 == SPIKE_M2 }
+                let main = todo.filter { $0 != SPIKE_M2 && $0 != SPIKE_BENCH }, bg = todo.filter { $0 == SPIKE_M2 || $0 == SPIKE_BENCH }
                 for id in main { run(id, identity: identity) }
                 if !bg.isEmpty { Thread { for id in bg { run(id, identity: identity) } }.start() }
             }

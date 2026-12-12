@@ -118,6 +118,58 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	log("M2 %d/%d passed -> %s", pass, total, pass == total ? "PASS" : "FAIL");
 }
 
+// ---- BENCH: the same benchmark as native iOS code and as a Linux guest under lxk ----
+
+int bench_main(void (*e)(const char *));  // lxbench.c (runtime/lxk/test/guest/bench.c, BENCH_NATIVE)
+static spike_log_fn bench_log;
+static void bench_native_line(const char *s) { bench_log("native %s", s); }
+
+void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
+	char root[1024], cache[1024];
+	if (prepare_root(log, docs, lib, root, cache)) return;
+	struct lx_signer s;
+	memcpy(&s, ss, sizeof s);
+	lxproc_host_init(lib, docs);
+#ifdef __OPTIMIZE__
+	log("BENCH native code built optimized");
+#else
+	log("BENCH native code built WITHOUT optimization: numbers are not comparable");
+#endif
+	bench_log = log;
+	bench_main(bench_native_line);
+	char dflag[1100];
+	snprintf(dflag, sizeof dflag, "%s/strace", docs);
+	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn,
+	                         .strace = access(dflag, F_OK) == 0};
+	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
+	char *argv[] = {"/opt/lxtest/bench", NULL};
+	char src[1100], dst[1100];  // Documents/bench (pushed by devloop) replaces the rootfs copy, rootfs untouched
+	snprintf(src, sizeof src, "%s/bench", docs);
+	snprintf(dst, sizeof dst, "%s/opt/lxtest/bench", root);
+	int sf = open(src, O_RDONLY);
+	if (sf >= 0) {
+		int df = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+		char cb[65536];
+		ssize_t n;
+		while (df >= 0 && (n = read(sf, cb, sizeof cb)) > 0) if (write(df, cb, (size_t)n) != n) break;
+		if (df >= 0) close(df);
+		close(sf);
+	}
+	char out[1024];
+	snprintf(out, sizeof out, "%s/fairyland/out.txt", lib);
+	int o = open(out, O_RDWR | O_CREAT | O_TRUNC, 0644), s1 = dup(1), s2 = dup(2);
+	fflush(stdout); fflush(stderr);
+	dup2(o, 1); dup2(o, 2);
+	int st = lxk_run(&cfg, argv, envp);
+	dup2(s1, 1); dup2(s2, 2); close(s1); close(s2);
+	char buf[8192] = "";
+	ssize_t k = pread(o, buf, sizeof buf - 1, 0);
+	close(o);
+	buf[k > 0 ? k : 0] = 0;
+	for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) log("lxk    %s", l);
+	log("BENCH done (guest status %d)", st);
+}
+
 // ---- lxk processes on iOS (lxproc.m) ----
 
 static struct { int img, status, kfd, nfds, fds[LX_MAXFD]; char lib[1024]; } child;

@@ -218,6 +218,7 @@ static void *thread_main(void *p) {
 	sigaltstack(&as, NULL);
 	jmp_buf jb;
 	t->exit_jb = &jb;
+	lx_set_kstack(t);
 	if (!_setjmp(jb)) lxk_resume(&r);
 	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);

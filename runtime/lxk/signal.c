@@ -295,6 +295,10 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	    hs, si->si_addr, t ? t->tid : -1, (unsigned long long)pc, (long long)(pc - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__lr, (long long)(uc->uc_mcontext->__ss.__lr - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
+	const struct lx_vma *v = lx_vm_find((uint64_t)si->si_addr);
+	if (v) LOG("[lxk]   fault address in mapping %#llx-%#llx kind %d prot %d", (unsigned long long)v->start,
+	           (unsigned long long)v->end, v->kind, v->prot);
+	else LOG("[lxk]   fault address outside every mapping");
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
 

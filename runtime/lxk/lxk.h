@@ -17,6 +17,7 @@ struct lx_regs {
 
 struct lx_thread {
 	uint64_t x18, tp, syscall, pad[5];  // ABI prefix: lx_abi.h, read by signed stubs
+	// pad[0] = kstack: top of the host stack lxk_entry runs lxk's C code on (lx_set_kstack); 0 = the guest's
 	// lxk-private from here
 	int tid;
 	uint64_t clear_child_tid;
@@ -203,6 +204,9 @@ void lx_signal_thread(struct lx_thread *t, int sig);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // lxk.c asm
 void lxk_entry(void);
+// lxk code runs on the host thread's own stack below the caller's frame, not on the guest stack: a guest stack
+// can be tiny (musl's posix_spawn child gets ~5 KB inside its parent's frame) and Linux never writes to it.
+#define lx_set_kstack(t) ((t)->pad[0] = ((uint64_t)__builtin_frame_address(0) - 4096) & ~15ull)
 void lxk_enter(uint64_t sp, uint64_t pc) __attribute__((noreturn));
 void lxk_resume(const struct lx_regs *r) __attribute__((noreturn));
 void lxk_resume_q(const struct lx_regs *r) __attribute__((noreturn));  // also q0-q31 from LX_REGS_V(r)

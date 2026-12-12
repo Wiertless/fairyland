@@ -16,8 +16,9 @@ private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtens
     let libPath = lib.map { $0.deletingLastPathComponent().path } ?? (info["libPath"] as? String ?? "")  // bookmark = Library/fairyland
     let ctx = Unmanaged.passUnretained(context).toOpaque()
     DispatchQueue.global().async {
-        if spike_lxchild_prepare(ctx, Int32(job), libPath) != 0 {
-            spike_note("[lxproc pid \(getpid())] job \(job): fetch failed (lib \(lib != nil))")
+        let r = spike_lxchild_prepare(ctx, Int32(job), libPath)
+        if r != 0 {
+            spike_note("[lxproc pid \(getpid())] job \(job): fetch failed \(r) (lib \(lib != nil))")
         } else if let app = info["appExecutable"] as? String {
             app.withCString { p in
                 spike_ents_source = p  // code signed here must carry the app's entitlements + identifier (S5)
