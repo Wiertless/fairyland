@@ -24,18 +24,18 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode
 			return lx_map_exec(fd, addr, len, off, fixed);
 		}
-		int f = (fl & L_MAP_SHARED ? MAP_SHARED : MAP_PRIVATE) | (fl & L_MAP_ANON ? MAP_ANON : 0) | (fixed ? MAP_FIXED : 0);
 		// shortcut: MAP_FIXED_NOREPLACE treated as MAP_FIXED (only used by ldso into its own reservation)
-		void *p = mmap((void *)addr, len, prot, f, fl & L_MAP_ANON ? -1 : fd, (off_t)off);
-		return p == MAP_FAILED ? lx_err(errno) : (long)p;
+		int sh = (fl & L_MAP_SHARED) != 0;
+		return lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
+		                 sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
 	}
 	case 215: {
 		// musl's __unmapself unmaps the running thread's stack, then exits: the svc stub still needs that stack.
 		struct lx_thread *t = lx_self();
 		if (t != lx_main_thread && r->sp >= addr && r->sp - addr < len) { t->unmap_addr = addr; t->unmap_len = len; return 0; }
-		return munmap((void *)addr, len) ? lx_err(errno) : 0;
+		return lx_vm_unmap(addr, len);
 	}
-	case 226: return mprotect((void *)addr, len, prot) ? lx_err(errno) : 0;
+	case 226: return lx_vm_protect(addr, len, prot);
 	case 233: return 0;    // madvise: advisory
 	case 214: return -12;  // brk: ENOMEM, musl falls back to mmap
 	case 216: return -12;  // mremap: ENOMEM, callers fall back to copy

@@ -47,6 +47,24 @@ struct lx_thread *lx_find_thread(int tid) {
 	return t;
 }
 
+// Copies a NULL-terminated string vector into one host allocation (execve args live in the old image).
+static char **dupvec(char *const *v) {
+	size_t n = 0, bytes = 0;
+	while (v && v[n]) bytes += strlen(v[n++]) + 1;
+	char **out = malloc(sizeof *out * (n + 1) + bytes), *s = (char *)(out + n + 1);
+	for (size_t i = 0; i < n; i++) { out[i] = s; s = stpcpy(s, v[i]) + 1; }
+	out[n] = NULL;
+	return out;
+}
+
+int lx_thread_count(void) {
+	pthread_mutex_lock(&reg);
+	int n = 0;
+	for (struct lx_thread *t = threads; t; t = t->next) n++;
+	pthread_mutex_unlock(&reg);
+	return n;
+}
+
 struct lx_thread *lx_find_first_unblocked(uint64_t bit) {
 	pthread_mutex_lock(&reg);
 	struct lx_thread *t = threads;
@@ -154,7 +172,7 @@ static void *thread_main(void *p) {
 	if (!_setjmp(jb)) lxk_resume(&r);
 	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
-	if (t->unmap_len) munmap((void *)t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
+	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
 	if (t->clear_child_tid) {
 		atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
 		futex_wake(t->clear_child_tid, 1, 0, 0);
@@ -242,12 +260,24 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		thread_exit(t);
 	case 94: lx_exit_group((int)r->x[0] & 0xff);
 	case 221: {  // execve in this process: load the new image and jump to it
-		// shortcut: old mappings and other threads are not torn down yet (M4 does it properly)
+		// shortcut: other threads are not killed; with more than one thread the old image is left mapped
 		uint64_t entry, sp;
 		extern char lx_exe_path[];
-		int e = lx_load((const char *)r->x[0], (char *const *)r->x[1], (char *const *)r->x[2], &entry, &sp);
-		if (e) return e;
-		strncpy(lx_exe_path, (const char *)r->x[0], 1023);
+		char hp[1200], *path = strdup((const char *)r->x[0]);
+		char **av = dupvec((char *const *)r->x[1]), **ev = dupvec((char *const *)r->x[2]);
+		int e = lx_path(-100, path, hp, sizeof hp);
+		if (!e && access(hp, X_OK)) e = (int)lx_err(errno);
+		if (!e) {
+			// past the point of no return: the old image goes, except the stack lxk is running on right now
+			const struct lx_vma *stk = lx_vm_find(r->sp);
+			if (lx_thread_count() == 1) lx_vm_reset(stk ? stk->start : 0, stk ? stk->end : 0);
+			e = lx_load(path, av, ev, &entry, &sp);
+			if (e) { LOG("[lxk] execve %s: load failed %d after teardown", path, e); lx_exit_group(-1000 - 11); }
+		}
+		free(av); free(ev);
+		if (e) { free(path); return e; }
+		strncpy(lx_exe_path, path, 1023);
+		free(path);
 		lx_fd_exec();
 		t->tp = 0;
 		t->in_sys = 0;

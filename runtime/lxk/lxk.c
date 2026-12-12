@@ -145,6 +145,8 @@ void lx_fs_init(void);
 
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]) {
 	lxk_cfg = cfg;
+	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
+	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_fs_init();
 	static const int std012[3] = {0, 1, 2};
 	const int *sio = cfg->stdio[0] | cfg->stdio[1] | cfg->stdio[2] ? cfg->stdio : std012;

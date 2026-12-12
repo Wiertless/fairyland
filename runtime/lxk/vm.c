@@ -1,0 +1,191 @@
+// Guest address space: one PROT_NONE reservation (the arena) per host process; every guest mapping is placed
+// inside it with MAP_FIXED and recorded. fork (M4) rebuilds the same layout at the same addresses in a fresh
+// process: anon/private memory from a copy, code from the same signed wrappers, shared memory from its fd.
+// Unmapped ranges go back to PROT_NONE so nothing else (host malloc, dyld) can land in the arena.
+#include "lxk.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define PG 0x4000ull
+#define TRUNC(x) ((x) & ~(PG - 1))
+#define ROUND(x) (((x) + PG - 1) & ~(PG - 1))
+
+uint64_t lx_arena_lo, lx_arena_hi;
+struct lx_vma *lx_vmas;
+int lx_nvma;
+static int cap;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Reserves the arena. want != 0: exactly there (fork child). [VERIFY] how much VA an iOS app/extension may
+// reserve without the extended-virtual-addressing entitlement: we try 16 GiB, then halve down to 1 GiB.
+int lx_vm_init(uint64_t want, uint64_t want_size) {
+	if (lx_arena_lo) return want && want != lx_arena_lo ? -1 : 0;
+	for (uint64_t sz = want ? want_size : 16ull << 30; sz >= (1ull << 30); sz >>= 1) {
+		void *p = mmap((void *)want, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON | (want ? MAP_FIXED : 0), -1, 0);
+		if (p == MAP_FAILED) { if (want) return -1; continue; }
+		lx_arena_lo = (uint64_t)p;
+		lx_arena_hi = lx_arena_lo + sz;
+		LOG("[lxk] arena %#llx-%#llx (%llu MiB)", (unsigned long long)lx_arena_lo, (unsigned long long)lx_arena_hi,
+		    (unsigned long long)(sz >> 20));
+		return 0;
+	}
+	return -1;
+}
+
+static void vma_free(struct lx_vma *v) {
+	if (v->fd >= 0) close(v->fd);
+	free(v->path);
+}
+
+// Removes [s,e) from the records, splitting at the edges. Caller holds lock.
+static int carve(uint64_t s, uint64_t e) {
+	for (int i = 0; i < lx_nvma; i++) {
+		struct lx_vma *v = &lx_vmas[i];
+		if (v->end <= s || v->start >= e) continue;
+		if (v->start < s && v->end > e) {  // split in two
+			if (lx_nvma == cap) {
+				int nc = cap ? cap * 2 : 256;
+				struct lx_vma *n = realloc(lx_vmas, sizeof *n * (size_t)nc);
+				if (!n) return -12;
+				lx_vmas = n; cap = nc; v = &lx_vmas[i];
+			}
+			memmove(v + 1, v, sizeof *v * (size_t)(lx_nvma - i));
+			lx_nvma++;
+			struct lx_vma *hi = v + 1;
+			hi->start = e;
+			hi->off += (int64_t)(e - v->start);
+			hi->fd = v->fd >= 0 ? fcntl(v->fd, F_DUPFD_CLOEXEC, 3) : -1;
+			hi->path = v->path ? strdup(v->path) : NULL;
+			v->end = s;
+			return 0;
+		}
+		if (v->start < s) { v->end = s; continue; }
+		if (v->end > e) { v->off += (int64_t)(e - v->start); v->start = e; continue; }
+		vma_free(v);
+		memmove(v, v + 1, sizeof *v * (size_t)(lx_nvma - i - 1));
+		lx_nvma--;
+		i--;
+	}
+	return 0;
+}
+
+static int insert(const struct lx_vma *nv) {  // caller holds lock; [start,end) already carved
+	if (lx_nvma == cap) {
+		int nc = cap ? cap * 2 : 256;
+		struct lx_vma *n = realloc(lx_vmas, sizeof *n * (size_t)nc);
+		if (!n) return -12;
+		lx_vmas = n; cap = nc;
+	}
+	int i = 0;
+	while (i < lx_nvma && lx_vmas[i].start < nv->start) i++;
+	memmove(&lx_vmas[i + 1], &lx_vmas[i], sizeof *lx_vmas * (size_t)(lx_nvma - i));
+	lx_vmas[i] = *nv;
+	lx_nvma++;
+	return 0;
+}
+
+static int range_free(uint64_t s, uint64_t e) {
+	if (s < lx_arena_lo || e > lx_arena_hi || e <= s) return 0;
+	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].start < e && lx_vmas[i].end > s) return 0;
+	return 1;
+}
+
+// Highest free gap of len bytes (Linux maps top-down). 0 = none.
+static uint64_t find(uint64_t len) {
+	uint64_t top = lx_arena_hi;
+	for (int i = lx_nvma - 1; i >= -1; i--) {
+		uint64_t bot = i >= 0 ? lx_vmas[i].end : lx_arena_lo;
+		if (top >= bot + len) return top - len;
+		if (i >= 0) top = lx_vmas[i].start;
+	}
+	return 0;
+}
+
+long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
+               const char *path) {
+	if (!len) return -22;
+	len = ROUND(len);
+	if (fixed && (addr & (PG - 1))) return -22;
+	pthread_mutex_lock(&lock);
+	if (!fixed) addr = addr && range_free(TRUNC(addr), TRUNC(addr) + len) ? TRUNC(addr) : find(len);
+	if (!addr || addr < lx_arena_lo || addr + len > lx_arena_hi) {
+		pthread_mutex_unlock(&lock);
+		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
+	}
+	int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
+	void *p = mmap((void *)addr, len, prot, flags, fd, (off_t)off);
+	if (p == MAP_FAILED) {
+		int e = errno;
+		pthread_mutex_unlock(&lock);
+		return lx_err(e);
+	}
+	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1};
+	if (kind == LX_VMA_SHARED) {
+		if (fd >= 0) v.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	}
+	if (path) v.path = strdup(path);
+	int e = carve(v.start, v.end);
+	if (!e) e = insert(&v);
+	pthread_mutex_unlock(&lock);
+	return e ? e : (long)addr;
+}
+
+long lx_vm_unmap(uint64_t addr, uint64_t len) {
+	if ((addr & (PG - 1)) || !len) return -22;
+	uint64_t e = ROUND(addr + len);
+	if (addr < lx_arena_lo || e > lx_arena_hi) return 0;  // nothing of the guest's there
+	pthread_mutex_lock(&lock);
+	mmap((void *)addr, e - addr, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+	int r = carve(addr, e);
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
+	if (addr & (PG - 1)) return -22;
+	uint64_t e = ROUND(addr + len);
+	pthread_mutex_lock(&lock);
+	if (mprotect((void *)addr, e - addr, prot)) { int er = errno; pthread_mutex_unlock(&lock); return lx_err(er); }
+	// split records at the edges, then set prot inside
+	for (int i = 0; i < lx_nvma; i++) {
+		struct lx_vma v = lx_vmas[i];
+		if (v.end <= addr || v.start >= e || (v.start >= addr && v.end <= e)) continue;
+		uint64_t cut = v.start < addr ? addr : e;
+		struct lx_vma hi = v;
+		hi.start = cut;
+		hi.off += (int64_t)(cut - v.start);
+		hi.fd = v.fd >= 0 ? fcntl(v.fd, F_DUPFD_CLOEXEC, 3) : -1;
+		hi.path = v.path ? strdup(v.path) : NULL;
+		lx_vmas[i].end = cut;
+		if (insert(&hi)) break;
+	}
+	for (int i = 0; i < lx_nvma; i++)
+		if (lx_vmas[i].start >= addr && lx_vmas[i].end <= e) lx_vmas[i].prot = prot;
+	pthread_mutex_unlock(&lock);
+	return 0;
+}
+
+// Drops every guest mapping except [keep_lo, keep_hi) (the stack lxk is running on during execve).
+void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < lx_nvma; i++) {
+		struct lx_vma *v = &lx_vmas[i];
+		if (v->start < keep_hi && v->end > keep_lo) continue;
+		mmap((void *)v->start, v->end - v->start, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+		vma_free(v);
+		memmove(v, v + 1, sizeof *v * (size_t)(lx_nvma - i - 1));
+		lx_nvma--;
+		i--;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+const struct lx_vma *lx_vm_find(uint64_t addr) {
+	for (int i = 0; i < lx_nvma; i++) if (addr >= lx_vmas[i].start && addr < lx_vmas[i].end) return &lx_vmas[i];
+	return NULL;
+}

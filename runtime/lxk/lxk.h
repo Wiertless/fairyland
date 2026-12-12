@@ -78,7 +78,23 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 // Maps a converted ELF's executable segment from its signed wrapper (signs + caches on first use).
 // Returns the mapped address or -errno.
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
+int lx_wrapper_register(int w, const char *path, uint64_t sig_off);
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
+
+// vm.c: guest address space (arena + mapping records)
+enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED };  // private (copied on fork), signed wrapper code, shared
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; };
+extern uint64_t lx_arena_lo, lx_arena_hi;
+extern struct lx_vma *lx_vmas;
+extern int lx_nvma;
+int lx_vm_init(uint64_t want, uint64_t want_size);
+long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
+               const char *path);  // -> address or -errno
+long lx_vm_unmap(uint64_t addr, uint64_t len);
+long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
+void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
+const struct lx_vma *lx_vm_find(uint64_t addr);
+int lx_thread_count(void);
 
 // tty.c (UI side: lxk_tty_create/input/output/resize are public API)
 int lxk_tty_create(int *guest_fd);                    // returns the UI fd; *guest_fd = the guest's end

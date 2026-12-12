@@ -40,15 +40,15 @@ static uint8_t *slurp_fd(int fd, size_t *n) {
 
 // Returns an fd of the signed wrapper of the ELF open at `fd` (registered with the kernel), or -errno.
 // shortcut: hashes the whole file on every exec/dlopen; key on (dev, ino, mtime, size) once that shows up in profiles.
-static int wrapper_fd(int fd) {
+static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
 	size_t n;
 	uint8_t *elf = slurp_fd(fd, &n), h[32];
 	if (!elf) return -5;
 	lx_sha256(elf, n, h);
-	char path[1200], tmp[1300];
-	int k = snprintf(path, sizeof path, "%s/", lxk_cfg->cache);
-	for (int i = 0; i < 32; i++) k += snprintf(path + k, sizeof path - (size_t)k, "%02x", h[i]);
-	snprintf(path + k, sizeof path - (size_t)k, ".lxw");
+	char tmp[1300];
+	int k = snprintf(path, 1200, "%s/", lxk_cfg->cache);
+	for (int i = 0; i < 32; i++) k += snprintf(path + k, 1200 - (size_t)k, "%02x", h[i]);
+	snprintf(path + k, 1200 - (size_t)k, ".lxw");
 	int w = open(path, O_RDONLY | O_CLOEXEC);
 	if (w < 0) {
 		char err[256];
@@ -65,7 +65,12 @@ static int wrapper_fd(int fd) {
 	}
 	free(elf);
 	if (w < 0) return -5;
-	size_t sig_off = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
+	*sigoff = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
+	return lx_wrapper_register(w, path, *sigoff);
+}
+
+// Registers the signature of the wrapper open at w (in this process). Returns w, or -errno (w closed).
+int lx_wrapper_register(int w, const char *path, uint64_t sig_off) {
 	struct stat st;
 	fstat(w, &st);
 	struct fs_sigs sg = {0, (void *)(uintptr_t)sig_off, (size_t)st.st_size - sig_off, 0, 0, 0};
@@ -77,14 +82,23 @@ static int wrapper_fd(int fd) {
 	return w;
 }
 
+static long map_code(int w, const char *wpath, uint64_t sigoff, uint64_t addr, size_t len, uint64_t off, int fixed) {
+	long a = lx_vm_map(addr, len, PROT_READ | PROT_EXEC, 0, w, (int64_t)(off + LXW_ELF_OFFSET), fixed, LX_VMA_EXEC, wpath);
+	if (a > 0) {
+		struct lx_vma *v = (struct lx_vma *)lx_vm_find((uint64_t)a);
+		if (v) v->sigoff = sigoff;
+	}
+	return a;
+}
+
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
-	int w = wrapper_fd(fd);
+	char wpath[1200];
+	uint64_t sigoff;
+	int w = wrapper_fd(fd, wpath, &sigoff);
 	if (w < 0) return w;
-	void *p = mmap((void *)addr, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | (fixed ? MAP_FIXED : 0), w,
-	               (off_t)(off + LXW_ELF_OFFSET));
-	int e = errno;
+	long a = map_code(w, wpath, sigoff, addr, len, off, fixed);
 	close(w);
-	return p == MAP_FAILED ? lx_err(e) : (long)p;
+	return a;
 }
 
 struct image { uint64_t base, entry, phdr; uint16_t phnum; char interp[256]; };
@@ -120,10 +134,12 @@ static int map_image(const char *hp, struct image *im) {
 	}
 	lo &= ~(PG - 1);
 	hi = (hi + PG - 1) & ~(PG - 1);
-	uint8_t *res = mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (res == MAP_FAILED) { close(fd); return -12; }
-	uint64_t base = (uint64_t)res - lo;  // mmap returns 16K-aligned addresses on iOS
+	long res = lx_vm_map(0, hi - lo, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+	if (res < 0) { close(fd); return -12; }
+	uint64_t base = (uint64_t)res - lo;
 	int w = -1;
+	char wpath[1200];
+	uint64_t sigoff = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		const Elf64_Phdr *p = &ph[i];
 		if (p->p_type == PT_PHDR) im->phdr = base + p->p_vaddr;
@@ -134,22 +150,21 @@ static int map_image(const char *hp, struct image *im) {
 		uint64_t mend = (p->p_vaddr + p->p_memsz + PG - 1) & ~(PG - 1);
 		uint64_t foff = p->p_offset & ~(PG - 1);
 		int prot = (p->p_flags & PF_R ? PROT_READ : 0) | (p->p_flags & PF_W ? PROT_WRITE : 0);
-		void *m;
+		long m = 0;
 		if (p->p_flags & PF_X) {
 			if (p->p_flags & PF_W) { LOG("[lxk] %s: W+X segment", hp); goto fail; }
-			if (w < 0 && (w = wrapper_fd(fd)) < 0) { w = -1; goto fail; }
-			m = mmap((void *)(base + start), fend - start, prot | PROT_EXEC, MAP_FIXED | MAP_PRIVATE, w,
-			         (off_t)(foff + LXW_ELF_OFFSET));
+			if (w < 0 && (w = wrapper_fd(fd, wpath, &sigoff)) < 0) { w = -1; goto fail; }
+			m = map_code(w, wpath, sigoff, base + start, fend - start, foff, 1);
 		} else if (p->p_filesz) {
-			m = mmap((void *)(base + start), fend - start, prot | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, (off_t)foff);
-		} else m = (void *)(base + start);
-		if (m == MAP_FAILED) { LOG("[lxk] %s: mmap segment %d: %s", hp, i, strerror(errno)); goto fail; }
+			m = lx_vm_map(base + start, fend - start, prot | PROT_WRITE, 0, fd, (int64_t)foff, 1, LX_VMA_ANON, NULL);
+		}
+		if (m < 0) { LOG("[lxk] %s: mmap segment %d: %ld", hp, i, m); goto fail; }
 		if (!(p->p_flags & PF_X)) {
 			uint64_t fpage = (fend + PG - 1) & ~(PG - 1);
 			if (p->p_filesz) memset((void *)(base + fend), 0, fpage - fend);  // bss start inside the last file page
-			if (mend > fpage && mmap((void *)(base + fpage), mend - fpage, prot | PROT_WRITE,
-			                         MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) goto fail;
-			if (!(p->p_flags & PF_W)) mprotect((void *)(base + start), mend - start, prot);
+			if (mend > fpage && lx_vm_map(base + fpage, mend - fpage, prot | PROT_WRITE, 0, -1, 0, 1, LX_VMA_ANON, NULL) < 0)
+				goto fail;
+			if (!(p->p_flags & PF_W)) lx_vm_protect(base + start, mend - start, prot);
 		}
 	}
 	if (w >= 0) close(w);
@@ -161,7 +176,7 @@ static int map_image(const char *hp, struct image *im) {
 fail:
 	if (w >= 0) close(w);
 	close(fd);
-	munmap(res, hi - lo);
+	lx_vm_unmap((uint64_t)res, hi - lo);
 	return -8;
 }
 
@@ -187,9 +202,10 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 
 	// Stack: 8 MiB + guard. Strings at the top, then the auxv/envp/argv vectors.
 	size_t ssz = 8 << 20;
-	uint8_t *stk = mmap(NULL, ssz + PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	if (stk == MAP_FAILED) return -12;
-	mprotect(stk, PG, PROT_NONE);
+	long sa = lx_vm_map(0, ssz + PG, PROT_READ | PROT_WRITE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+	if (sa < 0) return -12;
+	uint8_t *stk = (uint8_t *)sa;
+	lx_vm_protect((uint64_t)stk, PG, PROT_NONE);
 	char *top = (char *)stk + PG + ssz;
 	int argc = 0, envc = 0;
 	while (argv[argc]) argc++;
