@@ -42,8 +42,9 @@ static int send_fds(int s, const int32_t *at, const int *fds, int n) {
 }
 
 static int send_job(int s, int img, int st, int kfd, const int *fds, int nfds) {
-	int32_t at[CHUNK] = {-1, -2, -3};
-	int f[CHUNK] = {img, st, kfd}, n = 3;
+	(void)kfd;  // the child gets its kernel connection from the app over XPC (lxKernelConn)
+	int32_t at[CHUNK] = {-1, -2};
+	int f[CHUNK] = {img, st}, n = 2;
 	for (int i = 0; i < nfds; i++) {
 		if (fds[i] < 0) continue;
 		if (n == CHUNK) { if (send_fds(s, at, f, n)) return -1; n = 0; }
@@ -64,7 +65,7 @@ static int recv_job(int s, int *img, int *st, int *kfd, int *fds, int *nfds) {
 		struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
 		ssize_t k = recvmsg(s, &msg, 0);
 		if (k < 4) return -1;
-		if (m.n == 0) return *img >= 0 && *st >= 0 && *kfd >= 0 ? 0 : -1;
+		if (m.n == 0) return *img >= 0 && *st >= 0 ? 0 : -1;
 		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
 		if (!cm || cm->cmsg_type != SCM_RIGHTS || m.n > CHUNK) return -1;
 		const int *got = (const int *)CMSG_DATA(cm);
@@ -142,6 +143,10 @@ static int launch(NSFileHandle *sock) {
 	@synchronized (jobs) { h = jobs[@(job)]; [jobs removeObjectForKey:@(job)]; }
 	reply(h);
 }
+- (void)lxKernelConn:(void (^)(NSFileHandle *))reply {
+	int fd = lk_newconn();
+	reply(fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES] : nil);
+}
 - (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int))reply {
 	int fd = fcntl(sock.fileDescriptor, F_DUPFD_CLOEXEC, 3);
 	dispatch_async(dispatch_get_global_queue(0, 0), ^{
@@ -150,7 +155,7 @@ static int launch(NSFileHandle *sock) {
 		int ok = !recv_job(fd, &img, &st, &kfd, fds, &n);
 		close(fd);
 		NSFileHandle *own = ok ? job_socket(img, st, kfd, fds, n) : nil;
-		if (ok) { close(img); close(st); close(kfd); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
+		if (ok) { close(img); close(st); if (kfd >= 0) close(kfd); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
 		reply(own ? launch(own) : -5);
 	});
 }
@@ -212,7 +217,16 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, in
 		if (fd < 0) return -1;
 		int r = recv_job(fd, img, status, kfd, fds, nfds);
 		close(fd);
-		return r;
+		if (r) return r;
+		__block int k = -1;
+		dispatch_semaphore_t kd = dispatch_semaphore_create(0);
+		[app_proxy lxKernelConn:^(NSFileHandle *h) {
+			k = h ? fcntl(h.fileDescriptor, F_DUPFD_CLOEXEC, 3) : -1;
+			dispatch_semaphore_signal(kd);
+		}];
+		dispatch_semaphore_wait(kd, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+		*kfd = k;
+		return k >= 0 ? 0 : -1;
 	}
 	return -1;
 }

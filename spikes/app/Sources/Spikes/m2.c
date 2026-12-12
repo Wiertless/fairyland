@@ -9,6 +9,7 @@
 #include <ftw.h>
 #include <regex.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -123,6 +124,11 @@ int spike_lxchild_prepare(void *context, int job, const char *lib) {
 	return lxproc_ext_fetch(context, job, &child.img, &child.status, &child.kfd, child.fds, &child.nfds);
 }
 
+static void *child_main(void *p) {
+	lxk_fork_child(p, child.img, child.fds, child.nfds, child.status, child.kfd);
+	return NULL;
+}
+
 void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	char root[1100], cache[1100];
 	snprintf(root, sizeof root, "%s/fairyland/root", child.lib);
@@ -132,9 +138,18 @@ void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	char ecache[1100];  // our own container: extensions map code only from there
 	snprintf(ecache, sizeof ecache, "%s/Library/Caches/fairyland-lxw", getenv("HOME") ? getenv("HOME") : "/tmp");
 	mkdir(ecache, 0755);
-	struct lxk_config cfg = {.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
-	                         .spawn = lxproc_spawn};
-	lxk_fork_child(&cfg, child.img, child.fds, child.nfds, child.status, child.kfd);
+	static struct lxk_config cfg;
+	cfg = (struct lxk_config){.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
+	                          .spawn = lxproc_spawn};
+	// A plain pthread, not the GCD worker this request runs on: pthread_kill (lxk's signal kick) is refused for
+	// workqueue threads, so a guest there could not be interrupted by signals.
+	pthread_t th;
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setstacksize(&at, 8 << 20);
+	pthread_create(&th, &at, child_main, &cfg);
+	pthread_attr_destroy(&at);
+	pthread_join(th, NULL);
 }
 
 // ---- Terminal: interactive /bin/sh -l on the lxk tty, restarted when it exits ----

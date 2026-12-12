@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <stdio.h>
 
 int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
@@ -36,13 +37,15 @@ static int ksend(int s, const struct kmsg *m, int fd) {
 	return k == (ssize_t)sizeof *m ? 0 : -1;
 }
 
+static _Thread_local int kerr;
+static _Thread_local ssize_t klen;
 static int krecv(int s, struct kmsg *m, int *fd) {
 	struct iovec iov = {m, sizeof *m};
 	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
 	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf};
 	ssize_t k;
 	do k = recvmsg(s, &msg, 0); while (k < 0 && errno == EINTR);
-	if (k != (ssize_t)sizeof *m) return -1;
+	if (k != (ssize_t)sizeof *m) { kerr = k < 0 ? errno : 0; klen = k; return -1; }
 	if (fd) *fd = -1;
 	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
 	if (cm && cm->cmsg_type == SCM_RIGHTS) {
@@ -215,7 +218,10 @@ static void *reader(void *arg) {
 	struct kmsg m;
 	int fd;
 	while (!krecv(kfd, &m, &fd)) {
-		if (m.type == K_SIGNAL) { lx_signal_process((int)m.a); continue; }
+		if (m.type == K_SIGNAL) {
+			lx_signal_remote((int)m.a);
+			continue;
+		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local(); continue; }
 		pthread_mutex_lock(&cl);
 		for (int i = 0; i < NW; i++)
@@ -224,7 +230,7 @@ static void *reader(void *arg) {
 		pthread_mutex_unlock(&cl);
 		if (fd >= 0) close(fd);
 	}
-	LOG("[lxk] kernel connection lost");
+	LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
 	return NULL;
 }
 

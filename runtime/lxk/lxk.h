@@ -191,6 +191,10 @@ extern struct lx_thread *lx_main_thread;
 // signal.c
 long sys_signal(long nr, struct lx_regs *r, int *handled);
 void lx_signal_init(void);
+void lx_signal_reset(void);
+void lx_signal_unblock_host(void);
+void lx_signal_remote(int sig);
+void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
 void lx_signal_thread(struct lx_thread *t, int sig);

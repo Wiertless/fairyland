@@ -56,6 +56,7 @@ tt 'passwd'   'ls /etc\r|exit\r' /bin/sh -i
 # M2 exit: ^C stops a command in a child process, termios set by one child seen by the next, ^D to a child, vi
 tt 'after-int' 'sleep 30\r|\x03|echo after-int\r|exit\r' /bin/sh -i
 tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty echo\r|exit\r' /bin/sh -i
+tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -i
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 [ $fail = 0 ] && echo "lxk: all passed"

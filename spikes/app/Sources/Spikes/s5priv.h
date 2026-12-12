@@ -21,6 +21,9 @@
 // replies carrying arrays of NSFileHandle: error 4101).
 - (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *sock))reply;
 - (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int pid))reply;
+// A new connection to the lxk kernel server (in the app). Asked for directly: a kernel socket passed inside the
+// job socket arrived disconnected (recv 0) in some children.
+- (void)lxKernelConn:(void (^)(NSFileHandle *sock))reply;
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>

@@ -162,6 +162,7 @@ static void *thread_main(void *p) {
 	struct lx_thread *t = s->thr;
 	pthread_setspecific(LX_IOS_TSD_SLOT, t);
 	t->host = (void *)pthread_self();
+	lx_signal_unblock_host();
 	free(s);
 	static __thread uint8_t altstk[32 << 10];
 	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};

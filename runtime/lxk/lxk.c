@@ -180,6 +180,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); lx_fd_fini(); return -1; }
 
 	main_thr.host = (void *)pthread_self();
+	lx_signal_reset();
 	lx_signal_init();
 	status = -1;
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
@@ -209,6 +210,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	close(img);
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
+	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image

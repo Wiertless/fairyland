@@ -33,8 +33,37 @@ static struct l_sigaction acts[65];
 static pthread_mutex_t act_lock = PTHREAD_MUTEX_INITIALIZER;
 _Static_assert(sizeof acts == LX_SIGACTS_SIZE, "fork image layout");
 void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts, sizeof acts); pthread_mutex_unlock(&act_lock); }
+// A fork child here starts ~100-200 ms after fork returned in the parent (Linux: microseconds), and with the
+// parent's dispositions. A signal the parent sends right after fork (`sleep 30 & kill $!` in interactive ash, which
+// ignores SIGTERM until its child resets it) would always find the inherited SIG_IGN and be dropped. So for a short
+// window after a fork resumes, a signal from another process that finds SIG_IGN is held, raised if the child
+// changes that disposition, and dropped at execve or when the window ends.
+// shortcut: deviates from Linux (an ignored signal is discarded at send); remove once children start from a
+// pre-started pool fast enough to win this race themselves.
+static uint64_t held;
+static struct timespec fork_resumed;
+static int in_fork_window(void) {
+	if (!fork_resumed.tv_sec) return 0;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (now.tv_sec - fork_resumed.tv_sec < 1) return 1;
+	fork_resumed.tv_sec = 0;
+	return 0;
+}
+void lx_signal_fork_resumed(void) { clock_gettime(CLOCK_MONOTONIC, &fork_resumed); }
+
+void lx_signal_remote(int sig) {  // a signal from another process (kernel server)
+	pthread_mutex_lock(&act_lock);
+	int hold = sig >= 1 && sig <= 64 && acts[sig].handler == SIG_IGN_ && in_fork_window();
+	if (hold) held |= BIT(sig);
+	pthread_mutex_unlock(&act_lock);
+	if (!hold) lx_signal_process(sig);
+}
+
 void lx_signal_exec(void) {
 	pthread_mutex_lock(&act_lock);
+	held = 0;
+	fork_resumed.tv_sec = 0;
 	for (int i = 0; i < 65; i++)
 		if (acts[i].handler != 1) acts[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
 	pthread_mutex_unlock(&act_lock);
@@ -269,8 +298,19 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
 
+// Threads that run guest code must take lxk's host signals: GCD worker threads (an extension's request runs on
+// one) block them, and a blocked KICK never interrupts the guest's blocking call.
+void lx_signal_unblock_host(void) {
+	sigset_t s;
+	sigemptyset(&s);
+	for (int i = 0; i < 6; i++) sigaddset(&s, hosts[i]);
+	pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+}
+
+void lx_signal_reset(void) { memset(acts, 0, sizeof acts); }  // a new guest tree (lxk_run); fork keeps its table
+
 void lx_signal_init(void) {
-	memset(acts, 0, sizeof acts);
+	lx_signal_unblock_host();
 	static __thread uint8_t altstk[64 << 10];
 	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
 	sigaltstack(&as, NULL);
@@ -297,7 +337,11 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		pthread_mutex_lock(&act_lock);
 		if (a[2]) memcpy((void *)a[2], &acts[sig], sizeof acts[sig]);
 		if (a[1]) { memcpy(&acts[sig], (const void *)a[1], sizeof acts[sig]); acts[sig].mask &= ~UNBLOCKABLE; }
+		int raise_held = (held & BIT(sig)) && acts[sig].handler != SIG_IGN_;
+		if (raise_held) held &= ~BIT(sig);
+		if (!in_fork_window()) held = 0;
 		pthread_mutex_unlock(&act_lock);
+		if (raise_held) lx_signal_process(sig);
 		return 0;
 	}
 	case 135: {  // rt_sigprocmask(how, set, oset, sigsetsize)

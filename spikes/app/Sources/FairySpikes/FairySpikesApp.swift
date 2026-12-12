@@ -29,7 +29,8 @@ struct FairySpikesApp: App {
                         for (n, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 * Double(n)) {
                                 TermController.shared.type(line.replacingOccurrences(of: "^C", with: "\u{3}")
-                                    .replacingOccurrences(of: "^D", with: "\u{4}") + "\r")
+                                    .replacingOccurrences(of: "^D", with: "\u{4}")
+                                    .replacingOccurrences(of: "^[", with: "\u{1b}") + "\r")
                             }
                         }
                     }
