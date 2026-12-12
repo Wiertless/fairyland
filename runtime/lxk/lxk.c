@@ -136,6 +136,8 @@ long lxk_syscall(struct lx_regs *r) {
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2], (unsigned long long)r->x[3], v,
 		    h ? "" : " (unimplemented)");
 	}
+	if (v == -32 && (nr == 64 || nr == 66 || nr == 68)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
+	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
 	return v;
 }
 
