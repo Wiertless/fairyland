@@ -67,6 +67,15 @@ days; data-in-text false positives in stripped binaries. S4 (end-to-end busybox 
 ## Results log
 _(newest first)_
 
+### 2026-12-12 M2/M4 device findings (FairySpikes M2 + terminal, iPad13,16, iPadOS 27.0.1)
+- `openpty` → -1 EPERM in the app sandbox: no host ptys. lxk has its own tty (runtime/lxk/tty.c).
+- `access(path, X_OK)` → EPERM in the sandbox even for files the app owns: lxk checks mode bits from `stat`.
+- VA: a 16 GiB and an 8 GiB `PROT_NONE` reservation fail; 4 GiB succeeds at 0x7000000000 (no
+  extended-virtual-addressing entitlement; not tried yet).
+- Signed code mappings are not replaceable: `mmap(MAP_FIXED)` over one → EACCES; `munmap` returns 0 but the range
+  stays occupied (a hint for it returns another address, MAP_FIXED still EACCES). Code VA is never reused within a
+  process; lxk records such ranges as dead.
+
 ### 2026-12-12 runs 18–23: S9 PASS (details in the table)
 
 ### 2026-12-12 runs 16–17: S6 PASS, S5 fd passing PASS
