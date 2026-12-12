@@ -15,12 +15,14 @@ t '^hello lxk$'            /bin/busybox echo hello lxk
 t '^Linux fairyland .*aarch64' /bin/uname -a
 t '^3\.25'                 /bin/cat /etc/alpine-release
 t 'alpine-release'         /bin/ls /etc
-t 'root.*passwd'           /bin/ls -l /etc/passwd
+t 'root +root.*passwd'           /bin/ls -l /etc/passwd
 t '^42$'                   /bin/sh -c 'echo $((6*7))'
-t '^[0-9]+ /etc/passwd$'   /bin/wc -l /etc/passwd
+t '^[0-9]+ /etc/passwd$'   /usr/bin/wc -l /etc/passwd
 t '^/etc$'                 /bin/sh -c 'cd /etc && pwd'
 t 'NAME="Alpine Linux"'    /bin/grep NAME /etc/os-release
-t '^3$'                    /bin/sh -c 'mkdir -p /tmp/x && echo a > /tmp/x/f && echo b >> /tmp/x/f && echo c >> /tmp/x/f && wc -l < /tmp/x/f'
+t '^a b c$'                /bin/sh -c 'mkdir -p /tmp/x; echo a > /tmp/x/f; echo b >> /tmp/x/f; echo c >> /tmp/x/f; set --; while read l; do set -- "$@" $l; done < /tmp/x/f; echo "$@"'
+t '^f$'                    /bin/ls /tmp/x
+# no fork/exec yet (later M2 step): pipelines and external commands from sh are not tested
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"
 exit $fail

@@ -111,6 +111,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 260: return -10;  // wait4: ECHILD (no processes yet)
 	case 220: case 221: case 435: return -38;  // clone, execve, clone3: later in M2
 	case 283: case 293: return -38;  // membarrier, rseq
+	case 198: return -97;  // socket: EAFNOSUPPORT until networking (M4)
 	}
 	*handled = 0;
 	return 0;

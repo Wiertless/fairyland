@@ -79,7 +79,8 @@ void lx_stat_out(const struct stat *st, void *out) {
 	struct linux_stat l;
 	memset(&l, 0, sizeof l);
 	l.dev = (uint64_t)st->st_dev; l.ino = st->st_ino; l.mode = st->st_mode; l.nlink = st->st_nlink;
-	l.uid = st->st_uid; l.gid = st->st_gid; l.rdev = (uint64_t)st->st_rdev; l.size = st->st_size;
+	l.uid = 0; l.gid = 0;  // shortcut: everything owned by root until fakefs (M2) records owners
+	 l.rdev = (uint64_t)st->st_rdev; l.size = st->st_size;
 	l.blksize = st->st_blksize; l.blocks = st->st_blocks;
 	l.atime = st->st_atimespec.tv_sec; l.atime_ns = st->st_atimespec.tv_nsec;
 	l.mtime = st->st_mtimespec.tv_sec; l.mtime_ns = st->st_mtimespec.tv_nsec;
