@@ -8,10 +8,10 @@
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
-static void sha256(const void *p, size_t n, uint8_t out[32]) { CC_SHA256(p, (CC_LONG)n, out); }
+void lx_sha256(const void *p, size_t n, uint8_t out[32]) { CC_SHA256(p, (CC_LONG)n, out); }
 #else
 #include <openssl/sha.h>
-static void sha256(const void *p, size_t n, uint8_t out[32]) { SHA256(p, n, out); }
+void lx_sha256(const void *p, size_t n, uint8_t out[32]) { SHA256(p, n, out); }
 #endif
 
 #define PAGE 0x4000      // iOS VM page
@@ -119,7 +119,7 @@ static void b64(const uint8_t *in, size_t n, char *out) {
 static int cms_sign(const struct lx_signer *s, const uint8_t *cd, size_t cdlen, struct buf *out, char *err, size_t errlen) {
 	struct certparts cp;
 	if (cert_parts(s->certs[0], s->cert_len[0], &cp)) { snprintf(err, errlen, "cannot parse signing cert"); return -1; }
-	uint8_t h[32]; sha256(cd, cdlen, h);
+	uint8_t h[32]; lx_sha256(cd, cdlen, h);
 
 	struct buf attr[4] = {{0}}, t = {0}, u = {0};
 	// contentType = data
@@ -204,16 +204,16 @@ static int cs_blob(const uint8_t *file, size_t code_limit, const char *ident, co
 	uint8_t h[32];
 	// Special slots are stored in reverse: -7 first, -1 last (just before hashOffset).
 	if (has_ents) {
-		sha256(s->ents_der, s->ents_der_len, h); put(&cd, h, 32);  // -7: DER entitlements
+		lx_sha256(s->ents_der, s->ents_der_len, h); put(&cd, h, 32);  // -7: DER entitlements
 		put(&cd, NULL, 32);                                        // -6: rep-specific
-		sha256(s->ents, s->ents_len, h); put(&cd, h, 32);          // -5: entitlements
+		lx_sha256(s->ents, s->ents_len, h); put(&cd, h, 32);          // -5: entitlements
 		put(&cd, NULL, 32); put(&cd, NULL, 32);                     // -4: app-specific, -3: resources
 	}
-	sha256(req.p, req.n, h); put(&cd, h, 32);  // slot -2: requirements
+	lx_sha256(req.p, req.n, h); put(&cd, h, 32);  // slot -2: requirements
 	put(&cd, NULL, 32);                        // slot -1: Info.plist (none)
 	for (uint32_t i = 0; i < nslots; i++) {
 		size_t o = (size_t)i * CS_PAGE, n = code_limit - o < CS_PAGE ? code_limit - o : CS_PAGE;
-		sha256(file + o, n, h); put(&cd, h, 32);
+		lx_sha256(file + o, n, h); put(&cd, h, 32);
 	}
 	struct buf cms = {0};
 	if (cms_sign(s, cd.p, cd.n, &cms, err, errlen)) { free(cd.p); free(req.p); return -1; }
@@ -322,7 +322,7 @@ uint8_t *lx_wrap_sign(const uint8_t *elf, size_t n, const struct lx_signer *s, s
 	if (!f) { snprintf(err, errlen, "out of memory"); return NULL; }
 	memcpy(f + HDR, elf, n);
 	uint8_t h[32];
-	sha256(elf, n, h);
+	lx_sha256(elf, n, h);
 	header(f, sig_off, reserve, h);
 	struct buf b = {0};
 	if (cs_blob(f, sig_off, ident, team, 0, sig_off, s, &b, err, errlen)) { free(f); return NULL; }

@@ -1,4 +1,5 @@
 // lxconv CLI: lxconv [-t linux|ios] [-k] [-q] IN OUT
+//        lxconv key linux|ios IN                                                        (cache key)
 //        lxconv wrap -K KEY.pem -c CERT.der [-c CHAIN.der]... [-e HOST_MACHO] IN.elf OUT   (strategy A' wrapper)
 //   -t  stub target (how stubs find lx_thread); default linux (the passthrough harness)
 //   -k  keep going: leave unsupported x18 sites unrewritten instead of failing
@@ -66,6 +67,14 @@ static int wrap_main(int argc, char **argv) {
 
 int main(int argc, char **argv) {
 	if (argc > 1 && !strcmp(argv[1], "wrap")) return wrap_main(argc - 1, argv + 1);
+	if (argc == 4 && !strcmp(argv[1], "key")) {  // lxconv key linux|ios IN: cache key of a conversion
+		struct lxconv_opts ko = {.target = !strcmp(argv[2], "ios") ? LX_TARGET_IOS : LX_TARGET_LINUX};
+		size_t kn; uint8_t *kin = slurp(argv[3], &kn);
+		if (!kin) { perror(argv[3]); return 1; }
+		char key[65]; lxconv_cache_key(kin, kn, &ko, key);
+		puts(key);
+		return 0;
+	}
 	struct lxconv_opts o = {.target = LX_TARGET_LINUX, .log = log_stderr};
 	int ch;
 	while ((ch = getopt(argc, argv, "t:kq")) != -1) {

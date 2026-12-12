@@ -36,6 +36,8 @@ int lx_team_id(const uint8_t *cert, size_t n, char *out, size_t outlen);
 // Wraps + signs. Returns malloc'd bytes (*outn), or NULL with a message in err. Deterministic.
 uint8_t *lx_wrap_sign(const uint8_t *elf, size_t n, const struct lx_signer *s, size_t *outn, char *err, size_t errlen);
 
+void lx_sha256(const void *p, size_t n, uint8_t out[32]);
+
 // If `f` is a wrapped file, returns the offset of the ELF inside it, else 0.
 size_t lx_wrapped_elf_offset(const uint8_t *f, size_t n);
 #endif

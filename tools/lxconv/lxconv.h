@@ -25,4 +25,11 @@ struct lxconv_stats {
 int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
                    struct lxconv_stats *stats);
 
+// Bumped whenever converter output changes for the same input (stub shapes, layout). Part of the cache key.
+#define LXCONV_VERSION 1
+
+// Cache key for a conversion: hex SHA-256 over the input, LXCONV_VERSION, LX_ABI_VERSION and the options that
+// change output. Converted (and wrapped) images are cached under it; a new key = reconvert.
+void lxconv_cache_key(const uint8_t *in, size_t n, const struct lxconv_opts *opts, char out[65]);
+
 #endif

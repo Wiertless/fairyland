@@ -1,6 +1,7 @@
 // lxconv core: find svc / x18 / tpidr_el0 sites, replace each with `b stub`, append the stubs (and a moved
 // program header table) as a new R+X PT_LOAD. Output is deterministic.
 #include "lxconv.h"
+#include "macho.h"
 #include "../../runtime/include/lx_abi.h"
 #include <capstone/capstone.h>
 #include <ctype.h>
@@ -245,6 +246,7 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 	if (ns < 3) return 0;
 	int t = sc[0], u = sc[1], v = sc[2];
 	int spbase = has_tok(in->op_str, "sp") || has_tok(in->op_str, "wsp");
+	int bsh = (w & 0xFFA0F800u) == 0x04205000u ? 16 : 5;  // SVE addvl/addpl keep Rn at bits 16-20
 	int64_t pre = 0, post = 0;
 	uint32_t w2 = w;
 	const cs_insn *probe = in;
@@ -252,7 +254,7 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 	if (spbase) {
 		// sp must be the base (Rn) and appear nowhere else (Rd=31 of add/sub imm would print as a second "sp";
 		// Rt=31 of a load/store is xzr and is fine)
-		if (((w >> 5) & 31) != 31 || count_tok(in->op_str, "sp") + count_tok(in->op_str, "wsp") != 1) return 0;
+		if (((w >> bsh) & 31) != 31 || count_tok(in->op_str, "sp") + count_tok(in->op_str, "wsp") != 1) return 0;
 		if (!in->detail->arm64.writeback) {
 		} else if ((w & 0x3A000000u) == 0x28000000u) {             // ldp/stp (imm7, scaled)
 			int64_t imm = (int64_t)((w >> 15) & 0x7f) << 57 >> 57;
@@ -264,7 +266,7 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 			if (((w >> 11) & 1)) pre = imm; else post = imm;
 		} else return 0;
 		if (pre > 4000 || pre < -4000 || post > 4095 || post < -4095) return 0;
-		w2 = (w & ~(31u << 5)) | (uint32_t)v << 5;
+		w2 = (w & ~(31u << bsh)) | (uint32_t)v << bsh;
 		size_t k = cs_disasm(c->cs, (const uint8_t *)&w2, 4, site, 1, &in2);
 		if (k != 1) { if (k) cs_free(in2, k); return 0; }
 		probe = in2;
@@ -506,4 +508,13 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	*out = o;
 	*outn = total;
 	return 0;
+}
+
+void lxconv_cache_key(const uint8_t *in, size_t n, const struct lxconv_opts *opts, char out[65]) {
+	uint8_t h[32], buf[32 + 16];
+	lx_sha256(in, n, buf);
+	uint32_t meta[4] = {LXCONV_VERSION, LX_ABI_VERSION, (uint32_t)opts->target, (uint32_t)opts->allow_unsupported};
+	memcpy(buf + 32, meta, sizeof meta);
+	lx_sha256(buf, sizeof buf, h);
+	for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", h[i]);
 }

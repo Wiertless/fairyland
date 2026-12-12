@@ -11,6 +11,15 @@ fail=0
 clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld -o "$out/sites" "$here/sites.S"
 "$lx" "$out/sites" "$out/sites.lx"
 "$lx" -q "$out/sites" "$out/sites.lx2"; cmp "$out/sites.lx" "$out/sites.lx2" || { echo "FAIL: output not deterministic"; fail=1; }
+# Golden: disassembly of the converted fixture for both stub targets (stubs are signed; any change is deliberate).
+# Regenerate with UPDATE_GOLDEN=1 after an intended converter change.
+for t in linux ios; do
+  "$lx" -q -t $t "$out/sites" "$out/sites.$t"
+  { llvm-objdump -d --no-show-raw-insn "$out/sites.$t" | sed -n '/^Disassembly/,$p'; echo "stub segment:"; python3 "$here/stubdis.py" "$out/sites.$t"; } | sed 's/[[:space:]]*$//' > "$out/sites.$t.txt"
+  if [ "${UPDATE_GOLDEN:-}" = 1 ]; then cp "$out/sites.$t.txt" "$here/golden/sites.$t.txt"; fi
+  if diff -u "$here/golden/sites.$t.txt" "$out/sites.$t.txt" > "$out/golden.diff"; then echo "PASS golden $t"
+  else echo "FAIL golden $t:"; head -40 "$out/golden.diff"; fail=1; fi
+done
 for args in "" "--stomp=50"; do
   if r=$($q "$h" $args "$out/sites.lx" 2>&1); then echo "PASS sites $args: $r"; else echo "FAIL sites $args (exit $?): $r"; fail=1; fi
 done

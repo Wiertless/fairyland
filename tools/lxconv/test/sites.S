@@ -96,6 +96,13 @@ _start:
 	mov w10, #13
 	cmp x18, #9
 	b.ne fail
+	// SVE addvl with sp base into x18 (Rn at bits 16-20); vl-dependent, so compare against x6 computed the same way
+	.arch_extension sve
+	addvl x18, sp, #2
+	addvl x6, sp, #2
+	mov w10, #15
+	cmp x18, x6
+	b.ne fail
 	// x18 survives a syscall
 	mov x18, #0x123
 	mov x0, #1

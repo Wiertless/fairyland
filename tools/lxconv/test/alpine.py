@@ -90,9 +90,14 @@ def main():
     if not reuse:
         shutil.rmtree(raw, ignore_errors=True)
         apk = apk_static(a.work)
-        subprocess.run([QEMU, apk, "--root", raw, "--initdb", "--arch", "aarch64", "--allow-untrusted", "--no-scripts", "--usermode",
-                        "--no-cache", "-X", f"{MIRROR}/main", "-X", f"{MIRROR}/community", "add", "--quiet"] + pkgs,
-                       check=True)
+        base = [QEMU, apk, "--root", raw, "--arch", "aarch64", "--allow-untrusted", "--no-scripts", "--usermode",
+                "--no-cache", "-X", f"{MIRROR}/main", "-X", f"{MIRROR}/community"]
+        subprocess.run(base + ["--initdb", "add", "--quiet", "busybox"], check=True)
+        if subprocess.run(base + ["add", "--quiet"] + pkgs).returncode:
+            # Conflicting picks (e.g. nmh vs mmh): add one by one, drop what does not install.
+            bad = {p for p in pkgs if subprocess.run(base + ["add", "--quiet", p], capture_output=True).returncode}
+            print(f"skipped (conflicts): {sorted(bad)}")
+            chosen = [r for r in chosen if r["pkg"] not in bad]
         with open(sel, "w") as f:
             json.dump(chosen, f)
     shutil.copytree(raw, lx, symlinks=True)
