@@ -22,7 +22,7 @@ void lx_fd_init(const int stdio[3], int tty_mask) {
 
 int lx_fd_host(int g) { return g >= 0 && g < LX_MAXFD ? lx_files[g].host : -1; }
 int lx_fd_tty(int g) { return g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 ? lx_files[g].tty : 0; }
-int lx_fd_is_tty(int g) { return lx_fd_tty(g) > 0; }
+int lx_fd_is_tty(int g) { int t = lx_fd_tty(g); return t > 0 && t < LX_DEV_DRM; }
 
 static void release(struct lx_file *f) {  // caller holds lock
 	if (f->dir) closedir(f->dir);  // owns a dup of host

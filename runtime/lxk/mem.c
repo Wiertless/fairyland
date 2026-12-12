@@ -2,6 +2,7 @@
 #include "lxk.h"
 #include <errno.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define L_MAP_SHARED 0x01
 #define L_MAP_PRIVATE 0x02
@@ -19,6 +20,14 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		int fd = (int)r->x[4];
 		uint64_t off = r->x[5];
 		int fixed = (fl & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE)) != 0;
+		if (!(fl & L_MAP_ANON) && lx_fd_tty(fd) == LX_DEV_DRM) {  // a dumb buffer (MAP_DUMB offset)
+			uint64_t fo;
+			long b = lx_drm_mmap_fd(off, &fo);
+			if (b < 0) return b;
+			long a = lx_vm_map(addr, len, prot & ~PROT_EXEC, 1, (int)b, (int64_t)fo, fixed, LX_VMA_SHARED, NULL);
+			close((int)b);
+			return a;
+		}
 		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
 		if (prot & PROT_EXEC) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode

@@ -58,6 +58,11 @@ struct lxk_config {
 	// kfd: the child's connection to the kernel server (lxk_fork_child's kfd).
 	int (*spawn)(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
 	void *spawn_ctx;
+	// Display (kernel server only): show a frame. fd: a file holding the pixels at `offset`, rows `pitch` bytes
+	// apart, DRM fourcc `format` (XR24/AR24 = BGRX/BGRA in memory). Called on the presenting guest's request
+	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. NULL: frames are dropped.
+	void (*present)(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
+	                uint32_t offset);
 };
 
 // Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
@@ -176,13 +181,22 @@ void lk_pending(int pid);  // pid's process is starting: hold its signals until 
 int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(int id, unsigned long req, void *arg, size_t len);
-long lk_pty(int op, int id, int *fd_out);  // op 0: new pty (-> id, master fd), 1: its slave fd
+long lk_pty(int op, int id, int *fd_out);
+long lk_drm_present(int fd, const uint32_t geo[5]);  // geo: w, h, pitch, format, offset
+long lx_drm_present_local(int fd, const uint32_t geo[5]);
+// drm.c
+long lx_drm_open(void);
+long lx_drm_ioctl(int host, unsigned long req, void *arg);
+long lx_drm_mmap_fd(uint64_t off, uint64_t *file_off);
+void lx_drm_set_size(uint32_t w, uint32_t h);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };  // tty: id + 1 (0 console, 1.. ptys); -(id + 1): a pty master
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
+// tty: 0 a plain fd; 1..63 a tty (id + 1: 0 console, 1.. ptys); -(id + 1) a pty master; LX_DEV_DRM /dev/dri/card0
+#define LX_DEV_DRM 64
 extern struct lx_file lx_files[LX_MAXFD];
 void lx_fd_init(const int stdio[3], int tty_mask);
 int lx_fd_host(int g);  // host fd, or -1

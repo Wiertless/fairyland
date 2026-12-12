@@ -25,7 +25,7 @@ struct img_hdr {
 	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, pad2;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
 	char cwd[1024], exe[1024];
-	int8_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..63)
+	int16_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..LX_DEV_DRM)
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
 };
@@ -169,7 +169,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		hfd[i] = lx_fd_host(i);
 		if (hfd[i] >= 0) {
 			h->nfd = i + 1;
-			h->fdfl[i] = (int8_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
+			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
 		}
 	}
 	int e = 0;

@@ -1,0 +1,119 @@
+// /dev/dri/card0 (lxk DRM/KMS emulation) with raw ioctls, as libdrm + wlroots' legacy KMS path use them:
+// resources, connector/mode, plane type, dumb buffer + mmap, PRIME export/import, ADDFB2, SETCRTC, page flips
+// completing with events at ~60 Hz.
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <time.h>
+#include <unistd.h>
+
+#define FAIL(...) do { printf("drm FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+#define IO(fd, req, p) (ioctl(fd, (unsigned long)(req), p) ? (perror(#req), 1) : 0)
+
+struct modeinfo { uint32_t clock; uint16_t h[5], v[5]; uint32_t vrefresh, flags, type; char name[32]; };
+struct card_res { uint64_t fb, crtc, conn, enc; uint32_t nfb, ncrtc, nconn, nenc, minw, maxw, minh, maxh; };
+struct get_conn { uint64_t enc, modes, props, vals; uint32_t nmodes, nprops, nenc, enc_id, conn_id, type, type_id,
+                  connection, mmw, mmh, subpixel, pad; };
+struct crtc { uint64_t conns; uint32_t nconns, crtc_id, fb_id, x, y, gamma, valid; struct modeinfo mode; };
+struct dumb { uint32_t h, w, bpp, flags, handle, pitch; uint64_t size; };
+struct fb2 { uint32_t id, w, h, fmt, flags, handles[4], pitches[4], offsets[4]; uint64_t mod[4]; };
+struct obj_props { uint64_t props, vals; uint32_t n, obj, type, pad; };
+struct ev { uint32_t type, len; uint64_t user; uint32_t sec, usec, seq, crtc; };
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+static int flip(int fd, uint32_t crtc, uint32_t fb, uint64_t user, struct ev *e) {
+	struct { uint32_t crtc, fb, flags, res; uint64_t user; } f = {crtc, fb, 1, 0, user};
+	if (IO(fd, 0xC01864B0, &f)) return -1;
+	struct pollfd p = {fd, POLLIN, 0};
+	if (poll(&p, 1, 2000) != 1) return -2;
+	return read(fd, e, sizeof *e) == (ssize_t)sizeof *e ? 0 : -3;
+}
+
+int main(void) {
+	int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+	if (fd < 0) FAIL("open");
+	struct stat st;
+	if (fstat(fd, &st) || !S_ISCHR(st.st_mode) || major(st.st_rdev) != 226) FAIL("fstat");
+	char name[32] = "";
+	struct { int maj, min, patch, pad; uint64_t nl; char *n; uint64_t dl; char *d; uint64_t sl; char *s; } ver =
+	    {.nl = sizeof name - 1, .n = name};
+	if (IO(fd, 0xC0406400, &ver) || strcmp(name, "lxkdrm")) FAIL("version [%s]", name);
+	uint64_t cap[2] = {1, 0};
+	if (IO(fd, 0xC010640C, cap) || cap[1] != 1) FAIL("cap dumb");
+	uint64_t ccap[2] = {2, 1};  // universal planes
+	if (IO(fd, 0x4010640D, ccap)) FAIL("client cap");
+
+	struct card_res res = {0};
+	if (IO(fd, 0xC04064A0, &res) || res.ncrtc != 1 || res.nconn != 1 || res.nenc != 1) FAIL("resources");
+	uint32_t crtc_id, conn_id, enc_id;
+	res.crtc = (uintptr_t)&crtc_id; res.conn = (uintptr_t)&conn_id; res.enc = (uintptr_t)&enc_id; res.nfb = 0;
+	if (IO(fd, 0xC04064A0, &res)) FAIL("resources 2");
+
+	struct get_conn gc = {.conn_id = conn_id};
+	if (IO(fd, 0xC05064A7, &gc) || gc.nmodes != 1 || gc.connection != 1) FAIL("connector");
+	struct modeinfo m;
+	uint32_t encs[1], pids[4];
+	uint64_t pvals[4];
+	gc.modes = (uintptr_t)&m; gc.enc = (uintptr_t)encs; gc.props = (uintptr_t)pids; gc.vals = (uintptr_t)pvals;
+	if (IO(fd, 0xC05064A7, &gc) || !m.h[0] || !m.v[0] || m.vrefresh != 60) FAIL("mode");
+	uint32_t enc[5] = {enc_id};
+	if (IO(fd, 0xC01464A6, enc) || enc[2] != crtc_id) FAIL("encoder");
+
+	struct { uint64_t ptr; uint32_t n, pad; } pr = {0};
+	uint32_t plane;
+	if (IO(fd, 0xC01064B5, &pr) || pr.n != 1) FAIL("planes");
+	pr.ptr = (uintptr_t)&plane;
+	if (IO(fd, 0xC01064B5, &pr)) FAIL("planes 2");
+	struct obj_props op = {.obj = plane, .type = 0xeeeeeeee};
+	if (IO(fd, 0xC02064B9, &op) || op.n < 1) FAIL("plane props");
+	op.props = (uintptr_t)pids; op.vals = (uintptr_t)pvals;
+	if (IO(fd, 0xC02064B9, &op)) FAIL("plane props 2");
+	struct { uint64_t vals, enums; uint32_t id, flags; char name[32]; uint32_t nv, ne; } prop = {.id = pids[0]};
+	if (IO(fd, 0xC04064AA, &prop) || strcmp(prop.name, "type") || pvals[0] != 1) FAIL("plane type");
+
+	uint32_t w = m.h[0], h = m.v[0];
+	struct dumb d = {.h = h, .w = w, .bpp = 32};
+	if (IO(fd, 0xC02064B2, &d) || !d.handle || d.pitch < w * 4 || d.size < (uint64_t)d.pitch * h) FAIL("dumb");
+	struct { uint32_t handle, pad; uint64_t off; } md = {d.handle};
+	if (IO(fd, 0xC01064B3, &md)) FAIL("map dumb");
+	uint32_t *px = mmap(0, d.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)md.off);
+	if (px == MAP_FAILED) FAIL("mmap");
+	for (uint32_t i = 0; i < d.size / 4; i++) px[i] = 0xff336699;
+
+	struct { uint32_t handle, flags; int32_t fd; } pe = {d.handle, O_CLOEXEC | O_RDWR, -1};
+	if (IO(fd, 0xC00C642D, &pe) || pe.fd < 0) FAIL("prime export");
+	uint32_t *px2 = mmap(0, d.size, PROT_READ, MAP_SHARED, pe.fd, 0);
+	if (px2 == MAP_FAILED || px2[d.size / 8] != 0xff336699) FAIL("dma-buf mmap");
+	struct { uint32_t handle, flags; int32_t fd; } pi = {0, 0, pe.fd};
+	if (IO(fd, 0xC00C642E, &pi) || pi.handle != d.handle) FAIL("prime import %u", pi.handle);
+
+	struct fb2 f = {.w = w, .h = h, .fmt = 0x34325258 /* XR24 */, .handles = {d.handle}, .pitches = {d.pitch}};
+	if (IO(fd, 0xC06864B8, &f) || !f.id) FAIL("addfb2");
+	struct crtc c = {.conns = (uintptr_t)&conn_id, .nconns = 1, .crtc_id = crtc_id, .fb_id = f.id, .valid = 1, .mode = m};
+	if (IO(fd, 0xC06864A2, &c)) FAIL("setcrtc");
+	struct crtc g = {.crtc_id = crtc_id};
+	if (IO(fd, 0xC06864A1, &g) || g.fb_id != f.id) FAIL("getcrtc");
+
+	struct ev e1, e2;
+	int rc = flip(fd, crtc_id, f.id, 0x1234, &e1);
+	if (rc || e1.type != 2 || e1.user != 0x1234 || e1.crtc != crtc_id) FAIL("flip 1 (%d)", rc);
+	double t0 = now();
+	rc = flip(fd, crtc_id, f.id, 0x5678, &e2);
+	double dt = now() - t0;
+	if (rc || e2.user != 0x5678 || e2.seq <= e1.seq) FAIL("flip 2 (%d)", rc);
+	if (dt < 0.008 || dt > 0.2) FAIL("flip pacing %.3f s", dt);
+
+	uint32_t id = f.id;
+	if (IO(fd, 0xC00464AF, &id)) FAIL("rmfb");
+	uint32_t hd = d.handle;
+	if (IO(fd, 0xC00464B4, &hd)) FAIL("destroy dumb");
+	printf("drm ok %ux%u\n", w, h);
+	return 0;
+}
