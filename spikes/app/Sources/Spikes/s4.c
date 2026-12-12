@@ -6,6 +6,7 @@
 #include "spikes.h"
 #include "macho.h"
 #include "lx_abi.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -125,13 +126,30 @@ static uint8_t *slurp(const char *p, size_t *n) {
 	return b;
 }
 
+static void run_one(spike_log_fn log, const struct spike_signer *ss, const char *path, const char *workdir, int is_bb);
+
+// Runs every Documents/s4-*.elf (pushed by devloop). busybox gets `echo`; others run with no arguments.
 void spike_s4(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *workdir) {
 	L = log;
-	log("S4: converted static busybox, wrapped + signed on device, mapped by us, run to exit_group");
+	log("S4: converted static ELFs, wrapped + signed on device, mapped by us, run to exit_group");
+	DIR *d = opendir(docs);
+	struct dirent *e;
 	char path[1024];
-	snprintf(path, sizeof path, "%s/s4-busybox.elf", docs);
+	while (d && (e = readdir(d))) {
+		size_t k = strlen(e->d_name);
+		if (strncmp(e->d_name, "s4-", 3) || k < 8 || strcmp(e->d_name + k - 4, ".elf")) continue;
+		snprintf(path, sizeof path, "%s/%s", docs, e->d_name);
+		log("S4 %s", e->d_name);
+		run_one(log, ss, path, workdir, !strcmp(e->d_name, "s4-busybox.elf"));
+	}
+	if (d) closedir(d);
+}
+
+static void run_one(spike_log_fn log, const struct spike_signer *ss, const char *elfpath, const char *workdir, int is_bb) {
+	char path[1024];
+	snprintf(path, sizeof path, "%s", elfpath);
 	size_t n; uint8_t *elf = slurp(path, &n);
-	if (!elf) { log("  FAIL: %s missing (devloop pushes it)", path); return; }
+	if (!elf) { log("  FAIL: %s unreadable", path); return; }
 	unsigned long key = spike_lx_key();
 	if (key != LX_IOS_TSD_SLOT) { log("  FAIL: TSD key %lu != %d (stubs hardcode it)", key, LX_IOS_TSD_SLOT); return; }
 
@@ -212,7 +230,7 @@ void spike_s4(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	if (!sigsetjmp(back, 1)) s4_enter((uint64_t)sp, (uint64_t)(base + eh->e_entry));
 	sigaction(SIGSEGV, &old[0], NULL); sigaction(SIGBUS, &old[1], NULL); sigaction(SIGILL, &old[2], NULL);
 	log("  guest exit_group(%d) after %d syscalls -> %s", exit_code, nsys,
-	    exit_code == 0 && wrote && strstr(out_text, "hello from linux") ? "PASS" : "FAIL");
+	    exit_code == 0 && (!is_bb || (wrote && strstr(out_text, "hello from linux"))) ? "PASS" : "FAIL");
 	munmap(res, hi + PG); munmap(stk, ssz);
 	free(elf);
 }

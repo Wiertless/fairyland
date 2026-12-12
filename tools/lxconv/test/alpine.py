@@ -59,9 +59,14 @@ def is_elf(p):
         return False
 
 
+# Headless: no display/session bus, so GUI programs cannot open windows on the developer's desktop.
+HEADLESS = {k: v for k, v in os.environ.items()
+            if k not in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")}
+
+
 def run(cmd, cwd):
     try:
-        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, env=HEADLESS,
                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:

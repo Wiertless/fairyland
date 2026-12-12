@@ -25,6 +25,10 @@ for args in "" "--stomp=50"; do
 done
 # Negative control: the unconverted binary under stomp must break (proves the stomper works).
 if $q "$h" --stomp=50 "$out/sites" >/dev/null 2>&1; then echo "WARN: stomp did not break the unconverted binary"; fi
+# SVE (harness only)
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
+"$lx" -q "$out/sve" "$out/sve.lx"
+if $q "$h" --stomp=50 "$out/sve.lx" >/dev/null 2>&1; then echo "PASS sve"; else echo "FAIL sve"; fail=1; fi
 # Far sites (> 128 MiB from the stubs) via islands
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/far" "$here/far.S"
 "$lx" "$out/far" "$out/far.lx" 2>&1 | sed 's/^/  /'
