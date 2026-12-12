@@ -81,7 +81,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
 	char base[1024];
 	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", gcwd);
-	else if (fd_guest_dir((int)dirfd, base, sizeof base)) return -9;  // EBADF / outside root
+	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
 	return resolve(base, g, follow, host, cap);
 }
 
@@ -92,30 +92,25 @@ const char *lx_guest_of_host(const char *hp) {
 	return hp[rootlen] ? hp + rootlen : "/";
 }
 
-// ---- directories (getdents64 over readdir; one DIR* per fd) ----
-#define MAXFD 1024
-static DIR *dirs[MAXFD];
-static unsigned char istty[MAXFD];  // guest fds that are the lxk tty (dup copies the mark; any new fd clears it)
-
-void lx_fd_set_tty(int fd, int on) { if (fd >= 0 && fd < MAXFD) istty[fd] = (unsigned char)on; }
-int lx_fd_is_tty(int fd) { return fd >= 0 && fd < MAXFD && istty[fd]; }
-static long newfd(long fd, int tty) { if (fd >= 0) lx_fd_set_tty((int)fd, tty); return fd; }
-
-static long getdents64(int fd, uint8_t *buf, size_t cap) {
-	if (fd < 0 || fd >= MAXFD) return -9;
-	if (!dirs[fd]) {
-		int d = dup(fd);
-		if (d < 0 || !(dirs[fd] = fdopendir(d))) { if (d >= 0) close(d); return lx_err(errno); }
+// ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
+static long getdents64(int g, uint8_t *buf, size_t cap) {
+	int h = lx_fd_host(g);
+	if (h < 0) return -9;
+	DIR *dir = lx_files[g].dir;
+	if (!dir) {
+		int d = dup(h);
+		if (d < 0 || !(dir = fdopendir(d))) { if (d >= 0) close(d); return lx_err(errno); }
+		lx_files[g].dir = dir;
 	}
 	size_t used = 0;
 	for (;;) {
-		long pos = telldir(dirs[fd]);
-		struct dirent *e = readdir(dirs[fd]);
+		long pos = telldir(dir);
+		struct dirent *e = readdir(dir);
 		if (!e) break;
 		size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
-		if (used + rl > cap) { seekdir(dirs[fd], pos); if (!used) return -22; break; }
+		if (used + rl > cap) { seekdir(dir, pos); if (!used) return -22; break; }
 		uint8_t *d = buf + used;
-		uint64_t ino = e->d_ino; int64_t off = telldir(dirs[fd]); uint16_t r16 = (uint16_t)rl;
+		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
 		d[18] = e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
@@ -125,12 +120,9 @@ static long getdents64(int fd, uint8_t *buf, size_t cap) {
 	return (long)used;
 }
 
-static void forget_fd(int fd) {
-	if (fd >= 0 && fd < MAXFD && dirs[fd]) { closedir(dirs[fd]); dirs[fd] = NULL; }
-}
-
 #define A(i) (r->x[i])
 #define S(i) ((const char *)r->x[i])
+#define H(i) ({ int _h = lx_fd_host((int)r->x[i]); if (_h < 0) return -9; _h; })  // guest fd arg -> host fd
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
 long sys_fs(long nr, struct lx_regs *r, int *handled) {
@@ -138,29 +130,30 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read((int)A(0), (void *)A(1), A(2));
-		RET(read((int)A(0), (void *)A(1), A(2)));
-	case 64: RET(write((int)A(0), (const void *)A(1), A(2)));
-	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv((int)A(0), (const struct iovec *)A(1), (int)A(2));
-		RET(readv((int)A(0), (const struct iovec *)A(1), (int)A(2)));
-	case 66: RET(writev((int)A(0), (const struct iovec *)A(1), (int)A(2)));
-	case 67: RET(pread((int)A(0), (void *)A(1), A(2), (off_t)A(3)));
-	case 68: RET(pwrite((int)A(0), (const void *)A(1), A(2), (off_t)A(3)));
-	case 62: RET(lseek((int)A(0), (off_t)A(1), (int)A(2)));
-	case 57: forget_fd((int)A(0)); lx_fd_set_tty((int)A(0), 0); RET(close((int)A(0)));
+	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read(H(0), (void *)A(1), A(2));
+		RET(read(H(0), (void *)A(1), A(2)));
+	case 64: RET(write(H(0), (const void *)A(1), A(2)));
+	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(H(0), (const struct iovec *)A(1), (int)A(2));
+		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
+	case 66: RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
+	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
+	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
+	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
+	case 57: return lx_fd_close((int)A(0));
 	case 56: {  // openat
 		long fl = (long)A(2);
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
 		long pv = g ? lx_proc_open(g) : 1;
-		if (pv != 1) return newfd(pv, 0);
-		{ long fd = open(hp, lx_open_flags(fl), (mode_t)A(3)); if (fd < 0) return lx_err(errno); return newfd(fd, 0); }
+		int cx = (fl & 02000000) != 0;
+		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, 0);
+		return lx_fd_install(open(hp, lx_open_flags(fl), (mode_t)A(3)), 0, -1, cx, 0);
 	}
-	case 80: { struct stat st; if (fstat((int)A(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
+	case 80: { struct stat st; if (fstat(H(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
-		if ((fl & 0x1000) && !S(1)[0]) { if (fstat((int)A(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
+		if ((fl & 0x1000) && !S(1)[0]) { if (fstat(H(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
 		else {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 			const char *g = lx_guest_of_host(hp);
@@ -206,8 +199,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 50: {  // fchdir
 		char g[1024];
-		if (fd_guest_dir((int)A(0), g, sizeof g)) return -9;
-		if (fchdir((int)A(0))) return lx_err(errno);
+		if (fd_guest_dir(H(0), g, sizeof g)) return -9;
+		if (fchdir(H(0))) return lx_err(errno);
 		snprintf(gcwd, sizeof gcwd, "%s", g);
 		return 0;
 	}
@@ -221,41 +214,39 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		RET(link(hp, hp2));
 	case 53: if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc; RET(chmod(hp, (mode_t)A(2)));
-	case 52: RET(fchmod((int)A(0), (mode_t)A(1)));
+	case 52: RET(fchmod(H(0), (mode_t)A(1)));
 	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
 	case 88: return 0;           // utimensat: shortcut, timestamps not settable yet
-	case 46: RET(ftruncate((int)A(0), (off_t)A(1)));
-	case 82: case 83: RET(fsync((int)A(0)));
+	case 46: RET(ftruncate(H(0), (off_t)A(1)));
+	case 82: case 83: RET(fsync(H(0)));
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
-	case 23: { long fd = dup((int)A(0)); if (fd < 0) return lx_err(errno); return newfd(fd, lx_fd_is_tty((int)A(0))); }
-	case 24: {  // dup3
+	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);
+	case 24:  // dup3
 		if (A(0) == A(1)) return -22;
-		forget_fd((int)A(1));
-		long v = dup2((int)A(0), (int)A(1));
-		if (v >= 0 && (A(2) & 02000000)) fcntl((int)v, F_SETFD, FD_CLOEXEC);
-		if (v < 0) return lx_err(errno);
-		return newfd(v, lx_fd_is_tty((int)A(0)));
-	}
+		if ((long)A(1) < 0 || A(1) >= LX_MAXFD) return -9;
+		return lx_fd_dup((int)A(0), 0, (int)A(1), (A(2) & 02000000) != 0);
 	case 59: {  // pipe2
-		int p[2];
+		int p[2], g[2];
 		if (pipe(p)) return lx_err(errno);
-		if (A(1) & 02000000) { fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); }
 		if (A(1) & 04000) { fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK); }
-		newfd(p[0], 0); newfd(p[1], 0);
-		memcpy((void *)A(0), p, sizeof p);
+		int cx = (A(1) & 02000000) != 0;
+		long g0 = lx_fd_install(p[0], 0, -1, cx, 0);
+		if (g0 < 0) { close(p[1]); return g0; }
+		long g1 = lx_fd_install(p[1], 0, -1, cx, 0);
+		if (g1 < 0) { lx_fd_close((int)g0); return g1; }
+		g[0] = (int)g0; g[1] = (int)g1;
+		memcpy((void *)A(0), g, sizeof g);
 		return 0;
 	}
 	case 25: {  // fcntl
-		int fd = (int)A(0);
+		int g = (int)A(0), fd = H(0);
 		switch ((int)A(1)) {
-		case 0: case 1030: {
-			long v = fcntl(fd, A(1) == 0 ? F_DUPFD : F_DUPFD_CLOEXEC, (int)A(2));
-			if (v < 0) return lx_err(errno);
-			return newfd(v, lx_fd_is_tty(fd));
-		}
-		case 1: RET(fcntl(fd, F_GETFD));
-		case 2: RET(fcntl(fd, F_SETFD, (int)A(2)));
+		case 0: case 1030:  // F_DUPFD, F_DUPFD_CLOEXEC
+			if ((long)A(2) < 0 || A(2) >= LX_MAXFD) return -22;
+			return lx_fd_dup(g, (int)A(2), -1, A(1) == 1030);
+		case 1: return lx_files[g].cloexec;
+		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);
@@ -269,8 +260,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 	}
 	case 29: {  // ioctl
-		int fd = (int)A(0);
-		if (lx_fd_is_tty(fd)) return lx_tty_ioctl(fd, A(1), (void *)A(2));
+		int fd = H(0);
+		if (lx_fd_is_tty((int)A(0))) return lx_tty_ioctl(fd, A(1), (void *)A(2));
 		switch (A(1)) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
 		case 0x5401:  // TCGETS: only "is a tty" matters for now

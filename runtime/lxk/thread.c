@@ -242,12 +242,13 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		thread_exit(t);
 	case 94: lx_exit_group((int)r->x[0] & 0xff);
 	case 221: {  // execve in this process: load the new image and jump to it
-		// shortcut: old mappings, other threads and O_CLOEXEC fds are not torn down yet (M4 does it properly)
+		// shortcut: old mappings and other threads are not torn down yet (M4 does it properly)
 		uint64_t entry, sp;
 		extern char lx_exe_path[];
 		int e = lx_load((const char *)r->x[0], (char *const *)r->x[1], (char *const *)r->x[2], &entry, &sp);
 		if (e) return e;
 		strncpy(lx_exe_path, (const char *)r->x[0], 1023);
+		lx_fd_exec();
 		t->tp = 0;
 		t->in_sys = 0;
 		lxk_enter(sp, entry);

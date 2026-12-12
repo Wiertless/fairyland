@@ -13,7 +13,7 @@ __attribute__((constructor(101))) static void claim(void) {
 	if (lxk_claim_slot()) fprintf(stderr, "lxkrun: could not claim TSD slot %d\n", LX_IOS_TSD_SLOT);
 }
 
-static FILE *errf;
+static FILE *errf;  // NULL: stderr
 static void logf_(const char *fmt, ...) {
 	va_list ap;
 	va_start(ap, fmt);
@@ -74,11 +74,8 @@ int main(int argc, char **argv) {
 	if (script) {
 		int g;
 		ui = lxk_tty_create(&g);
-		int out = dup(1);
-		errf = fdopen(dup(2), "w");
-		for (int fd = 0; fd < 3; fd++) { dup2(g, fd); lx_fd_set_tty(fd, 1); }
-		FILE *o = fdopen(out, "w");
-		stdout = o;  // shortcut: test driver only; the guest owns fds 0-2
+		cfg.stdio[0] = cfg.stdio[1] = cfg.stdio[2] = g;
+		cfg.stdio_tty = 7;
 		pthread_create(&th[0], NULL, reader, NULL);
 		pthread_create(&th[1], NULL, typist, NULL);
 	}

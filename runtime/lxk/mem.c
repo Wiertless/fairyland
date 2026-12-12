@@ -19,6 +19,7 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		int fd = (int)r->x[4];
 		uint64_t off = r->x[5];
 		int fixed = (fl & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE)) != 0;
+		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
 		if (prot & PROT_EXEC) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode
 			return lx_map_exec(fd, addr, len, off, fixed);

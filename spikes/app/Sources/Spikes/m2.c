@@ -52,7 +52,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	struct lx_signer s;
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
 	memcpy(&s, ss, sizeof s);
-	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s};
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s,
+	                          .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
@@ -118,9 +119,6 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	char root[1024], cache[1024];
 	if (prepare_root(log, docs, lib, root, cache)) return;
 	spike_term_open();
-	// shortcut: the guest's fds are the host's fds (no fd table yet): the tty takes over the app's 0-2, so host
-	// stderr noise (e.g. CoreText notes) shows in the terminal; fix with the fd-table virtualization.
-	for (int fd = 0; fd < 3; fd++) { dup2(term_guest, fd); lx_fd_set_tty(fd, 1); }
 	struct lx_signer s;
 	memcpy(&s, ss, sizeof s);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s};

@@ -146,6 +146,9 @@ void lx_fs_init(void);
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]) {
 	lxk_cfg = cfg;
 	lx_fs_init();
+	static const int std012[3] = {0, 1, 2};
+	const int *sio = cfg->stdio[0] | cfg->stdio[1] | cfg->stdio[2] ? cfg->stdio : std012;
+	lx_fd_init(sio, cfg->stdio_tty);
 	pthread_key_t key = LX_IOS_TSD_SLOT;
 	memset(&main_thr, 0, sizeof main_thr);
 	main_thr.syscall = (uint64_t)lxk_entry;
@@ -154,13 +157,14 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	uint64_t entry, sp;
 	snprintf(lx_exe_path, sizeof lx_exe_path, "%s", argv[0]);
 	int e = lx_load(argv[0], argv, envp, &entry, &sp);
-	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); return -1; }
+	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); lx_fd_fini(); return -1; }
 
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
 	status = -1;
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
 	lx_signal_fini();
+	lx_fd_fini();
 	main_thr.host = NULL;
 	return status;
 }

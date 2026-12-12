@@ -1,0 +1,76 @@
+// Guest fd table: guest fd -> host fd. Guest fds are their own namespace, so lxk's and the app's host fds never
+// show up in the guest, the guest's 0-2 can be anything (the lxk tty), and fork can hand exactly the guest's fds
+// to the child. dup shares the open file description (host dup), as on Linux.
+#include "lxk.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+struct lx_file lx_files[LX_MAXFD];
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+void lx_fd_init(const int stdio[3], int tty_mask) {
+	for (int i = 0; i < LX_MAXFD; i++) lx_files[i] = (struct lx_file){.host = -1};
+	for (int i = 0; i < 3; i++) {
+		if (stdio[i] < 0) continue;
+		int h = fcntl(stdio[i], F_DUPFD_CLOEXEC, 3);
+		lx_files[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1};
+	}
+}
+
+int lx_fd_host(int g) { return g >= 0 && g < LX_MAXFD ? lx_files[g].host : -1; }
+int lx_fd_is_tty(int g) { return g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 && lx_files[g].tty; }
+
+static void release(struct lx_file *f) {  // caller holds lock
+	if (f->dir) closedir(f->dir);  // owns a dup of host
+	if (f->host >= 0) close(f->host);
+	*f = (struct lx_file){.host = -1};
+}
+
+// Installs host fd h at the lowest free guest fd >= min (or exactly at `at` if at >= 0, replacing it).
+// Takes ownership of h. Returns the guest fd or -errno.
+long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
+	if (h < 0) return lx_err(errno);
+	fcntl(h, F_SETFD, FD_CLOEXEC);  // host-side: never leaks into host children
+	pthread_mutex_lock(&lock);
+	int g = at;
+	if (at < 0) for (g = min < 0 ? 0 : min; g < LX_MAXFD && lx_files[g].host >= 0; g++) {}
+	if (g < 0 || g >= LX_MAXFD) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
+	release(&lx_files[g]);
+	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty};
+	pthread_mutex_unlock(&lock);
+	return g;
+}
+
+long lx_fd_close(int g) {
+	pthread_mutex_lock(&lock);
+	if (lx_fd_host(g) < 0) { pthread_mutex_unlock(&lock); return -9; }
+	release(&lx_files[g]);
+	pthread_mutex_unlock(&lock);
+	return 0;
+}
+
+long lx_fd_dup(int g, int min, int at, int cloexec) {
+	int h = lx_fd_host(g);
+	if (h < 0) return -9;
+	if (at == g) return g;
+	return lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
+}
+
+void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory streams
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) {
+		if (lx_files[i].host < 0) continue;
+		if (lx_files[i].cloexec) release(&lx_files[i]);
+		else if (lx_files[i].dir) { closedir(lx_files[i].dir); lx_files[i].dir = NULL; }
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+void lx_fd_fini(void) {
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) if (lx_files[i].host >= 0) release(&lx_files[i]);
+	pthread_mutex_unlock(&lock);
+}

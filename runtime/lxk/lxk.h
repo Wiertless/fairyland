@@ -45,6 +45,8 @@ struct lxk_config {
 	lxk_log_fn log;
 	// Signs wrapped images on device: same layout as lx_signer (tools/lxconv/macho.h)
 	const void *signer;
+	int stdio[3];            // host fds that become guest fds 0-2 (dup'd); -1 = closed. All 0 = host 0,1,2
+	int stdio_tty;           // bit i: guest fd i is the lxk tty (lxk_tty_create)
 };
 
 // Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
@@ -87,8 +89,18 @@ long lx_tty_read(int fd, void *buf, size_t n);
 struct iovec;
 long lx_tty_readv(int fd, const struct iovec *iov, int cnt);
 long lx_tty_ioctl(int fd, unsigned long req, void *arg);
-void lx_fd_set_tty(int fd, int on);
-int lx_fd_is_tty(int fd);
+// fd.c: guest fd table
+#define LX_MAXFD 1024
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
+extern struct lx_file lx_files[LX_MAXFD];
+void lx_fd_init(const int stdio[3], int tty_mask);
+int lx_fd_host(int g);  // host fd, or -1
+int lx_fd_is_tty(int g);
+long lx_fd_install(int host, int min, int at, int cloexec, int tty);  // takes ownership; -> guest fd / -errno
+long lx_fd_close(int g);
+long lx_fd_dup(int g, int min, int at, int cloexec);
+void lx_fd_exec(void);
+void lx_fd_fini(void);
 void lx_signal_process(int sig);
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);

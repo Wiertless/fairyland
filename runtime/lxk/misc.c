@@ -89,8 +89,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		int ms = t ? (int)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1;
-		int v = poll((struct pollfd *)a[0], (nfds_t)a[1], ms);
-		return v < 0 ? lx_err(errno) : v;
+		struct pollfd *g = (struct pollfd *)a[0], hp[256];
+		nfds_t n = (nfds_t)a[1];
+		if (n > 256) return -22;
+		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+		int v = poll(hp, n, ms);
+		if (v < 0) return lx_err(errno);
+		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
+		return v;
 	}
 	case 260: return -10;  // wait4: ECHILD (no processes yet)
 	case 435: return -38;  // clone3: musl falls back to clone
