@@ -82,7 +82,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];
-		s[4] = 4ull << 30; s[5] = 2ull << 30;  // totalram, freeram [VERIFY: report real numbers later]
+		lx_meminfo(&s[4], &s[5]);  // totalram, freeram
 		((uint32_t *)a[0])[26] = 1;            // mem_unit
 		return 0;
 	}

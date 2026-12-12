@@ -144,6 +144,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 56: {  // openat
 		long fl = (long)A(2);
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
+		const char *g = lx_guest_of_host(hp);
+		long pv = g ? lx_proc_open(g) : 1;
+		if (pv != 1) return pv;
 		RET(open(hp, lx_open_flags(fl), (mode_t)A(3)));
 	}
 	case 80: { struct stat st; if (fstat((int)A(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
@@ -153,7 +156,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((fl & 0x1000) && !S(1)[0]) { if (fstat((int)A(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
 		else {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
-			if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+			const char *g = lx_guest_of_host(hp);
+			long pv = g ? lx_proc_open(g) : 1;
+			if (pv >= 0 && pv != 1) { fstat((int)pv, &st); close((int)pv); st.st_mode = S_IFREG | 0444; }
+			else if (pv < 0) return pv;
+			else if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 		}
 		lx_stat_out(&st, (void *)A(2));
 		return 0;

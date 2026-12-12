@@ -78,6 +78,11 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *sp);
 
+// proc.c
+long lx_proc_open(const char *guest_path);  // fd, -errno, or 1 = not a /proc path
+void lx_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);
+void lx_meminfo(uint64_t *total, uint64_t *avail);
+const char *lx_guest_of_host(const char *host_path);
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c

@@ -215,7 +215,9 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	AUX(AT_PHDR, main.phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main.phnum); AUX(AT_PAGESZ, PG);
 	AUX(AT_BASE, at_base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main.entry); AUX(AT_UID, 0); AUX(AT_EUID, 0);
 	AUX(AT_GID, 0); AUX(AT_EGID, 0); AUX(AT_SECURE, 0); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
-	AUX(AT_HWCAP, 0); AUX(AT_HWCAP2, 0); AUX(AT_EXECFN, execfn); AUX(AT_NULL, 0);
+	uint64_t hw, hw2;
+	lx_hwcaps(&hw, &hw2);
+	AUX(AT_HWCAP, hw); AUX(AT_HWCAP2, hw2); AUX(AT_EXECFN, execfn); AUX(AT_NULL, 0);
 #undef AUX
 	*spp = (uint64_t)sp;
 	return 0;

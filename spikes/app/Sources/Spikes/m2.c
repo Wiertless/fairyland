@@ -61,6 +61,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^[0-9a-f]{64}  /bin/busybox$", {"/usr/bin/sha256sum", "/bin/busybox"}},
 		{"^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$", {"/opt/lxtest/threads"}},
 		{"^signals ok$", {"/opt/lxtest/signals"}},
+		{"^Model\t+: Apple", {"/bin/grep", "-E", "^(processor|Features|CPU part|Model)", "/proc/cpuinfo"}},
+		{"^Mem:", {"/usr/bin/free", "-m"}},
 		{"^execd$", {"/bin/sh", "-c", "exec /bin/echo execd"}},
 	};
 	int pass = 0, total = (int)(sizeof T / sizeof *T);
@@ -74,7 +76,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		int st = lxk_run(&cfg, (char *const *)T[i].argv, envp);
 		double dt = now() - t0;
 		dup2(s1, 1); dup2(s2, 2); close(s1); close(s2);
-		char buf[2048] = "";
+		char buf[8192] = "";
 		ssize_t k = pread(o, buf, sizeof buf - 1, 0);
 		close(o);
 		buf[k > 0 ? k : 0] = 0;
@@ -86,7 +88,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		char cmd[256] = "";
 		for (int j = 0; T[i].argv[j]; j++) snprintf(cmd + strlen(cmd), sizeof cmd - strlen(cmd), "%s ", T[i].argv[j]);
 		log("M2 %s %s(status %d, %.0f ms)", ok ? "PASS" : "FAIL", cmd, st, dt * 1000);
-		if (!ok || i < 2) log("   out: %.600s", buf);
+		if (!ok || i < 2 || strstr(cmd, "/proc") || strstr(cmd, "free")) log("   out: %.4000s", buf);
 	}
 	log("M2 %d/%d passed -> %s", pass, total, pass == total ? "PASS" : "FAIL");
 }
