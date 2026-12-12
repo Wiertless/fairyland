@@ -68,3 +68,13 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
 ## Side track — JIT mode (M1 iPad is pre-TXM)
 - StikDebug attach/detach enables JIT. Allow anon PROT_EXEC with svc/x18 rewriting at mprotect time.
   Unlocks Firefox JIT, Node, llvmpipe. Never required for core functionality.
+
+## Side track — x86_64 Linux apps via FEX (needs JIT mode)
+- FEX-Emu (MIT) as a converted aarch64 guest under lxk in JIT mode; binfmt-style hook in execve for x86_64 ELFs;
+  x86 rootfs (e.g. Alpine x86_64) alongside the aarch64 one. FEX's generated code must avoid x18 / raw `svc`
+  (configure, or rewrite at mprotect time like other JITs).
+- Known limits: iOS pages are 16 KiB (some x86 programs assume 4 KiB; Asahi runs FEX in a 4K microVM for this);
+  no hardware TSO for apps (the M1 TSO bit is kernel-controlled), so FEX's software memory ordering costs speed
+  in multithreaded code.
+- Not Rosetta: iPadOS has none, and Rosetta for Linux is licensed only for macOS VMs (and relies on hardware TSO).
+- **Exit:** an x86_64 Linux CLI program (e.g. a static busybox) runs; report speed vs native aarch64.
