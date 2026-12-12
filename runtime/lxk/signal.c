@@ -281,6 +281,53 @@ static int restore_fixup(struct lx_thread *t, ucontext_t *uc, uint64_t pc) {
 	return 0;
 }
 
+// Guest code may leave sp unaligned while it addresses memory through other registers (pixman's NEON asm:
+// sub sp, sp, #0xe8). Linux code never touches memory through such an sp, but lxconv's stubs push scratch
+// registers there and Darwin enforces sp alignment (SIGBUS). Emulate that one sp-based ldr/str/ldp/stp (64-bit,
+// offset, pre- or post-index) and step over it. Returns 1 if it did.
+// shortcut: a signal per stub access on those paths (slow); lxconv could track sp mod 16 per site instead.
+static int sp_align_fixup(ucontext_t *uc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	uint64_t sp = ss->__sp;
+	if (!(sp & 15)) return 0;
+	uint32_t w = *(const uint32_t *)ss->__pc;
+	if (((w >> 5) & 31) != 31) return 0;  // base register must be sp
+#define XR(n) ((n) == 31 ? 0 : (n) == 29 ? ss->__fp : (n) == 30 ? ss->__lr : ss->__x[n])
+#define XW(n, v) do { uint64_t v_ = (v); if ((n) == 29) ss->__fp = v_; else if ((n) == 30) ss->__lr = v_; \
+                      else if ((n) < 29) ss->__x[n] = v_; } while (0)
+	int rt = w & 31, rt2 = (w >> 10) & 31, pair = 0, load, wb = 0, post = 0;
+	int64_t imm;
+	uint32_t op = w & 0xFFC00000u;
+	if (op == 0xA8800000u || op == 0xA8C00000u || op == 0xA9000000u || op == 0xA9400000u || op == 0xA9800000u ||
+	    op == 0xA9C00000u) {  // stp/ldp x: post, offset, pre
+		pair = 1; load = (w >> 22) & 1;
+		imm = (int64_t)((uint64_t)((w >> 15) & 0x7f) << 57) >> 54;  // imm7 * 8
+		post = (op & 0x01800000u) == 0x00800000u; wb = post || (op & 0x01800000u) == 0x01800000u;
+	} else if (op == 0xF9000000u || op == 0xF9400000u) {  // str/ldr x, [sp, #imm12*8]
+		load = (w >> 22) & 1; imm = (int64_t)((w >> 10) & 0xfff) * 8;
+	} else if ((w & 0xFFA00400u) == 0xF8000400u) {  // str/ldr x, [sp, #imm9]! / [sp], #imm9 (bit 11: pre)
+		load = (w >> 22) & 1; imm = (int64_t)((uint64_t)((w >> 12) & 0x1ff) << 55) >> 55;
+		wb = 1; post = !((w >> 11) & 1);
+	} else {
+		return 0;
+	}
+	uint64_t a = post ? sp : sp + (uint64_t)imm;
+	if (load) {
+		uint64_t v[2];
+		memcpy(v, (const void *)a, pair ? 16 : 8);
+		XW(rt, v[0]);
+		if (pair) XW(rt2, v[1]);
+	} else {
+		uint64_t v[2] = {XR(rt), pair ? XR(rt2) : 0};
+		memcpy((void *)a, v, pair ? 16 : 8);
+	}
+	if (wb) ss->__sp = sp + (uint64_t)imm;
+	ss->__pc += 4;
+	return 1;
+#undef XR
+#undef XW
+}
+
 static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	ucontext_t *uc = ucv;
 	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
@@ -300,6 +347,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		return;
 	}
 	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
+	if (hs == SIGBUS && in_guest_code(t, pc) && sp_align_fixup(uc)) return;
 	int sig = linux_sig(hs);
 	if (t && sig && in_guest_code(t, pc)) {
 		pthread_mutex_lock(&act_lock);
