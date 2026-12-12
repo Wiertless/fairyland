@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -133,13 +134,25 @@ struct start { struct lx_regs regs; struct lx_thread *thr; };
 static void *thread_main(void *p) {
 	struct start *s = p;
 	struct lx_regs r = s->regs;
-	pthread_setspecific(LX_IOS_TSD_SLOT, s->thr);
-	s->thr->host = (void *)pthread_self();
+	struct lx_thread *t = s->thr;
+	pthread_setspecific(LX_IOS_TSD_SLOT, t);
+	t->host = (void *)pthread_self();
 	free(s);
 	static __thread uint8_t altstk[32 << 10];
 	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
 	sigaltstack(&as, NULL);
-	lxk_resume(&r);
+	jmp_buf jb;
+	t->exit_jb = &jb;
+	if (!_setjmp(jb)) lxk_resume(&r);
+	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
+	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
+	if (t->unmap_len) munmap((void *)t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
+	if (t->clear_child_tid) {
+		atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
+		futex_wake(t->clear_child_tid, 1, 0, 0);
+	}
+	free(t);
+	return NULL;
 }
 
 static long sys_clone(struct lx_regs *r) {
@@ -182,12 +195,7 @@ static long sys_clone(struct lx_regs *r) {
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
 	unregister(t);
-	if (t->clear_child_tid) {
-		atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
-		futex_wake(t->clear_child_tid, 1, 0, 0);
-	}
-	free(t);
-	pthread_exit(NULL);
+	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main, off the guest stack
 }
 
 void lxk_exit_main(int status) __attribute__((noreturn));

@@ -29,6 +29,8 @@ struct lx_thread {
 	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return
 	void *host;                 // pthread_t
 	struct lx_thread *next;     // registry (thread.c)
+	void *exit_jb;              // jmp_buf in thread_main (host stack) that thread exit returns to
+	uint64_t unmap_addr, unmap_len;  // munmap of the thread's own stack, deferred to its exit
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");

@@ -94,6 +94,10 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	uint64_t sp = in->sp;
 	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
 	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
+	// Paths B/C run this on the guest stack itself (lxk's C frames sit just below the guest sp): the frame must
+	// go below them, or writing it overwrites the code that is writing it.
+	uint64_t here = (uint64_t)__builtin_frame_address(0);
+	if (here < sp && sp - here < (64ull << 20)) sp = here - 1024;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
 	memset(&f->info, 0, sizeof f->info);
 	f->info.signo = sig;
@@ -202,9 +206,16 @@ static int linux_sig(int host) {
 	}
 }
 
+static struct sigaction old[6];
+static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2};
+
 static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	ucontext_t *uc = ucv;
 	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
+	if (!t && hs != KICK) {  // not a guest thread: not ours. Put the host's action back and re-fault into it.
+		for (int i = 0; i < 6; i++) if (hosts[i] == hs) sigaction(hs, &old[i], NULL);
+		return;
+	}
 	uint64_t pc = uc->uc_mcontext->__ss.__pc;
 	static __thread struct l_sigcontext in, out;
 	if (hs == KICK) {
@@ -229,14 +240,12 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 			return;
 		}
 	}
-	LOG("[lxk] %s fault: signal %d at %p, tid %d, pc %#llx lr %#llx sp %#llx", t && in_guest_code(t, pc) ? "guest" : "lxk",
-	    hs, si->si_addr, t ? t->tid : -1, (unsigned long long)pc, (unsigned long long)uc->uc_mcontext->__ss.__lr,
+	LOG("[lxk] %s fault: signal %d at %p, tid %d, pc %#llx (asm%+lld) lr %#llx (asm%+lld) sp %#llx", t && in_guest_code(t, pc) ? "guest" : "lxk",
+	    hs, si->si_addr, t ? t->tid : -1, (unsigned long long)pc, (long long)(pc - (uint64_t)lx_asm_begin),
+	    (unsigned long long)uc->uc_mcontext->__ss.__lr, (long long)(uc->uc_mcontext->__ss.__lr - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
-
-static struct sigaction old[6];
-static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, KICK};
 
 void lx_signal_init(void) {
 	memset(acts, 0, sizeof acts);

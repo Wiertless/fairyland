@@ -28,7 +28,12 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		void *p = mmap((void *)addr, len, prot, f, fl & L_MAP_ANON ? -1 : fd, (off_t)off);
 		return p == MAP_FAILED ? lx_err(errno) : (long)p;
 	}
-	case 215: return munmap((void *)addr, len) ? lx_err(errno) : 0;
+	case 215: {
+		// musl's __unmapself unmaps the running thread's stack, then exits: the svc stub still needs that stack.
+		struct lx_thread *t = lx_self();
+		if (t != lx_main_thread && r->sp >= addr && r->sp - addr < len) { t->unmap_addr = addr; t->unmap_len = len; return 0; }
+		return munmap((void *)addr, len) ? lx_err(errno) : 0;
+	}
 	case 226: return mprotect((void *)addr, len, prot) ? lx_err(errno) : 0;
 	case 233: return 0;    // madvise: advisory
 	case 214: return -12;  // brk: ENOMEM, musl falls back to mmap
