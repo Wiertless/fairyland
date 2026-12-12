@@ -41,7 +41,7 @@ There is no SideStore/AltStore build. The app is built and installed with [xtool
 2. Tap **Trust** on the iPad.
 3. Run:
    ```
-   git clone https://github.com/Wiertless/fairyland && cd fairyland/spikes/app
+   git clone -b m2-lxk https://github.com/Wiertless/fairyland && cd fairyland/spikes/app
    sh fetch_angle.sh                 # once: ANGLE build used by spike S9 (gitignored)
    sh make_p12.sh <YOUR_TEAM_ID>     # bundles your dev cert so the app can sign code on device
    PATH=/path/to/swift-6.4.2/usr/bin:$PATH xtool dev run
