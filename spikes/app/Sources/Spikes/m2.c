@@ -5,6 +5,7 @@
 #include "lxk.h"
 #include "macho.h"
 #include "untar.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <regex.h>
@@ -26,6 +27,17 @@ int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds
 void lxproc_host_init(const char *lib, const char *docs);
 int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds);
 
+static void copy_file(const char *src, const char *dst) {
+	int sf = open(src, O_RDONLY);
+	if (sf < 0) return;
+	int df = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	char cb[65536];
+	ssize_t n;
+	while (df >= 0 && (n = read(sf, cb, sizeof cb)) > 0) if (write(df, cb, (size_t)n) != n) break;
+	if (df >= 0) close(df);
+	close(sf);
+}
+
 // Extracts Documents/root-ios.tar into Library/fairyland/root when the tar is newer than the last extraction.
 static int prepare_root(spike_log_fn log, const char *docs, const char *lib, char *root, char *cache) {
 	char tar[1024], stamp[1024], tmp[1024], err[256];
@@ -36,17 +48,35 @@ static int prepare_root(spike_log_fn log, const char *docs, const char *lib, cha
 	snprintf(tmp, sizeof tmp, "%s/fairyland", lib);
 	mkdir(tmp, 0755);
 	mkdir(cache, 0755);
-	struct stat ts, ss_;
-	if (!stat(tar, &ts) && (stat(stamp, &ss_) || ss_.st_mtime < ts.st_mtime)) {
+	// stamp holds the extracted tar's size and mtime: any other tar (pushed with an older mtime too) re-extracts
+	struct stat ts;
+	char want[64] = "", have[64] = "";
+	if (!stat(tar, &ts)) snprintf(want, sizeof want, "%lld %lld", (long long)ts.st_size, (long long)ts.st_mtime);
+	int sfd = open(stamp, O_RDONLY);
+	if (sfd >= 0) { if (read(sfd, have, sizeof have - 1) < 0) have[0] = 0; close(sfd); }
+	if (want[0] && strcmp(want, have)) {
 		double t0 = now();
 		nftw(root, rm_one, 32, FTW_DEPTH | FTW_PHYS);
 		int fd = open(tar, O_RDONLY);
 		int n = lx_untar(fd, root, err, sizeof err);
 		close(fd);
 		if (n < 0) { log("FAIL untar: %s", err); return -1; }
-		close(open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0644));
+		sfd = open(stamp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (sfd >= 0) { if (write(sfd, want, strlen(want)) < 0) log("stamp write failed"); close(sfd); }
 		log("extracted %d files in %.1f s", n, now() - t0);
 	}
+	// Documents/lxtest/* (pushed by devloop) go to /opt/lxtest: new test files without re-extracting the rootfs,
+	// which would wipe what the user installed with apk
+	snprintf(tmp, sizeof tmp, "%s/lxtest", docs);
+	DIR *d = opendir(tmp);
+	for (struct dirent *e; d && (e = readdir(d));) {
+		if (e->d_name[0] == '.') continue;
+		char src[1300], dst[1300];
+		snprintf(src, sizeof src, "%s/%s", tmp, e->d_name);
+		snprintf(dst, sizeof dst, "%s/opt/lxtest/%s", root, e->d_name);
+		copy_file(src, dst);
+	}
+	if (d) closedir(d);
 	return 0;
 }
 
@@ -147,15 +177,7 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 	char src[1100], dst[1100];  // Documents/bench (pushed by devloop) replaces the rootfs copy, rootfs untouched
 	snprintf(src, sizeof src, "%s/bench", docs);
 	snprintf(dst, sizeof dst, "%s/opt/lxtest/bench", root);
-	int sf = open(src, O_RDONLY);
-	if (sf >= 0) {
-		int df = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-		char cb[65536];
-		ssize_t n;
-		while (df >= 0 && (n = read(sf, cb, sizeof cb)) > 0) if (write(df, cb, (size_t)n) != n) break;
-		if (df >= 0) close(df);
-		close(sf);
-	}
+	copy_file(src, dst);
 	char out[1024];
 	snprintf(out, sizeof out, "%s/fairyland/out.txt", lib);
 	int o = open(out, O_RDWR | O_CREAT | O_TRUNC, 0644), s1 = dup(1), s2 = dup(2);
