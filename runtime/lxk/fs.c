@@ -381,8 +381,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 29: {  // ioctl
 		int fd = H(0);
 		int ty = lx_fd_tty((int)A(0));
-		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, A(1), (void *)A(2));
-		switch (A(1)) {
+		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
+		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, req, (void *)A(2));
+		switch (req) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
 		case 0x5421: {  // FIONBIO
 			int fl = fcntl(fd, F_GETFL);
