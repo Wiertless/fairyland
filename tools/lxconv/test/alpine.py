@@ -52,9 +52,11 @@ def apk_static(work):
 
 
 def is_elf(p):
+    """aarch64 ET_EXEC/ET_DYN only (skips .o files and other architectures' objects)."""
     try:
         with open(p, "rb") as f:
-            return f.read(4) == b"\x7fELF"
+            h = f.read(20)
+        return len(h) == 20 and h[:4] == b"\x7fELF" and h[16] in (2, 3) and h[18] == 183
     except OSError:
         return False
 
