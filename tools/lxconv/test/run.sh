@@ -6,7 +6,8 @@ root=$here/../../..
 out=${TMPDIR:-/tmp}/lxconv-test; mkdir -p "$out"
 make -s -C "$here/.." lxconv
 make -s -C "$root/runtime/harness" lxharness
-lx=$here/../lxconv; h=$root/runtime/harness/lxharness; q=qemu-aarch64-static
+lx=$here/../lxconv; h=$root/runtime/harness/lxharness
+q=qemu-aarch64-static; [ "$(uname -m)" = aarch64 ] && q=  # native on arm64 hosts
 fail=0
 clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld -o "$out/sites" "$here/sites.S"
 "$lx" "$out/sites" "$out/sites.lx"
@@ -15,9 +16,12 @@ clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld
 # Regenerate with UPDATE_GOLDEN=1 after an intended converter change.
 for t in linux ios; do
   "$lx" -q -t $t "$out/sites" "$out/sites.$t"
-  { llvm-objdump -d --no-show-raw-insn "$out/sites.$t" | sed -n '/^Disassembly/,$p'; echo "stub segment:"; python3 "$here/stubdis.py" "$out/sites.$t"; } | sed 's/[[:space:]]*$//' > "$out/sites.$t.txt"
+  { llvm-objdump -d "$out/sites.$t" | sed -n '/^Disassembly/,$p'; echo "stub segment:"; python3 "$here/stubdis.py" "$out/sites.$t"; } | sed 's/[[:space:]]*$//' > "$out/sites.$t.txt"
   if [ "${UPDATE_GOLDEN:-}" = 1 ]; then cp "$out/sites.$t.txt" "$here/golden/sites.$t.txt"; fi
-  if diff -u "$here/golden/sites.$t.txt" "$out/sites.$t.txt" > "$out/golden.diff"; then echo "PASS golden $t"
+  # Compare encodings only (addr: word); mnemonic text differs between LLVM versions.
+  norm() { grep -oE '^ *[0-9a-f]+: +[0-9a-f]{8}' "$1" | tr -s ' '; }
+  if norm "$here/golden/sites.$t.txt" > "$out/g.want" && norm "$out/sites.$t.txt" > "$out/g.got" &&
+     diff -u "$out/g.want" "$out/g.got" > "$out/golden.diff"; then echo "PASS golden $t"
   else echo "FAIL golden $t:"; head -40 "$out/golden.diff"; fail=1; fi
 done
 for args in "" "--stomp=50"; do

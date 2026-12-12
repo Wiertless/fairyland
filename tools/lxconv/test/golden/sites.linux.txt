@@ -1,114 +1,114 @@
 Disassembly of section .text:
 
 00000000002101b8 <_start>:
-  2101b8:      	adrp	x0, 0x220000 <msg+0xfca0>
-  2101bc:      	add	x0, x0, #0x380
-  2101c0:      	b	0x224190 <tlsblk+0x3e10>
-  2101c4:      	b	0x2241a4 <tlsblk+0x3e24>
-  2101c8:      	mov	w10, #0x1               // =1
-  2101cc:      	cmp	x0, x1
-  2101d0:      	b.ne	0x210340 <fail>
-  2101d4:      	b	0x2241b8 <tlsblk+0x3e38>
-  2101d8:      	mov	w10, #0x2               // =2
-  2101dc:      	b	0x2241d0 <tlsblk+0x3e50>
-  2101e0:      	b.ne	0x210340 <fail>
-  2101e4:      	b	0x2241f4 <tlsblk+0x3e74>
-  2101e8:      	mov	x2, #0x0                // =0
-  2101ec:      	mov	x3, #0x200000           // =2097152
-  2101f0:      	b	0x224218 <tlsblk+0x3e98>
-  2101f4:      	add	x2, x2, #0x3
-  2101f8:      	subs	x3, x3, #0x1
-  2101fc:      	b.ne	0x2101f0 <_start+0x38>
-  210200:      	mov	w10, #0x3               // =3
-  210204:      	b	0x22423c <tlsblk+0x3ebc>
-  210208:      	b.ne	0x210340 <fail>
-  21020c:      	nop
-  210210:      	b	0x224260 <tlsblk+0x3ee0>
-  210214:      	b	0x22427c <tlsblk+0x3efc>
-  210218:      	b	0x2242a0 <tlsblk+0x3f20>
-  21021c:      	b	0x2242c4 <tlsblk+0x3f44>
-  210220:      	mov	w10, #0x4               // =4
-  210224:      	cmp	x4, x5
-  210228:      	b.ne	0x210340 <fail>
-  21022c:      	b	0x2242e8 <tlsblk+0x3f68>
-  210230:      	mov	w10, #0x5               // =5
-  210234:      	b	0x22430c <tlsblk+0x3f8c>
-  210238:      	b.ne	0x210340 <fail>
-  21023c:      	b	0x224330 <tlsblk+0x3fb0>
-  210240:      	ldr	x6, 0x210358 <lit>
-  210244:      	mov	w10, #0x6               // =6
-  210248:      	b	0x224350 <tlsblk+0x3fd0>
-  21024c:      	b.ne	0x210340 <fail>
-  210250:      	b	0x224374 <tlsblk+0x3ff4>
-  210254:      	adr	x6, 0x210358 <lit>
-  210258:      	mov	w10, #0x7               // =7
-  21025c:      	b	0x224390 <tlsblk+0x4010>
-  210260:      	b.ne	0x210340 <fail>
-  210264:      	b	0x2243b4 <tlsblk+0x4034>
-  210268:      	mov	w10, #0x8               // =8
-  21026c:      	b	0x2243d8 <tlsblk+0x4058>
-  210270:      	b	0x2243f8 <tlsblk+0x4078>
-  210274:      	b	0x210340 <fail>
-  210278:      	b	0x224418 <tlsblk+0x4098>
-  21027c:      	b	0x22443c <tlsblk+0x40bc>
-  210280:      	b	0x22445c <tlsblk+0x40dc>
-  210284:      	b	0x22447c <tlsblk+0x40fc>
-  210288:      	mov	x7, #0x0                // =0
-  21028c:      	b	0x224498 <tlsblk+0x4118>
-  210290:      	mov	w10, #0x9               // =9
-  210294:      	cmp	x7, #0x2a
-  210298:      	b.ne	0x210340 <fail>
-  21029c:      	mov	x17, #0x7               // =7
-  2102a0:      	b	0x2244b4 <tlsblk+0x4134>
-  2102a4:      	mov	x9, sp
-  2102a8:      	b	0x2244d8 <tlsblk+0x4158>
-  2102ac:      	b	0x224504 <tlsblk+0x4184>
-  2102b0:      	b	0x224528 <tlsblk+0x41a8>
-  2102b4:      	ldr	x6, [sp, #0x8]
-  2102b8:      	mov	w10, #0xb               // =11
-  2102bc:      	cmp	x6, #0x9
-  2102c0:      	b.ne	0x210340 <fail>
-  2102c4:      	b	0x224550 <tlsblk+0x41d0>
-  2102c8:      	mov	w10, #0xc               // =12
-  2102cc:      	b	0x22457c <tlsblk+0x41fc>
-  2102d0:      	b.ne	0x210340 <fail>
-  2102d4:      	cmp	sp, x9
-  2102d8:      	b.ne	0x210340 <fail>
-  2102dc:      	sub	sp, sp, #0x20
-  2102e0:      	b	0x2245a0 <tlsblk+0x4220>
-  2102e4:      	ldr	x6, [sp, #0x10]
-  2102e8:      	mov	w10, #0xe               // =14
-  2102ec:      	cmp	x6, #0x9
-  2102f0:      	b.ne	0x210340 <fail>
-  2102f4:      	b	0x2245c8 <tlsblk+0x4248>
-  2102f8:      	b	0x2245f0 <tlsblk+0x4270>
-  2102fc:      	b	0x224614 <tlsblk+0x4294>
-  210300:      	add	sp, sp, #0x20
-  210304:      	mov	w10, #0xd               // =13
-  210308:      	b	0x22463c <tlsblk+0x42bc>
-  21030c:      	b.ne	0x210340 <fail>
-  210310:      	b	0x224660 <tlsblk+0x42e0>
-  210314:      	mov	x0, #0x1                // =1
-  210318:      	adr	x1, 0x210360 <msg>
-  21031c:      	mov	x2, #0x9                // =9
-  210320:      	mov	x8, #0x40               // =64
-  210324:      	b	0x224684 <tlsblk+0x4304>
-  210328:      	mov	w10, #0xa               // =10
-  21032c:      	b	0x22469c <tlsblk+0x431c>
-  210330:      	b.ne	0x210340 <fail>
-  210334:      	mov	x0, #0x0                // =0
-  210338:      	mov	x8, #0x5e               // =94
-  21033c:      	b	0x2246c0 <tlsblk+0x4340>
+  2101b8: 90000080     	adrp	x0, 0x220000 <msg+0xfca0>
+  2101bc: 910e0000     	add	x0, x0, #0x380
+  2101c0: 14004ff4     	b	0x224190 <tlsblk+0x3e10>
+  2101c4: 14004ff8     	b	0x2241a4 <tlsblk+0x3e24>
+  2101c8: 5280002a     	mov	w10, #0x1               // =1
+  2101cc: eb01001f     	cmp	x0, x1
+  2101d0: 54000b81     	b.ne	0x210340 <fail>
+  2101d4: 14004ff9     	b	0x2241b8 <tlsblk+0x3e38>
+  2101d8: 5280004a     	mov	w10, #0x2               // =2
+  2101dc: 14004ffd     	b	0x2241d0 <tlsblk+0x3e50>
+  2101e0: 54000b01     	b.ne	0x210340 <fail>
+  2101e4: 14005004     	b	0x2241f4 <tlsblk+0x3e74>
+  2101e8: d2800002     	mov	x2, #0x0                // =0
+  2101ec: d2a00403     	mov	x3, #0x200000           // =2097152
+  2101f0: 1400500a     	b	0x224218 <tlsblk+0x3e98>
+  2101f4: 91000c42     	add	x2, x2, #0x3
+  2101f8: f1000463     	subs	x3, x3, #0x1
+  2101fc: 54ffffa1     	b.ne	0x2101f0 <_start+0x38>
+  210200: 5280006a     	mov	w10, #0x3               // =3
+  210204: 1400500e     	b	0x22423c <tlsblk+0x3ebc>
+  210208: 540009c1     	b.ne	0x210340 <fail>
+  21020c: d503201f     	nop
+  210210: 14005014     	b	0x224260 <tlsblk+0x3ee0>
+  210214: 1400501a     	b	0x22427c <tlsblk+0x3efc>
+  210218: 14005022     	b	0x2242a0 <tlsblk+0x3f20>
+  21021c: 1400502a     	b	0x2242c4 <tlsblk+0x3f44>
+  210220: 5280008a     	mov	w10, #0x4               // =4
+  210224: eb05009f     	cmp	x4, x5
+  210228: 540008c1     	b.ne	0x210340 <fail>
+  21022c: 1400502f     	b	0x2242e8 <tlsblk+0x3f68>
+  210230: 528000aa     	mov	w10, #0x5               // =5
+  210234: 14005036     	b	0x22430c <tlsblk+0x3f8c>
+  210238: 54000841     	b.ne	0x210340 <fail>
+  21023c: 1400503d     	b	0x224330 <tlsblk+0x3fb0>
+  210240: 580008c6     	ldr	x6, 0x210358 <lit>
+  210244: 528000ca     	mov	w10, #0x6               // =6
+  210248: 14005042     	b	0x224350 <tlsblk+0x3fd0>
+  21024c: 540007a1     	b.ne	0x210340 <fail>
+  210250: 14005049     	b	0x224374 <tlsblk+0x3ff4>
+  210254: 10000826     	adr	x6, 0x210358 <lit>
+  210258: 528000ea     	mov	w10, #0x7               // =7
+  21025c: 1400504d     	b	0x224390 <tlsblk+0x4010>
+  210260: 54000701     	b.ne	0x210340 <fail>
+  210264: 14005054     	b	0x2243b4 <tlsblk+0x4034>
+  210268: 5280010a     	mov	w10, #0x8               // =8
+  21026c: 1400505b     	b	0x2243d8 <tlsblk+0x4058>
+  210270: 14005062     	b	0x2243f8 <tlsblk+0x4078>
+  210274: 14000033     	b	0x210340 <fail>
+  210278: 14005068     	b	0x224418 <tlsblk+0x4098>
+  21027c: 14005070     	b	0x22443c <tlsblk+0x40bc>
+  210280: 14005077     	b	0x22445c <tlsblk+0x40dc>
+  210284: 1400507e     	b	0x22447c <tlsblk+0x40fc>
+  210288: d2800007     	mov	x7, #0x0                // =0
+  21028c: 14005083     	b	0x224498 <tlsblk+0x4118>
+  210290: 5280012a     	mov	w10, #0x9               // =9
+  210294: f100a8ff     	cmp	x7, #0x2a
+  210298: 54000541     	b.ne	0x210340 <fail>
+  21029c: d28000f1     	mov	x17, #0x7               // =7
+  2102a0: 14005085     	b	0x2244b4 <tlsblk+0x4134>
+  2102a4: 910003e9     	mov	x9, sp
+  2102a8: 1400508c     	b	0x2244d8 <tlsblk+0x4158>
+  2102ac: 14005096     	b	0x224504 <tlsblk+0x4184>
+  2102b0: 1400509e     	b	0x224528 <tlsblk+0x41a8>
+  2102b4: f94007e6     	ldr	x6, [sp, #0x8]
+  2102b8: 5280016a     	mov	w10, #0xb               // =11
+  2102bc: f10024df     	cmp	x6, #0x9
+  2102c0: 54000401     	b.ne	0x210340 <fail>
+  2102c4: 140050a3     	b	0x224550 <tlsblk+0x41d0>
+  2102c8: 5280018a     	mov	w10, #0xc               // =12
+  2102cc: 140050ac     	b	0x22457c <tlsblk+0x41fc>
+  2102d0: 54000381     	b.ne	0x210340 <fail>
+  2102d4: eb2963ff     	cmp	sp, x9
+  2102d8: 54000341     	b.ne	0x210340 <fail>
+  2102dc: d10083ff     	sub	sp, sp, #0x20
+  2102e0: 140050b0     	b	0x2245a0 <tlsblk+0x4220>
+  2102e4: f9400be6     	ldr	x6, [sp, #0x10]
+  2102e8: 528001ca     	mov	w10, #0xe               // =14
+  2102ec: f10024df     	cmp	x6, #0x9
+  2102f0: 54000281     	b.ne	0x210340 <fail>
+  2102f4: 140050b5     	b	0x2245c8 <tlsblk+0x4248>
+  2102f8: 140050be     	b	0x2245f0 <tlsblk+0x4270>
+  2102fc: 140050c6     	b	0x224614 <tlsblk+0x4294>
+  210300: 910083ff     	add	sp, sp, #0x20
+  210304: 528001aa     	mov	w10, #0xd               // =13
+  210308: 140050cd     	b	0x22463c <tlsblk+0x42bc>
+  21030c: 540001a1     	b.ne	0x210340 <fail>
+  210310: 140050d4     	b	0x224660 <tlsblk+0x42e0>
+  210314: d2800020     	mov	x0, #0x1                // =1
+  210318: 10000241     	adr	x1, 0x210360 <msg>
+  21031c: d2800122     	mov	x2, #0x9                // =9
+  210320: d2800808     	mov	x8, #0x40               // =64
+  210324: 140050d8     	b	0x224684 <tlsblk+0x4304>
+  210328: 5280014a     	mov	w10, #0xa               // =10
+  21032c: 140050dc     	b	0x22469c <tlsblk+0x431c>
+  210330: 54000081     	b.ne	0x210340 <fail>
+  210334: d2800000     	mov	x0, #0x0                // =0
+  210338: d2800bc8     	mov	x8, #0x5e               // =94
+  21033c: 140050e1     	b	0x2246c0 <tlsblk+0x4340>
 
 0000000000210340 <fail>:
-  210340:      	mov	w0, w10
-  210344:      	mov	x8, #0x5e               // =94
-  210348:      	b	0x2246d8 <tlsblk+0x4358>
+  210340: 2a0a03e0     	mov	w0, w10
+  210344: d2800bc8     	mov	x8, #0x5e               // =94
+  210348: 140050e4     	b	0x2246d8 <tlsblk+0x4358>
 
 000000000021034c <callee>:
-  21034c:      	mov	x7, #0x2a               // =42
-  210350:      	ret
-  210354:      	nop
+  21034c: d2800547     	mov	x7, #0x2a               // =42
+  210350: d65f03c0     	ret
+  210354: d503201f     	nop
 
 0000000000210358 <lit>:
   210358: 88 77 66 55  	.word	0x55667788
@@ -117,7 +117,7 @@ Disassembly of section .text:
 0000000000210360 <msg>:
   210360: 73 69 74 65  	.word	0x65746973
   210364: 73 20 6f 6b  	.word	0x6b6f2073
-  210368: 0a   	.byte	0x0a
+  210368: 0a           	.byte	0x0a
 stub segment:
 224190: f81f0ff0  str	x16, [sp, #-16]!
 224194: d53bd050  mrs	x16, TPIDR_EL0

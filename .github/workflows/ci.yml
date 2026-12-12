@@ -1,9 +1,30 @@
 name: ci
 on: [push, pull_request]
 jobs:
-  linux-x86:
+  census:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libcapstone-dev pkg-config
       - run: make -C tools/census test
+
+  # lxconv golden/fixture/wrap tests + passthrough harness with x18-stomp.
+  # x86: harness under qemu-aarch64 user mode; arm: native arm64 Linux (real signal delivery timing).
+  lxconv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm pkg-config libssl-dev cmake qemu-user-static python3 openssl
+      - name: capstone 5 (Ubuntu ships 4.x)
+        run: |
+          git clone --depth 1 --branch 5.0.6 https://github.com/capstone-engine/capstone /tmp/capstone
+          cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
+      - run: make -C tools/lxconv test
