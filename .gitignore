@@ -14,3 +14,4 @@ spikes/app/Vendor/
 tools/lxconv/lxconv
 tools/lxconv/*.o
 runtime/harness/lxharness
+.claude/settings.local.json
