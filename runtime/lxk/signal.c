@@ -97,7 +97,7 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	// Paths B/C run this on the guest stack itself (lxk's C frames sit just below the guest sp): the frame must
 	// go below them, or writing it overwrites the code that is writing it.
 	uint64_t here = (uint64_t)__builtin_frame_address(0);
-	if (here < sp && sp - here < (64ull << 20)) sp = here - 1024;
+	if (here < sp && sp - here < (64ull << 20) && lx_vm_find(here) == lx_vm_find(sp - 1)) sp = here - 1024;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
 	memset(&f->info, 0, sizeof f->info);
 	f->info.signo = sig;
