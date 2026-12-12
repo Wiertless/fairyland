@@ -75,6 +75,14 @@ _(newest first)_
 - Signed code mappings are not replaceable: `mmap(MAP_FIXED)` over one → EACCES; `munmap` returns 0 but the range
   stays occupied (a hint for it returns another address, MAP_FIXED still EACCES). Code VA is never reused within a
   process; lxk records such ranges as dead.
+- Extension processes may map executable pages only from files in their own container: a signed wrapper in the
+  app's container → mmap PROT_EXEC EPERM (any address); the same bytes copied into the extension's container map
+  fine. All instances of one extension share that container, so lxk keeps a per-container exec cache.
+- A security-scoped bookmark of the app's `Library` resolves to the extension's own `Library`; a bookmark of a
+  subdirectory (`Library/fairyland`) resolves to the app's.
+- NSXPC reply carrying NSArray of NSFileHandle → error 4101; one NSFileHandle (an AF_UNIX datagram socket) plus
+  SCM_RIGHTS over it works.
+- Guest process start (extension launch + fork/exec image) ≈ 100-200 ms on device.
 
 ### 2026-12-12 runs 18–23: S9 PASS (details in the table)
 
