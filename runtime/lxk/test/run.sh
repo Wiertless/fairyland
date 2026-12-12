@@ -62,7 +62,9 @@ tt 'passwd'   'ls /etc\r|exit\r' /bin/sh -i
 tt 'after-int' 'sleep 30\r|\x03|echo after-int\r|exit\r' /bin/sh -i
 tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty echo\r|exit\r' /bin/sh -i
 tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -i
-tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
+# empty chunks = 300 ms each: input typed before sh hands the tty to cat in canonical mode is raw typeahead
+# (^D a literal byte), as on Linux
+tt 'got abc'   'cat > /tmp/c\r||||abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"

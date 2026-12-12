@@ -96,17 +96,30 @@ static NSFileHandle *job_socket(int img, int st, int kfd, const int *fds, int nf
 @end
 
 static NSMutableDictionary<NSNumber *, NSFileHandle *> *jobs;
+// Dups of a job's guest fds, held by the app until the child has taken the job. iOS: a TCP socket whose last
+// process reference closes while the only other one is in flight (SCM_RIGHTS) loses its connection (the parent of a
+// fork closes its copy at once: dropbear, inetd) [VERIFY: mechanism; seen on iPadOS 27 as RST + dropped data].
+static NSMutableDictionary<NSNumber *, NSArray<NSFileHandle *> *> *held;
+static NSArray<NSFileHandle *> *hold_fds(const int *fds, int n) {
+	NSMutableArray *a = [NSMutableArray array];
+	for (int i = 0; i < n; i++) {
+		if (fds[i] < 0) continue;
+		int d = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
+		if (d >= 0) [a addObject:[[NSFileHandle alloc] initWithFileDescriptor:d closeOnDealloc:YES]];
+	}
+	return a;
+}
 static LXHostService *service;
 static dispatch_queue_t launchq;
 
-static int launch(NSFileHandle *sock) {
+static int launch(NSFileHandle *sock, NSArray<NSFileHandle *> *hold) {
 	static int next_job;
 	if (NSThread.isMainThread) { spike_note("[lxproc] spawn from the main thread: refused (would deadlock)"); return -11; }
 	if (!sock) return -24;
 	__block int pid = -38;
 	dispatch_sync(launchq, ^{  // one start at a time: concurrent starts shared one process (S5 run 6)
 		int job;
-		@synchronized (jobs) { job = ++next_job; jobs[@(job)] = sock; }
+		@synchronized (jobs) { job = ++next_job; jobs[@(job)] = sock; if (hold) held[@(job)] = hold; }
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
 		dispatch_async(dispatch_get_main_queue(), ^{
 			NSError *e = nil;
@@ -131,11 +144,11 @@ static int launch(NSFileHandle *sock) {
 		});
 		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) pid = -11;
 		if (pid <= 0) spike_note([NSString stringWithFormat:@"[lxproc] job %d: launch failed (%d)", job, pid].UTF8String);
-		if (pid <= 0) @synchronized (jobs) { [jobs removeObjectForKey:@(job)]; }
+		if (pid <= 0) @synchronized (jobs) { [jobs removeObjectForKey:@(job)]; [held removeObjectForKey:@(job)]; }
 		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
 			// a child that never fetched its job: closing the socket closes the fds in flight in it, among them
 			// the status pipe's write end, so the parent's wait ends instead of hanging
-			@synchronized (jobs) { [jobs removeObjectForKey:@(job)]; }
+			@synchronized (jobs) { [jobs removeObjectForKey:@(job)]; [held removeObjectForKey:@(job)]; }
 		});
 	});
 	return pid;
@@ -151,8 +164,13 @@ static int launch(NSFileHandle *sock) {
 	@synchronized (jobs) { h = jobs[@(job)]; }
 	if (!h) spike_note([NSString stringWithFormat:@"[lxproc] fetch of unknown job %d", job].UTF8String);
 	reply(h);
+	// normally released at once by the child's lxKernelConn; this is the fallback (a child that died meanwhile)
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+		@synchronized (jobs) { [held removeObjectForKey:@(job)]; }
+	});
 }
-- (void)lxKernelConn:(void (^)(NSFileHandle *))reply {
+- (void)lxKernelConn:(int)job reply:(void (^)(NSFileHandle *))reply {
+	@synchronized (jobs) { [held removeObjectForKey:@(job)]; }  // the child has its fds now
 	int fd = lk_newconn();
 	reply(fd >= 0 ? [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES] : nil);
 }
@@ -164,8 +182,9 @@ static int launch(NSFileHandle *sock) {
 		int ok = !recv_job(fd, &img, &st, &kfd, fds, &n);
 		close(fd);
 		NSFileHandle *own = ok ? job_socket(img, st, kfd, fds, n) : nil;
+		NSArray *hold = ok ? hold_fds(fds, n) : nil;
 		if (ok) { close(img); close(st); if (kfd >= 0) close(kfd); for (int i = 0; i < n; i++) if (fds[i] >= 0) close(fds[i]); }
-		reply(own ? launch(own) : -5);
+		reply(own ? launch(own, hold) : -5);
 	});
 }
 @end
@@ -173,6 +192,7 @@ void lxproc_host_init(const char *lib, const char *docs) {
 	if (service) return;
 	service = [LXHostService new];
 	jobs = [NSMutableDictionary dictionary];
+	held = [NSMutableDictionary dictionary];
 	launchq = dispatch_queue_create("lxproc.launch", DISPATCH_QUEUE_SERIAL);
 	lib_path = @(lib);
 	docs_path = @(docs);
@@ -194,7 +214,7 @@ int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds
 	(void)cfg;
 	NSFileHandle *sock = job_socket(img, swfd, kfd, fds, nfds);
 	if (!sock) return -24;
-	if (!is_ext) return ext_id ? launch(sock) : -38;
+	if (!is_ext) return ext_id ? launch(sock, hold_fds(fds, nfds)) : -38;
 	__block int pid = -11;
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 	[app_proxy lxSpawn:sock reply:^(int p) {
@@ -231,7 +251,7 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, in
 		if (r) return -3;
 		__block int k = -1;
 		dispatch_semaphore_t kd = dispatch_semaphore_create(0);
-		[app_proxy lxKernelConn:^(NSFileHandle *h) {
+		[app_proxy lxKernelConn:job reply:^(NSFileHandle *h) {
 			k = h ? fcntl(h.fileDescriptor, F_DUPFD_CLOEXEC, 3) : -1;
 			dispatch_semaphore_signal(kd);
 		}];

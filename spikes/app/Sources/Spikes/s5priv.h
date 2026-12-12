@@ -23,7 +23,7 @@
 - (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int pid))reply;
 // A new connection to the lxk kernel server (in the app). Asked for directly: a kernel socket passed inside the
 // job socket arrived disconnected (recv 0) in some children.
-- (void)lxKernelConn:(void (^)(NSFileHandle *sock))reply;
+- (void)lxKernelConn:(int)job reply:(void (^)(NSFileHandle *sock))reply;  // also: job's fds received
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>

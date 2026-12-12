@@ -67,6 +67,19 @@ days; data-in-text false positives in stripped binaries. S4 (end-to-end busybox 
 ## Results log
 _(newest first)_
 
+### 2026-12-12 M3 device findings (on-device conversion, sockets in extensions, dropbear; iPad13,16, iPadOS 27.0.1)
+- On-device lxconv works: `apk add python3 curl git file` then running them converts each ELF/.so at first open
+  (libpython 959 tpidr + 303 x18 sites, libzstd 1799 x18, ...); python3 (hashlib, sqlite3), git, file run. M2 27/27.
+- An extension process may not `bind`/`connect` AF_UNIX sockets at paths in the app's container (EPERM; the guest root
+  is there), nor bind one in the app's Library. lxk now has the kernel server (in the app) do it on the same socket
+  (`K_SOCKOP`). Binding in the extension's own `$TMPDIR` works (eventfd emulation).
+- A TCP socket passed to a new process (SCM_RIGHTS, in flight in the fork job) loses its connection when the
+  sender's last process fd is closed before the receiver has taken it: the device sends RST (usbmux log
+  `sock_receive returned errno 54`), the receiver's `getpeername` fails with EINVAL and buffered data is gone.
+  Linux keeps in-flight sockets alive. [VERIFY: mechanism] Fix: the app holds dups of a job's fds until the child
+  reports it received them (`lxKernelConn:job`). With that, dropbear works: `ssh` over `usbmux forward` (devssh.sh).
+- `apk fix busybox` had replaced the converted busybox with Alpine's (x18 90 sites); lxk converted it at next exec.
+
 ### 2026-12-12 M2/M4 device findings (FairySpikes M2 + terminal, iPad13,16, iPadOS 27.0.1)
 - `openpty` → -1 EPERM in the app sandbox: no host ptys. lxk has its own tty (runtime/lxk/tty.c).
 - `access(path, X_OK)` → EPERM in the sandbox even for files the app owns: lxk checks mode bits from `stat`.

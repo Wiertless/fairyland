@@ -203,6 +203,10 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 }
 
 void lx_signal_thread(struct lx_thread *t, int sig) {
+	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
+	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
+	uint64_t h = acts[sig].handler;
+	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && !default_terminates(sig)))) return;
 	atomic_fetch_or(&t->pending, BIT(sig));
 	if (t != lx_self() && t->host) {
 		pthread_kill((pthread_t)t->host, KICK);

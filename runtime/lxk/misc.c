@@ -28,6 +28,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 172: return lx_getpid();
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
+	// setregid, setgid, setreuid, setuid, setresuid, setresgid, setfsuid, setfsgid, setgroups
+	// shortcut: one identity (root); set*id succeeds and changes nothing, so privilege drops (sshd, su) are no-ops.
+	case 143: case 144: case 145: case 146: case 147: case 149: case 151: case 152: case 159: return 0;
+	case 148: case 150: {  // getresuid, getresgid
+		for (int i = 0; i < 3; i++) if (r->x[i]) *(uint32_t *)r->x[i] = 0;
+		return 0;
+	}
 	case 154: return lk_setpgid((int)r->x[0], (int)r->x[1]);
 	case 155: return lk_getpgid((int)r->x[0]);
 	case 156: return lk_getsid((int)r->x[0]);

@@ -18,8 +18,8 @@ int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
-       K_KILL, K_TTY, K_EXIT, K_PENDING };
-struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[64]; };
+       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP };
+struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
 	struct iovec iov = {(void *)m, sizeof *m};
@@ -148,7 +148,7 @@ static int srv_newconn(void) {
 }
 
 // One request from process `caller` on connection `conn` (-1: the root process itself).
-static long srv_handle(struct kmsg *m, int conn, int *fd_out) {
+static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	*fd_out = -1;
 	int caller = (int)m->c;
 	switch (m->type) {
@@ -169,6 +169,11 @@ static long srv_handle(struct kmsg *m, int conn, int *fd_out) {
 	case K_KILL: return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL);
 	case K_TTY: return lx_tty_ioctl_local((unsigned long)m->a, m->d);
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
+	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
+		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
+		int v = m->a ? connect(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b) : bind(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b);
+		return v ? lx_err(errno) : 0;
+	}
 	case K_PENDING: {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find((int)m->a);
@@ -183,9 +188,13 @@ static long srv_handle(struct kmsg *m, int conn, int *fd_out) {
 static void *serve(void *arg) {
 	int s = (int)(intptr_t)arg;
 	struct kmsg m;
-	while (!krecv(s, &m, NULL)) {
+	int in;
+	while (!krecv(s, &m, &in)) {
 		int fd;
-		long r = srv_handle(&m, s, &fd);
+		// shortcut: a connect here blocks this connection's requests until it completes (unix: immediate or
+		// ECONNREFUSED/EAGAIN, so short)
+		long r = srv_handle(&m, s, in, &fd);
+		if (in >= 0) close(in);
 		m.type = K_REPLY;
 		m.a = r;
 		ksend(s, &m, fd);
@@ -234,13 +243,13 @@ static void *reader(void *arg) {
 	return NULL;
 }
 
-static long request(struct kmsg *m, int *fd_out) {
+static long request_fd(struct kmsg *m, int fd_in, int *fd_out) {  // fd_in: sent along, not consumed
 	int caller = lx_getpid();
 	m->c = caller;
 	if (fd_out) *fd_out = -1;
 	if (is_server) {
 		int fd;
-		long r = srv_handle(m, -1, &fd);
+		long r = srv_handle(m, -1, fd_in, &fd);
 		if (fd_out) *fd_out = fd; else if (fd >= 0) close(fd);
 		return r;
 	}
@@ -251,7 +260,7 @@ static long request(struct kmsg *m, int *fd_out) {
 	m->id = atomic_fetch_add(&next_id, 1);
 	waits[slot].used = 1; waits[slot].done = 0; waits[slot].id = (int)m->id;
 	pthread_mutex_unlock(&cl);
-	if (ksend(kfd, m, -1)) { pthread_mutex_lock(&cl); waits[slot].used = 0; pthread_mutex_unlock(&cl); return -5; }
+	if (ksend(kfd, m, fd_in)) { pthread_mutex_lock(&cl); waits[slot].used = 0; pthread_mutex_unlock(&cl); return -5; }
 	pthread_mutex_lock(&cl);
 	while (!waits[slot].done) pthread_cond_wait(&cc, &cl);
 	*m = waits[slot].m;
@@ -261,6 +270,7 @@ static long request(struct kmsg *m, int *fd_out) {
 	pthread_mutex_unlock(&cl);
 	return m->a;
 }
+static long request(struct kmsg *m, int *fd_out) { return request_fd(m, -1, fd_out); }
 
 void lx_kernel_client_init(int fd, int pid) {
 	is_server = 0;
@@ -285,6 +295,12 @@ long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return r
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
 void lk_pending(int pid) { struct kmsg m = {.type = K_PENDING, .a = pid}; request(&m, NULL); }
 void lk_exit(int pid) { struct kmsg m = {.type = K_EXIT, .a = pid}; request(&m, NULL); }
+long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
+	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};
+	if (len > sizeof m.d) return -36;
+	memcpy(m.d, addr, len);
+	return request_fd(&m, fd, NULL);
+}
 int lk_newconn(void) { struct kmsg m = {.type = K_NEWCONN}; int fd; request(&m, &fd); return fd; }
 
 long lk_tty(unsigned long req, void *arg, size_t len) {

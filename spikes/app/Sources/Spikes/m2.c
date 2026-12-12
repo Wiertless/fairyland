@@ -68,6 +68,7 @@ static int prepare_root(spike_log_fn log, const char *docs, const char *lib, cha
 	// Documents/lxtest/* (pushed by devloop) go to /opt/lxtest: new test files without re-extracting the rootfs,
 	// which would wipe what the user installed with apk
 	snprintf(tmp, sizeof tmp, "%s/lxtest", docs);
+	mkdir(tmp, 0755);  // AFC cannot create it
 	DIR *d = opendir(tmp);
 	for (struct dirent *e; d && (e = readdir(d));) {
 		if (e->d_name[0] == '.') continue;

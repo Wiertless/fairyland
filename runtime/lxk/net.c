@@ -439,6 +439,34 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (s < 0) return lx_err(errno);
 		return install(s, (long)A(1));
 	}
+	case 19: {  // eventfd2(initval, flags): EFD_NONBLOCK/EFD_CLOEXEC have the SOCK_* values
+		// Darwin has no eventfd: a unix datagram socket connected to itself. write queues an 8-byte message, read
+		// takes one, poll sees POLLIN while any is queued.
+		// shortcut: values are not summed into one counter (a read returns one write's value, not the total) and
+		// EFD_SEMAPHORE is ignored; enough for wakeup use (curl, glib, libuv). Real counter if a guest needs it.
+		static _Atomic unsigned seq;
+		struct haddr a = {0};
+		struct sockaddr_un *u = (struct sockaddr_un *)&a.ss;
+		// the name only lives until connect: the process's own temp dir (an extension may not bind in the app's)
+		char path[1200];
+		const char *tmp = getenv("TMPDIR");
+		snprintf(path, sizeof path, "%s/lxev-%d-%u", tmp && *tmp ? tmp : "/tmp", getpid(), seq++);
+		size_t off = offsetof(struct sockaddr_un, sun_path), pl = strlen(path);
+		if (off + pl + 1 > sizeof a.big) return -36;
+		u->sun_family = AF_UNIX;
+		memcpy(u->sun_path, path, pl + 1);
+		u->sun_len = (unsigned char)(off + pl + 1);
+		int sk = socket(AF_UNIX, SOCK_DGRAM, 0);
+		if (sk < 0) return lx_err(errno);
+		unlink(path);
+		if (bind(sk, (struct sockaddr *)u, u->sun_len) || connect(sk, (struct sockaddr *)u, u->sun_len)) {
+			long e = lx_err(errno); close(sk); unlink(path); return e;
+		}
+		unlink(path);  // the connection stays; the name is not needed
+		uint64_t v = A(0);
+		if (v && write(sk, &v, 8) != 8) { long e = lx_err(errno); close(sk); return e; }
+		return install(sk, (long)A(1));
+	}
 	case 199: {  // socketpair(domain, type, protocol, sv)
 		if (A(0) != L_AF_UNIX) return -97;
 		int sv[2];
@@ -456,6 +484,10 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
 		if (e < 0) return e;
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
+		// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in
+		// the app binds/connects the same socket for it
+		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server())
+			return lk_sockop(nr == 203, h, &a.ss, a.len);
 		return v ? lx_err(errno) : 0;
 	}
 	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;

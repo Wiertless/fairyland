@@ -158,6 +158,7 @@ long lk_kill(int pid, int sig);
 void lk_exit(int pid);
 void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
+long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(unsigned long req, void *arg, size_t len);
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
