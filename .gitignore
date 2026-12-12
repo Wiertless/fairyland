@@ -15,3 +15,5 @@ tools/lxconv/lxconv
 tools/lxconv/*.o
 runtime/harness/lxharness
 .claude/settings.local.json
+CLAUDE.md
+KICKOFF.md
