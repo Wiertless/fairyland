@@ -8,6 +8,7 @@ exit status must match.
 
 usage (dev toolbox): alpine.py [-n 50] [--seed 1] [--work DIR] [--stomp USEC]
 """
+import re
 import argparse, csv, json, os, random, resource, shutil, subprocess, sys, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -108,21 +109,38 @@ def main():
         with open(sel, "w") as f:
             json.dump(chosen, f)
     shutil.copytree(raw, lx, symlinks=True)
-    nconv = fails = 0
+    # Census counts per path: under qemu a missed svc still works (qemu runs it as a Linux syscall) and a missed
+    # x18 site may go unnoticed, so the differential run cannot catch a skipped rewrite. Cross-check instead.
+    census = {}
+    for repo in ("main", "community"):
+        cp = os.path.join(CENSUS, repo + ".tsv")
+        if os.path.exists(cp):
+            with open(cp) as f:
+                for row in csv.DictReader(f, delimiter="\t"):
+                    census.setdefault(row["path"], []).append(row)  # several packages can ship one path
+    nconv = fails = misses = 0
     for dp, _, fs in os.walk(lx):
         for f in fs:
             p = os.path.join(dp, f)
             if os.path.islink(p) or not is_elf(p):
                 continue
-            r = subprocess.run([LXCONV, "-q", p, p + ".lx"], capture_output=True, text=True)
+            r = subprocess.run([LXCONV, p, p + ".lx"], capture_output=True, text=True)
             if r.returncode:
                 print(f"CONVFAIL {os.path.relpath(p, lx)}: {r.stderr.strip()[:300]}")
                 fails += 1
                 continue
+            st = dict(re.findall(r"(svc|mrs tp|msr tp|x18) (\d+)", r.stdout + r.stderr))
+            c = census.get(os.path.relpath(p, lx))
+            if c and st:
+                for key, col in (("svc", "svc0"), ("x18", "x18"), ("mrs tp", "tpidr_mrs")):
+                    want = min(int(row[col]) for row in c)
+                    if want > 0 and int(st.get(key, 0)) == 0:
+                        print(f"MISS {os.path.relpath(p, lx)}: census {col}={want}, lxconv {key}=0")
+                        misses += 1
             os.chmod(p + ".lx", os.stat(p).st_mode)
             os.replace(p + ".lx", p)
             nconv += 1
-    print(f"converted {nconv} ELF files ({fails} failed), packages: {len(pkgs)}")
+    print(f"converted {nconv} ELF files ({fails} failed, {misses} census mismatches), packages: {len(pkgs)}")
     ok = 0
     for r in chosen:
         prog = "./" + r["path"]
@@ -143,7 +161,7 @@ def main():
             print("   want:", want[1][:200], want[2][-200:])
             print("   got: ", got[1][:200], got[2][-300:])
     print(f"{ok}/{len(chosen)} match")
-    return 0 if ok == len(chosen) and not fails else 1
+    return 0 if ok == len(chosen) and not fails and not misses else 1
 
 
 if __name__ == "__main__":
