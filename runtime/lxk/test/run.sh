@@ -20,7 +20,8 @@ t '^42$'                   /bin/sh -c 'echo $((6*7))'
 t '^[0-9]+ /etc/passwd$'   /usr/bin/wc -l /etc/passwd
 t '^/etc$'                 /bin/sh -c 'cd /etc && pwd'
 t 'NAME="Alpine Linux"'    /bin/grep NAME /etc/os-release
-t '^a b c$'                /bin/sh -c 'mkdir -p /tmp/x; echo a > /tmp/x/f; echo b >> /tmp/x/f; echo c >> /tmp/x/f; set --; while read l; do set -- "$@" $l; done < /tmp/x/f; echo "$@"'
+t '^$'                     /bin/mkdir -p /tmp/x
+t '^a b c$'                /bin/sh -c 'echo a > /tmp/x/f; echo b >> /tmp/x/f; echo c >> /tmp/x/f; set --; while read l; do set -- "$@" $l; done < /tmp/x/f; echo "$@"'
 t '^f$'                    /bin/ls /tmp/x
 # no fork/exec yet (later M2 step): pipelines and external commands from sh are not tested
 [ $fail = 0 ] && echo "lxk: all passed"
