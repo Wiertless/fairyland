@@ -14,6 +14,12 @@ char lx_exe_path[1024];
 static sigjmp_buf done;
 static int status;
 static struct lx_thread main_thr;
+struct lx_thread *lx_main_thread = &main_thr;
+void lx_thread_init(struct lx_thread *t);
+void lx_check_exiting(struct lx_thread *t);
+struct lx_thread *lx_self(void);
+void lxk_set_status(int s) { status = s; }
+void lxk_exit_main(int s) { if (s >= 0) status = s; siglongjmp(done, 1); }
 
 int lxk_claim_slot(void) {
 	pthread_key_t k, got[LX_IOS_TSD_SLOT];
@@ -74,7 +80,7 @@ static const char *NAMES[] = {
 	[50] = "fchdir", [52] = "fchmod", [53] = "fchmodat", [56] = "openat", [57] = "close", [59] = "pipe2",
 	[61] = "getdents64", [62] = "lseek", [63] = "read", [64] = "write", [65] = "readv", [66] = "writev",
 	[67] = "pread64", [68] = "pwrite64", [73] = "ppoll", [78] = "readlinkat", [79] = "newfstatat", [80] = "fstat",
-	[88] = "utimensat", [93] = "exit", [94] = "exit_group", [96] = "set_tid_address", [99] = "set_robust_list",
+	[88] = "utimensat", [93] = "exit", [94] = "exit_group", [96] = "set_tid_address", [98] = "futex", [99] = "set_robust_list",
 	[101] = "nanosleep", [113] = "clock_gettime", [115] = "clock_nanosleep", [123] = "sched_getaffinity",
 	[129] = "kill", [131] = "tgkill", [134] = "rt_sigaction", [135] = "rt_sigprocmask", [160] = "uname",
 	[166] = "umask", [167] = "prctl", [172] = "getpid", [178] = "gettid", [214] = "brk", [215] = "munmap",
@@ -85,8 +91,9 @@ static const char *NAMES[] = {
 long lxk_syscall(struct lx_regs *r) {
 	long nr = (long)r->x[8], v;
 	int h = 0;
-	if (nr == 93 || nr == 94) { status = (int)r->x[0] & 0xff; siglongjmp(done, 1); }
-	v = sys_fs(nr, r, &h);
+	lx_check_exiting(lx_self());
+	v = sys_thread(nr, r, &h);
+	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
 	if (!h) v = -38;
@@ -113,6 +120,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	pthread_key_t key = LX_IOS_TSD_SLOT;
 	memset(&main_thr, 0, sizeof main_thr);
 	main_thr.syscall = (uint64_t)lxk_entry;
+	lx_thread_init(&main_thr);
 	if (pthread_setspecific(key, &main_thr)) { LOG("[lxk] TSD slot %d not claimed", LX_IOS_TSD_SLOT); return -1; }
 	uint64_t entry, sp;
 	snprintf(lx_exe_path, sizeof lx_exe_path, "%s", argv[0]);

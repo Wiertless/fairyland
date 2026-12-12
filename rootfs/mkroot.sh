@@ -13,6 +13,7 @@ mkdir -p "$work"
 echo "$SHA  $tgz" | sha256sum -c - >/dev/null
 rm -rf "$work/root" && mkdir "$work/root"
 tar -xzf "$tgz" -C "$work/root" --no-same-owner
+[ "${FAIRY_TESTS:-}" = 1 ] && sh "$here/../runtime/lxk/test/guest/build.sh" "$work/root"
 n=0
 find "$work/root" -type f -size +64c | while read -r f; do
   # aarch64 (183 = 0xb7) ET_EXEC/ET_DYN only

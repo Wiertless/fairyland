@@ -59,6 +59,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		                              "while read l; do set -- \"$@\" $l; done < /tmp/x/f; echo \"$@\""}},
 		{"^f$", {"/bin/ls", "/tmp/x"}},
 		{"^[0-9a-f]{64}  /bin/busybox$", {"/usr/bin/sha256sum", "/bin/busybox"}},
+		{"^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$", {"/opt/lxtest/threads"}},
+		{"^execd$", {"/bin/sh", "-c", "exec /bin/echo execd"}},
 	};
 	int pass = 0, total = (int)(sizeof T / sizeof *T);
 	char out[1024];

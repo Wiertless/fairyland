@@ -24,9 +24,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 96: return getpid();  // set_tid_address: tid = pid (single thread)
 	case 99: return 0;         // set_robust_list
-	case 172: case 178: return getpid();
+	case 172: return getpid();
 	case 173: return 1;        // getppid: init
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
@@ -109,7 +108,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 260: return -10;  // wait4: ECHILD (no processes yet)
-	case 220: case 221: case 435: return -38;  // clone, execve, clone3: later in M2
+	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq
 	case 198: return -97;  // socket: EAFNOSUPPORT until networking (M4)
 	}

@@ -67,4 +67,5 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
+long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 #endif
