@@ -89,6 +89,17 @@ _start:
 	cmp x0, #42
 	b.ne fail
 
+	mov x0, #3
+	bl spill_bexit
+	mov w10, #15
+	cmp x0, #144
+	b.ne fail
+	mov x0, #5
+	bl spill_bexit
+	mov w10, #16
+	cmp x0, #(105 + 144)
+	b.ne fail
+
 	mov x0, #1
 	adr x1, msg
 	mov x2, #10
@@ -282,6 +293,51 @@ spill_tgt:
 	add x0, x0, x17
 	ret
 	.size spill_tgt, .-spill_tgt
+
+// n == 3 ? 0 : n+100 (n > 0), plus 144 as spill_tgt. The web leaves by a b.eq that does not name x18, into a
+// join with a predecessor outside the web: that branch's own stub restores the spilled register.
+	.type spill_bexit, @function
+spill_bexit:
+	mov x1, #0
+	mov x2, #2
+	mov x3, #3
+	mov x4, #4
+	mov x5, #5
+	mov x6, #6
+	mov x7, #7
+	mov x9, #9
+	mov x10, #10
+	mov x11, #11
+	mov x12, #12
+	mov x13, #13
+	mov x14, #14
+	mov x15, #15
+	mov x16, #16
+	mov x17, #17
+	mov x8, #0
+	cbz x0, 3f
+	mov x18, x0
+	cmp x0, #3
+	b.eq 3f
+	add x8, x18, #100
+3:	add x0, x8, x1
+	add x0, x0, x2
+	add x0, x0, x3
+	add x0, x0, x4
+	add x0, x0, x5
+	add x0, x0, x6
+	add x0, x0, x7
+	add x0, x0, x9
+	add x0, x0, x10
+	add x0, x0, x11
+	add x0, x0, x12
+	add x0, x0, x13
+	add x0, x0, x14
+	add x0, x0, x15
+	add x0, x0, x16
+	add x0, x0, x17
+	ret
+	.size spill_bexit, .-spill_bexit
 
 // x18 live across a call: no caller-saved register survives it, no callee-saved one is free, and a web with a
 // call cannot spill -> stubs

@@ -820,7 +820,9 @@ static int spill_web(struct ctx *c, struct rgn *g, struct ins *I, size_t ni, con
 	for (int32_t i = s0; i >= 0; i = I[i].snext) {
 		if (I[i].fall && i + 1 < (int32_t)ni) I[i + 1].nexit = 0;
 		if (I[i].tgt >= 0) I[I[i].tgt].nexit = 0;
-		if (I[i].x18) { g->rr[i] = (int8_t)r; c->st->x18_spilled++; }
+		if (I[i].x18) c->st->x18_spilled++;
+		// every web member with a stub needs r, not only x18 sites: a b.cond that leaves the web restores r
+		if (I[i].x18 || g->act[i]) g->rr[i] = (int8_t)r;
 	}
 	return r;
 }
