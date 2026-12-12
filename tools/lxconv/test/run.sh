@@ -14,12 +14,17 @@ clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld
 "$lx" -q "$out/sites" "$out/sites.lx2"; cmp "$out/sites.lx" "$out/sites.lx2" || { echo "FAIL: output not deterministic"; fail=1; }
 # Golden: disassembly of the converted fixture for both stub targets (stubs are signed; any change is deliberate).
 # Regenerate with UPDATE_GOLDEN=1 after an intended converter change.
+# Input is the checked-in golden/sites.elf (assembled once; other clang/lld versions lay it out differently).
+if [ "${UPDATE_GOLDEN:-}" = 1 ]; then
+  clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld -Wl,-z,max-page-size=16384 \
+    -o "$here/golden/sites.elf" "$here/sites.S"
+fi
 for t in linux ios; do
-  "$lx" -q -t $t "$out/sites" "$out/sites.$t"
-  { llvm-objdump -d "$out/sites.$t" | sed -n '/^Disassembly/,$p'; echo "stub segment:"; python3 "$here/stubdis.py" "$out/sites.$t"; } | sed 's/[[:space:]]*$//' > "$out/sites.$t.txt"
+  "$lx" -q -t $t "$here/golden/sites.elf" "$out/sites.$t"
+  python3 "$here/stubdis.py" "$out/sites.$t" | sed 's/[[:space:]]*$//' > "$out/sites.$t.txt"
   if [ "${UPDATE_GOLDEN:-}" = 1 ]; then cp "$out/sites.$t.txt" "$here/golden/sites.$t.txt"; fi
   # Compare encodings only (addr: word); mnemonic text differs between LLVM versions.
-  norm() { grep -oE '^ *[0-9a-f]+: +[0-9a-f]{8}' "$1" | tr -s ' '; }
+  norm() { grep -oE '^[0-9a-f]+: [0-9a-f]{8}' "$1"; }
   if norm "$here/golden/sites.$t.txt" > "$out/g.want" && norm "$out/sites.$t.txt" > "$out/g.got" &&
      diff -u "$out/g.want" "$out/g.got" > "$out/golden.diff"; then echo "PASS golden $t"
   else echo "FAIL golden $t:"; head -40 "$out/golden.diff"; fail=1; fi

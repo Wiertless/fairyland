@@ -10,6 +10,7 @@ _start:
 	cset w0, ne
 	mov x8, #94
 	svc #0
+	.p2align 3  // island slots = nops that end on an 8-byte boundary; layout must not depend on the linker
 	.rept 15000000
 	ret
 	nop
