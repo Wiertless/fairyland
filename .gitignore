@@ -10,3 +10,7 @@ xtool/
 .bsp/
 spikes/app/Sources/SpikeKit/Resources/
 spikes/app/Vendor/
+*.core
+tools/lxconv/lxconv
+tools/lxconv/*.o
+runtime/harness/lxharness

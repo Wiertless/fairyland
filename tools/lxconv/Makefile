@@ -1,0 +1,14 @@
+CC ?= cc
+CFLAGS ?= -O2 -g -std=c17 -Wall -Wextra -D_DEFAULT_SOURCE $(shell pkg-config --cflags capstone)
+LDLIBS = $(shell pkg-config --libs capstone)
+
+lxconv: main.o lxconv.o
+	$(CC) -o $@ $^ $(LDLIBS)
+main.o lxconv.o: lxconv.h ../../runtime/include/lx_abi.h
+
+test: lxconv
+	sh test/run.sh
+
+clean:
+	rm -f lxconv *.o
+.PHONY: test clean
