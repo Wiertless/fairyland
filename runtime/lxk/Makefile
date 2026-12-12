@@ -6,7 +6,7 @@ CFLAGS = -std=c17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../include -I
 SDKS = $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms
 
 test/lxkrun: $(SRCS) test/lxkrun.c lxk.h
-	$(CC) $(CFLAGS) $$(pkg-config --cflags capstone 2>/dev/null) -o $@ $(SRCS) test/lxkrun.c -lresolv $$(pkg-config --libs capstone 2>/dev/null || echo -lcapstone)
+	$(CC) $(CFLAGS) $$(pkg-config --cflags capstone 2>/dev/null) $$(pkg-config --variable=includedir capstone 2>/dev/null | sed "s/^/-I/") -o $@ $(SRCS) test/lxkrun.c -lresolv $$(pkg-config --libs capstone 2>/dev/null || echo -lcapstone)
 
 check:
 	for t in "arm64-apple-ios17.0 iPhoneOS" "arm64-apple-macos14 MacOSX"; do set -- $$t; \
