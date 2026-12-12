@@ -333,7 +333,10 @@ static size_t data_ranges(const uint8_t *in, size_t n, const Elf64_Ehdr *eh, str
 			if (sym[j].st_name >= str->sh_size) continue;
 			const char *nm = (const char *)in + str->sh_offset + sym[j].st_name;
 			if (!(nm[0] == '$' && nm[1] == 'd' && (nm[2] == 0 || nm[2] == '.'))) continue;
-			uint64_t lo = sym[j].st_value, hi = UINT64_MAX;
+			// Only data inside code sections matters; $d in .tdata/.data/non-alloc sections has unrelated values.
+			unsigned sx = sym[j].st_shndx;
+			if (sx == 0 || sx >= eh->e_shnum || !(sh[sx].sh_flags & SHF_EXECINSTR)) continue;
+			uint64_t lo = sym[j].st_value, hi = sh[sx].sh_addr + sh[sx].sh_size;
 			for (size_t m = 0; m < ns; m++) {
 				if (sym[m].st_shndx != sym[j].st_shndx || sym[m].st_value <= lo || sym[m].st_name >= str->sh_size) continue;
 				const char *n2 = (const char *)in + str->sh_offset + sym[m].st_name;

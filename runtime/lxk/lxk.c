@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 
 const struct lxk_config *lxk_cfg;
 char lx_exe_path[1024];
@@ -106,9 +107,13 @@ long lxk_syscall(struct lx_regs *r) {
 	return v;
 }
 
-static void on_fault(int sig, siginfo_t *si, void *uc) {
-	(void)uc;
-	LOG("[lxk] guest fault: signal %d at %p", sig, si->si_addr);
+static void on_fault(int sig, siginfo_t *si, void *ucv) {
+	ucontext_t *uc = ucv;
+	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
+	LOG("[lxk] guest fault: signal %d at %p, tid %d, pc %#llx lr %#llx sp %#llx x0 %#llx x1 %#llx", sig, si->si_addr,
+	    t ? t->tid : -1, (unsigned long long)uc->uc_mcontext->__ss.__pc, (unsigned long long)uc->uc_mcontext->__ss.__lr,
+	    (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+	    (unsigned long long)uc->uc_mcontext->__ss.__x[1]);
 	lxk_fatal_signal(sig);
 }
 

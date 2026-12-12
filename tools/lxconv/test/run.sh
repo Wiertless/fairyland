@@ -38,6 +38,9 @@ if $q "$h" --stomp=50 "$out/sites" >/dev/null 2>&1; then echo "WARN: stomp did n
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"
 if $q "$h" --stomp=50 "$out/sve.lx" >/dev/null 2>&1; then echo "PASS sve"; else echo "FAIL sve"; fail=1; fi
+# $d in a non-code section (.tdata) must not hide code from the scan
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/tdata" "$here/tdata.S"
+if "$lx" "$out/tdata" "$out/tdata.lx" 2>&1 | grep -q "svc 1,"; then echo "PASS tdata"; else echo "FAIL tdata: svc not found"; fail=1; fi
 # Far sites (> 128 MiB from the stubs) via islands
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/far" "$here/far.S"
 "$lx" "$out/far" "$out/far.lx" 2>&1 | sed 's/^/  /'
