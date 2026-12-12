@@ -144,6 +144,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		nfds_t n = (nfds_t)a[1];
 		if (n > 256) return -22;
 		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+		if (lxk_cfg->strace) {
+			char d[512]; size_t o = 0;
+			for (nfds_t i = 0; i < n && o < sizeof d - 40; i++)
+				o += (size_t)snprintf(d + o, sizeof d - o, " %d->%d/%#x/ty%d", g[i].fd, hp[i].fd, g[i].events, g[i].fd >= 0 ? lx_fd_tty(g[i].fd) : 0);
+			LOG("[lxk %d] ppoll fds:%s ms %d", lx_getpid(), d, ms);
+		}
 		int v = poll(hp, n, ms);
 		if (v < 0) return lx_err(errno);
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
