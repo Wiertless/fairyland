@@ -10,6 +10,7 @@
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
 #define FAIL(...) do { printf("events FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
 
 int main(void) {
@@ -61,6 +62,9 @@ int main(void) {
 	if (a == MAP_FAILED) FAIL("memfd mmap");
 	strcpy(a, "abc");
 	if (pread(mf, b, 3, 0) != 3 || strcmp(b, "abc")) FAIL("memfd shared");
+	int so = shm_open("/lxk-test", O_RDWR | O_CREAT | O_EXCL, 0600);  // musl: /dev/shm/lxk-test
+	if (so < 0 || shm_unlink("/lxk-test") || ftruncate(so, 4096)) FAIL("shm_open");
+	close(so);
 	printf("events ok\n");
 	return 0;
 }
