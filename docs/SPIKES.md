@@ -16,8 +16,47 @@ The agent builds the artifact and writes the exact steps; the **user** runs it o
 | S5 | App-extension processes: how many concurrent? memory cap each? can each load signed code (S1/S2)? shared memory (MAP_SHARED file in app group)? FD passing (XPC `xpc_fd_create` / SCM_RIGHTS over AF_UNIX)? | ≥16 procs, ≥512 MB each, all transports work | **PASS** | 2026-12-12, iPad13,16 (M1, 8 GB), runs 6–15. **Processes:** 16/16 concurrent, 16 distinct pids, once the appex Info.plist has `XPCService {ServiceType=Application, _MultipleInstances=true, _ProcessType=App}` (as LiveProcess); without it every request (even from separate `NSExtension` objects, even sequential) went to one process. One `NSExtension` object per process, extension point `com.apple.ar.viewer`, `NSExtensionContextClass`/`HostClass` set. **Memory:** each extension sees ~5115 MiB available alone (ext 0 touched 4992 MiB). Aggregate, incompressible: ~11 × 512 MiB across extensions put the system into jetsam (`vm-compressor-thrashing`, daemons killed), later launches stalled, the app crashed [user-observed]. Budget = device RAM, not per process. **Signed code:** S2' inside an extension PASS **only when signed with the host app's entitlements + identifier**; with the extension's own → amfid -415 (no profile matches). **Shared memory:** PASS 16/16: host makes a file in its Documents, passes a security-scoped bookmark (`1<<11`) in `NSExtensionItem.userInfo`, extension resolves it and `MAP_SHARED`s it; writes visible in host. **FD passing:** AF_UNIX `connect` to a socket in host Documents → EPERM, Sandbox `deny network-outbound`. `NSXPCListenerEndpoint` in `userInfo` → extension's decoder throws, request dropped. **Working route (run 17): auxiliary XPC.** An `NSExtensionContext` subclass (named as `NSExtensionContextClass` and `NSExtensionContextHostClass`) returns `+_extensionAuxiliaryHostProtocol`/`VendorProtocol`; the host sets `_auxiliaryConnection.exportedObject` (from `-[NSExtension _extensionContextForUUID:]`); the extension calls `[context _auxiliaryConnection].remoteObjectProxy`. 16/16 extensions got the host's pipe as an `NSFileHandle` and wrote to it. The handler must **return** from `beginRequestWithExtensionContext:` (runs 13–15 blocked it: no messages delivered). |
 | S6 | Metal from an extension process; IOSurface created in extension, shown in host app's CAMetalLayer via mach port | frame visible at 60 Hz | **PASS** | 2026-12-12 run 16. Extension: `MTLCreateSystemDefaultDevice` = Apple M1 GPU, `IOSurface` 512×512 BGRA wrapped by `newTextureWithDescriptor:iosurface:plane:`, cleared to a new colour each frame: 720 frames in 12.0 s (60.0 fps), 0 GPU errors (no background-GPU refusal). The IOSurface goes to the host as an object over the auxiliary XPC connection (NSSecureCoding, carries the mach port). Host: blits it into a `CAMetalLayer` per `CADisplayLink` tick: 601 ticks in 10 s (60.1 Hz), 574 distinct extension frames seen (57.4 fps), 0 missing drawables. Screenshot confirms the surface on screen. |
 | S7 | Memory: `os_proc_available_memory()` in app and extension; with/without `increased-memory-limit` entitlement (available on this account type?) | record numbers | **~5 GB / process** | 2026-12-12, iPad13,16 (M1, 8 GB). With `com.apple.developer.kernel.increased-memory-limit` in app + extension (accepted by free-account provisioning): app 5089 MiB available, touched 4992 MiB (64 MiB chunks, random-free memset) without a kill; each extension 5115 MiB. Without the entitlement: not measured. Several processes share the device's RAM (see S5). |
-| S8 | Census (off-device): over Alpine edge aarch64 main+community binaries, count svc sites, x18 uses, tpidr_el0 accesses, stub-distance violations (>128 MiB text), non-16K-congruent PT_LOADs, TEXTREL, binaries without mapping symbols | report table | | Runs in the code session (`tools/census`). Tells how big the rewriting problem really is. |
+| S8 | Census (off-device): over Alpine edge aarch64 main+community binaries, count svc sites, x18 uses, tpidr_el0 accesses, stub-distance violations (>128 MiB text), non-16K-congruent PT_LOADs, TEXTREL, binaries without mapping symbols | report table | **INTERIM** | 2026-12-12, 13,274 ELF files (aarch64 ET_EXEC/ET_DYN) in 3,400 packages, 5.97 GiB of code; scan still running (main done, community ~10%). See "S8 interim" below. |
 | S9 | Is ANGLE (Metal backend) buildable/usable in an iOS app from Linux toolchain (xtool) or prebuilt? | triangle renders | **PASS** | 2026-12-12 runs 18–23. Prebuilt ANGLE `chromium-7151_rev1` from kivy/angle-builder (iphoneos-arm64 `libEGL`/`libGLESv2` frameworks, minos 16, sha256-pinned in `spikes/app/fetch_angle.sh`), wrapped as xcframeworks → SwiftPM `binaryTarget`; xtool embeds and re-signs them. `GL_RENDERER = ANGLE (Apple, ANGLE Metal Renderer: Apple M1 GPU ...)`, `OpenGL ES 3.0.0`, EGL 1.5. Host: GLES3 rotating triangle on an EGL window surface = **`CAMetalLayer`** (a plain `CALayer` swapped frames but showed nothing): 601 frames in 10 s (60 fps), visible in screenshot. Extension: pbuffer, pixel check PASS, 600 draws + glFinish 2–11 ms, shaders link in 1–21 ms (GLSL→MSL at runtime, no JIT needed). **Gotcha:** xtool embeds the frameworks in both the app and the appex, so the extension has two `libGLESv2` copies; libEGL loads the appex one, direct `gl*` imports bound to the app one → no current context (`GL_RENDERER` NULL). Fix: resolve GL through `eglGetProcAddress` (what guest thunks will do anyway). Building ANGLE ourselves from Linux not attempted. |
+
+## S8 interim (2026-12-12)
+| Metric | Total | Files affected |
+|---|---|---|
+| `svc #0` sites | 13,749 | 289 (2.2%); 32 static |
+| `svc #imm!=0` sites | 0 | 0 |
+| x18-using instructions (read or write) | 17,368,073 | 3,083 (23.2%) in 1,228 packages |
+| ...of which write x18 | 9,969,819 | 3,072 (23.2%) |
+| `mrs Xn, tpidr_el0` | 156,088 | 1,482 (11.2%) |
+| `msr tpidr_el0, Xn` | 40 | 40 (0.3%) |
+| No mapping symbols (`$x`/`$d`) | | 13,178 (99.4%) |
+| PT_LOAD offset ≢ vaddr (mod 16 KiB) | 8 | 5 (0.04%) |
+| min PT_LOAD `p_align` < 16 KiB | | 11 (0.1%) |
+| TEXTREL | | 0 |
+| exec-to-image-end span > 128 MiB | | 32 (0.2%), nearly all `rkbin` firmware blobs (not userspace) |
+
+- **x18 is everywhere**: about 1 file in 4 uses it as an ordinary register (`add`/`mov`/`stp`/`ldr` in the small cases).
+  Distribution per file: median 26 sites, p90 916; 1,046 files ≤ 10 sites, 2,788 ≤ 1,000. The huge counts are GHC-built
+  Haskell programs (apply-refact 6.7 M, darcs 3.1 M, cabal 2.9 M: GHC uses x18 heavily, incl. `br x18` tail calls),
+  then chromium, rust, deno, blender. So x18 rewriting is a mainline requirement, not an edge case.
+- `svc` is concentrated: musl (484 sites) and statically linked Go/Rust/static tools (cni-plugins 666). Dynamic
+  programs reach the kernel almost only through musl.
+- `mrs tpidr_el0` in 11% of files (inlined `__pthread_self` and compiler TLS sequences); `msr` only in 40 (libc/runtimes).
+- Stripped binaries (99.4% without mapping symbols): the site finder must disassemble whole executable segments
+  without `$d` hints. AArch64 compilers rarely put data in `.text`, but jump tables/literal data need a guard
+  (decode failures, sections, symbol ranges) [risk: false rewrites in data].
+- Layout problems are rare: 5 files with non-congruent PT_LOADs, 11 with p_align < 16K, no TEXTREL. The 128 MiB branch
+  range only matters for firmware blobs (not run).
+
+## M0 GO/NO-GO (draft, 2026-12-12; final after S8 completes)
+**GO.** Every hard question has a working answer on iPadOS 27.0.1 (M1, free dev account, no jailbreak, no JIT):
+- run code we generate and sign on device: S1, S2' (and S2' inside extensions with the host's entitlements);
+- x18 and TPIDR_EL0 clobbered by XNU (S3a/b) → rewrite both; TSD-slot locator for lx_thread works (S3c);
+- multiple processes: 16 extension processes, ~5 GB each, device RAM shared (S5, S7);
+- IPC: aux XPC (fds, IOSurfaces) + shared mapped files (S5);
+- graphics: Metal in extensions shown by the host at 60 fps (S6); GLES3 via prebuilt ANGLE in host and extension (S9);
+- census: x18 rewriting is needed in ~23% of files, svc mostly in musl; layout fixes rare (S8 interim).
+Open risks: AMFI "has entitlements but is not a main binary" notice may become enforced; free-account profiles last 7
+days; data-in-text false positives in stripped binaries; S4 (end-to-end busybox) pending in M1.
 
 ## Procedure notes
 - S1/S2 signing: start from zsign-style signing (or LiveContainer's code); cert = SideStore "Export Signing Certificate" .p12.
