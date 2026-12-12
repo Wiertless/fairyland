@@ -31,6 +31,7 @@ typedef struct {
 
 #define PT_LOAD 1
 #define PT_PHDR 6
+#define PT_GNU_EH_FRAME 0x6474e550
 #define PF_X 1
 #define PF_R 4
 typedef struct {
@@ -42,6 +43,11 @@ typedef struct {
 
 #define SHT_PROGBITS 1
 #define SHT_SYMTAB 2
+#define SHT_DYNSYM 11
+#define SHN_UNDEF 0
+#define STT_FUNC 2
+#define STT_GNU_IFUNC 10
+#define ELF64_ST_TYPE(i) ((i) & 0xf)
 #define SHF_EXECINSTR 4
 typedef struct {
 	Elf64_Word sh_name, sh_type;
