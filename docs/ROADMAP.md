@@ -27,9 +27,14 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   process: iPad 18/18 (spike app button M2, wrappers signed on device, 2-22 ms per command), macOS CI all pass
   (ad-hoc wrappers). Threads + futex, signals (sync faults, async, altstack, sigreturn), in-process execve,
   synthetic /proc with real iPad hardware info, lxk tty (own line discipline) + SwiftTerm terminal screen: on the
-  iPad interactive `sh` works (line editing, ^C, builtins). Blocking exit: every external command from `sh` needs
-  fork ("can't fork: Function not implemented"), so `ls`/`vi` from the shell wait on fork (vfork-style emulation
-  or M4 processes). Also missing: fakefs owners, fd-table virtualization.
+  iPad interactive `sh` works (line editing, ^C, builtins).
+- **Exit met 2026-12-12 (iPad terminal):** every external command runs as its own process (iOS extension process;
+  fork/vfork/execve, pipes, wait status), kernel server in the app (virtual pids, process groups/sessions, kill
+  across processes, tty termios/winsize/foreground group). Shown on the iPad: `sleep 30` + ^C back to the prompt,
+  `vi` edit + `:wq` + `cat`, `stty size` 67 94, `sleep 30 & kill $!` → killed=143; M2 suite 22/22 (process start
+  ~100-200 ms). Not yet seen on the device: SIGWINCH on rotate/resize (sent to the foreground group; untested).
+  Pulled forward from M4 for this; still open there: job control (^Z/fg/bg), wait4 by process group, MAP_SHARED
+  across processes (copied at fork), a pre-started process pool, fakefs owners.
 
 ## M3 — Dynamic linking + packages
 - musl ld.so via exec-mapping hook (Strategy A) or mini linker (B).

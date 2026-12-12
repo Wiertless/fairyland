@@ -83,6 +83,11 @@ _(newest first)_
 - NSXPC reply carrying NSArray of NSFileHandle → error 4101; one NSFileHandle (an AF_UNIX datagram socket) plus
   SCM_RIGHTS over it works.
 - Guest process start (extension launch + fork/exec image) ≈ 100-200 ms on device.
+- An extension request's handler runs on a GCD worker thread; a guest run there never saw signals (^C/kill
+  delivered to the process, but lxk's pthread_kill kick did nothing; cause assumed: workqueue threads reject
+  pthread_kill [VERIFY]). Running the guest on a plain pthread fixed it.
+- A kernel-server socket passed to the extension inside the job socket (SCM_RIGHTS) sometimes arrived already
+  disconnected (recv 0) [cause unknown]; one handed over aux XPC as an NSFileHandle on request works.
 
 ### 2026-12-12 runs 18–23: S9 PASS (details in the table)
 
