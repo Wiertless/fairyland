@@ -71,7 +71,9 @@ tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 # Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (pixman renderer, legacy KMS),
 # libseat noop, libudev-zero over lxk's /sys; foot starts inside it. Pass: frames reached present, foot ran.
 if [ -x "$w/root/usr/bin/labwc" ]; then
-  got=$("$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
+  # outer limit (host side, macOS has no timeout(1)): after 60 s kill lxkrun's whole process group (guest children too)
+  got=$(perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV } $SIG{ALRM} = sub { kill "KILL", -$p };
+    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
     export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 HOME=/root;
     timeout 20 labwc -d -s "foot sh -c \"echo foot-up > /tmp/foot-up; sleep 8\""; cat /tmp/foot-up' 2>"$w/err")
   if grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -q foot-up; then
