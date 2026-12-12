@@ -60,6 +60,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^f$", {"/bin/ls", "/tmp/x"}},
 		{"^[0-9a-f]{64}  /bin/busybox$", {"/usr/bin/sha256sum", "/bin/busybox"}},
 		{"^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$", {"/opt/lxtest/threads"}},
+		{"^signals ok$", {"/opt/lxtest/signals"}},
 		{"^execd$", {"/bin/sh", "-c", "exec /bin/echo execd"}},
 	};
 	int pass = 0, total = (int)(sizeof T / sizeof *T);

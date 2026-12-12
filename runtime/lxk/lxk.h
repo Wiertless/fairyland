@@ -10,14 +10,25 @@
 // Guest register frame saved by lxk_entry (see lxk.c). x[16], x[30] hold the guest's values.
 struct lx_regs {
 	uint64_t x[31];
-	uint64_t sp, nzcv, pad;
+	uint64_t sp, nzcv, pad;  // pad = svc stub return address (its `ldp x16, x30, [sp], #16`)
+	// followed in memory by q0-q31 (512 bytes), saved by lxk_entry
 };
+#define LX_REGS_V(r) ((uint8_t *)(r) + sizeof(struct lx_regs))
 
 struct lx_thread {
 	uint64_t x18, tp, syscall, pad[5];  // ABI prefix: lx_abi.h, read by signed stubs
 	// lxk-private from here
 	int tid;
 	uint64_t clear_child_tid;
+	_Atomic uint64_t pending;   // Linux signal bits (1 << (sig-1)) sent to this thread
+	uint64_t blocked;           // rt_sigprocmask
+	uint64_t ss_sp, ss_size;    // guest sigaltstack
+	int ss_flags;
+	int saved_mask_valid;       // rt_sigsuspend: mask to put in the next frame's uc_sigmask
+	uint64_t saved_mask;
+	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return
+	void *host;                 // pthread_t
+	struct lx_thread *next;     // registry (thread.c)
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");
@@ -68,4 +79,22 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
+struct lx_thread *lx_self(void);
+struct lx_thread *lx_find_thread(int tid);
+void lx_futex_kick(void);                 // wake every futex waiter (they recheck signals)
+void lx_exit_group(int status) __attribute__((noreturn));  // status: exit code, or -1000-signal
+extern struct lx_thread *lx_main_thread;
+// signal.c
+long sys_signal(long nr, struct lx_regs *r, int *handled);
+void lx_signal_init(void);
+void lx_signal_fini(void);
+int lx_signal_deliverable(struct lx_thread *t);
+void lx_signal_thread(struct lx_thread *t, int sig);
+void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
+// lxk.c asm
+void lxk_entry(void);
+void lxk_enter(uint64_t sp, uint64_t pc) __attribute__((noreturn));
+void lxk_resume(const struct lx_regs *r) __attribute__((noreturn));
+void lx_restore(const void *linux_sigcontext) __attribute__((noreturn));
+extern char lx_asm_begin[], lx_asm_end[];
 #endif

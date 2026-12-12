@@ -1,6 +1,7 @@
 // lxk core: syscall entry from converted guests, dispatch, run/exit, fatal faults.
 #include "lxk.h"
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -18,9 +19,8 @@ static struct lx_thread main_thr;
 struct lx_thread *lx_main_thread = &main_thr;
 void lx_thread_init(struct lx_thread *t);
 void lx_check_exiting(struct lx_thread *t);
-struct lx_thread *lx_self(void);
 void lxk_set_status(int s) { status = s; }
-void lxk_exit_main(int s) { if (s >= 0) status = s; siglongjmp(done, 1); }
+void lxk_exit_main(int s) { if (s != INT_MIN) status = s; siglongjmp(done, 1); }
 
 int lxk_claim_slot(void) {
 	pthread_key_t k, got[LX_IOS_TSD_SLOT];
@@ -34,46 +34,74 @@ int lxk_claim_slot(void) {
 	return ok;
 }
 
-// Called by svc stubs: x16 = lx_thread*, x30 = stub return, guest x0-x8 live, guest x16/x30 at [sp], [sp+8],
-// guest sp = sp + 16. Builds a struct lx_regs frame (x0-x30, sp, nzcv) on the stack, saves the SIMD registers
-// the C code may clobber, calls lxk_syscall, and returns x0 with every other register restored from the frame.
-void lxk_entry(void);
+// All lxk assembly lives between lx_asm_begin and lx_asm_end: a signal that lands there is treated as "inside lxk"
+// (delivered at the next syscall return), never as guest code.
+//
+// lxk_entry: called by svc stubs with x16 = lx_thread*, x30 = stub return, guest x0-x8 live, guest x16/x30 at
+// [sp]/[sp+8], guest sp = sp + 16. Saves x0-x30, sp, nzcv (struct lx_regs) and q0-q31 (C code may clobber the
+// upper halves of v8-v15 too), calls lxk_syscall, returns x0 with everything else restored from the frame.
+// lxk_enter(sp, pc): first jump into a guest image. lxk_resume(r): resume at the stub return with registers r
+// (new threads). lx_restore(sc): load a full Linux arm64 sigcontext (x0-x30, sp, pc, nzcv, fpsimd) and jump;
+// x18 (host-only, guests use the virtual one) carries the address.
+#define FRAME "784"  // sizeof(struct lx_regs) + 512
 __asm__(
-	".text\n.p2align 2\n.globl _lxk_entry\n_lxk_entry:\n"
-	"  sub sp, sp, #(272 + 16*24)\n"                       // lx_regs (272) + q0-q7, q16-q31
+	".text\n.p2align 2\n.globl _lx_asm_begin\n_lx_asm_begin:\n"
+	".globl _lxk_entry\n_lxk_entry:\n"
+	"  sub sp, sp, #" FRAME "\n"
 	"  stp x0, x1, [sp, #0]\n  stp x2, x3, [sp, #16]\n  stp x4, x5, [sp, #32]\n  stp x6, x7, [sp, #48]\n"
 	"  stp x8, x9, [sp, #64]\n  stp x10, x11, [sp, #80]\n  stp x12, x13, [sp, #96]\n  stp x14, x15, [sp, #112]\n"
-	"  ldr x9, [sp, #(272 + 16*24)]\n  stp x9, x17, [sp, #128]\n"          // guest x16 from the stub's push
+	"  ldr x9, [sp, #" FRAME "]\n  stp x9, x17, [sp, #128]\n"            // guest x16 from the stub's push
 	"  stp x18, x19, [sp, #144]\n  stp x20, x21, [sp, #160]\n  stp x22, x23, [sp, #176]\n"
 	"  stp x24, x25, [sp, #192]\n  stp x26, x27, [sp, #208]\n  stp x28, x29, [sp, #224]\n"
-	"  ldr x9, [sp, #(272 + 16*24 + 8)]\n  str x9, [sp, #240]\n"          // guest x30
-	"  add x9, sp, #(272 + 16*24 + 16)\n  str x9, [sp, #248]\n"           // guest sp
-	"  mrs x9, nzcv\n  stp x9, x30, [sp, #256]\n"                         // nzcv, stub return (pad slot)
+	"  ldr x9, [sp, #(" FRAME " + 8)]\n  str x9, [sp, #240]\n"          // guest x30
+	"  add x9, sp, #(" FRAME " + 16)\n  str x9, [sp, #248]\n"           // guest sp
+	"  mrs x9, nzcv\n  stp x9, x30, [sp, #256]\n"                     // nzcv, stub return
 	"  add x9, sp, #272\n"
 	"  stp q0, q1, [x9, #0]\n  stp q2, q3, [x9, #32]\n  stp q4, q5, [x9, #64]\n  stp q6, q7, [x9, #96]\n"
-	"  stp q16, q17, [x9, #128]\n  stp q18, q19, [x9, #160]\n  stp q20, q21, [x9, #192]\n  stp q22, q23, [x9, #224]\n"
-	"  stp q24, q25, [x9, #256]\n  stp q26, q27, [x9, #288]\n  stp q28, q29, [x9, #320]\n  stp q30, q31, [x9, #352]\n"
+	"  stp q8, q9, [x9, #128]\n  stp q10, q11, [x9, #160]\n  stp q12, q13, [x9, #192]\n  stp q14, q15, [x9, #224]\n"
+	"  stp q16, q17, [x9, #256]\n  stp q18, q19, [x9, #288]\n  stp q20, q21, [x9, #320]\n  stp q22, q23, [x9, #352]\n"
+	"  stp q24, q25, [x9, #384]\n  stp q26, q27, [x9, #416]\n  stp q28, q29, [x9, #448]\n  stp q30, q31, [x9, #480]\n"
 	"  mov x0, sp\n  mov x29, sp\n  bl _lxk_syscall\n  str x0, [sp, #0]\n"
 	"  add x9, sp, #272\n"
 	"  ldp q0, q1, [x9, #0]\n  ldp q2, q3, [x9, #32]\n  ldp q4, q5, [x9, #64]\n  ldp q6, q7, [x9, #96]\n"
-	"  ldp q16, q17, [x9, #128]\n  ldp q18, q19, [x9, #160]\n  ldp q20, q21, [x9, #192]\n  ldp q22, q23, [x9, #224]\n"
-	"  ldp q24, q25, [x9, #256]\n  ldp q26, q27, [x9, #288]\n  ldp q28, q29, [x9, #320]\n  ldp q30, q31, [x9, #352]\n"
+	"  ldp q8, q9, [x9, #128]\n  ldp q10, q11, [x9, #160]\n  ldp q12, q13, [x9, #192]\n  ldp q14, q15, [x9, #224]\n"
+	"  ldp q16, q17, [x9, #256]\n  ldp q18, q19, [x9, #288]\n  ldp q20, q21, [x9, #320]\n  ldp q22, q23, [x9, #352]\n"
+	"  ldp q24, q25, [x9, #384]\n  ldp q26, q27, [x9, #416]\n  ldp q28, q29, [x9, #448]\n  ldp q30, q31, [x9, #480]\n"
 	"  ldp x9, x30, [sp, #256]\n  msr nzcv, x9\n"
 	"  ldp x0, x1, [sp, #0]\n  ldp x2, x3, [sp, #16]\n  ldp x4, x5, [sp, #32]\n  ldp x6, x7, [sp, #48]\n"
 	"  ldp x8, x9, [sp, #64]\n  ldp x10, x11, [sp, #80]\n  ldp x12, x13, [sp, #96]\n  ldp x14, x15, [sp, #112]\n"
 	"  ldr x17, [sp, #136]\n"
 	"  ldp x19, x20, [sp, #152]\n  ldp x21, x22, [sp, #168]\n  ldp x23, x24, [sp, #184]\n"
 	"  ldp x25, x26, [sp, #200]\n  ldp x27, x28, [sp, #216]\n  ldr x29, [sp, #232]\n"
-	"  add sp, sp, #(272 + 16*24)\n  ret\n"
+	"  add sp, sp, #" FRAME "\n  ret\n"
 	".globl _lxk_enter\n_lxk_enter:\n  mov sp, x0\n  mov x16, x1\n"
-	"  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x29, #0\n  mov x30, #0\n  br x16\n");
-_Static_assert(sizeof(struct lx_regs) == 272, "frame");
-void lxk_enter(uint64_t sp, uint64_t pc);
-
-void lxk_fatal_signal(int sig) {
-	status = -1000 - sig;
-	siglongjmp(done, 1);
-}
+	"  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x29, #0\n  mov x30, #0\n  br x16\n"
+	".globl _lxk_resume\n_lxk_resume:\n"
+	"  ldr x1, [x0, #248]\n  mov sp, x1\n"
+	"  ldr x1, [x0, #256]\n  msr nzcv, x1\n"
+	"  ldr x16, [x0, #264]\n"
+	"  ldp x2, x3, [x0, #16]\n  ldp x4, x5, [x0, #32]\n  ldp x6, x7, [x0, #48]\n"
+	"  ldp x8, x9, [x0, #64]\n  ldp x10, x11, [x0, #80]\n  ldp x12, x13, [x0, #96]\n  ldp x14, x15, [x0, #112]\n"
+	"  ldr x17, [x0, #136]\n  ldp x19, x20, [x0, #152]\n  ldp x21, x22, [x0, #168]\n  ldp x23, x24, [x0, #184]\n"
+	"  ldp x25, x26, [x0, #200]\n  ldp x27, x28, [x0, #216]\n  ldp x29, x30, [x0, #232]\n"
+	"  ldp x0, x1, [x0, #0]\n  br x16\n"
+	".globl _lx_restore\n_lx_restore:\n"
+	"  add x1, x0, #304\n"
+	"  ldp q0, q1, [x1, #0]\n  ldp q2, q3, [x1, #32]\n  ldp q4, q5, [x1, #64]\n  ldp q6, q7, [x1, #96]\n"
+	"  ldp q8, q9, [x1, #128]\n  ldp q10, q11, [x1, #160]\n  ldp q12, q13, [x1, #192]\n  ldp q14, q15, [x1, #224]\n"
+	"  ldp q16, q17, [x1, #256]\n  ldp q18, q19, [x1, #288]\n  ldp q20, q21, [x1, #320]\n  ldp q22, q23, [x1, #352]\n"
+	"  ldp q24, q25, [x1, #384]\n  ldp q26, q27, [x1, #416]\n  ldp q28, q29, [x1, #448]\n  ldp q30, q31, [x1, #480]\n"
+	"  ldr w2, [x0, #296]\n  msr fpsr, x2\n  ldr w2, [x0, #300]\n  msr fpcr, x2\n"
+	"  ldr x2, [x0, #272]\n  msr nzcv, x2\n"
+	"  ldr x2, [x0, #256]\n  mov sp, x2\n"
+	"  mov x18, x0\n"
+	"  ldp x0, x1, [x18, #8]\n  ldp x2, x3, [x18, #24]\n  ldp x4, x5, [x18, #40]\n  ldp x6, x7, [x18, #56]\n"
+	"  ldp x8, x9, [x18, #72]\n  ldp x10, x11, [x18, #88]\n  ldp x12, x13, [x18, #104]\n  ldp x14, x15, [x18, #120]\n"
+	"  ldp x16, x17, [x18, #136]\n  ldr x19, [x18, #160]\n  ldp x20, x21, [x18, #168]\n  ldp x22, x23, [x18, #184]\n"
+	"  ldp x24, x25, [x18, #200]\n  ldp x26, x27, [x18, #216]\n  ldp x28, x29, [x18, #232]\n  ldr x30, [x18, #248]\n"
+	"  ldr x18, [x18, #264]\n  br x18\n"
+	".globl _lx_asm_end\n_lx_asm_end:\n");
+_Static_assert(sizeof(struct lx_regs) + 512 == 784, "FRAME");
 
 static const char *NAMES[] = {
 	[17] = "getcwd", [23] = "dup", [24] = "dup3", [25] = "fcntl", [29] = "ioctl", [34] = "mkdirat", [35] = "unlinkat",
@@ -83,7 +111,8 @@ static const char *NAMES[] = {
 	[67] = "pread64", [68] = "pwrite64", [73] = "ppoll", [78] = "readlinkat", [79] = "newfstatat", [80] = "fstat",
 	[88] = "utimensat", [93] = "exit", [94] = "exit_group", [96] = "set_tid_address", [98] = "futex", [99] = "set_robust_list",
 	[101] = "nanosleep", [113] = "clock_gettime", [115] = "clock_nanosleep", [123] = "sched_getaffinity",
-	[129] = "kill", [131] = "tgkill", [134] = "rt_sigaction", [135] = "rt_sigprocmask", [160] = "uname",
+	[129] = "kill", [130] = "tkill", [131] = "tgkill", [132] = "sigaltstack", [133] = "rt_sigsuspend",
+	[134] = "rt_sigaction", [135] = "rt_sigprocmask", [136] = "rt_sigpending", [139] = "rt_sigreturn", [160] = "uname",
 	[166] = "umask", [167] = "prctl", [172] = "getpid", [178] = "gettid", [214] = "brk", [215] = "munmap",
 	[220] = "clone", [221] = "execve", [222] = "mmap", [226] = "mprotect", [233] = "madvise", [260] = "wait4",
 	[261] = "prlimit64", [278] = "getrandom", [291] = "statx",
@@ -92,8 +121,11 @@ static const char *NAMES[] = {
 long lxk_syscall(struct lx_regs *r) {
 	long nr = (long)r->x[8], v;
 	int h = 0;
-	lx_check_exiting(lx_self());
+	struct lx_thread *t = lx_self();
+	t->in_sys = 1;
+	lx_check_exiting(t);
 	v = sys_thread(nr, r, &h);
+	if (!h) v = sys_signal(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
@@ -105,16 +137,6 @@ long lxk_syscall(struct lx_regs *r) {
 		    h ? "" : " (unimplemented)");
 	}
 	return v;
-}
-
-static void on_fault(int sig, siginfo_t *si, void *ucv) {
-	ucontext_t *uc = ucv;
-	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
-	LOG("[lxk] guest fault: signal %d at %p, tid %d, pc %#llx lr %#llx sp %#llx x0 %#llx x1 %#llx", sig, si->si_addr,
-	    t ? t->tid : -1, (unsigned long long)uc->uc_mcontext->__ss.__pc, (unsigned long long)uc->uc_mcontext->__ss.__lr,
-	    (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)uc->uc_mcontext->__ss.__x[0],
-	    (unsigned long long)uc->uc_mcontext->__ss.__x[1]);
-	lxk_fatal_signal(sig);
 }
 
 void lx_fs_init(void);
@@ -132,15 +154,10 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	int e = lx_load(argv[0], argv, envp, &entry, &sp);
 	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); return -1; }
 
-	static uint8_t altstk[64 << 10];
-	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
-	sigaltstack(&as, NULL);
-	struct sigaction sa = {.sa_sigaction = on_fault, .sa_flags = SA_SIGINFO | SA_ONSTACK}, old[4];
-	int sigs[4] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
-	for (int i = 0; i < 4; i++) sigaction(sigs[i], &sa, &old[i]);
-	signal(SIGPIPE, SIG_IGN);  // EPIPE to the guest instead
+	main_thr.host = (void *)pthread_self();
+	lx_signal_init();
 	status = -1;
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
-	for (int i = 0; i < 4; i++) sigaction(sigs[i], &old[i], NULL);
+	lx_signal_fini();
 	return status;
 }

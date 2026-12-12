@@ -1,0 +1,96 @@
+// lxk guest test: signal delivery at syscall return (raise), on a fault (SIGSEGV + siglongjmp), on an alternate
+// stack, asynchronously into a thread spinning in guest code (pthread_kill), after unblocking, SIGPIPE, and
+// register/FP state surviving a handler.
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t got, spin_stop;
+static sigjmp_buf jb;
+static char alt[65536];
+static volatile int on_alt;
+
+static void h_usr1(int s) { got = s; }
+static void h_segv(int s, siginfo_t *si, void *uc) { (void)uc; got = s; siglongjmp(jb, (int)(long)si->si_addr); }
+static void h_alt(int s) { char c; on_alt = &c >= alt && &c < alt + sizeof alt; got = s; }
+static void h_stop(int s) { (void)s; spin_stop = 1; }
+static void h_fp(int s) { volatile double x = 1.5; for (int i = 0; i < 10; i++) x = x * 3.25 - 1; got = s + (int)(x > 0); }
+
+static void *spinner(void *arg) { (void)arg; while (!spin_stop) {} return NULL; }
+
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); return 1; } } while (0)
+
+int main(void) {
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = h_usr1;
+	sigaction(SIGUSR1, &sa, NULL);
+	raise(SIGUSR1);
+	CHECK(got == SIGUSR1, "raise: got %d", got);
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = h_segv;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, NULL);
+	got = 0;
+	int r = sigsetjmp(jb, 1);
+	if (!r) { *(volatile int *)0x40 = 1; CHECK(0, "no fault"); }
+	CHECK(got == SIGSEGV && r == 0x40, "segv: got %d addr %#x", got, r);
+
+	stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+	sigaltstack(&ss, NULL);
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = h_alt;
+	sa.sa_flags = SA_ONSTACK;
+	sigaction(SIGUSR2, &sa, NULL);
+	got = 0;
+	raise(SIGUSR2);
+	CHECK(got == SIGUSR2 && on_alt, "altstack: got %d on_alt %d", got, on_alt);
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = h_stop;
+	sigaction(SIGHUP, &sa, NULL);
+	pthread_t th;
+	pthread_create(&th, NULL, spinner, NULL);
+	usleep(20000);
+	pthread_kill(th, SIGHUP);
+	pthread_join(th, NULL);
+	CHECK(spin_stop, "async");
+
+	sigset_t m;
+	sigemptyset(&m);
+	sigaddset(&m, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &m, NULL);
+	got = 0;
+	raise(SIGUSR1);
+	CHECK(got == 0, "blocked signal delivered");
+	sigpending(&m);
+	CHECK(sigismember(&m, SIGUSR1), "not pending");
+	sigprocmask(SIG_UNBLOCK, &m, NULL);
+	CHECK(got == SIGUSR1, "unblock: got %d", got);
+
+	signal(SIGPIPE, SIG_IGN);
+	int p[2];
+	pipe(p);
+	close(p[0]);
+	errno = 0;
+	CHECK(write(p[1], "x", 1) == -1 && errno == EPIPE, "EPIPE: errno %d", errno);
+	signal(SIGPIPE, h_usr1);
+	got = 0;
+	write(p[1], "x", 1);
+	CHECK(got == SIGPIPE, "SIGPIPE handler: got %d", got);
+
+	signal(SIGALRM, h_fp);
+	volatile double d = 0.1;
+	double acc = 0;
+	for (int i = 0; i < 1000; i++) { acc += d * i; if (i == 500) raise(SIGALRM); }
+	CHECK(acc > 49949.9 && acc < 49950.1 && got == SIGALRM + 1, "fp across handler: %f got %d", acc, got);
+
+	puts("signals ok");
+	return 0;
+}

@@ -92,21 +92,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		int v = poll((struct pollfd *)a[0], (nfds_t)a[1], ms);
 		return v < 0 ? lx_err(errno) : v;
 	}
-	// Signals: recorded nowhere yet (no delivery until the signal step of M2). [VERIFY: musl/busybox ok without]
-	case 134:
-		if (a[2]) memset((void *)a[2], 0, 32);
-		return 0;
-	case 135:
-		if (a[2]) memset((void *)a[2], 0, 8);
-		return 0;
-	case 132: return 0;  // sigaltstack
-	case 129: case 130: case 131: {  // kill/tkill/tgkill
-		long sig = nr == 131 ? (long)a[2] : (long)a[1];
-		extern void lxk_fatal_signal(int sig);
-		if (sig == 0) return 0;
-		lxk_fatal_signal((int)sig);  // self-directed fatal (abort): ends the guest
-		return 0;
-	}
 	case 260: return -10;  // wait4: ECHILD (no processes yet)
 	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq

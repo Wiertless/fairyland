@@ -1,0 +1,336 @@
+// Linux signals for guests: actions, masks, pending sets, delivery on Linux arm64 rt_sigframes, rt_sigreturn.
+//
+// Delivery paths (all build the same frame from a Linux sigcontext of the interrupted state):
+//  A. host signal while the thread runs guest code (fault, or the KICK signal another thread sent): the host
+//     handler builds the frame and rewrites its own ucontext so the kernel "returns" into the guest handler.
+//  B. at syscall return (lxk_syscall): the interrupted state is "just returned from the svc stub's call", i.e.
+//     pc = the stub's `ldp x16, x30` with sp 16 below the guest sp; lx_restore jumps into the handler.
+//  C. rt_sigreturn with more signals pending: chain into the next handler instead of resuming.
+// Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
+#include "lxk.h"
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <sys/ucontext.h>
+#include <time.h>
+#include <unistd.h>
+
+#define KICK SIGUSR2  // host signal that interrupts a guest thread so it picks up a pending guest signal
+#define BIT(s) (1ull << ((s) - 1))
+#define UNBLOCKABLE (BIT(9) | BIT(19))  // SIGKILL, SIGSTOP
+#define L_SA_SIGINFO 0x4
+#define L_SA_ONSTACK 0x08000000
+#define L_SA_RESTORER 0x04000000
+#define L_SA_NODEFER 0x40000000
+#define L_SA_RESETHAND 0x80000000u
+#define SIG_DFL_ 0
+#define SIG_IGN_ 1
+
+struct l_sigaction { uint64_t handler, flags, restorer, mask; };
+static struct l_sigaction acts[65];
+static pthread_mutex_t act_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct l_fpsimd { uint32_t magic, size, fpsr, fpcr; uint8_t v[512]; };
+struct l_sigcontext {
+	uint64_t fault_address, regs[31], sp, pc, pstate;
+	union { uint8_t reserved[4096]; struct l_fpsimd fp; } __attribute__((aligned(16)));
+};
+struct l_ucontext {
+	uint64_t uc_flags, uc_link;
+	struct { uint64_t sp; int32_t flags, pad; uint64_t size; } uc_stack;
+	uint64_t uc_sigmask;
+	uint8_t unused[120];
+	struct l_sigcontext uc_mcontext __attribute__((aligned(16)));
+};
+struct l_siginfo { int32_t signo, errno_, code, pad; uint64_t a, b; uint8_t rest[96]; };
+struct l_rt_sigframe { struct l_siginfo info; struct l_ucontext uc; uint64_t fp, lr; };
+_Static_assert(offsetof(struct l_sigcontext, reserved) == 288, "sigcontext");
+_Static_assert(offsetof(struct l_ucontext, uc_mcontext) == 176, "ucontext");
+_Static_assert(sizeof(struct l_siginfo) == 128, "siginfo");
+_Static_assert(offsetof(struct l_sigcontext, fp) + offsetof(struct l_fpsimd, v) == 304, "lx_restore offsets");
+
+static void fill_fpsimd(struct l_sigcontext *sc, const void *v, uint32_t fpsr, uint32_t fpcr) {
+	memset(sc->reserved, 0, sizeof sc->reserved);
+	sc->fp.magic = 0x46508001;
+	sc->fp.size = sizeof sc->fp;
+	sc->fp.fpsr = fpsr;
+	sc->fp.fpcr = fpcr;
+	memcpy(sc->fp.v, v, 512);  // the zeroed header after it terminates the record list
+}
+
+int lx_signal_deliverable(struct lx_thread *t) {
+	return t && (atomic_load(&t->pending) & ~t->blocked) != 0;
+}
+
+static int take_signal(struct lx_thread *t) {
+	uint64_t p = atomic_load(&t->pending) & ~t->blocked;
+	if (!p) return 0;
+	int sig = __builtin_ctzll(p) + 1;
+	atomic_fetch_and(&t->pending, ~BIT(sig));
+	return sig;
+}
+
+// Default action: 0 = ignore, 1 = terminate. shortcut: stop signals are ignored until job control (M4).
+static int default_terminates(int sig) {
+	return !(sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22));
+}
+
+// Builds the frame for `sig` over the interrupted state `in`; fills `out` with the handler's entry state.
+// Returns 1 if a handler is to run, 0 if the signal was ignored. Default-terminating signals end the guest.
+static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *in, int code, uint64_t addr,
+                       struct l_sigcontext *out) {
+	pthread_mutex_lock(&act_lock);
+	struct l_sigaction a = acts[sig];
+	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts[sig].handler = SIG_DFL_;
+	pthread_mutex_unlock(&act_lock);
+	if (a.handler == SIG_IGN_ || (a.handler == SIG_DFL_ && !default_terminates(sig))) return 0;
+	if (a.handler == SIG_DFL_) {
+		LOG("[lxk] tid %d: fatal signal %d (pc %#llx)", t->tid, sig, (unsigned long long)in->pc);
+		lx_exit_group(-1000 - sig);
+	}
+	if (!(a.flags & L_SA_RESTORER)) { LOG("[lxk] signal %d handler without SA_RESTORER", sig); lx_exit_group(-1000 - sig); }
+	uint64_t sp = in->sp;
+	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
+	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
+	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
+	memset(&f->info, 0, sizeof f->info);
+	f->info.signo = sig;
+	f->info.code = code;
+	f->info.a = addr;  // si_addr for faults; si_pid/si_uid (0) for kill
+	if (code <= 0) f->info.a = (uint64_t)getpid();
+	f->uc.uc_flags = 0;
+	f->uc.uc_link = 0;
+	f->uc.uc_stack.sp = t->ss_sp;
+	f->uc.uc_stack.size = t->ss_size;
+	f->uc.uc_stack.flags = t->ss_size ? (on_alt ? 1 : 0) : 2;
+	f->uc.uc_sigmask = t->saved_mask_valid ? t->saved_mask : t->blocked;
+	t->saved_mask_valid = 0;
+	memcpy(&f->uc.uc_mcontext, in, sizeof *in);
+	f->uc.uc_mcontext.regs[18] = t->x18;
+	f->fp = in->regs[29];
+	f->lr = in->pc;
+	t->blocked |= a.mask | (a.flags & L_SA_NODEFER ? 0 : BIT(sig));
+	t->blocked &= ~UNBLOCKABLE;
+	memcpy(out, in, sizeof *in);
+	out->regs[0] = (uint64_t)sig;
+	out->regs[1] = (uint64_t)&f->info;
+	out->regs[2] = (uint64_t)&f->uc;
+	out->regs[29] = (uint64_t)&f->fp;
+	out->regs[30] = a.restorer;
+	out->sp = (uint64_t)f;
+	out->pc = a.handler;
+	return 1;
+}
+
+// Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
+void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
+	t->in_sys = 0;
+	if (!lx_signal_deliverable(t)) return;
+	t->in_sys = 1;
+	static __thread struct l_sigcontext in, out;
+	in.fault_address = 0;
+	memcpy(in.regs, r->x, sizeof in.regs);
+	in.regs[0] = (uint64_t)v;
+	in.sp = r->sp - 16;  // stub still has the guest's x16/x30 pushed
+	in.pc = r->pad;      // the stub's `ldp x16, x30, [sp], #16`
+	uint64_t fpsr, fpcr;
+	__asm__ volatile("mrs %0, fpsr\n mrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
+	in.pstate = r->nzcv;
+	fill_fpsimd(&in, LX_REGS_V(r), (uint32_t)fpsr, (uint32_t)fpcr);
+	int sig, ran = 0;
+	while ((sig = take_signal(t))) {
+		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
+	}
+	t->in_sys = 0;
+	if (ran) lx_restore(&out);
+}
+
+static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
+	struct l_rt_sigframe *f = (struct l_rt_sigframe *)r->sp;
+	t->blocked = f->uc.uc_sigmask & ~UNBLOCKABLE;
+	t->x18 = f->uc.uc_mcontext.regs[18];
+	static __thread struct l_sigcontext out;
+	const struct l_sigcontext *cur = &f->uc.uc_mcontext;
+	int sig;
+	while ((sig = take_signal(t)))
+		if (setup_frame(t, sig, cur, 0, 0, &out)) cur = &out;
+	t->in_sys = 0;
+	lx_restore(cur);
+}
+
+void lx_signal_thread(struct lx_thread *t, int sig) {
+	atomic_fetch_or(&t->pending, BIT(sig));
+	if (t != lx_self() && t->host) {
+		pthread_kill((pthread_t)t->host, KICK);
+		lx_futex_kick();
+	}
+}
+
+// ---- host signal handlers (path A) ----
+static int in_guest_code(struct lx_thread *t, uint64_t pc) {
+	return t && !t->in_sys && !(pc >= (uint64_t)lx_asm_begin && pc < (uint64_t)lx_asm_end);
+}
+
+static void from_darwin(const ucontext_t *uc, struct lx_thread *t, struct l_sigcontext *sc) {
+	const struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	const struct __darwin_arm_neon_state64 *ns = &uc->uc_mcontext->__ns;
+	for (int i = 0; i < 29; i++) sc->regs[i] = ss->__x[i];
+	sc->regs[18] = t->x18;
+	sc->regs[29] = ss->__fp;
+	sc->regs[30] = ss->__lr;
+	sc->sp = ss->__sp;
+	sc->pc = ss->__pc;
+	sc->pstate = ss->__cpsr & 0xf0000000u;
+	fill_fpsimd(sc, ns->__v, ns->__fpsr, ns->__fpcr);
+}
+
+static void to_darwin(ucontext_t *uc, const struct l_sigcontext *sc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	for (int i = 0; i < 29; i++) if (i != 18) ss->__x[i] = sc->regs[i];
+	ss->__fp = sc->regs[29];
+	ss->__lr = sc->regs[30];
+	ss->__sp = sc->sp;
+	ss->__pc = sc->pc;
+}
+
+static int linux_sig(int host) {
+	switch (host) {
+	case SIGSEGV: return 11; case SIGBUS: return 7; case SIGILL: return 4; case SIGFPE: return 8; case SIGTRAP: return 5;
+	default: return 0;
+	}
+}
+
+static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
+	ucontext_t *uc = ucv;
+	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
+	uint64_t pc = uc->uc_mcontext->__ss.__pc;
+	static __thread struct l_sigcontext in, out;
+	if (hs == KICK) {
+		if (!in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
+		from_darwin(uc, t, &in);
+		int sig, ran = 0;
+		while ((sig = take_signal(t)))
+			if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
+		if (ran) to_darwin(uc, &out);
+		return;
+	}
+	int sig = linux_sig(hs);
+	if (t && sig && in_guest_code(t, pc)) {
+		pthread_mutex_lock(&act_lock);
+		uint64_t h = acts[sig].handler;
+		pthread_mutex_unlock(&act_lock);
+		if (h > SIG_IGN_ && !(t->blocked & BIT(sig))) {
+			from_darwin(uc, t, &in);
+			in.fault_address = (uint64_t)si->si_addr;
+			setup_frame(t, sig, &in, 1 /* SEGV_MAPERR etc. */, (uint64_t)si->si_addr, &out);
+			to_darwin(uc, &out);
+			return;
+		}
+	}
+	LOG("[lxk] %s fault: signal %d at %p, tid %d, pc %#llx lr %#llx sp %#llx", t && in_guest_code(t, pc) ? "guest" : "lxk",
+	    hs, si->si_addr, t ? t->tid : -1, (unsigned long long)pc, (unsigned long long)uc->uc_mcontext->__ss.__lr,
+	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
+	lx_exit_group(-1000 - (sig ? sig : hs));
+}
+
+static struct sigaction old[6];
+static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, KICK};
+
+void lx_signal_init(void) {
+	memset(acts, 0, sizeof acts);
+	static __thread uint8_t altstk[64 << 10];
+	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
+	sigaltstack(&as, NULL);
+	// No SA_RESTART: KICK must interrupt blocking host calls (EINTR) so the guest sees its signal.
+	struct sigaction sa = {.sa_sigaction = on_host_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+	sigemptyset(&sa.sa_mask);
+	for (int i = 0; i < 6; i++) sigaction(hosts[i], &sa, &old[i]);
+	signal(SIGPIPE, SIG_IGN);  // EPIPE comes back from the host call; lxk raises the guest's SIGPIPE itself
+}
+
+void lx_signal_fini(void) {
+	for (int i = 0; i < 6; i++) sigaction(hosts[i], &old[i], NULL);
+}
+
+long sys_signal(long nr, struct lx_regs *r, int *handled) {
+	*handled = 1;
+	struct lx_thread *t = lx_self();
+	uint64_t *a = r->x;
+	switch (nr) {
+	case 134: {  // rt_sigaction(sig, act, oact, sigsetsize)
+		int sig = (int)a[0];
+		if (sig < 1 || sig > 64) return -22;
+		if (a[1] && (sig == 9 || sig == 19)) return -22;
+		pthread_mutex_lock(&act_lock);
+		if (a[2]) memcpy((void *)a[2], &acts[sig], sizeof acts[sig]);
+		if (a[1]) { memcpy(&acts[sig], (const void *)a[1], sizeof acts[sig]); acts[sig].mask &= ~UNBLOCKABLE; }
+		pthread_mutex_unlock(&act_lock);
+		return 0;
+	}
+	case 135: {  // rt_sigprocmask(how, set, oset, sigsetsize)
+		uint64_t old = t->blocked;
+		if (a[1]) {
+			uint64_t s = *(const uint64_t *)a[1];
+			switch ((int)a[0]) {
+			case 0: t->blocked |= s; break;
+			case 1: t->blocked &= ~s; break;
+			case 2: t->blocked = s; break;
+			default: return -22;
+			}
+			t->blocked &= ~UNBLOCKABLE;
+		}
+		if (a[2]) *(uint64_t *)a[2] = old;
+		return 0;
+	}
+	case 136: *(uint64_t *)a[0] = atomic_load(&t->pending) & t->blocked; return 0;  // rt_sigpending
+	case 133: {  // rt_sigsuspend(mask): wait for a deliverable signal, then EINTR (handler runs on return)
+		t->saved_mask = t->blocked;
+		t->saved_mask_valid = 1;
+		t->blocked = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
+		// shortcut: 1 ms polling; KICK also cuts the sleep short. Replace with a per-thread semaphore if it shows up.
+		while (!lx_signal_deliverable(t)) {
+			struct timespec ts = {0, 1000000};
+			nanosleep(&ts, NULL);
+		}
+		return -4;
+	}
+	case 132: {  // sigaltstack(ss, old_ss)
+		if (a[1]) {
+			uint64_t *o = (uint64_t *)a[1];
+			o[0] = t->ss_sp;
+			((int32_t *)o)[2] = t->ss_size ? 0 : 2;
+			o[2] = t->ss_size;
+		}
+		if (a[0]) {
+			const uint64_t *n = (const uint64_t *)a[0];
+			int fl = ((const int32_t *)n)[2];
+			if (fl & 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; }
+			else { if (n[2] < 2048) return -12; t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0; }
+		}
+		return 0;
+	}
+	case 139: return sys_rt_sigreturn(t, r);
+	case 129: {  // kill(pid, sig): only this process exists (M4: kernel server)
+		long pid = (long)(int)a[0];
+		int sig = (int)a[1];
+		if (sig < 0 || sig > 64) return -22;
+		if (pid != getpid() && pid != 0 && pid != -1 && pid != -(long)getpid()) return -3;  // ESRCH
+		if (!sig) return 0;
+		// Process-directed: the calling thread unless it blocks it, else the main thread.
+		lx_signal_thread(!(t->blocked & BIT(sig)) ? t : lx_main_thread, sig);
+		return 0;
+	}
+	case 130: case 131: {  // tkill(tid, sig), tgkill(tgid, tid, sig)
+		int tid = (int)(nr == 130 ? a[0] : a[1]), sig = (int)(nr == 130 ? a[1] : a[2]);
+		if (sig < 0 || sig > 64) return -22;
+		struct lx_thread *d = lx_find_thread(tid);
+		if (!d) return -3;
+		if (sig) lx_signal_thread(d, sig);
+		return 0;
+	}
+	}
+	*handled = 0;
+	return 0;
+}
