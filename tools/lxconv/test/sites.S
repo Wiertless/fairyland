@@ -84,6 +84,11 @@ _start:
 	cmp sp, x9
 	b.ne fail
 	sub sp, sp, #32
+	stp xzr, x18, [sp, #8]
+	ldr x6, [sp, #16]
+	mov w10, #14
+	cmp x6, #9
+	b.ne fail
 	str x18, [sp, #24]
 	mov x18, #0
 	ldr x18, [sp, #24]

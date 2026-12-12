@@ -23,7 +23,14 @@ struct ctx {
 	size_t nstub, capstub;
 	uint64_t stub_base; // vaddr of stub[0]
 	int failed;
+	struct fix { uint64_t from, to; } *fix;  // branches out of ±128 MiB, resolved through islands
+	size_t nfix, capfix;
 };
+
+static void add_fix(struct ctx *c, uint64_t from, uint64_t to) {
+	if (c->nfix == c->capfix) { c->capfix = c->capfix ? 2 * c->capfix : 256; c->fix = realloc(c->fix, c->capfix * sizeof *c->fix); }
+	c->fix[c->nfix++] = (struct fix){from, to};
+}
 
 static void logf_(struct ctx *c, const char *fmt, ...) {
 	if (!c->o->log) return;
@@ -48,7 +55,7 @@ static int b_ok(uint64_t from, uint64_t to) {
 }
 static uint32_t enc_b(uint64_t from, uint64_t to) { return 0x14000000u | ((uint32_t)((int64_t)(to - from) >> 2) & 0x3ffffffu); }
 static void e_b(struct ctx *c, uint64_t to) {
-	if (!b_ok(pc_of(c), to)) { logf_(c, "branch from stub 0x%llx to 0x%llx out of range", (unsigned long long)pc_of(c), (unsigned long long)to); c->failed = 1; }
+	if (!b_ok(pc_of(c), to)) { add_fix(c, pc_of(c), to); emit(c, 0); return; }
 	emit(c, enc_b(pc_of(c), to));
 }
 static void e_adrp(struct ctx *c, int rd, uint64_t target) {
@@ -115,6 +122,12 @@ static int has_tok(const char *s, const char *tok) {
 		if (before && after) return 1;
 	}
 	return 0;
+}
+static int count_tok(const char *s, const char *tok) {
+	int k = 0; size_t n = strlen(tok);
+	for (const char *p = s; (p = strstr(p, tok)); p += n)
+		if ((p == s || !isalnum((unsigned char)p[-1])) && !isalnum((unsigned char)p[n])) k++;
+	return k;
 }
 static int uses_reg(const char *ops, int r) {
 	char x[8], w[8];
@@ -237,7 +250,9 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 	const cs_insn *probe = in;
 	cs_insn *in2 = NULL;
 	if (spbase) {
-		if (((w >> 5) & 31) != 31 || (w & 31) == 31) return 0;  // sp must be the base and nothing else
+		// sp must be the base (Rn) and appear nowhere else (Rd=31 of add/sub imm would print as a second "sp";
+		// Rt=31 of a load/store is xzr and is fine)
+		if (((w >> 5) & 31) != 31 || count_tok(in->op_str, "sp") + count_tok(in->op_str, "wsp") != 1) return 0;
 		if (!in->detail->arm64.writeback) {
 		} else if ((w & 0x3A000000u) == 0x28000000u) {             // ldp/stp (imm7, scaled)
 			int64_t imm = (int64_t)((w >> 15) & 0x7f) << 57 >> 57;
@@ -348,9 +363,12 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	for (int i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type != PT_LOAD) continue;
 		if (ph[i].p_vaddr + ph[i].p_memsz > vend) vend = ph[i].p_vaddr + ph[i].p_memsz;
-		if ((ph[i].p_offset - ph[i].p_vaddr) % PAGE16K)
-			logf_(&c, "warning: PT_LOAD at 0x%llx: offset not congruent to vaddr mod 16 KiB (fix not implemented yet)",
+		// S8: only firmware blobs (bl31, EFI stubs) violate this, so refuse rather than relayout.
+		if ((ph[i].p_offset - ph[i].p_vaddr) % PAGE16K) {
+			logf_(&c, "PT_LOAD at 0x%llx: offset not congruent to vaddr mod 16 KiB; cannot be mapped with 16 KiB pages",
 			      (unsigned long long)ph[i].p_vaddr);
+			return -1;
+		}
 	}
 
 	// New segment: [program headers (phnum+1)] [stubs], at the next 16K boundary in file and memory.
@@ -377,7 +395,9 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	struct drange *dr; size_t ndr = data_ranges(in, n, eh, &dr);
 	cs_insn *insn = cs_malloc(c.cs);
 
+	uint64_t *slot = NULL, run[8]; size_t nslot = 0, capslot = 0; int nrun = 0, after_uncond = 0;
 	for (size_t ri = 0; ri < nr; ri++) {
+		nrun = 0; after_uncond = 0;
 		for (uint64_t off = r[ri].off; off + 4 <= r[ri].end; off += 4) {
 			uint64_t va = r[ri].vaddr + (off - r[ri].off);
 			int isdata = 0;
@@ -385,6 +405,21 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 			if (isdata) continue;
 			uint32_t w; memcpy(&w, in + off, 4);
 			c.st->scanned_insns++;
+			// Island slots: nop padding after an unconditional branch/return, up to an 8-byte boundary
+			// (function/loop alignment). Never executed, never a branch target. [VERIFY: breaks with
+			// -fpatchable-function-entry, whose entry nops follow the previous function's ret]
+			if (w == 0xD503201Fu && after_uncond) {
+				if (nrun < 8) run[nrun++] = va;
+			} else {
+				if (nrun && !(va & 7))
+					for (int k = 0; k < nrun; k++) {
+						if (nslot == capslot) { capslot = capslot ? 2 * capslot : 4096; slot = realloc(slot, capslot * sizeof *slot); }
+						slot[nslot++] = run[k];
+					}
+				nrun = 0;
+				after_uncond = (w & 0xFC000000u) == 0x14000000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u ||
+				               (w & 0xFFFFFC1Fu) == 0xD65F0000u;
+			}
 			uint64_t stub = pc_of(&c);
 			int handled = 0;
 			if (w == 0xD4000001u) {
@@ -408,15 +443,43 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 				}
 			}
 			if (handled) {
-				if (!b_ok(va, stub)) { logf_(&c, "site 0x%llx too far from stubs", (unsigned long long)va); c.failed = 1; }
-				uint32_t bw = enc_b(va, stub);
-				memcpy(o + off, &bw, 4);
+				if (b_ok(va, stub)) { uint32_t bw = enc_b(va, stub); memcpy(o + off, &bw, 4); }
+				else add_fix(&c, va, stub);
 			}
 		}
 	}
 	cs_free(insn, 1);
 	cs_close(&c.cs);
 	free(dr);
+
+	// Resolve far branches: from -> island (one slot, `b to`) -> to. Slots are in ascending vaddr order.
+	size_t used_from = 0;
+	char *used = calloc(nslot ? nslot : 1, 1);
+	for (size_t i = 0; i < c.nfix && !c.failed; i++) {
+		uint64_t from = c.fix[i].from, to = c.fix[i].to;
+		uint64_t lo = (from > to ? from : to) - B_RANGE + 4, hi = (from < to ? from : to) + B_RANGE;
+		size_t a = 0, b = nslot;
+		while (a < b) { size_t m = (a + b) / 2; if (slot[m] < lo) a = m + 1; else b = m; }
+		if (a < used_from) a = used_from;  // shortcut: first-fit from the left; fine while islands are plentiful
+		while (a < nslot && slot[a] < hi && (used[a] || !b_ok(from, slot[a]) || !b_ok(slot[a], to))) a++;
+		if (a >= nslot || slot[a] >= hi) {
+			logf_(&c, "no island within range for branch 0x%llx -> 0x%llx", (unsigned long long)from, (unsigned long long)to);
+			c.failed = 1;
+			break;
+		}
+		used[a] = 1;
+		while (used_from < nslot && used[used_from]) used_from++;
+		uint32_t w1 = enc_b(from, slot[a]), w2 = enc_b(slot[a], to);
+		for (size_t ri = 0; ri < nr; ri++) {  // write the island word into the file image
+			if (slot[a] >= r[ri].vaddr && slot[a] < r[ri].vaddr + (r[ri].end - r[ri].off))
+				memcpy(o + r[ri].off + (slot[a] - r[ri].vaddr), &w2, 4);
+			if (from >= r[ri].vaddr && from < r[ri].vaddr + (r[ri].end - r[ri].off))
+				memcpy(o + r[ri].off + (from - r[ri].vaddr), &w1, 4);
+		}
+		if (from >= c.stub_base) c.stub[(from - c.stub_base) / 4] = w1;
+		c.st->islands++;
+	}
+	free(used); free(slot); free(c.fix);
 	if (c.failed) { free(o); free(c.stub); return -1; }
 
 	// Assemble the new segment.

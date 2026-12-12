@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""M1 exit test: random Alpine aarch64 binaries, converted, must behave like the originals.
+
+Picks N executables from the S8 census (half of them with x18 sites), installs their packages into a rootfs
+with apk.static (run raw under qemu), converts every ELF into a parallel rootfs, then runs each program with
+--version (and --help as fallback) twice: original under qemu, converted under lxharness --stomp. Stdout and
+exit status must match.
+
+usage (dev toolbox): alpine.py [-n 50] [--seed 1] [--work DIR] [--stomp USEC]
+"""
+import argparse, csv, json, os, random, resource, shutil, subprocess, sys, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "../../.."))
+LXCONV = os.path.join(ROOT, "tools/lxconv/lxconv")
+HARNESS = os.path.join(ROOT, "runtime/harness/lxharness")
+CENSUS = os.path.join(ROOT, "tools/census/out")
+MIRROR = "https://dl-cdn.alpinelinux.org/alpine/edge"
+QEMU = "qemu-aarch64-static"
+
+
+def pick(n, seed):
+    rows = []
+    for repo in ("main", "community"):
+        p = os.path.join(CENSUS, repo + ".tsv")
+        if os.path.exists(p):
+            with open(p) as f:
+                rows += [r for r in csv.DictReader(f, delimiter="\t")
+                         if r["path"].split("/")[-2:-1][0:1] in (["bin"], ["sbin"]) and r["type"] in ("dyn", "exec")
+                         and not r["pkg"].startswith(("llvm", "clang"))]  # too big to fetch/convert per run
+    rng = random.Random(seed)
+    x18 = [r for r in rows if int(r["x18"]) > 0]
+    other = [r for r in rows if int(r["x18"]) == 0]
+    chosen = rng.sample(x18, n // 2) + rng.sample(other, n - n // 2)
+    return sorted(chosen, key=lambda r: r["path"])
+
+
+def apk_static(work):
+    dst = os.path.join(work, "apk.static")
+    if os.path.exists(dst):
+        return dst
+    idx = urllib.request.urlopen(f"{MIRROR}/main/aarch64/APKINDEX.tar.gz", timeout=60).read()
+    import io, tarfile
+    text = tarfile.open(fileobj=io.BytesIO(idx)).extractfile("APKINDEX").read().decode()
+    ver = next(b.split("\nV:")[1].split("\n")[0] for b in text.split("\n\n") if "\nP:apk-tools-static\n" in "\n" + b + "\n")
+    data = urllib.request.urlopen(f"{MIRROR}/main/aarch64/apk-tools-static-{ver}.apk", timeout=60).read()
+    tmp = os.path.join(work, "apkx")
+    os.makedirs(tmp, exist_ok=True)
+    subprocess.run(["tar", "xz", "-C", tmp], input=data, check=True, stderr=subprocess.DEVNULL)
+    shutil.copy(os.path.join(tmp, "sbin/apk.static"), dst)
+    return dst
+
+
+def is_elf(p):
+    try:
+        with open(p, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def run(cmd, cwd):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                           preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return "timeout", b"", b""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-n", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--work", default=os.path.join(os.environ.get("TMPDIR", "/tmp"), "lx-alpine"))
+    ap.add_argument("--stomp", default="50")
+    ap.add_argument("--reuse", action="store_true", help="keep the installed rootfs from the last run (same -n/--seed)")
+    a = ap.parse_args()
+    os.makedirs(a.work, exist_ok=True)
+    raw, lx = os.path.join(a.work, "root"), os.path.join(a.work, "lxroot")
+    sel = os.path.join(a.work, "chosen.json")  # the census grows while it runs: keep the pick with the rootfs
+    reuse = a.reuse and os.path.isdir(raw) and os.path.exists(sel)
+    if reuse:
+        with open(sel) as f:
+            chosen = json.load(f)
+    else:
+        chosen = pick(a.n, a.seed)
+    pkgs = sorted({r["pkg"] for r in chosen} | {"busybox"})
+    shutil.rmtree(lx, ignore_errors=True)
+    if not reuse:
+        shutil.rmtree(raw, ignore_errors=True)
+        apk = apk_static(a.work)
+        subprocess.run([QEMU, apk, "--root", raw, "--initdb", "--arch", "aarch64", "--allow-untrusted", "--no-scripts", "--usermode",
+                        "--no-cache", "-X", f"{MIRROR}/main", "-X", f"{MIRROR}/community", "add", "--quiet"] + pkgs,
+                       check=True)
+        with open(sel, "w") as f:
+            json.dump(chosen, f)
+    shutil.copytree(raw, lx, symlinks=True)
+    nconv = fails = 0
+    for dp, _, fs in os.walk(lx):
+        for f in fs:
+            p = os.path.join(dp, f)
+            if os.path.islink(p) or not is_elf(p):
+                continue
+            r = subprocess.run([LXCONV, "-q", p, p + ".lx"], capture_output=True, text=True)
+            if r.returncode:
+                print(f"CONVFAIL {os.path.relpath(p, lx)}: {r.stderr.strip()[:300]}")
+                fails += 1
+                continue
+            os.chmod(p + ".lx", os.stat(p).st_mode)
+            os.replace(p + ".lx", p)
+            nconv += 1
+    print(f"converted {nconv} ELF files ({fails} failed), packages: {len(pkgs)}")
+    ok = 0
+    for r in chosen:
+        prog = "./" + r["path"]
+        res = None
+        for flag in ("--version", "--help"):
+            want = run([QEMU, "-L", raw, prog, flag], raw)
+            got = run([QEMU, "-L", lx, HARNESS, f"--stomp={a.stomp}", prog, flag], lx)
+            if want[0] == 0 or flag == "--help":
+                break
+        got = (got[0], got[1].replace(lx.encode(), raw.encode()), got[2])  # e.g. /proc/self/exe paths
+        # the harness reports its stomp count on stderr; only stdout + status are compared
+        same = want[:2] == got[:2]
+        ok += same
+        tag = "PASS" if same else "FAIL"
+        print(f"{tag} {r['pkg']:<24} {r['path']:<40} x18={r['x18']:<5} {flag} rc={want[0]}/{got[0]} "
+              f"out={len(want[1])}B")
+        if not same:
+            print("   want:", want[1][:200], want[2][-200:])
+            print("   got: ", got[1][:200], got[2][-300:])
+    print(f"{ok}/{len(chosen)} match")
+    return 0 if ok == len(chosen) and not fails else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

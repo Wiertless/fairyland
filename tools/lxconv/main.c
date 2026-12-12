@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static int quiet;
-static void log_stderr(void *ctx, const char *msg) { (void)ctx; if (!quiet || strstr(msg, "unsupported")) fprintf(stderr, "lxconv: %s\n", msg); }
+static void log_stderr(void *ctx, const char *msg) { (void)ctx; fprintf(stderr, "lxconv: %s\n", msg); }
 
 static uint8_t *slurp(const char *path, size_t *n) {
 	FILE *f = fopen(path, "rb");
@@ -39,8 +39,8 @@ int main(int argc, char **argv) {
 	if (!f || fwrite(out, 1, outn, f) != outn || fclose(f)) { perror(argv[optind + 1]); return 1; }
 	if (!quiet)
 		fprintf(stderr, "lxconv: %zu insns scanned; svc %zu, mrs tp %zu, msr tp %zu, x18 %zu (+%zu branch, %zu pc-rel), "
-		                "unsupported %zu; stubs %llu bytes at 0x%llx\n", st.scanned_insns, st.svc, st.mrs_tp, st.msr_tp,
-		        st.x18, st.x18_branch, st.x18_pcrel, st.unsupported, (unsigned long long)st.stub_size,
+		                "unsupported %zu, islands %zu; stubs %llu bytes at 0x%llx\n", st.scanned_insns, st.svc, st.mrs_tp, st.msr_tp,
+		        st.x18, st.x18_branch, st.x18_pcrel, st.unsupported, st.islands, (unsigned long long)st.stub_size,
 		        (unsigned long long)st.stub_vaddr);
 	free(in); free(out);
 	return 0;

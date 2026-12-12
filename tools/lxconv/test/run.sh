@@ -16,10 +16,15 @@ for args in "" "--stomp=50"; do
 done
 # Negative control: the unconverted binary under stomp must break (proves the stomper works).
 if $q "$h" --stomp=50 "$out/sites" >/dev/null 2>&1; then echo "WARN: stomp did not break the unconverted binary"; fi
+# Far sites (> 128 MiB from the stubs) via islands
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/far" "$here/far.S"
+"$lx" "$out/far" "$out/far.lx" 2>&1 | sed 's/^/  /'
+if $q "$h" --stomp=50 "$out/far.lx" >/dev/null 2>&1; then echo "PASS far (islands)"; else echo "FAIL far (islands)"; fail=1; fi
+rm -f "$out/far" "$out/far.lx"
 for b in "$@"; do  # extra static binaries: run.sh /path/to/busybox.static ...
   n=$(basename "$b"); n=${n%.static}; "$lx" -q "$b" "$out/$n"
   for args in "" "--stomp"; do
-    if r=$($q "$h" $args "$out/$n" echo hello 2>&1); then echo "PASS $(basename "$b") $args: $r"; else echo "FAIL $(basename "$b") $args: $r"; fail=1; fi
+    if r=$($q "$h" $args "$out/$n" $([ "$n" = busybox ] && echo "echo hello" || echo --version) 2>&1); then echo "PASS $(basename "$b") $args: $r"; else echo "FAIL $(basename "$b") $args: $r"; fail=1; fi
   done
 done
 exit $fail

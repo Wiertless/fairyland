@@ -47,6 +47,8 @@ static void put(const char *s) { sys(SYS_write, 2, s, slen(s)); }
 static void putdec(uint64_t v) { char b[24]; int i = 23; b[i] = 0; do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v); put(b + i); }
 static __attribute__((noreturn)) void die(const char *m) { put("lxharness: "); put(m); put("\n"); sys(SYS_exit_group, 127, 0, 0); __builtin_unreachable(); }
 
+struct ksigaction { void *handler; unsigned long flags; void *restorer; uint64_t mask; };
+
 // ---- per-thread contexts (lx_abi.h layout) ---------------------------------------------------------------
 struct lx_thread { uint64_t x18, tp, syscall, pad[5]; };
 _Static_assert(sizeof(struct lx_thread) == LX_THREAD_SIZE, "lx_thread size");
@@ -82,7 +84,7 @@ void lx_crash_handler(int sig, void *info, uint8_t *uc) {
 
 // mmap without an address hint: the guest believes pages are 16 KiB (musl's ldso rounds with it), so the result
 // must be 16K-aligned on a 4K host. Over-allocate and trim.
-long lx_mmap16(long addr, long len, long prot, long flags, long fd, long off) {
+static long lx_mmap16(long addr, long len, long prot, long flags, long fd, long off) {
 	if (addr || (flags & MAP_FIXED)) return sys6(SYS_mmap, addr, len, prot, flags, fd, off);
 	long r = sys6(SYS_mmap, 0, len + (long)GUEST_PAGE, prot, flags, fd, off);
 	if (r < 0 && r > -4096) return r;
@@ -99,6 +101,32 @@ long lx_mmap16(long addr, long len, long prot, long flags, long fd, long off) {
 	return (long)a;
 }
 
+static char lx_exe[4096];  // absolute path of the guest program, for /proc/self/exe
+static long lx_exe_len;
+
+// Syscalls the harness emulates instead of passing through (called from lx_syscall_entry, guest stack).
+long lx_sys_c(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
+	switch (nr) {
+	case SYS_mmap:
+		return lx_mmap16(a0, a1, a2, a3, a4, a5);
+	case 78: {  // readlinkat: /proc/self/exe is the harness, the guest expects itself
+		const char *p = (const char *)a1, *e = "/proc/self/exe";
+		int i = 0; while (p[i] && p[i] == e[i]) i++;
+		if (p[i] || e[i] || !lx_exe_len) break;
+		long n = lx_exe_len < a3 ? lx_exe_len : a3;
+		memcpy((void *)a2, lx_exe, (size_t)n);
+		return n;
+	}
+	case SYS_rt_sigaction:  // the stomp signal is ours: hide it from the guest
+		if (a0 == STOMP_SIG && lx_stomp_on) {
+			if (a2) memset((void *)a2, 0, sizeof(struct ksigaction));
+			return 0;
+		}
+		break;
+	}
+	return sys6(nr, a0, a1, a2, a3, a4, a5);
+}
+
 // Called from lx_syscall_entry on exit/exit_group (guest stack, no TLS).
 void lx_exit_report(void) {
 	if (lx_stomp_on) { put("lxharness: x18 stomps while in guest code: "); putdec(lx_stomps); put("\n"); }
@@ -113,6 +141,8 @@ __asm__(
 	"  cmp x8, #220\n  b.eq 2f\n"          // clone
 	"  cmp x8, #435\n  b.eq 4f\n"          // clone3: not supported (musl does not use it)
 	"  cmp x8, #222\n  b.eq 6f\n"
+	"  cmp x8, #78\n  b.eq 6f\n"
+	"  cmp x8, #134\n  b.eq 6f\n"
 	"  cmp x8, #94\n  b.eq 5f\n"
 	"  cmp x8, #93\n  b.eq 5f\n"
 	"  svc #0\n  ret\n"
@@ -133,7 +163,7 @@ __asm__(
 	"4: mov x0, #-38\n  ret\n"                  // -ENOSYS
 	"6: stp x1, x2, [sp, #-160]!\n  stp x3, x4, [sp, #16]\n  stp x5, x6, [sp, #32]\n  stp x7, x8, [sp, #48]\n"
 	"  stp x9, x10, [sp, #64]\n  stp x11, x12, [sp, #80]\n  stp x13, x14, [sp, #96]\n  stp x15, x16, [sp, #112]\n"
-	"  stp x17, x30, [sp, #128]\n  bl lx_mmap16\n"
+	"  stp x17, x30, [sp, #128]\n  mov x6, x8\n  bl lx_sys_c\n"
 	"  ldp x3, x4, [sp, #16]\n  ldp x5, x6, [sp, #32]\n  ldp x7, x8, [sp, #48]\n  ldp x9, x10, [sp, #64]\n"
 	"  ldp x11, x12, [sp, #80]\n  ldp x13, x14, [sp, #96]\n  ldp x15, x16, [sp, #112]\n  ldp x17, x30, [sp, #128]\n"
 	"  ldp x1, x2, [sp], #160\n  ret\n"
@@ -215,7 +245,6 @@ static void load(const char *path, struct image *im) {
 }
 
 // ---- main ------------------------------------------------------------------------------------------------
-struct ksigaction { void *handler; unsigned long flags; void *restorer; uint64_t mask; };
 struct sigevent_k { uint64_t value; int signo, notify; int tid, pad[11]; };
 struct itimerspec_k { long isec, insec, vsec, vnsec; };
 
@@ -233,6 +262,18 @@ void lx_main(uint64_t *sp0) {
 	}
 	if (a >= argc) die("usage: lxharness [--stomp[=USEC]] PROGRAM [ARGS...]");
 
+	{
+		const char *pg = argv[a];
+		long n = 0;
+		while (pg[0] == '.' && pg[1] == '/') pg += 2;  // shortcut: only "./" is canonicalized, not "..", symlinks
+		if (pg[0] != '/') {
+			n = sys(17 /* getcwd */, lx_exe, sizeof lx_exe - 2, 0);
+			n = n > 0 ? n - 1 : 0;  // getcwd returns length incl. NUL
+			lx_exe[n++] = '/';
+		}
+		for (const char *q = pg; *q && n < (long)sizeof lx_exe - 1; q++) lx_exe[n++] = *q;
+		lx_exe_len = n;
+	}
 	struct image main_im, interp_im = {0};
 	load(argv[a], &main_im);
 	uint64_t entry = main_im.entry, base = 0;

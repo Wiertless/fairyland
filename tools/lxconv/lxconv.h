@@ -16,6 +16,7 @@ struct lxconv_stats {
 	size_t scanned_insns;
 	size_t svc, mrs_tp, msr_tp, x18, x18_branch, x18_pcrel;
 	size_t unsupported;
+	size_t islands;  // far branches routed through nop padding
 	uint64_t stub_vaddr, stub_size;
 };
 
