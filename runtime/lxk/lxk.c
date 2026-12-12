@@ -207,9 +207,9 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 		return -1;
 	}
 	close(img);
-	lx_kernel_client_init(kfd, lx_pid);
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
+	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
 		lxk_resume_q(&regs.r);
