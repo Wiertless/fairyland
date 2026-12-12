@@ -5,6 +5,8 @@
 // XPC; the image fd, status pipe and guest fds come through it with SCM_RIGHTS.
 // Linked into both the app and the extension.
 #import <Foundation/Foundation.h>
+#include <errno.h>
+#include <signal.h>
 #include "lxk.h"
 #include "run.h"
 #include <errno.h>
@@ -112,6 +114,46 @@ static NSArray<NSFileHandle *> *hold_fds(const int *fds, int n) {
 static LXHostService *service;
 static dispatch_queue_t launchq;
 
+// Starts one extension process for job `job` (-1: a spare, which asks for its job later). Call on launchq.
+static int start_ext(int job) {
+	__block int pid = -38;
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		NSError *e = nil;
+		NSExtension *ext = [NSClassFromString(@"NSExtension") extensionWithIdentifier:ext_id error:&e];
+		if (!ext) { spike_note([NSString stringWithFormat:@"[lxproc] extension: %@", e].UTF8String); dispatch_semaphore_signal(done); return; }
+		ext.preferredLanguages = @[];
+		NSExtensionItem *item = [NSExtensionItem new];
+		item.userInfo = @{@"lxjob": @(job), @"lib": lib_bookmark ?: NSData.data, @"libPath": lib_path,
+		                  @"docs": docs_bookmark ?: NSData.data, @"docsPath": docs_path,
+		                  @"appExecutable": NSBundle.mainBundle.executablePath};
+		static NSMutableArray *keep;  // shortcut: NSExtension objects are kept forever (one per process started)
+		if (!keep) keep = [NSMutableArray array];
+		[keep addObject:ext];
+		[ext beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *uuid) {
+			if (uuid) {
+				pid = [ext pidForRequestIdentifier:uuid];
+				NSExtensionContext *hc = [ext _extensionContextForUUID:uuid];
+				hc._auxiliaryConnection.exportedObject = service;
+			}
+			dispatch_semaphore_signal(done);
+		}];
+	});
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) pid = -11;
+	return pid;
+}
+
+// One spare extension, started ahead and waiting for a job: a fork then costs no process launch (~90 ms on an
+// iPad M1). Guarded by @synchronized (jobs).
+static struct { int pid; void (^waiter)(int job); } spare;
+static void start_spare(void) {
+	dispatch_async(launchq, ^{
+		@synchronized (jobs) { if (spare.pid > 0) return; }
+		int pid = start_ext(-1);
+		@synchronized (jobs) { spare.pid = pid > 0 ? pid : 0; }
+	});
+}
+
 static int launch(NSFileHandle *sock, NSArray<NSFileHandle *> *hold) {
 	static int next_job;
 	if (NSThread.isMainThread) { spike_note("[lxproc] spawn from the main thread: refused (would deadlock)"); return -11; }
@@ -119,30 +161,18 @@ static int launch(NSFileHandle *sock, NSArray<NSFileHandle *> *hold) {
 	__block int pid = -38;
 	dispatch_sync(launchq, ^{  // one start at a time: concurrent starts shared one process (S5 run 6)
 		int job;
-		@synchronized (jobs) { job = ++next_job; jobs[@(job)] = sock; if (hold) held[@(job)] = hold; }
-		dispatch_semaphore_t done = dispatch_semaphore_create(0);
-		dispatch_async(dispatch_get_main_queue(), ^{
-			NSError *e = nil;
-			NSExtension *ext = [NSClassFromString(@"NSExtension") extensionWithIdentifier:ext_id error:&e];
-			if (!ext) { spike_note([NSString stringWithFormat:@"[lxproc] extension: %@", e].UTF8String); dispatch_semaphore_signal(done); return; }
-			ext.preferredLanguages = @[];
-			NSExtensionItem *item = [NSExtensionItem new];
-			item.userInfo = @{@"lxjob": @(job), @"lib": lib_bookmark ?: NSData.data, @"libPath": lib_path,
-			                  @"docs": docs_bookmark ?: NSData.data, @"docsPath": docs_path,
-			                  @"appExecutable": NSBundle.mainBundle.executablePath};
-			static NSMutableArray *keep;  // shortcut: NSExtension objects are kept forever (one per process started)
-			if (!keep) keep = [NSMutableArray array];
-			[keep addObject:ext];
-			[ext beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *uuid) {
-				if (uuid) {
-					pid = [ext pidForRequestIdentifier:uuid];
-					NSExtensionContext *hc = [ext _extensionContextForUUID:uuid];
-					hc._auxiliaryConnection.exportedObject = service;
-				}
-				dispatch_semaphore_signal(done);
-			}];
-		});
-		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) pid = -11;
+		void (^w)(int) = nil;
+		@synchronized (jobs) {
+			job = ++next_job;
+			jobs[@(job)] = sock;
+			if (hold) held[@(job)] = hold;
+			// a spare that died (ESRCH) is dropped; EPERM (sandbox) still means alive
+			if (spare.waiter && spare.pid > 0 && (kill(spare.pid, 0) == 0 || errno != ESRCH)) { w = spare.waiter; pid = spare.pid; }
+			if (spare.waiter) spare.pid = 0;
+			spare.waiter = nil;
+		}
+		if (w) w(job);
+		else pid = start_ext(job);
 		if (pid <= 0) spike_note([NSString stringWithFormat:@"[lxproc] job %d: launch failed (%d)", job, pid].UTF8String);
 		if (pid <= 0) @synchronized (jobs) { [jobs removeObjectForKey:@(job)]; [held removeObjectForKey:@(job)]; }
 		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
@@ -151,6 +181,7 @@ static int launch(NSFileHandle *sock, NSArray<NSFileHandle *> *hold) {
 			@synchronized (jobs) { [jobs removeObjectForKey:@(job)]; [held removeObjectForKey:@(job)]; }
 		});
 	});
+	start_spare();
 	return pid;
 }
 
@@ -168,6 +199,10 @@ static int launch(NSFileHandle *sock, NSArray<NSFileHandle *> *hold) {
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
 		@synchronized (jobs) { [held removeObjectForKey:@(job)]; }
 	});
+}
+- (void)lxSpare:(int)step reply:(void (^)(int))reply {
+	if (step == 0) { reply(0); return; }  // hello: the spare knows our service is attached
+	@synchronized (jobs) { spare.waiter = reply; }  // answered with a job by launch()
 }
 - (void)lxKernelConn:(int)job reply:(void (^)(NSFileHandle *))reply {
 	@synchronized (jobs) { [held removeObjectForKey:@(job)]; }  // the child has its fds now
@@ -237,6 +272,20 @@ int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, in
 	app_proxy = [aux remoteObjectProxyWithErrorHandler:^(NSError *e) {
 		spike_note([NSString stringWithFormat:@"[lxproc] aux XPC error: %@", e].UTF8String);
 	}];
+	if (job < 0) {  // a spare: wait (for good) until the app has a job for us
+		int acked = 0;
+		for (int tries = 0; tries < 100 && !acked; tries++) {
+			dispatch_semaphore_t ok = dispatch_semaphore_create(0);
+			[app_proxy lxSpare:0 reply:^(int r) { (void)r; dispatch_semaphore_signal(ok); }];
+			acked = !dispatch_semaphore_wait(ok, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+		}
+		if (!acked) return -6;
+		__block int got = -1;
+		dispatch_semaphore_t gs = dispatch_semaphore_create(0);
+		[app_proxy lxSpare:1 reply:^(int j) { got = j; dispatch_semaphore_signal(gs); }];
+		dispatch_semaphore_wait(gs, DISPATCH_TIME_FOREVER);
+		job = got;
+	}
 	for (int tries = 0; tries < 50; tries++) {
 		__block int fd = -2;
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);

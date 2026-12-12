@@ -18,6 +18,7 @@ struct lx_regs {
 struct lx_thread {
 	uint64_t x18, tp, syscall, pad[5];  // ABI prefix: lx_abi.h, read by signed stubs
 	// pad[0] = kstack: top of the host stack lxk_entry runs lxk's C code on (lx_set_kstack); 0 = the guest's
+	// pad[1] = the frame lx_restore is loading (until the next syscall): repairs a zeroed x18 (signal.c)
 	// lxk-private from here
 	int tid;
 	uint64_t clear_child_tid;
@@ -213,5 +214,5 @@ void lxk_enter(uint64_t sp, uint64_t pc) __attribute__((noreturn));
 void lxk_resume(const struct lx_regs *r) __attribute__((noreturn));
 void lxk_resume_q(const struct lx_regs *r) __attribute__((noreturn));  // also q0-q31 from LX_REGS_V(r)
 void lx_restore(const void *linux_sigcontext) __attribute__((noreturn));
-extern char lx_asm_begin[], lx_asm_end[];
+extern char lx_asm_begin[], lx_asm_end[], lx_restore_x18[], lx_restore_x18_end[];
 #endif

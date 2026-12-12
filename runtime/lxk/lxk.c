@@ -115,12 +115,17 @@ __asm__(
 	"  ldr w2, [x0, #296]\n  msr fpsr, x2\n  ldr w2, [x0, #300]\n  msr fpcr, x2\n"
 	"  ldr x2, [x0, #272]\n  msr nzcv, x2\n"
 	"  ldr x2, [x0, #256]\n  mov sp, x2\n"
+	// x18 is the only register free to hold the frame and the jump target, and XNU may zero x18 at any context
+	// switch: a fault in this window (or a jump to 0 right after it) is repaired by the fault handler from
+	// t->pad[1] (signal.c, restore_fixup)
+	".globl _lx_restore_x18\n_lx_restore_x18:\n"
 	"  mov x18, x0\n"
 	"  ldp x0, x1, [x18, #8]\n  ldp x2, x3, [x18, #24]\n  ldp x4, x5, [x18, #40]\n  ldp x6, x7, [x18, #56]\n"
 	"  ldp x8, x9, [x18, #72]\n  ldp x10, x11, [x18, #88]\n  ldp x12, x13, [x18, #104]\n  ldp x14, x15, [x18, #120]\n"
 	"  ldp x16, x17, [x18, #136]\n  ldr x19, [x18, #160]\n  ldp x20, x21, [x18, #168]\n  ldp x22, x23, [x18, #184]\n"
 	"  ldp x24, x25, [x18, #200]\n  ldp x26, x27, [x18, #216]\n  ldp x28, x29, [x18, #232]\n  ldr x30, [x18, #248]\n"
 	"  ldr x18, [x18, #264]\n  br x18\n"
+	".globl _lx_restore_x18_end\n_lx_restore_x18_end:\n"
 	".globl _lx_asm_end\n_lx_asm_end:\n");
 _Static_assert(sizeof(struct lx_regs) + 512 == 784, "FRAME");
 
@@ -143,6 +148,7 @@ long lxk_syscall(struct lx_regs *r) {
 	long nr = (long)r->x[8], v;
 	int h = 0;
 	struct lx_thread *t = lx_self();
+	t->pad[1] = 0;  // any lx_restore before this syscall has finished
 	t->in_sys = 1;
 	lx_check_exiting(t);
 	v = sys_thread(nr, r, &h);

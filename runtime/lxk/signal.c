@@ -186,7 +186,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 	}
 	t->in_sys = 0;
-	if (ran) lx_restore(&out);
+	if (ran) { t->pad[1] = (uint64_t)&out; lx_restore(&out); }
 }
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
@@ -199,6 +199,7 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	while ((sig = take_signal(t)))
 		if (setup_frame(t, sig, cur, 0, 0, &out)) cur = &out;
 	t->in_sys = 0;
+	t->pad[1] = (uint64_t)cur;
 	lx_restore(cur);
 }
 
@@ -264,6 +265,20 @@ static int linux_sig(int host) {
 static struct sigaction old[6];
 static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2};
 
+// XNU zeroed x18 while lx_restore was using it (lxk.c): put the frame back and retry the load, or, if the zeroed
+// value was the jump target, go to the frame's pc. Guest x18 lives in t->x18, so the real x18 is ours.
+static int restore_fixup(struct lx_thread *t, ucontext_t *uc, uint64_t pc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	const struct l_sigcontext *f = (const struct l_sigcontext *)t->pad[1];
+	if (pc >= (uint64_t)lx_restore_x18 && pc < (uint64_t)lx_restore_x18_end && ss->__x[18] == 0) {
+		ss->__x[18] = t->pad[1];
+		return 1;
+	}
+	// shortcut: a guest jump to 0 after a signal return and before its next syscall is taken for this case
+	if (pc == 0 && f->pc) { ss->__pc = f->pc; ss->__x[18] = f->pc; return 1; }
+	return 0;
+}
+
 static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	ucontext_t *uc = ucv;
 	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
@@ -282,6 +297,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		if (ran) to_darwin(uc, &out);
 		return;
 	}
+	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
 	int sig = linux_sig(hs);
 	if (t && sig && in_guest_code(t, pc)) {
 		pthread_mutex_lock(&act_lock);
