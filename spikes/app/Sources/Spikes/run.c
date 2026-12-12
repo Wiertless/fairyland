@@ -33,7 +33,7 @@ __attribute__((format(printf, 1, 2))) static void spike_log(const char *fmt, ...
 void spike_run(enum spike_id id, const struct spike_signer *signer, const char *workdir) {
 	char path[1024];
 	struct spike_signer copy = *signer, *s = &copy;
-	if (id == SPIKE_S1 || id == SPIKE_S2 || id == SPIKE_S2M) spike_borrow_own_entitlements(spike_log, s);
+	if (id == SPIKE_S1 || id == SPIKE_S2 || id == SPIKE_S2M || id == SPIKE_S4) spike_borrow_own_entitlements(spike_log, s);
 	switch (id) {
 	case SPIKE_S3A: spike_s3a(spike_log); break;
 	case SPIKE_S3B: spike_s3b(spike_log); break;
@@ -65,6 +65,12 @@ void spike_run(enum spike_id id, const struct spike_signer *signer, const char *
 		return;
 	}
 	case SPIKE_S7: spike_mem_probe("S7 app"); break;
+	case SPIKE_S4: {
+		snprintf(path, sizeof path, "%s/../../Documents", workdir);
+		char real[1024];
+		spike_s4(spike_log, s, realpath(path, real) ? real : path, workdir);
+		break;
+	}
 	}
 	spike_log("---- done ----");
 }

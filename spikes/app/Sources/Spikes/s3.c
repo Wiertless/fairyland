@@ -1,6 +1,7 @@
 // S3a/S3b/S3c: register behaviour on iPadOS. Every result here is an observation, not an assumption.
 #include "spikes.h"
 #include <pthread.h>
+#include "lx_abi.h"
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -103,6 +104,20 @@ void spike_s3b(spike_log_fn log) {
 static pthread_key_t early_key;
 static int early_rc = -1;
 __attribute__((constructor(101))) static void make_key(void) { early_rc = pthread_key_create(&early_key, NULL); }
+
+// S4/lxk: claim the fixed slot the converted stubs use (lx_abi.h). Keys come out in increasing order; the ones
+// below the slot are handed back. [VERIFY on each new iPadOS: allocation order]
+static pthread_key_t lx_key = (pthread_key_t)-1;
+__attribute__((constructor(102))) static void claim_lx_slot(void) {
+	pthread_key_t got[400]; int n = 0;
+	while (n < 400 && !pthread_key_create(&got[n], NULL) && got[n] < LX_IOS_TSD_SLOT) n++;
+	if (n < 400 && got[n] == LX_IOS_TSD_SLOT) lx_key = got[n];
+	else if (n < 400) pthread_key_delete(got[n]);
+	for (int i = 0; i < n; i++) pthread_key_delete(got[i]);
+}
+unsigned long spike_lx_key(void) { return (unsigned long)lx_key; }
+
+unsigned long spike_s3c_key(void) { return early_rc ? ~0ul : (unsigned long)early_key; }
 
 void spike_s3c(spike_log_fn log) {
 	log("S3c: fixed TSD slot readable from asm via tpidrro_el0?");

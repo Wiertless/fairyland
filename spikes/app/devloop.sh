@@ -16,6 +16,10 @@ if [ "$install" != --no-install ]; then
 	PATH=$HOME/.local/opt/swift-6.4.2/usr/bin:/usr/bin:/bin "$HOME/.local/bin/xtool" dev run </dev/null 2>&1 |
 		sed 's/\x1b\[[0-9;]*m//g' | tr '\r' '\n' | grep -E 'rror|Verifying\] 100|not found' | sort -u
 fi
+# Extra files for the spikes: DEVLOOP_PUSH="local1:Documents/name1 local2:Documents/name2"
+for pair in ${DEVLOOP_PUSH:-}; do
+	$P apps push "$BID" "${pair%%:*}" "${pair#*:}" </dev/null >/dev/null
+done
 printf '%s\n' "$spikes" > "$out/autorun.txt"
 $P apps push "$BID" "$out/autorun.txt" Documents/autorun.txt </dev/null >/dev/null
 $P developer dvt launch "$BID" </dev/null 2>&1 | tail -1

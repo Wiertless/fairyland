@@ -16,7 +16,8 @@ let package = Package(
         .binaryTarget(name: "libEGL", path: "Vendor/libEGL.xcframework"),
         .binaryTarget(name: "libGLESv2", path: "Vendor/libGLESv2.xcframework"),
         .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2"],
-                cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include"])],
+                cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
+                                            "-I\(here)/../../tools/lxconv", "-I\(here)/../../runtime/include"])],
                 linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
                                  .linkedFramework("IOSurface"), .linkedFramework("UIKit")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).

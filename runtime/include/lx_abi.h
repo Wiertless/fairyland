@@ -16,7 +16,9 @@
 //   LX_TARGET_IOS:   mrs xT, tpidrro_el0; ldr xT, [xT, #LX_IOS_TSD_SLOT*8]
 #define LX_TARGET_LINUX 0
 #define LX_TARGET_IOS 1
-#define LX_IOS_TSD_SLOT 262  // S3c: first pthread key created by a constructor(101); asserted at startup
+// Fixed pthread key / TSD slot. The runtime claims it in a constructor by creating keys until this one comes up
+// and deleting the rest. "First key created" was not stable: 262 in S3c, 264 once ANGLE was linked (S4).
+#define LX_IOS_TSD_SLOT 300
 
 // svc stub:  stp x16, x30, [sp, #-16]!; <locate x16>; ldr x30, [x16, #LX_THREAD_SYSCALL]; blr x30;
 //            ldp x16, x30, [sp], #16; b <site+4>
