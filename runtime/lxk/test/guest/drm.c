@@ -104,6 +104,8 @@ int main(void) {
 	if (IO(fd, 0xC02064B9, &op)) FAIL("plane props 2");
 	struct { uint64_t vals, enums; uint32_t id, flags; char name[32]; uint32_t nv, ne; } prop = {.id = pids[0]};
 	if (IO(fd, 0xC04064AA, &prop) || strcmp(prop.name, "type") || pvals[0] != 1) FAIL("plane type");
+	struct obj_props any = {.obj = plane, .type = 0};  // DRM_MODE_OBJECT_ANY, as wlroots' get_drm_prop
+	if (IO(fd, 0xC02064B9, &any) || any.n != op.n) FAIL("plane props by OBJECT_ANY");
 
 	uint32_t w = m.h[0], h = m.v[0];
 	struct dumb d = {.h = h, .w = w, .bpp = 32};

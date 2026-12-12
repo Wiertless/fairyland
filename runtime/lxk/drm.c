@@ -157,12 +157,13 @@ static void put_ids(uint64_t ptr, uint32_t count, const uint32_t *ids, uint32_t 
 // Property ids/values of an object (for drmModeObjectGetProperties): planes have "type" (primary),
 // connectors "DPMS" (on) and planes "CRTC_ID".
 static uint32_t props_of(uint32_t obj, uint32_t type, uint32_t *ids, uint64_t *vals) {
-	if (type == OBJ_PLANE && obj == PLANE_ID) {
+	// type 0 = DRM_MODE_OBJECT_ANY (wlroots reads property values that way): object ids are unique
+	if ((type == OBJ_PLANE || !type) && obj == PLANE_ID) {
 		ids[0] = PROP_TYPE; vals[0] = 1;  // DRM_PLANE_TYPE_PRIMARY
 		ids[1] = PROP_CRTC_ID; vals[1] = CRTC_ID;
 		return 2;
 	}
-	if (type == OBJ_CONNECTOR && obj == CONN_ID) { ids[0] = PROP_DPMS; vals[0] = 0; return 1; }
+	if ((type == OBJ_CONNECTOR || !type) && obj == CONN_ID) { ids[0] = PROP_DPMS; vals[0] = 0; return 1; }
 	return 0;
 }
 
