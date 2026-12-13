@@ -38,6 +38,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	uint64_t *a = r->x;
 	switch (nr) {
 	case 99: return 0;         // set_robust_list
+	case 90: {  // capget(hdr, data): no capabilities (there is nothing they would grant here)
+		uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
+		if (!hd) return -14;
+		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) { hd[0] = 0x20080522; return d ? -22 : 0; }
+		if (d) memset(d, 0, hd[0] == 0x19980330 ? 12 : 24);  // v1: one {eff, perm, inh}; v2/v3: two
+		return 0;
+	}
+	case 91: return -1;  // capset: EPERM
 	case 167:                  // prctl: thread name accepted and dropped; a full capability bounding set
 		if (a[0] == 15 || a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // SET_NAME, PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
 		if (a[0] == 16) { strcpy((char *)a[1], "lxk"); return 0; }  // PR_GET_NAME
