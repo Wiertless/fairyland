@@ -103,7 +103,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 72: {  // pselect6(n, rd, wr, ex, timeout, sigmask): as ppoll over the set bits (guest fds -> host fds)
-		// shortcut: the sigmask argument is ignored and the timeout is not updated, as in ppoll here
+		// shortcut: the timeout is not updated, as in ppoll here. a[5]: {const sigset_t *, size_t} (lx_sigmask_begin)
 		int n = (int)a[0];
 		uint64_t *set[3] = {(uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3]};
 		if (n < 0 || n > 1024) return -22;
@@ -122,8 +122,11 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		const struct timespec *t = (const struct timespec *)a[4];
 		int ms = t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
-		int v = poll(hp, (nfds_t)k, ms);
-		if (v < 0) return lx_err(errno);
+		const uint64_t *sm = a[5] ? *(const uint64_t **)a[5] : NULL;
+		long rc = lx_sigmask_begin(sm, a[5] ? ((const uint64_t *)a[5])[1] : 8);
+		int v = rc ? -1 : poll(hp, (nfds_t)k, ms);
+		if (rc || v < 0) return lx_sigmask_end(sm, rc ? rc : lx_err(errno));
+		lx_sigmask_end(sm, v);
 		for (int i = 0; i < 3; i++) if (set[i]) memset(set[i], 0, (size_t)(n + 63) / 64 * 8);
 		int count = 0;
 		for (int j = 0; j < k; j++) {
@@ -153,6 +156,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 				o += (size_t)snprintf(d + o, sizeof d - o, " %d->%d/%#x/ty%d", g[i].fd, hp[i].fd, g[i].events, g[i].fd >= 0 ? lx_fd_tty(g[i].fd) : 0);
 			LOG("[lxk %d] ppoll fds:%s ms %d", lx_getpid(), d, ms);
 		}
+		const uint64_t *sm = (const uint64_t *)a[3];
+		long rc = lx_sigmask_begin(sm, a[4]);
+		if (rc) return lx_sigmask_end(sm, rc);
 		int v;
 		if (lxk_cfg->strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
 			while ((v = poll(hp, n, 2000)) == 0) {
@@ -168,7 +174,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else {
 			v = poll(hp, n, ms);
 		}
-		if (v < 0) return lx_err(errno);
+		if (v < 0) return lx_sigmask_end(sm, lx_err(errno));
+		lx_sigmask_end(sm, v);
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;
 	}

@@ -203,6 +203,8 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 #define LX_DEV_SIGNALFD 101
 #define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (net.c)
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
+#define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
+void lx_epoll_closed(int host);  // fd.c: host fd is being closed
 long sys_events(long nr, struct lx_regs *r, int *handled);
 long lx_timerfd_read(int host, void *buf, size_t n);
 long lx_inotify_read(int host, void *buf, size_t n);
@@ -258,6 +260,10 @@ void lx_signal_remote(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
+// Temporary sigmask of ppoll / pselect6 / epoll_pwait: begin returns 0 to go on waiting, else the result
+// (-EINTR: a signal it unblocks is pending); end(mask, result of the wait) returns the syscall result.
+long lx_sigmask_begin(const uint64_t *mask, uint64_t size);
+long lx_sigmask_end(const uint64_t *mask, long rc);
 void lx_signal_thread(struct lx_thread *t, int sig);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // lxk.c asm

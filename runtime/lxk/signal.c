@@ -103,6 +103,30 @@ int lx_signal_deliverable(struct lx_thread *t) {
 	return t && (atomic_load(&t->pending) & ~t->blocked) != 0;
 }
 
+// The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to
+// deliver: then the handler frame records the old mask (saved_mask, as rt_sigsuspend) and sigreturn restores it.
+// shortcut: not atomic: a signal sent after the pending check but before the host call blocks only kicks the
+// thread (KICK lands outside the host call), so the wait runs to its timeout or next event. Upgrade (e.g. a
+// self-pipe per thread in the wait set) if a loop that relies on pselect/ppoll/epoll_pwait masks stalls.
+long lx_sigmask_begin(const uint64_t *mask, uint64_t size) {
+	if (!mask) return 0;
+	if (size != 8) return -22;
+	struct lx_thread *t = lx_self();
+	t->saved_mask = t->blocked;
+	t->saved_mask_valid = 1;
+	t->blocked = *mask & ~UNBLOCKABLE;
+	return lx_signal_deliverable(t) ? -4 : 0;
+}
+
+long lx_sigmask_end(const uint64_t *mask, long rc) {
+	if (!mask) return rc;
+	struct lx_thread *t = lx_self();
+	if (rc == -4 && lx_signal_deliverable(t)) return rc;  // lx_on_syscall_return runs the handler
+	t->blocked = t->saved_mask;
+	t->saved_mask_valid = 0;
+	return rc;
+}
+
 static int take_signal(struct lx_thread *t) {
 	uint64_t p = atomic_load(&t->pending) & ~t->blocked;
 	if (!p) return 0;

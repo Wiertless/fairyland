@@ -318,7 +318,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			else if (ty < 0) strcpy(g, "/dev/ptmx");
 			else if (ty == LX_DEV_DRM) strcpy(g, "/dev/dri/card0");
 			else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, sizeof g, "/dev/input/event%d", ty - LX_DEV_INPUT);
-			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : "socket");
+			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
 			else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 				snprintf(g, sizeof g, "%s", hp[rootlen] ? hp + rootlen : "/");
 			else snprintf(g, sizeof g, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
