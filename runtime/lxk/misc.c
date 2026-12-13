@@ -23,6 +23,16 @@ static clockid_t clock_of(long id) {
 	}
 }
 
+long lx_clock_gettime(long id, void *ts) {
+	clockid_t c = clock_of(id);
+	if (c == (clockid_t)-1) return -22;
+	return clock_gettime(c, (struct timespec *)ts) ? lx_err(errno) : 0;
+}
+
+// __kernel_clock_gettime of the guest vDSO (load.c): called straight from guest code (AAPCS64, guest stack, guest
+// x18 is virtual so the real one is free; a signal here is delivered as in guest code). Same clocks as syscall 113.
+int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, ts); }
+
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
@@ -54,11 +64,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (int i = 0; i < 6; i++) strncpy(u + 65 * i, f[i], 64);
 		return 0;
 	}
-	case 113: {  // clock_gettime
-		clockid_t c = clock_of((long)a[0]);
-		if (c == (clockid_t)-1) return -22;
-		return clock_gettime(c, (struct timespec *)a[1]) ? lx_err(errno) : 0;
-	}
+	case 113: return lx_clock_gettime((long)a[0], (void *)a[1]);
 	case 114: {  // clock_getres
 		clockid_t c = clock_of((long)a[0]);
 		if (c == (clockid_t)-1) return -22;

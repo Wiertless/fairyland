@@ -248,7 +248,7 @@ static long sys_clone(struct lx_regs *r) {
 	struct lx_thread *parent = lx_self(), *t = calloc(1, sizeof *t);
 	struct start *s = malloc(sizeof *s);
 	if (!t || !s) { free(t); free(s); return -12; }
-	t->syscall = parent->syscall;
+	lx_thread_entries(t);
 	t->x18 = parent->x18;
 	t->tp = flags & CLONE_SETTLS ? tls : parent->tp;
 	t->tid = lk_alloc_pid(1);  // tids share the pid space (kernel server)

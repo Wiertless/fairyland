@@ -155,7 +155,12 @@ long lxk_syscall(struct lx_regs *r) {
 	if (lxk_cfg->strace && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
 		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
-	v = sys_thread(nr, r, &h);
+	switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
+	case 63: case 64: v = sys_fs(nr, r, &h); break;                                        // read, write
+	case 113: case 124: case 169: case 172: v = sys_misc(nr, r, &h); break;  // clock_gettime, sched_yield, gettimeofday, getpid
+	case 173: v = sys_process(nr, r, &h); break;                                           // getppid
+	default: v = sys_thread(nr, r, &h);
+	}
 	if (!h) v = sys_signal(nr, r, &h);
 	if (!h) v = sys_events(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
@@ -191,7 +196,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	lx_fd_init(sio, cfg->stdio_tty);
 	pthread_key_t key = LX_IOS_TSD_SLOT;
 	memset(&main_thr, 0, sizeof main_thr);
-	main_thr.syscall = (uint64_t)lxk_entry;
+	lx_thread_entries(&main_thr);
 	lx_thread_init(&main_thr);
 	if (pthread_setspecific(key, &main_thr)) { LOG("[lxk] TSD slot %d not claimed", LX_IOS_TSD_SLOT); return -1; }
 	uint64_t entry, sp;
@@ -230,7 +235,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	status = -1;
 	lx_fs_init();
 	memset(&main_thr, 0, sizeof main_thr);
-	main_thr.syscall = (uint64_t)lxk_entry;
+	lx_thread_entries(&main_thr);
 	lx_thread_init(&main_thr);
 	pthread_key_t key = LX_IOS_TSD_SLOT;
 	static struct { struct lx_regs r; uint8_t q[512]; } regs;
