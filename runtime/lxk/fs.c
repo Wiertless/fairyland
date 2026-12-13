@@ -375,7 +375,23 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		RET(chmod(hp, (mode_t)A(2)));
 	case 52: if (lx_fd_tty((int)A(0))) return 0; RET(fchmod(H(0), (mode_t)A(1)));
 	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
-	case 88: return 0;           // utimensat: shortcut, timestamps not settable yet
+	case 88: {  // utimensat; Linux UTIME_NOW/OMIT ((1<<30)-1/-2) -> Darwin's; NULL path = the fd itself (futimens)
+		struct timespec ts[2], *tp = NULL;
+		if (A(2)) {
+			memcpy(ts, (const void *)A(2), sizeof ts);
+			for (int i = 0; i < 2; i++)
+				if (ts[i].tv_nsec == (1 << 30) - 1) ts[i].tv_nsec = UTIME_NOW;
+				else if (ts[i].tv_nsec == (1 << 30) - 2) ts[i].tv_nsec = UTIME_OMIT;
+			tp = ts;
+		}
+		if (!A(1) || ((A(3) & 0x1000) && !*S(1))) {  // AT_EMPTY_PATH
+			if (lx_fd_tty((int)A(0))) return 0;
+			RET(futimens(H(0), tp));
+		}
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		RET(utimensat(AT_FDCWD, hp, tp, (A(3) & 0x100) ? AT_SYMLINK_NOFOLLOW : 0));
+	}
 	case 46: RET(ftruncate(H(0), (off_t)A(1)));
 	case 82: case 83: RET(fsync(H(0)));
 	case 81: sync(); return 0;
