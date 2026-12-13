@@ -51,7 +51,7 @@ t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
 # vDSO: musl's clock_gettime (date's time()) never reaches lxk as a syscall, and tells the host's time
-got=$("$run" -s "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
+got=$("$run" "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
 if [ -n "$got" ] && [ $((got - $(date +%s))) -le 2 ] && [ $(($(date +%s) - got)) -le 2 ] && ! grep -q 'clock_gettime(113)' "$w/err" &&
    grep -q '\] writev*(6[46])' "$w/err"; then echo "PASS vdso clock_gettime"  # strace on: output logged, clock_gettime not
 else echo "FAIL vdso clock_gettime ($got)"; grep -E 'clock_gettime|vdso|write' "$w/err" | head -5; fail=1; fi
@@ -85,7 +85,7 @@ if [ -x "$w/root/usr/bin/labwc" ]; then
   # outer limit (host side, macOS has no timeout(1)): after 60 s kill lxkrun's whole process group (guest children too)
   # output to a file, not $(...): guests that setsid (foot) leave the group and would keep a pipe open forever
   perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV } $SIG{ALRM} = sub { kill "KILL", -$p };
-    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" -s "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
+    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
     export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 HOME=/root;
     timeout 20 labwc -d -s "foot sh -c \"echo foot-up > /tmp/foot-up; sleep 8\""; cat /tmp/foot-up' >"$w/out" 2>"$w/err"
   # leftovers in other sessions; fork children run as "<resolved path>/lxkrun --fork-child", not always "$run"
