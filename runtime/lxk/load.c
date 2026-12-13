@@ -66,11 +66,39 @@ int lx_exec_open(const char *src, char *own) {
 }
 
 // Returns an fd of the signed wrapper of the ELF open at `fd` (registered with the kernel), or -errno.
-// shortcut: hashes the whole file on every exec/dlopen; key on (dev, ino, mtime, size) once that shows up in profiles.
+// The wrapper is named by the ELF's sha256. Hashing a big library (libLLVM: 130 MB) costs ~0.3 s per process, so
+// <cache>/idx/<dev>.<ino>.<mtime>.<size> (a symlink to the wrapper) remembers the hash of a file that did not change.
+static int wrapper_make(int fd, char *path, size_t *np, const char *key);
 static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
+	struct stat st;
+	char key[1300];
+	int w = -1;
+	if (!fstat(fd, &st)) {
+		snprintf(key, sizeof key, "%s/idx/%llx.%llx.%lld.%09ld.%lld", lxk_cfg->cache, (unsigned long long)st.st_dev,
+		         (unsigned long long)st.st_ino, (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec,
+		         (long long)st.st_size);
+		ssize_t r = readlink(key, path, 1199);
+		if (r > 0) { path[r] = 0; w = open(path, O_RDONLY | O_CLOEXEC); }
+	} else key[0] = 0;
+	size_t n = (size_t)st.st_size;
+	if (w < 0) w = wrapper_make(fd, path, &n, key);
+	if (w < 0) return w;
+	*sigoff = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
+	if (lxk_cfg->exec_cache) {
+		close(w);
+		char own[1200];
+		if ((w = lx_exec_open(path, own)) < 0) return w;
+		snprintf(path, 1200, "%s", own);
+	}
+	return lx_wrapper_register(w, path, *sigoff);
+}
+
+// Hashes the ELF, creates its wrapper if missing and records it in the index (key "" = none). Returns an open fd.
+static int wrapper_make(int fd, char *path, size_t *np, const char *key) {
 	size_t n;
 	uint8_t *elf = slurp_fd(fd, &n), h[32];
 	if (!elf) return -5;
+	*np = n;
 	lx_sha256(elf, n, h);
 	char tmp[1300];
 	int k = snprintf(path, 1200, "%s/", lxk_cfg->cache);
@@ -92,14 +120,15 @@ static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
 	}
 	free(elf);
 	if (w < 0) return -5;
-	*sigoff = (LXW_ELF_OFFSET + n + PG - 1) & ~(PG - 1);
-	if (lxk_cfg->exec_cache) {
-		close(w);
-		char own[1200];
-		if ((w = lx_exec_open(path, own)) < 0) return w;
-		snprintf(path, 1200, "%s", own);
+	if (key[0]) {  // atomic: a racing process either sees no link or the complete one
+		char ktmp[1320], dir[1300];
+		snprintf(dir, sizeof dir, "%s/idx", lxk_cfg->cache);
+		mkdir(dir, 0755);
+		snprintf(ktmp, sizeof ktmp, "%s.%d.tmp", key, getpid());
+		unlink(ktmp);
+		if (symlink(path, ktmp) || rename(ktmp, key)) unlink(ktmp);
 	}
-	return lx_wrapper_register(w, path, *sigoff);
+	return w;
 }
 
 // Registers the signature of the wrapper open at w (in this process). Returns w, or -errno (w closed).
