@@ -40,16 +40,23 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
 - musl ld.so via exec-mapping hook (Strategy A) or mini linker (B).
 - Networking (TCP/UDP/DNS), `apk` works; post-install hook converts new ELFs in place.
 - **Exit (iPad):** `apk add python3 && python3 -c 'print(1)'`, run at native speed (compare to the interpreter-based tools).
+- Status 2026-12-13: **met.** `apk add python3` on the iPad; `sum(i*i for i in range(10**7))` 0.55 s warm (about native M1),
+  `python3 -c pass` 0.10 s.
 
 ## M4 — Multi-process
 - Extension-process guests, kernel server, execve, vfork/posix_spawn path, full fork, pipes/socketpairs across
   processes, wait/exit status, job control, sessions/ptys across processes, shared futexes.
 - **Exit (iPad):** `sh -c 'ls /usr/bin | grep py | wc -l'` (3 processes), `apk add build-base` + compile & run hello.c.
+- Status 2026-12-13: pipelines pass (M2 list). `clang -fuse-ld=lld hello.c` compiles and runs on the iPad (0.97 s warm;
+  native ~0.1 s: three process starts loading libLLVM). gcc fails: its driver and cc1 are ET_EXEC (spike S10 FAIL) ->
+  lxconv rebasing in progress.
 
 ## M5 — Display (software)
 - DRM/KMS emulation with IOSurface dumb buffers, evdev input, libudev-zero, seat noop.
 - labwc (pixman renderer) + foot terminal.
 - **Exit (iPad):** labwc desktop, foot terminal, trackpad + keyboard usable, external display works.
+- Status 2026-12-13: labwc + foot render on the iPad at native 1640x2360, 2x scale (`startdesktop` in the rootfs
+  overlay); CI desktop smoke test passes on macOS. Input usability and external display not verified yet.
 
 ## M6 — GPU: GLES
 - Thunk generator (Khronos XML → guest stubs + host marshallers, Apple-ABI aware).
