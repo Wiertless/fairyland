@@ -5,6 +5,8 @@
 #include <sched.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -151,7 +153,21 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 				o += (size_t)snprintf(d + o, sizeof d - o, " %d->%d/%#x/ty%d", g[i].fd, hp[i].fd, g[i].events, g[i].fd >= 0 ? lx_fd_tty(g[i].fd) : 0);
 			LOG("[lxk %d] ppoll fds:%s ms %d", lx_getpid(), d, ms);
 		}
-		int v = poll(hp, n, ms);
+		int v;
+		if (lxk_cfg->strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
+			while ((v = poll(hp, n, 2000)) == 0) {
+				char d[512]; size_t o = 0;
+				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
+					int q = -1, ty = 0; socklen_t tl = sizeof ty;
+					ioctl(hp[i].fd, FIONREAD, &q);
+					getsockopt(hp[i].fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
+					o += (size_t)snprintf(d + o, sizeof d - o, " %d:nread=%d,sotype=%d", hp[i].fd, q, ty);
+				}
+				LOG("[lxk %d] ppoll still waiting:%s", lx_getpid(), d);
+			}
+		} else {
+			v = poll(hp, n, ms);
+		}
 		if (v < 0) return lx_err(errno);
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;
