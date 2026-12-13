@@ -61,6 +61,10 @@ static pid_t child_on(int s, int m, int mode) {
 int main(void) {
 	alarm(30);
 	if (epoll_create1(EPOLL_CLOEXEC) < 0) FAIL("epoll");  // open while forking (labwc): a kqueue on Darwin
+	pid_t me = getpid(), vc = vfork();  // busybox timeout: the vfork child's getppid() is the pid it later kills
+	if (vc == 0) _exit(getppid() == me ? 0 : 1);
+	int vs;
+	if (vc < 0 || waitpid(vc, &vs, 0) != vc || !WIFEXITED(vs) || WEXITSTATUS(vs)) FAIL("vfork child getppid");
 	int m, s;
 	char name[64];
 	if (openpty(&m, &s, name, NULL, NULL)) FAIL("openpty: %s", strerror(errno));

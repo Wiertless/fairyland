@@ -488,7 +488,10 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 		}
 		return 0;
 	}
-	case 173: return lx_ppid;  // getppid
+	case 173: {  // getppid: a vfork child's parent is the process (or outer vfork child) that called vfork
+		struct vsave *s = lx_self()->vfork;
+		return !s ? lx_ppid : s->prev ? s->prev->pid : lx_pid;
+	}
 	}
 	*handled = 0;
 	return 0;
