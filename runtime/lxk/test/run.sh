@@ -52,7 +52,7 @@ t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM
 # vDSO: musl's clock_gettime (date's time()) never reaches lxk as a syscall, and tells the host's time
 got=$("$run" -s "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
 if [ -n "$got" ] && [ $((got - $(date +%s))) -le 2 ] && [ $(($(date +%s) - got)) -le 2 ] && ! grep -q 'clock_gettime(113)' "$w/err" &&
-   grep -q '^\[lxk [0-9/]*\] exit_group' "$w/err"; then echo "PASS vdso clock_gettime"
+   grep -q '\] write(64)' "$w/err"; then echo "PASS vdso clock_gettime"  # strace on: write logged, clock_gettime not
 else echo "FAIL vdso clock_gettime ($got)"; grep -E 'clock_gettime|vdso' "$w/err" | head -5; fail=1; fi
 # syscall costs in the log (informational, never fails the run): "bench <name> <value> <unit>"
 "$run" "$w/root" "$w/cache" /opt/lxtest/bench sys 2>/dev/null | grep '^bench '
