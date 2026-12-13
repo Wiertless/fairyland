@@ -19,6 +19,7 @@
 uint64_t lx_arena_lo, lx_arena_hi;
 struct lx_vma *lx_vmas;
 int lx_nvma;
+int lx_img_fd = -1;
 static int cap;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -73,6 +74,11 @@ static int carve(uint64_t s, uint64_t e) {
 		memmove(v, v + 1, sizeof *v * (size_t)(lx_nvma - i - 1));
 		lx_nvma--;
 		i--;
+	}
+	if (lx_img_fd >= 0) {  // the fork image's disk space goes once nothing maps it
+		int used = 0;
+		for (int i = 0; i < lx_nvma && !used; i++) used = lx_vmas[i].sparse == LX_SPARSE_IMG;
+		if (!used) { close(lx_img_fd); lx_img_fd = -1; }
 	}
 	return 0;
 }
@@ -209,7 +215,8 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 		pthread_mutex_unlock(&lock);
 		return lx_err(e);
 	}
-	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1, .ino = ino};
+	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1, .ino = ino,
+	                   .sparse = fd < 0 ? LX_SPARSE_ZERO : 0};
 	if (kind == LX_VMA_SHARED) {
 		if (fd >= 0) v.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 	}

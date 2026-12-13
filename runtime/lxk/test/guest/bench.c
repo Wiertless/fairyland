@@ -224,31 +224,63 @@ static void b_thr(void) {
 
 #ifndef BENCH_NATIVE
 // processes (guest only: iOS apps cannot spawn processes)
-static void b_proc(void) {
-	const int n = 10;
+#include <sys/mman.h>
+static double forks(int n) {  // fork + _exit + wait, ms each
 	double t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid = fork();
 		if (pid == 0) _exit(0);
 		waitpid(pid, NULL, 0);
 	}
-	t = now() - t;
-	out("fork+exit+wait", t / n * 1e3, "ms");
+	return (now() - t) / n * 1e3;
+}
+static void b_proc(void) {
+	const int n = 10;
+	out("fork+exit+wait", forks(n), "ms");
+	size_t big = 64 << 20;
+	char *h = malloc(big);
+	memset(h, 1, big);
+	sink = (uint64_t)(uintptr_t)h;  // escapes: malloc + memset + free would otherwise be optimized away
+	out("fork-64M-heap", forks(n), "ms");
+	free(h);
 	char *argv[] = {"/bin/true", NULL};
+	double t = now();
+	for (int i = 0; i < n; i++) {
+		pid_t pid = fork();
+		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		waitpid(pid, NULL, 0);
+	}
+	out("fork+exec true", (now() - t) / n * 1e3, "ms");
+	t = now();
+	for (int i = 0; i < n; i++) {
+		pid_t pid = vfork();
+		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		waitpid(pid, NULL, 0);
+	}
+	out("vfork+exec true", (now() - t) / n * 1e3, "ms");
 	t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid;
 		if (posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
 	}
-	t = now() - t;
-	out("spawn /bin/true", t / n * 1e3, "ms");
+	out("spawn /bin/true", (now() - t) / n * 1e3, "ms");
+	size_t sp = 1ull << 30;  // last (freeing its images may slow what follows); a big reservation with one touched page per MiB (sparse heap, thread stacks)
+	char *s = mmap(NULL, sp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (s != MAP_FAILED) {
+		for (size_t o = 0; o < sp; o += 1 << 20) s[o] = 1;
+		out("fork-1G-sparse", forks(n), "ms");
+		munmap(s, sp);
+	}
 }
 #endif
 
-static int sys_only;  // `bench sys`: syscall lines only (CI)
+static int sys_only, proc_only;  // `bench sys` / `bench proc`: syscall / process lines only (CI)
 int bench_main(void (*e)(const char *)) {
 	emit = e;
 	if (sys_only) { b_sys(); return 0; }
+#ifndef BENCH_NATIVE
+	if (proc_only) { b_proc(); return 0; }
+#endif
 	b_int();
 	b_fp();
 	b_mem();
@@ -263,5 +295,9 @@ int bench_main(void (*e)(const char *)) {
 
 #ifndef BENCH_NATIVE
 static void put(const char *s) { puts(s); fflush(stdout); }
-int main(int argc, char **argv) { sys_only = argc > 1 && !strcmp(argv[1], "sys"); return bench_main(put); }
+int main(int argc, char **argv) {
+	sys_only = argc > 1 && !strcmp(argv[1], "sys");
+	proc_only = argc > 1 && !strcmp(argv[1], "proc");
+	return bench_main(put);
+}
 #endif

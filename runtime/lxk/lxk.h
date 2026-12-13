@@ -117,8 +117,13 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse; };
 // ino: the wrapper's inode (EXEC, and DEAD with a path: former code still mapped, see vm.c adopt)
+// sparse: what a page fork does not copy reads as. 0: unknown (fork copies every page); LX_SPARSE_ZERO: anonymous
+// memory, a page never touched is zero; LX_SPARSE_IMG: private mapping of this process's fork image (lx_img_fd), a
+// page that is neither touched nor data in that file is zero
+enum { LX_SPARSE_ZERO = 1, LX_SPARSE_IMG };
+extern int lx_img_fd;  // the fork image the LX_SPARSE_IMG ranges map, -1 once none is left
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
 extern int lx_nvma;

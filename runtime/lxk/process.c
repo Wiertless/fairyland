@@ -1,6 +1,6 @@
 // Processes: fork into a fresh host process (cfg->spawn: posix_spawn on macOS, an extension process on iOS),
 // wait4, exit status. fork writes an image file: lxk state + mapping records + the contents of private readable
-// memory; the child maps that data copy-on-write at the same addresses (no eager copy), maps code from the same
+// memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same addresses (no eager copy), maps code from the same
 // signed wrappers, and resumes at the fork syscall's return with x0 = 0. Exit status comes back over a pipe.
 #include "lxk.h"
 #include <errno.h>
@@ -50,6 +50,37 @@ static int read_all(int fd, void *p, size_t n, off_t off) {
 		b += k; n -= (size_t)k; off += k;
 	}
 	return 0;
+}
+
+// Writes a private range's pages to img at data, skipping those that read as zero in the child anyway (left as
+// holes: the child maps the image privately, holes read as zero): a page the guest never touched (mincore: not
+// resident, not compressed) and, for memory mapped from this process's own fork image, not data in that file
+// either. A sparse heap or a thread stack costs what was touched, not its size.
+// [VERIFY] on iOS: mincore reports compressed anonymous pages (MINCORE_PAGED_OUT), APFS keeps holes (SEEK_DATA).
+static int write_mem(int img, const struct lx_vma *m, uint64_t data) {
+	uint64_t len = m->end - m->start, hp = (uint64_t)getpagesize(), np = len / hp;
+	unsigned char *need = m->sparse && !(len % hp) ? malloc(np) : NULL;
+	if (!need || mincore((void *)m->start, len, (void *)need)) { free(need); return write_all(img, (const void *)m->start, len, (off_t)data); }
+	for (uint64_t p = 0; p < np; p++) need[p] &= 0x7f;  // Darwin's MINCORE_ANONYMOUS (0x80) is set on untouched pages too
+	if (m->sparse == LX_SPARSE_IMG) {
+		off_t e = (off_t)(m->off + (int64_t)len);
+		for (off_t o = (off_t)m->off; o < e;) {
+			off_t d = lseek(lx_img_fd, o, SEEK_DATA), hole;
+			if (d < 0 && errno == ENXIO) break;  // no data past o
+			if (d < 0) d = o, hole = e;          // no SEEK_DATA here: all data
+			else if (d >= e) break;
+			else if ((hole = lseek(lx_img_fd, d, SEEK_HOLE)) < 0 || hole > e) hole = e;
+			for (uint64_t p = (uint64_t)(d - m->off) / hp; p < np && p * hp < (uint64_t)(hole - m->off); p++) need[p] = 1;
+			o = hole;
+		}
+	}
+	int r = 0;
+	for (uint64_t i = 0, j; i < np && !r; i = j) {
+		for (j = i; j < np && !need[j] == !need[i]; j++) {}
+		if (need[i]) r = write_all(img, (const void *)(m->start + i * hp), (j - i) * hp, (off_t)(data + i * hp));
+	}
+	free(need);
+	return r;
 }
 
 int lx_wait_status(int status) {
@@ -208,10 +239,11 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		if ((m->kind == LX_VMA_ANON || m->kind == LX_VMA_SHARED) && (m->prot & PROT_READ)) {
 			v[i].kind = LX_VMA_ANON;
 			v[i].data = data;
-			e = e || write_all(img, (const void *)m->start, m->end - m->start, (off_t)data);
+			e = e || write_mem(img, m, data);
 			data += m->end - m->start;
 		}
 	}
+	if (r) e = e || ftruncate(img, (off_t)data);  // trailing holes: mapped by the child, so inside the file
 	e = e || write_all(img, h, sizeof *h, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
 	int nfd = h->nfd;
 	free(h);
@@ -452,10 +484,13 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			if (v[i].data) a = lx_vm_map(v[i].start, len, v[i].prot, 0, img, (int64_t)v[i].data, 1, LX_VMA_ANON, NULL);
 			else a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
 			if (a < 0) e = -1;
+			else if (v[i].data) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sparse = LX_SPARSE_IMG;
 		}
 	}
 	free(v);
 	if (e) { free(h); LOG("[lxk] fork child: mapping failed"); return -1; }
+	lx_img_fd = fcntl(img, F_DUPFD_CLOEXEC, 3);  // this process's forks skip its holes (write_mem)
+	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
 	common_restore(h, fds, nfds, t);
 	t->tp = h->tp;
