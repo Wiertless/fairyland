@@ -374,8 +374,8 @@ static void rescan(struct watch *w) {  // caller holds lock
 	free(w->c);
 	w->c = nc; w->nc = n;
 	for (int j = 0; j < n; j++) if (!seen[j]) {
+		child_watch(w, &nc[j]);  // before IN_CREATE: a guest that writes right after seeing it must get IN_MODIFY
 		in_emit(w, IN_CREATE | (nc[j].dir ? IN_ISDIR : 0), 0, nc[j].name);
-		child_watch(w, &nc[j]);
 	}
 	free(seen);
 }
