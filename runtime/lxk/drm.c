@@ -290,6 +290,16 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		pr->count_enum = 0;  // shortcut: no enum names (wlroots reads plane type by value)
 		break;
 	}
+	case 0xC01064AB: {  // MODE_CONNECTOR_SETPROPERTY {u64 value; u32 prop_id, connector_id}: wlroots legacy DPMS
+		struct { uint64_t value; uint32_t prop, conn; } *sp = arg;
+		r = sp->conn == CONN_ID && sp->prop == PROP_DPMS && sp->value <= 3 ? 0 : -22;  // shortcut: display never sleeps
+		break;
+	}
+	case 0xC01864BA: {  // MODE_OBJ_SETPROPERTY {u64 value; u32 prop_id, obj_id, obj_type}
+		struct { uint64_t value; uint32_t prop, obj, type; } *sp = arg;
+		r = sp->obj == CONN_ID && sp->prop == PROP_DPMS && sp->value <= 3 ? 0 : -22;
+		break;
+	}
 	case 0xC02064B9: {  // MODE_OBJ_GETPROPERTIES
 		uint64_t *p = arg;
 		uint32_t pid[4];

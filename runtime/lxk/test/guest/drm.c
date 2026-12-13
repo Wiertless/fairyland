@@ -90,6 +90,8 @@ int main(void) {
 	uint64_t pvals[4];
 	gc.modes = (uintptr_t)&m; gc.enc = (uintptr_t)encs; gc.props = (uintptr_t)pids; gc.vals = (uintptr_t)pvals;
 	if (IO(fd, 0xC05064A7, &gc) || !m.h[0] || !m.v[0] || m.vrefresh != 60) FAIL("mode");
+	struct { uint64_t value; uint32_t prop, conn; } dpms = {0, pids[0], conn_id};  // DPMS on (wlroots legacy modeset)
+	if (gc.nprops < 1 || IO(fd, 0xC01064AB, &dpms)) FAIL("set DPMS");
 	uint32_t enc[5] = {enc_id};
 	if (IO(fd, 0xC01464A6, enc) || enc[2] != crtc_id) FAIL("encoder");
 
