@@ -30,6 +30,7 @@ struct modeinfo {  // struct drm_mode_modeinfo
 
 static uint32_t disp_w = 1920, disp_h = 1080;  // shortcut: fixed until the host reports its display (lx_drm_set_size)
 void lx_drm_set_size(uint32_t w, uint32_t h) { if (w && h) { disp_w = w; disp_h = h; } }
+long lx_drm_size_local(void) { return (long)disp_w << 16 | disp_h; }
 
 static struct modeinfo mode(void) {
 	struct modeinfo m = {0};
@@ -116,7 +117,9 @@ long lx_drm_open(void) {
 	shutdown(sv[0], SHUT_WR);  // the guest's end only reads events
 	struct stat st;
 	fstat(sv[0], &st);
+	long sz = lk_drm_size();  // the display lives in the server process (the app's window)
 	pthread_mutex_lock(&lock);
+	if (sz > 0) lx_drm_set_size((uint32_t)(sz >> 16), (uint32_t)(sz & 0xffff));
 	init_once();
 	int i = 0;
 	while (i < 8 && cards[i].evw > 0) i++;

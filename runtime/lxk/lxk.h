@@ -186,6 +186,8 @@ int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(int id, unsigned long req, void *arg, size_t len);
 long lk_pty(int op, int id, int *fd_out);
+long lk_drm_size(void);         // the display mode the server's host reported: w << 16 | h
+long lx_drm_size_local(void);   // K_DRMSIZE, server side
 long lk_drm_present(int fd, const uint32_t geo[5]);  // geo: w, h, pitch, format, offset
 long lx_drm_present_local(int fd, const uint32_t geo[5]);
 // drm.c

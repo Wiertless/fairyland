@@ -19,7 +19,7 @@ int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
-       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT };
+       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -172,6 +172,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_PTY: return lx_pty_local((int)m->a, (int)m->b, fd_out);
 	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
 	case K_INPUT: return lx_input_local((int)m->a, fd_out);
+	case K_DRMSIZE: return lx_drm_size_local();
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
 	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
 		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
@@ -325,6 +326,8 @@ long lk_drm_present(int fd, const uint32_t geo[5]) {
 	memcpy(m.d, geo, 5 * sizeof *geo);
 	return request_fd(&m, fd, NULL);
 }
+
+long lk_drm_size(void) { struct kmsg m = {.type = K_DRMSIZE}; return request(&m, NULL); }
 
 long lk_input(int n, int *fd_out) { struct kmsg m = {.type = K_INPUT, .a = n}; return request(&m, fd_out); }
 
