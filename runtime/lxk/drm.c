@@ -384,8 +384,10 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 	case 0xC02064B2: {  // MODE_CREATE_DUMB
 		uint32_t h = u[0], w = u[1], bpp = u[2];
 		if (!w || !h || w > 16384 || h > 16384 || !bpp || bpp > 32) { r = -22; break; }
-		uint32_t pitch = (w * ((bpp + 7) / 8) + 63) & ~63u;
-		uint64_t size = (uint64_t)pitch * h;
+		// pitch: Metal's linear-texture row alignment (metal.m: GPU rendering into the buffer through a dma-buf);
+		// size: whole 16 KiB pages, so a no-copy MTLBuffer over the file mapping ends at EOF
+		uint32_t pitch = (w * ((bpp + 7) / 8) + 255) & ~255u;
+		uint64_t size = ((uint64_t)pitch * h + 16383) & ~16383ull;
 		char path[1200];
 		static _Atomic int n;
 		snprintf(path, sizeof path, "%s/dumb.%d.%d", lxk_cfg->cache, getpid(), n++);

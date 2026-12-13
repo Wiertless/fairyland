@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds the guest GL/EGL thunk libraries (libEGL.so.1, libGLESv2.so.2 -> ANGLE through lxk) into
+# Builds the guest GL/EGL thunk libraries (libEGL.so.1, libGLESv2.so.2 -> ANGLE through lxk) and libgbm.so.1
+# (GBM over lxk's DRM dumb buffers) into
 # ROOT/usr/lib/fairyland (unconverted; mkroot.sh converts them with the rest). /etc/ld-musl-aarch64.path (overlay)
 # puts that directory before /usr/lib, so they win over mesa's. Usage: sh gfx/build.sh ROOT
 # Khronos registry XML (Apache-2.0) is fetched at pinned commits and checked by sha256, not vendored.
@@ -27,9 +28,12 @@ cc() {  # -ffixed-x18: no x18 sites for lxconv to rewrite
 }
 cc "$o/gles.o" "$o/libGLESv2.c"
 cc "$o/egl.o" "$o/libEGL.c"
+cc "$o/gbm.o" "$here/thunk/gbm.c"
 ld.lld -shared -soname libGLESv2.so.2 -z max-page-size=16384 -o "$out/libGLESv2.so.2" "$o/gles.o" \
   -L"$sys/usr/lib" -L"$sys/lib" -lc
 ld.lld -shared -soname libEGL.so.1 -z max-page-size=16384 -o "$out/libEGL.so.1" "$o/egl.o" "$out/libGLESv2.so.2" \
+  -L"$sys/usr/lib" -L"$sys/lib" -lc
+ld.lld -shared -soname libgbm.so.1 -z max-page-size=16384 -o "$out/libgbm.so.1" "$o/gbm.o" \
   -L"$sys/usr/lib" -L"$sys/lib" -lc
 rm -rf "$o"
 echo "gfx: $(ls "$out" | tr '\n' ' ')-> /usr/lib/fairyland"

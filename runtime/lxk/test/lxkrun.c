@@ -70,16 +70,21 @@ static void *reader(void *p) {
 	return NULL;
 }
 
-// Display: count frames; log the first and every 60th with a checksum of the middle row (the test greps these).
+// Display: count frames; log the first, every 60th and (up to 30) those whose middle row changed, with a checksum
+// of that row (the test greps these).
 static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
                     uint32_t offset) {
 	(void)cfg;
-	static int frames;
-	if (frames++ % 60) return;
+	static int frames, changes;
+	static uint32_t last;
 	uint32_t sum = 0, row[4096];
 	size_t n = w < 4096 ? w : 4096;
 	if (pread(fd, row, n * 4, (off_t)offset + (off_t)pitch * (h / 2)) == (ssize_t)(n * 4))
 		for (size_t i = 0; i < n; i++) sum = sum * 31 + row[i];
+	int changed = frames && sum != last && changes < 30;
+	changes += changed;
+	last = sum;
+	if (frames++ % 60 && !changed) return;
 	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x", frames, w, h, format, sum);
 }
 

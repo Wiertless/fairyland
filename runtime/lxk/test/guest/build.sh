@@ -8,7 +8,8 @@ mkdir -p "$root/opt/lxtest"
 for c in "$here"/*.c; do
   n=$(basename "$c" .c)
   libs=
-  case $n in gles) libs="$root/usr/lib/fairyland/libEGL.so.1 $root/usr/lib/fairyland/libGLESv2.so.2";; esac  # gfx/build.sh
+  f=$root/usr/lib/fairyland  # gfx/build.sh
+  case $n in gles) libs="$f/libEGL.so.1 $f/libGLESv2.so.2";; gbm) libs="$f/libgbm.so.1 $f/libEGL.so.1 $f/libGLESv2.so.2";; esac
   if [ "$n" = nopie ]; then  # ET_EXEC, dynamic and static: lxconv rebases them (PT_LX_RELR)
     clang --target=aarch64-linux-musl --sysroot="$work" -O2 -fno-pie -mno-outline-atomics -c -o "$work/$n.o" "$c"
     set -- "$work/usr/lib/crt1.o" "$work/usr/lib/crti.o" "$work/$n.o" -L"$work/usr/lib" -L"$work/lib" -lc "$work/usr/lib/crtn.o"

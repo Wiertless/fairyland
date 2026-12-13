@@ -18,7 +18,7 @@ Usage: thunkgen.py egl EGL_XML OUT.c | thunkgen.py gles2 GL_XML OUT.c | thunkgen
 import sys
 import xml.etree.ElementTree as ET
 
-EGL_BASE, GL_BASE, SLOTS = 2, 1024, 8192  # lx_abi.h LX_GL_EGL_BASE, LX_GL_GL_BASE, LX_GL_SLOTS
+EGL_BASE, GL_BASE, SLOTS = 2, 1024, 8192 - 16  # lx_abi.h LX_GL_EGL_BASE, LX_GL_GL_BASE, LX_GL_LXK_BASE
 
 # registry type -> (class, size, signed). class 'i' = integer/pointer register, 'f' = FP register.
 TYPES = {}
@@ -56,8 +56,10 @@ for t in CALLBACKS:
 OVERRIDES = {
     "egl": set("eglGetDisplay eglGetPlatformDisplay eglGetPlatformDisplayEXT eglGetProcAddress eglQueryString "
                "eglCreateWindowSurface eglCreatePlatformWindowSurface eglCreatePlatformWindowSurfaceEXT "
-               "eglCreatePixmapSurface eglCreatePlatformPixmapSurface eglCreatePlatformPixmapSurfaceEXT".split()),
-    "gles2": set(),
+               "eglCreatePixmapSurface eglCreatePlatformPixmapSurface eglCreatePlatformPixmapSurfaceEXT "
+               "eglCreateImage eglCreateImageKHR eglDestroyImage eglDestroyImageKHR eglQueryDmaBufFormatsEXT "
+               "eglQueryDmaBufModifiersEXT".split()),
+    "gles2": {"glFlush", "glGetString"},
 }
 
 

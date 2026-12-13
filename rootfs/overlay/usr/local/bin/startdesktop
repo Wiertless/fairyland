@@ -1,6 +1,7 @@
 #!/bin/sh
-# labwc on lxk's DRM (pixman renderer, legacy KMS) with a foot terminal. Log: /tmp/labwc.log
+# labwc on lxk's DRM (legacy KMS) with a foot terminal. Log: /tmp/labwc.log
+# Renderer: pixman by default; WLR_RENDERER=gles2 startdesktop renders on the GPU (ANGLE/Metal, ARCHITECTURE §6)
 # Packages: apk add labwc foot font-dejavu libudev-zero wlr-randr
 mkdir -p /tmp/xdg && chmod 700 /tmp/xdg
-export GLYCIN_DISABLE_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 HOME=/root
+export GLYCIN_DISABLE_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=${WLR_RENDERER:-pixman} WLR_NO_HARDWARE_CURSORS=1 HOME=/root
 exec labwc -d -s foot > /tmp/labwc.log 2>&1

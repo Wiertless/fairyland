@@ -33,13 +33,17 @@
 // with the guest's own registers and stack (no svc, no register save): slot LX_GL_RESOLVE is
 // `void *resolve(unsigned idx, const char *name)`, which fills an empty slot (host eglGetProcAddress) and returns it;
 // a name the host lacks resolves to the function in slot LX_GL_MISSING (returns 0).
-// EGL entry points use indices LX_GL_EGL_BASE.., GL ones LX_GL_GL_BASE.. (gfx/thunkgen/thunkgen.py).
+// EGL entry points use indices LX_GL_EGL_BASE.., GL ones LX_GL_GL_BASE.. (gfx/thunkgen/thunkgen.py); lxk's own
+// host functions for the thunks (names "lx*", gl.c) LX_GL_LXK_BASE...
 #define LX_THREAD_GL 48
 #define LX_GL_RESOLVE 0
 #define LX_GL_MISSING 1
 #define LX_GL_EGL_BASE 2
 #define LX_GL_GL_BASE 1024
 #define LX_GL_SLOTS 8192
+#define LX_GL_LXK_BASE (LX_GL_SLOTS - 16)
+#define LX_GL_LXK_DMABUF_TEXTURE (LX_GL_LXK_BASE + 0)  // gl.c lx_mtl_dmabuf_texture
+#define LX_GL_LXK_RELEASE (LX_GL_LXK_BASE + 1)         // gl.c lx_mtl_release
 
 // Rebased non-PIE executables [lxconv format v4]: lxconv turns an ET_EXEC into an ET_DYN linked at 0 (iOS keeps
 // the low 4 GiB unmapped, S10). The absolute pointers in its data are listed in a PT_LX_RELR segment, encoded like

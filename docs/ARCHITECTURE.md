@@ -148,12 +148,13 @@ LinuxRunner's documented scope.
 ## 6. Display and GPU
 - **G1, software**: emulate DRM/KMS on `/dev/dri/card0` (GETRESOURCES, GETCONNECTOR, GETENCODER, GETCRTC,
   MODE_CREATE_DUMB/MAP_DUMB/DESTROY_DUMB, ADDFB2, RMFB, SETCRTC, PAGE_FLIP + vblank events; atomic later).
-  Dumb buffers = IOSurfaces. Page flip → host presents the IOSurface in a CAMetalLayer. Session: seatd builtin
+  Dumb buffers = shared files (dma-buf fds are dups of them). Page flip → the kernel server (app) presents the
+  file's pixels in a CAMetalLayer. Session: seatd builtin
   or `LIBSEAT_BACKEND=noop`. udev: libudev-zero (Alpine). Compositor: labwc or sway using the wlroots **pixman** renderer.
 - **G2, GLES via ANGLE**: guest `libEGL.so` / `libGLESv2.so` / `libgbm.so` are our thunk libraries
   (built as aarch64 Linux ELFs, converted like everything else) forwarding through host-call gates to ANGLE
-  (Metal backend) in-process. dma-buf FDs in the guest = lxk objects backed by IOSurface; import via
-  `EGL_ANGLE_iosurface_client_buffer`. Cross-process sharing: IOSurface mach port over XPC.
+  (Metal backend) in-process. dma-buf fds in the guest = ordinary shared files (passed like any fd: SCM_RIGHTS,
+  fork); the GPU reaches them zero-copy through no-copy MTLBuffers over the file mapping (see "GPU compositing").
 - **G3, Vulkan via MoltenVK** (KosmicKrisp once it supports iOS): guest Vulkan ICD thunk → MoltenVK. Zink for
   desktop GL where MoltenVK features allow it.
 - Thunk generator (`gfx/thunkgen/thunkgen.py`): guest C from Khronos XML (gl.xml, egl.xml; vk.xml later), fetched
@@ -197,24 +198,58 @@ guest app ──bl──> libGLESv2.so.2 (ours, guest ELF, converted like any li
   GL), and lxk's KICK may make an ANGLE host call see EINTR [VERIFY]; ANGLE runs on the guest stack (musl threads
   default to 128 KiB) [VERIFY: shader translation depth]; GL state does not survive fork (as on Linux).
 
-### Window surfaces for Wayland (M6 phase 2, design only)
+### GPU compositing (M6 phase 2a, implemented)
+wlroots (labwc) runs with `WLR_RENDERER=gles2`: it renders with ANGLE/Metal into GBM buffers and scans them out on
+lxk's DRM card. The frame is written by the GPU straight into the buffer's file; no CPU copy on the compositor side.
+```
+labwc/wlroots ── gbm_bo_create_with_modifiers (libgbm.so.1, ours) ── MODE_CREATE_DUMB ──> lxk drm.c: shared file
+      │          gbm_bo_get_fd ── PRIME_HANDLE_TO_FD ──> dup of the file (= the dma-buf)
+      │ eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT, fd, pitch, offset, fourcc)        (libEGL.so.1, ours)
+      │     └─ lxk gl.c slot "lxDmabufTexture" (metal.m): mmap(file, MAP_SHARED) → newBufferWithBytesNoCopy
+      │        → newTextureWithDescriptor:offset:bytesPerRow: (linear, ShaderRead|RenderTarget)
+      │     └─ ANGLE eglCreateImageKHR(EGL_METAL_TEXTURE_ANGLE, id<MTLTexture>)
+      │ glEGLImageTargetRenderbufferStorageOES → FBO → draw → glFlush (= glFinish, implicit sync)
+      └─ drmPrimeFDToHandle + ADDFB2 + PAGE_FLIP ──> lxk drm.c ──> cfg->present(file)
+```
+- **dma-buf = file**: a dma-buf fd is a dup of the dumb buffer's file (drm.c), so it crosses processes like any fd
+  (SCM_RIGHTS emulation, fork). Every process that imports it maps the file itself: no XPC, no IOSurface ports.
+  Dumb buffers: pitch aligned to 256 bytes (≥ Metal's `minimumLinearTextureAlignmentForPixelFormat:`, checked at
+  import), size rounded to whole 16 KiB pages (the no-copy MTLBuffer covers whole pages, none past EOF).
+- **libgbm.so.1** (`gfx/thunk/gbm.c`, pure guest code): mesa's GBM ABI (all 37 exports, so every binary linked
+  against mesa's libgbm loads) over DRM dumb-buffer ioctls on the device fd. Linear only: `gbm_bo_get_modifier` =
+  `DRM_FORMAT_MOD_LINEAR`; `_with_modifiers(2)` accepts lists containing LINEAR or INVALID. Formats XR24/AR24/XB24/AB24.
+  `gbm_bo_import` (FD, FD_MODIFIER) via PRIME_FD_TO_HANDLE; `gbm_bo_map` maps the file. No `gbm_surface` (NULL).
+- **EGL** (`gfx/thunk/egl_extra.c`): `eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm)` → ANGLE's Metal display.
+  Client extensions gain `EGL_KHR_platform_gbm`/`EGL_MESA_platform_gbm` and lose `EGL_EXT_platform_device` (else
+  wlroots looks for an EGLDevice with a DRM node). Display extensions gain `EGL_EXT_image_dma_buf_import(_modifiers)`
+  when ANGLE has `EGL_ANGLE_metal_texture_client_buffer`; `eglQueryDmaBufFormatsEXT`/`ModifiersEXT` are answered in
+  the guest (4 formats, LINEAR, not external-only). The MTLDevice passed to lxk is ANGLE's
+  (`EGL_DEVICE_EXT` → `EGL_METAL_DEVICE_ANGLE`): ANGLE rejects textures of another device. wlroots finds no DRM
+  EGLDevice and uses the GBM device's fd as the renderer's DRM fd (linux-dmabuf feedback, allocator).
+- **Host side** (`runtime/lxk/metal.m`, the only Objective-C in lxk): reached through lxk-owned slots of the GL table
+  (`LX_GL_LXK_BASE`, names `lx*`, resolved in gl.c before `cfg->gl_proc`). It reads the guest fd → host fd table
+  without locks, maps the file outside the guest arena (the MTLBuffer's deallocator unmaps it when ANGLE and Metal
+  drop the last reference), and returns a retained MTLTexture that libEGL releases after `eglDestroyImage`.
+- **Sync**: no fences. wlroots' gles2 renderer ends a frame with `glFlush` (no DRM syncobj timeline: lxk reports
+  none). Once a process has imported a dma-buf, our `glFlush` is `glFinish`, so KMS/present and other processes see
+  finished frames (implicit-sync emulation; costs CPU/GPU overlap in that process).
+- **Scanout copy**: none in the compositor. The kernel server's present still copies: lxkrun reads one row for its
+  log; the app (`spikes/app/Sources/Spikes/display.m`) memcpys the frame into an IOSurface and blits it into the
+  CAMetalLayer. shortcut: that memcpy stays until present wraps the file in a no-copy MTLBuffer too (needs the
+  flip-complete event to wait for the host's GPU read, or a buffer the guest won't reuse before it).
+- [VERIFY on iPad] no-copy MTLBuffers over MAP_SHARED file mappings in an app extension (files in the app group /
+  Documents container); render-target usage on buffer-backed linear textures; `minimumLinearTextureAlignment` ≤ 256.
+
+### Window surfaces for Wayland clients (M6 phase 2b, design only)
 - Client side (guest `wl_egl_window` + `eglCreateWindowSurface`/`eglCreatePlatformWindowSurface` on a display from
-  `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)`): our libEGL keeps a guest-side surface object
-  backed by an ANGLE pbuffer-like render target bound to an **IOSurface** (`EGL_ANGLE_iosurface_client_buffer`,
-  `eglCreatePbufferFromClientBuffer`), N=2-3 buffers per window. `eglSwapBuffers` = glFlush + hand the current
-  IOSurface to the compositor as a `linux-dmabuf` buffer (`zwp_linux_buffer_params_v1`, one plane, a DRM fourcc
-  matching the IOSurface pixel format) over the guest's own `wl_display` connection, wait for `wl_buffer.release`.
-  This needs libEGL to speak Wayland: link libwayland-client in the thunk library (guest side) or write the few
-  requests by hand on the `wl_display` fd.
-- dma-buf fds: a new lxk fd kind "IOSurface handle" (guest fd ↔ IOSurface id / mach port). Same process: id lookup.
-  Across processes (client in one extension, compositor in another): the IOSurface mach port travels with the fd in
-  SCM_RIGHTS emulation, i.e. through the app over aux XPC (S5/S6: IOSurfaces pass over XPC; fork/exec jobs already
-  carry fds this way). `mmap` of such an fd maps the IOSurface base address (for pixman fallbacks).
-- Compositor side (wlroots gles2 renderer on our EGL + GBM): `libgbm.so.1` thunk allocates IOSurfaces for
-  `gbm_bo`s and exports them as dma-buf fds; `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` imports a dma-buf fd →
-  IOSurface → `EGL_ANGLE_iosurface_client_buffer` pbuffer → texture (`eglBindTexImage`) or an EGLImage. KMS output:
-  lxk's DRM card accepts a PRIME fd that is an IOSurface and presents it directly (no copy) through `cfg->present`
-  → the app's CAMetalLayer (§6 G1 path, already IOSurface-based).
+  `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)`): our libEGL keeps a guest-side surface object with
+  N=2-3 GBM-style buffers (dumb buffers on `/dev/dri/card0` or a render node), each imported as a dma-buf EGLImage and
+  bound to an FBO that ANGLE renders into (same path as the compositor). `eglSwapBuffers` = glFlush (implicit sync) +
+  hand the buffer's dma-buf fd to the compositor as a `linux-dmabuf` buffer (`zwp_linux_buffer_params_v1`, one plane,
+  LINEAR) over the guest's own `wl_display` connection, wait for `wl_buffer.release`. libEGL must speak Wayland: link
+  libwayland-client in the thunk library or write the few requests by hand on the `wl_display` fd.
+- The compositor imports the client's fd exactly like its own buffers (above): the client's GPU writes reach the
+  compositor's GPU reads through the same file pages, across extension processes, with no XPC.
 - `EGL_EXT_image_dma_buf_import_modifiers`: linear only (DRM_FORMAT_MOD_LINEAR).
 - No llvmpipe (it JITs). softpipe/pixman only as fallback.
 - Shader compilation is fine: Metal compiles shaders in Apple's own processes, not under our code-signing limits.
@@ -300,3 +335,4 @@ GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; gli
 | 2026-12-13 | Guest vDSO: lxk writes a 528-byte ELF (`<cache>/vdso.so`: Ehdr, PT_LOAD + PT_DYNAMIC, DT_HASH/SYMTAB/STRTAB, one symbol `__kernel_clock_gettime`, no versions) and maps it as signed guest code (normal wrapper path), passed as AT_SYSINFO_EHDR. Its code is a 4-instruction trampoline: TSD slot -> lx_thread -> `pad[2]` (`lx_vdso_clock_gettime`, Darwin C) -> `br`; that runs on the guest thread and stack with no register save (guest x18 is virtual, so Darwin code may use the real one; a signal there is delivered as in guest code). Also: hot syscall numbers (read, write, clock_gettime, gettimeofday, sched_yield, getpid, getppid) jump straight to their handler instead of walking the sys_* chain. Rejected: pointing the vDSO symbol at an lxk address (a forked child is a new host process with a new ASLR slide but inherits musl's cached vDSO pointer) | CI (macos-15): clock_gettime 90 -> 30 ns, getpid 50 -> 23 ns, getppid 43 -> 23 ns. [VERIFY on iPad: bench] |
 | 2026-12-13 | Sparse fork images: fork writes only pages the child could not get as zero: per private/anon-backed range, `mincore` (any bit but Darwin's MINCORE_ANONYMOUS, which untouched anon pages also carry) marks touched or compressed pages; in a fork child, ranges mapped from its own image also count `SEEK_DATA` extents of that file (kept open as `lx_img_fd`, closed when no range maps it). Everything else stays a hole in the (ftruncated) sparse image, which the child maps copy-on-write as before. File-backed private mappings (ELF .data, guest MAP_PRIVATE files) and MAP_SHARED file mappings (DRM dumb buffers) are still copied whole. Rejected: anon memory as MAP_SHARED on a cache file so fork can hand over the file and both sides remap MAP_PRIVATE (every guest write becomes a dirty file page with writeback to flash; after the first fork the parent's own COW pages are again private and need copying; remap races with the parent's other threads); Mach VM transfer (no task ports between iOS extensions) | CI (macos-15, 3 interleaved runs each, old writer vs new): fork with a 1 GiB reservation, 1 page touched per MiB 806-1250 -> 88-97 ms; fork+exit+wait (small) 7-10 -> 6.4-6.9 ms; 64 MiB touched heap unchanged (50-71 ms, the bytes still go through the file); fork+exec / vfork+exec / posix_spawn unchanged (busybox ash uses vfork). Freeing a fragmented sparse image after its child exits slows the next few process starts (vfork+exec 8 -> ~25 ms right after the 1 GiB case) [VERIFY on iPad: mincore on compressed pages, APFS holes] |
 | 2026-12-13 | ET_EXEC rebasing in lxconv (format v4), after S10 FAIL (iOS refuses a `__PAGEZERO` under 4 GiB, so 0x400000 is never free): output is an ET_DYN linked at 0; B = lowest PT_LOAD page. lxconv moves every address field by −B (entry, phdrs, sections, `.dynamic` address tags, symbol values incl. undefined ones with a canonical-PLT value, alloc RELA offsets, RELATIVE/IRELATIVE addends) and adds a PT_PHDR if missing (musl's static TLS and `dl_iterate_phdr` find the base through it). Absolute pointers in data are stored as value − B and listed in a new `PT_LX_RELR` (0x6c780001, SHT_RELR encoding, after the stubs); lxk `map_image` and the harness add the base to them before protecting segments; ld.so knows nothing about it. Pointer sources: `--emit-relocs` ABS64 if present (ABS32/16, MOVW_*, ABS64 in code are refused), else a scan of 8-aligned data words that hit the image: a code target must be a function start (symbols, FDEs, entry) or a PLT entry; no targets in symbol/string/hash/reloc/unwind tables or between sections; an unaligned target read from an ASCII-looking word must be a string start; an odd target must be text. Words in signed code pages can't be relocated: the R+X PT_LOAD is split at 16 KiB bounds into R / R+X / R when its `.rodata` (GNU ld puts it after `.text`) holds pointers; a pointer on a page shared with code fails the conversion (`-k` overrides). Large-model code (literal-pool / 4-insn movz-movk addresses, absptr `.eh_frame` encodings) fails the conversion. Checked off-device: non-PIE dynamic/static/split test programs (`--emit-relocs`: scan = relocations, 0 false positives, 0 missed) and Alpine 3.25 gcc 15.2 (11 ET_EXEC: cc1 169536 pointers, ~38 KB RELR) compiling hello.c and lxconv.c byte-identically under the harness with x18 stomping | No low mappings on iOS, and ET_EXEC code has no relocations to move it. Data pointers are the only position-dependent part of small-model code; the loader patch keeps ld.so unmodified. Risk: the scan is a heuristic (cc1's raw 176k candidates held ~5k string/hash-table hits and a packed uint16 table read as a pointer, all filtered by the rules above; a missed or false pointer corrupts silently). [VERIFY on iPad: rebased guests under lxk] |
+| 2026-12-13 | GPU compositing (M6 phase 2a): a dma-buf is the dumb buffer's shared file; each process maps it and wraps it in a no-copy MTLBuffer → linear MTLTexture → ANGLE EGLImage (`EGL_ANGLE_metal_texture_client_buffer`); our libgbm allocates dumb buffers; implicit sync = `glFlush` waits for the GPU once a process imported a dma-buf. Replaces the IOSurface-over-XPC plan | fds already cross processes (SCM_RIGHTS emulation, fork) and files are already shared mappings (S5), so no new IPC; one buffer kind for CPU (pixman, present) and GPU; Metal's no-copy buffers make the file pages the texture [VERIFY on iPad: file-backed no-copy buffers, render targets on linear textures] |

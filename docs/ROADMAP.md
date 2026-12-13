@@ -66,7 +66,13 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   C, Apple-ABI marshalling in the guest), thunk libs in `/usr/lib/fairyland` (ld-musl path first), lxk host table
   (`gl.c`, `lxk_config.gl_proc`), EGL surfaceless/pbuffer on ANGLE's Metal display. Guest test `gles` (pbuffer,
   shader + float uniforms, readback, stack-arg calls) under lxkrun with macOS ANGLE in CI; in the app's M2 list.
-  Phase 2 (designed in ARCHITECTURE §6): Wayland window surfaces, dma-buf ↔ IOSurface, GBM thunk, cross-process.
+- **Status 2026-12-13: phase 2a (GPU compositing) done off-device (CI), iPad check pending.** labwc with
+  `WLR_RENDERER=gles2`: our `libgbm.so.1` (dumb buffers), EGL GBM platform + dma-buf import as zero-copy Metal
+  textures (lxk `metal.m`, `EGL_ANGLE_metal_texture_client_buffer`), implicit sync on glFlush, scanout through
+  lxk's DRM card (ARCHITECTURE §6 "GPU compositing"). CI: guest test `gbm` (GPU write seen through the dma-buf
+  mapping and back) and the labwc+foot desktop test with gles2 next to pixman. Present in the app still memcpys
+  the frame into an IOSurface (documented shortcut).
+  Phase 2b (designed): Wayland client window surfaces (`wl_egl_window`, linux-dmabuf) on the same dma-buf path.
 
 ## M7 — GPU: Vulkan
 - Vulkan ICD thunk → MoltenVK (switch to KosmicKrisp if it ships for iOS). Try Zink for desktop GL.

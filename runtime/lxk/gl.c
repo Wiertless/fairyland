@@ -6,6 +6,7 @@
 // shortcut: ANGLE runs on the guest's stack (musl threads: 128 KiB by default); switch to a host stack (lx_thread
 // pad[0], as lxk_entry does) if deep ANGLE paths (shader translation) overflow it.
 #include "lxk.h"
+#include <string.h>
 
 static uint64_t missing(void) { return 0; }
 
@@ -14,7 +15,10 @@ void *lx_gl_tab[LX_GL_SLOTS] = {[LX_GL_RESOLVE] = (void *)resolve, [LX_GL_MISSIN
 
 static void *resolve(unsigned idx, const char *name) {
 	if (idx < LX_GL_EGL_BASE || idx >= LX_GL_SLOTS) return (void *)missing;
-	void *f = lxk_cfg && lxk_cfg->gl_proc ? lxk_cfg->gl_proc(name) : NULL;
+	void *f = NULL;
+	if (!strcmp(name, "lxDmabufTexture")) f = (void *)lx_mtl_dmabuf_texture;  // lxk's own (metal.m), LX_GL_LXK_*
+	else if (!strcmp(name, "lxRelease")) f = (void *)lx_mtl_release;
+	else if (lxk_cfg && lxk_cfg->gl_proc) f = lxk_cfg->gl_proc(name);
 	if (!f) {
 		LOG("[lxk] gl: no host function %s", name);
 		f = (void *)missing;

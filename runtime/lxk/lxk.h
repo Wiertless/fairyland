@@ -201,6 +201,11 @@ long lk_tty(int id, unsigned long req, void *arg, size_t len);
 long lk_pty(int op, int id, int *fd_out);
 long lk_drm_size(void);         // the display mode the server's host reported: w << 16 | h
 long lx_drm_size_local(void);   // K_DRMSIZE, server side
+// metal.m: dma-buf (guest fd of a shared file) -> retained MTLTexture on `device` (ANGLE's id<MTLDevice>, NULL =
+// system default), for EGL_ANGLE_metal_texture_client_buffer. Called from guest thunks (gl.c), NULL on failure.
+void *lx_mtl_dmabuf_texture(void *device, int fd, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+                            uint32_t fourcc);
+void lx_mtl_release(void *obj);
 long lk_drm_present(int fd, const uint32_t geo[5]);  // geo: w, h, pitch, format, offset
 long lx_drm_present_local(int fd, const uint32_t geo[5]);
 // drm.c
