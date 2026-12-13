@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/event.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -165,8 +166,12 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		cr->sp = r->sp - 16;
 	}
 	int hfd[LX_MAXFD];
+	struct timespec z = {0, 0};
 	for (int i = 0; i < LX_MAXFD; i++) {
 		hfd[i] = lx_fd_host(i);
+		// epoll fds are kqueues, which XNU will not pass to another process (posix_spawn dup2 -> EBADF)
+		// shortcut: the fork child has no epoll fd at that number; fine for fork+exec, wrong for fork-and-keep-polling
+		if (hfd[i] >= 0 && kevent(hfd[i], NULL, 0, NULL, 0, &z) == 0) hfd[i] = -1;
 		if (hfd[i] >= 0) {
 			h->nfd = i + 1;
 			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));

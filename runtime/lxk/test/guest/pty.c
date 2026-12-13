@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -59,6 +60,7 @@ static pid_t child_on(int s, int m, int mode) {
 
 int main(void) {
 	alarm(30);
+	if (epoll_create1(EPOLL_CLOEXEC) < 0) FAIL("epoll");  // open while forking (labwc): a kqueue on Darwin
 	int m, s;
 	char name[64];
 	if (openpty(&m, &s, name, NULL, NULL)) FAIL("openpty: %s", strerror(errno));
