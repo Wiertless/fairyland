@@ -125,6 +125,8 @@ long lx_proc_open(const char *g) {
 	} else if (!strcmp(p, "mounts") || !strcmp(p, "self/mounts"))
 		fprintf(f, "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n");
 	else if (!strcmp(p, "filesystems")) fprintf(f, "nodev\tproc\n\text4\n");
+	else if (!strcmp(p, "sys/kernel/overflowuid") || !strcmp(p, "sys/kernel/overflowgid")) fprintf(f, "65534\n");
+	else if (!strcmp(p, "sys/kernel/osrelease")) fprintf(f, "6.6.0-fairyland\n");
 	else if (!strcmp(p, "self/cmdline") || !strcmp(p, "self/comm")) {
 		const char *b = strrchr(lx_exe_path, '/');
 		b = b ? b + 1 : lx_exe_path;

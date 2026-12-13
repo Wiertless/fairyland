@@ -46,6 +46,10 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 91: return -1;  // capset: EPERM
+	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
+	// recognise it and fall back to running unsandboxed
+	case 97: return -1;   // unshare
+	case 268: return -1;  // setns
 	case 167:                  // prctl: thread name accepted and dropped; a full capability bounding set
 		if (a[0] == 15 || a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // SET_NAME, PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
 		if (a[0] == 16) { strcpy((char *)a[1], "lxk"); return 0; }  // PR_GET_NAME
