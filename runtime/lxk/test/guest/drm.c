@@ -126,6 +126,8 @@ int main(void) {
 	if (px2 == MAP_FAILED || px2[d.size / 8] != 0xff336699) FAIL("dma-buf mmap");
 	struct { uint32_t handle, flags; int32_t fd; } pi = {0, 0, pe.fd};
 	if (IO(fd, 0xC00C642E, &pi) || pi.handle != d.handle) FAIL("prime import %u", pi.handle);
+	struct { uint32_t handle, pad; } gc0 = {pi.handle};  // the importer closes its handle: the creator's stays valid
+	if (IO(fd, 0x40086409, &gc0) || IO(fd, 0xC01064B3, &md)) FAIL("import close freed the buffer");
 
 	struct fb2 f = {.w = w, .h = h, .fmt = 0x34325258 /* XR24 */, .handles = {d.handle}, .pitches = {d.pitch}};
 	if (IO(fd, 0xC06864B8, &f) || !f.id) FAIL("addfb2");

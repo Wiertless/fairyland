@@ -48,7 +48,9 @@ static struct modeinfo mode(void) {
 // ---- per process state ----
 #define NGEM 256
 #define NFB 256
-static struct gem { int fd; uint64_t size; uint32_t w, h, pitch; } gems[NGEM];  // handle = index + 1; fd -1 = free
+// refs: one per create/import (Linux handles are per DRM fd; here all fds share one table, so imports of the
+// same buffer share a handle and each GEM_CLOSE/DESTROY_DUMB drops one)
+static struct gem { int fd; uint64_t size; uint32_t w, h, pitch, refs; } gems[NGEM];  // handle = index + 1; fd -1 = free
 // fd: the fb's own dup of the buffer file (Linux fbs hold a BO reference: wlroots GEM_CLOSEs right after ADDFB2)
 static struct fb { uint32_t handle, w, h, pitch, format, offset; int fd; } fbs[NFB];   // fb id = index + 1; handle 0 = free
 static struct card { ino_t ino; int evw; } cards[8];                            // event write end per open card
@@ -136,7 +138,7 @@ static struct fb *fb(uint32_t id) { return id && id <= NFB && fbs[id - 1].handle
 
 static uint32_t new_gem(int fd, uint64_t size, uint32_t w, uint32_t h, uint32_t pitch) {  // caller holds lock
 	for (uint32_t i = 0; i < NGEM; i++)
-		if (gems[i].fd < 0) { gems[i] = (struct gem){fd, size, w, h, pitch}; return i + 1; }
+		if (gems[i].fd < 0) { gems[i] = (struct gem){fd, size, w, h, pitch, 1}; return i + 1; }
 	close(fd);
 	return 0;
 }
@@ -220,8 +222,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 	case 0x40086409: {                // GEM_CLOSE
 		struct gem *g = gem(u[0]);
 		if (!g) { r = -22; break; }
-		close(g->fd);
-		g->fd = -1;
+		if (!--g->refs) { close(g->fd); g->fd = -1; }
 		break;
 	}
 	case 0xC04064A0: {  // MODE_GETRESOURCES
@@ -403,8 +404,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 	case 0xC00464B4: {  // MODE_DESTROY_DUMB
 		struct gem *g = gem(u[0]);
 		if (!g) { r = -22; break; }
-		close(g->fd);
-		g->fd = -1;
+		if (!--g->refs) { close(g->fd); g->fd = -1; }
 		break;
 	}
 	case 0xC00C642D: {  // PRIME_HANDLE_TO_FD: the dma-buf is a dup of the buffer's file (mmap-able like one)
@@ -426,7 +426,8 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		uint32_t found = 0;
 		for (uint32_t i = 0; i < NGEM && !found; i++)
 			if (gems[i].fd >= 0 && !fstat(gems[i].fd, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) found = i + 1;
-		if (!found) found = new_gem(fcntl(h, F_DUPFD_CLOEXEC, 3), (uint64_t)a.st_size, 0, 0, 0);
+		if (found) gems[found - 1].refs++;
+		else found = new_gem(fcntl(h, F_DUPFD_CLOEXEC, 3), (uint64_t)a.st_size, 0, 0, 0);
 		if (!found) { r = -28; break; }
 		u[0] = found;
 		break;
