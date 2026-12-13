@@ -238,9 +238,72 @@ fail:
 	return -8;
 }
 
+// Guest vDSO (AT_SYSINFO_EHDR): what musl's __vdsosym and ld.so read (Ehdr, PT_LOAD then PT_DYNAMIC, DT_HASH,
+// DT_SYMTAB, DT_STRTAB; no versions: musl skips the check without DT_VERDEF), exporting __kernel_clock_gettime.
+// Its code is a trampoline into lxk through the thread's lx_thread (pad[2]), not an lxk address: a forked child
+// has lxk elsewhere (ASLR) but inherits the guest's memory, musl's cached vDSO pointer included. The image is
+// written to the cache and mapped like any guest code (signed wrapper), so fork and exec carry it as an EXEC vma.
+static const uint32_t vdso_code[] = {
+	0xD53BD070u,                                    // mrs x16, tpidrro_el0
+	0xF9400210u | (LX_IOS_TSD_SLOT << 10),          // ldr x16, [x16, #LX_IOS_TSD_SLOT*8]  (lx_thread)
+	0xF9400210u | (LX_THREAD_VDSO / 8 << 10),       // ldr x16, [x16, #LX_THREAD_VDSO]
+	0xD61F0200u,                                    // br x16
+};
+static uint64_t map_vdso(void) {
+	enum { PH = 64, DYN = PH + 2 * 56, HASH = DYN + 6 * 16, SYM = HASH + 24, STR = SYM + 2 * 24, CODE = 512 };
+	static uint8_t img[CODE + sizeof vdso_code];
+	static const char strs[] = "\0__kernel_clock_gettime";
+	memset(img, 0, sizeof img);
+	Elf64_Ehdr *eh = (Elf64_Ehdr *)img;
+	memcpy(eh->e_ident, "\x7f" "ELF\2\1\1", 7);
+	eh->e_type = 3; eh->e_machine = 183; eh->e_version = 1; eh->e_phoff = PH;
+	eh->e_ehsize = sizeof *eh; eh->e_phentsize = sizeof(Elf64_Phdr); eh->e_phnum = 2;
+	Elf64_Phdr *ph = (Elf64_Phdr *)(img + PH);
+	ph[0] = (Elf64_Phdr){PT_LOAD, PF_R | PF_X, 0, 0, 0, sizeof img, sizeof img, PG};
+	ph[1] = (Elf64_Phdr){2 /* PT_DYNAMIC */, PF_R, DYN, DYN, DYN, 6 * 16, 6 * 16, 8};
+	uint64_t *dyn = (uint64_t *)(img + DYN);
+	const uint64_t dv[] = {4, HASH, 5, STR, 6, SYM, 10, sizeof strs, 11, 24, 0, 0};  // HASH STRTAB SYMTAB STRSZ SYMENT
+	memcpy(dyn, dv, sizeof dv);
+	const uint32_t hash[] = {1, 2, 1, 0, 0};  // nbucket 1, nchain 2, bucket[0] = sym 1, chain[0..1] = end
+	memcpy(img + HASH, hash, sizeof hash);
+	uint8_t *sym = img + SYM + 24;  // sym 0 is null
+	*(uint32_t *)sym = 1;                       // st_name
+	sym[4] = 0x12;                              // STB_GLOBAL, STT_FUNC
+	*(uint16_t *)(sym + 6) = 1;                 // st_shndx: defined
+	*(uint64_t *)(sym + 8) = CODE;              // st_value
+	*(uint64_t *)(sym + 16) = sizeof vdso_code;
+	memcpy(img + STR, strs, sizeof strs);
+	memcpy(img + CODE, vdso_code, sizeof vdso_code);
+	_Static_assert(STR + sizeof strs <= CODE, "vdso layout");
+
+	char path[1200], tmp[1300];
+	snprintf(path, sizeof path, "%s/vdso.so", lxk_cfg->cache);
+	uint8_t have[sizeof img + 1];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || pread(fd, have, sizeof have, 0) != (ssize_t)sizeof img || memcmp(have, img, sizeof img)) {
+		if (fd >= 0) close(fd);
+		snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, getpid());
+		int t = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		int ok = t >= 0 && write(t, img, sizeof img) == (ssize_t)sizeof img;
+		if (t >= 0) ok = !close(t) && ok;
+		if (!ok || rename(tmp, path)) { unlink(tmp); return 0; }
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+	}
+	if (fd < 0) return 0;
+	char wpath[1200];
+	uint64_t sigoff;
+	int w = wrapper_fd(fd, wpath, &sigoff);
+	close(fd);
+	if (w < 0) return 0;
+	long a = map_code(w, wpath, sigoff, 0, sizeof img, 0, 0);
+	close(w);
+	return a > 0 ? (uint64_t)a : 0;
+}
+
 enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,
        AT_UID = 11, AT_EUID = 12, AT_GID = 13, AT_EGID = 14, AT_HWCAP = 16, AT_CLKTCK = 17, AT_SECURE = 23,
-       AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31 };
+       AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31,
+       AT_SYSINFO_EHDR = 33 };
 
 int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *spp) {
 	char hp[1200];
@@ -257,6 +320,9 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 		at_base = interp.base;
 		*entry = interp.entry;
 	}
+
+	uint64_t vdso = map_vdso();  // 0: none (guests fall back to the syscall)
+	if (!vdso) LOG("[lxk] vdso not mapped");
 
 	// Stack: 8 MiB + guard. Strings at the top, then the auxv/envp/argv vectors.
 	size_t ssz = 8 << 20;
@@ -291,7 +357,9 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	AUX(AT_GID, 0); AUX(AT_EGID, 0); AUX(AT_SECURE, 0); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
 	uint64_t hw, hw2;
 	lx_hwcaps(&hw, &hw2);
-	AUX(AT_HWCAP, hw); AUX(AT_HWCAP2, hw2); AUX(AT_EXECFN, execfn); AUX(AT_NULL, 0);
+	AUX(AT_HWCAP, hw); AUX(AT_HWCAP2, hw2); AUX(AT_EXECFN, execfn);
+	if (vdso) AUX(AT_SYSINFO_EHDR, vdso);
+	AUX(AT_NULL, 0);
 #undef AUX
 	*spp = (uint64_t)sp;
 	return 0;
