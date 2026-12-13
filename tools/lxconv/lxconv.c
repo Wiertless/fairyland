@@ -22,7 +22,8 @@ struct rgn {  // function region
 	uint64_t lo, hi;
 	int8_t *rr;                     // rr[i] = register holding x18 at word i, or -1 (stub)
 	uint8_t *act;                   // spill actions per word (A_*), stubs already emitted
-	int8_t done, live_lo, called, cstate;
+	int8_t *spm;                    // sp % 16 before word i, -1 unknown (see sp_mis); NULL: unknown everywhere
+	int8_t done, live_lo, called, cstate, spdone, guess;
 	uint32_t clob;                  // registers callers may see clobbered (cstate 2 = known)
 };
 struct edge { uint64_t to, from; };
@@ -36,6 +37,7 @@ struct ctx {
 	size_t nstub, capstub;
 	uint64_t stub_base; // vaddr of stub[0]
 	int failed;
+	int spfix;          // sp % 16 at the stub being emitted (0: aligned or unknown); pushes realign by it
 	struct fix { uint64_t from, to; } *fix;  // branches out of ±128 MiB, resolved through islands
 	size_t nfix, capfix;
 	// x18 renaming (see decide)
@@ -46,6 +48,8 @@ struct ctx {
 	struct rgn *rg; size_t nrg;
 	uint64_t *starts; size_t nstarts;  // function starts, sorted
 	struct edge *xe; size_t nxe;       // direct branches into a region from outside it (not to a start), sorted by to
+	struct rgn *sg; size_t nsg, capsg; // guessed functions outside every region (sp alignment only, see guess_rgn)
+	uint64_t mis_lo, mis_hi, mis_last; // words [mis_lo, mis_hi) scanned for sp-misaligning ops, last one found
 };
 
 static void add_fix(struct ctx *c, uint64_t from, uint64_t to) {
@@ -86,10 +90,15 @@ static void e_adrp(struct ctx *c, int rd, uint64_t target) {
 static void e_add_imm(struct ctx *c, int rd, int rn, uint32_t imm12) { emit(c, 0x91000000u | imm12 << 10 | (uint32_t)rn << 5 | (uint32_t)rd); }
 static void e_ldr_x(struct ctx *c, int rt, int rn, uint32_t off) { emit(c, 0xF9400000u | (off / 8) << 10 | (uint32_t)rn << 5 | (uint32_t)rt); }
 static void e_str_x(struct ctx *c, int rt, int rn, uint32_t off) { emit(c, 0xF9000000u | (off / 8) << 10 | (uint32_t)rn << 5 | (uint32_t)rt); }
-static void e_push2(struct ctx *c, int a, int b) { emit(c, 0xA9800000u | (0x7eu << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); } // stp a,b,[sp,#-16]!
-static void e_pop2(struct ctx *c, int a, int b) { emit(c, 0xA8C00000u | (2u << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); }   // ldp a,b,[sp],#16
-static void e_push1(struct ctx *c, int a) { emit(c, 0xF8000C00u | (0x1f0u << 12) | 31u << 5 | (uint32_t)a); }  // str a,[sp,#-16]!
-static void e_pop1(struct ctx *c, int a) { emit(c, 0xF8400400u | (0x10u << 12) | 31u << 5 | (uint32_t)a); }   // ldr a,[sp],#16
+// sp-based pushes need sp % 16 == 0 on Darwin (SIGBUS otherwise): with c->spfix set, a push first drops sp to
+// the 16-byte boundary below and the matching pop puts it back.
+static void e_sub_sp(struct ctx *c, int64_t d) {  // sp += d, |d| < 4096
+	if (d) emit(c, (d < 0 ? 0xD10003FFu : 0x910003FFu) | (uint32_t)(d < 0 ? -d : d) << 10);
+}
+static void e_push2(struct ctx *c, int a, int b) { e_sub_sp(c, -c->spfix); emit(c, 0xA9800000u | (0x7eu << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); } // stp a,b,[sp,#-16]!
+static void e_pop2(struct ctx *c, int a, int b) { emit(c, 0xA8C00000u | (2u << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }  // ldp a,b,[sp],#16
+static void e_push1(struct ctx *c, int a) { e_sub_sp(c, -c->spfix); emit(c, 0xF8000C00u | (0x1f0u << 12) | 31u << 5 | (uint32_t)a); }  // str a,[sp,#-16]!
+static void e_pop1(struct ctx *c, int a) { emit(c, 0xF8400400u | (0x10u << 12) | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }   // ldr a,[sp],#16
 static void e_br(struct ctx *c, int rn) { emit(c, 0xD61F0000u | (uint32_t)rn << 5); }
 static void e_blr(struct ctx *c, int rn) { emit(c, 0xD63F0000u | (uint32_t)rn << 5); }
 
@@ -201,6 +210,20 @@ static int imm_operand(const cs_insn *in, int idx, uint64_t *v) {
 	return 1;
 }
 
+// Pre/post-index immediate of a load/store (base not checked): 1 pre, 2 post, 0 not one of these forms.
+static int wb_imm(uint32_t w, int64_t *imm) {
+	if ((w & 0x3A000000u) == 0x28000000u && ((w >> 23) & 1)) {       // ldp/stp (imm7, scaled), pre (3) / post (1)
+		int sh = (w >> 26) & 1 ? 2 + (int)(w >> 30) : 2 + (int)((w >> 31) & 1);  // simd: 4/8/16; int: 4/8
+		*imm = ((int64_t)((w >> 15) & 0x7f) << 57 >> 57) * ((int64_t)1 << sh);
+		return ((w >> 24) & 1) ? 1 : 2;
+	}
+	if ((w & 0x3B200000u) == 0x38000000u && ((w >> 10) & 1)) {      // ldr/str imm9 pre (bit 11) / post
+		*imm = (int64_t)((w >> 12) & 0x1ff) << 55 >> 55;
+		return ((w >> 11) & 1) ? 1 : 2;
+	}
+	return 0;
+}
+
 // Returns 1 if handled, 0 if unsupported.
 static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in) {
 	uint64_t ret = site + 4, tgt;
@@ -275,16 +298,11 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 		// sp must be the base (Rn) and appear nowhere else (Rd=31 of add/sub imm would print as a second "sp";
 		// Rt=31 of a load/store is xzr and is fine)
 		if (((w >> bsh) & 31) != 31 || count_tok(in->op_str, "sp") + count_tok(in->op_str, "wsp") != 1) return 0;
+		int64_t imm; int wk;
 		if (!in->detail->arm64.writeback) {
-		} else if ((w & 0x3A000000u) == 0x28000000u) {             // ldp/stp (imm7, scaled)
-			int64_t imm = (int64_t)((w >> 15) & 0x7f) << 57 >> 57;
-			int sh = (w >> 26) & 1 ? 2 + (int)(w >> 30) : 2 + (int)((w >> 31) & 1);  // simd: 4/8/16; int: 4/8
-			imm *= (int64_t)1 << sh;
-			if (((w >> 23) & 3) == 1) post = imm; else if (((w >> 23) & 3) == 3) pre = imm; else return 0;
-		} else if ((w & 0x3B200000u) == 0x38000000u && ((w >> 10) & 1)) {  // ldr/str imm9 pre/post
-			int64_t imm = (int64_t)((w >> 12) & 0x1ff) << 55 >> 55;
-			if (((w >> 11) & 1)) pre = imm; else post = imm;
-		} else return 0;
+		} else if ((wk = wb_imm(w, &imm)) == 1) pre = imm;
+		else if (wk == 2) post = imm;
+		else return 0;
 		if (pre > 4000 || pre < -4000 || post > 4095 || post < -4095) return 0;
 		w2 = (w & ~(31u << bsh)) | (uint32_t)v << bsh;
 		size_t k = cs_disasm(c->cs, (const uint8_t *)&w2, 4, site, 1, &in2);
@@ -294,17 +312,21 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 	int fields = x18_fields(c, w2, site, probe, u);
 	if (in2) cs_free(in2, 1);
 	if (fields < 0) return 0;
-	if (pre) emit(c, (pre < 0 ? 0xD10003FFu : 0x910003FFu) | (uint32_t)(pre < 0 ? -pre : pre) << 10);  // sub/add sp, sp, #|pre|
+	// pre changes sp before our push, so realign for sp % 16 after it (unknown counts as aligned)
+	int fix = (int)((c->spfix + pre) & 15);
+	e_sub_sp(c, pre);
+	e_sub_sp(c, -fix);
 	emit(c, 0xA9800000u | (0x7cu << 15) | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // stp t, u, [sp, #-32]!
 	e_str_x(c, v, 31, 16);
 	e_locate(c, t);
 	e_ldr_x(c, u, t, LX_THREAD_X18);
-	if (spbase) e_add_imm(c, v, 31, (uint32_t)(32 - pre));  // V+pre (I's own offset) == the adjusted sp
+	if (spbase) e_add_imm(c, v, 31, (uint32_t)(32 + fix - pre));  // V+pre (I's own offset) == the adjusted sp
 	emit(c, set_fields(w2, fields, u));
 	e_str_x(c, u, t, LX_THREAD_X18);  // unconditional: rewriting an unchanged value is harmless
 	e_ldr_x(c, v, 31, 16);
 	emit(c, 0xA8C00000u | (4u << 15) | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // ldp t, u, [sp], #32
-	if (post) emit(c, (post < 0 ? 0xD10003FFu : 0x910003FFu) | (uint32_t)(post < 0 ? -post : post) << 10);
+	e_sub_sp(c, fix);
+	e_sub_sp(c, post);
 	e_b(c, ret);
 	c->st->x18++;
 	return 1;
@@ -715,6 +737,143 @@ static int x18_live_into(struct ctx *c, uint64_t t, int depth) {
 	return l;
 }
 
+// ---- sp alignment at stub sites ---------------------------------------------------------------------------
+// Linux code may run with sp % 16 != 0 while it addresses memory through other registers (pixman's NEON asm:
+// `stp x29, x30, [sp, #-16]!; sub sp, sp, #0xe8`). Our stubs push through sp, which Darwin faults on then. sp is
+// 16-aligned at every function start (AAPCS64), so track sp % 16 forward through add/sub sp, sp, #imm and
+// pre/post-index sp writebacks; where it is known to be off, the stubs realign (c->spfix). Unknown (other sp
+// writes, entries other than function starts, merges that disagree) keeps today's stubs; lxk emulates their
+// faulting accesses (signal.c sp_align_fixup), so a wrong guess costs speed, not correctness.
+
+// sp change mod 16 of w if it is add/sub sp, sp, #imm or a pre/post-index access based on sp, else -1.
+static int sp_imm_delta(uint32_t w) {
+	int64_t d;
+	if ((w & 0xBF8003FFu) == 0x910003FFu) {  // add/sub sp, sp, #imm12{, lsl #12}
+		d = (int64_t)((w >> 10) & 0xfff) << ((w >> 22) & 1 ? 12 : 0);
+		return (int)((w >> 30) & 1 ? -d & 15 : d & 15);
+	}
+	return ((w >> 5) & 31) == 31 && wb_imm(w, &d) ? (int)(d & 15) : -1;
+}
+
+// sp % 16 before each word of g, then after each (ni + i; -1 unknown), or NULL when no word can leave sp
+// misaligned by a known amount (the common case: a scan of the raw words, no disassembly).
+static int8_t *sp_mis(struct ctx *c, struct rgn *g) {
+	if (g->spdone) return g->spm;
+	g->spdone = 1;
+	uint64_t lo = g->lo, to;
+	size_t ni = (g->hi - lo) / 4, i;
+	const uint8_t *code = (lo & 3) ? NULL : code_at(c, lo, g->hi - lo);
+	if (!code) return NULL;
+	for (i = 0; i < ni; i++) { uint32_t w; memcpy(&w, code + 4 * i, 4); if (sp_imm_delta(w) > 0) break; }
+	if (i == ni) return NULL;
+	for (size_t d = 0; d < c->ndr; d++) if (c->dr[d].lo < g->hi && c->dr[d].hi > lo) return NULL;
+	// eff[i]: sp change mod 16, or -1: writes sp some other way (mov sp, x29; sub sp, sp, x1; ld1 ..., [sp], #n)
+	int8_t *eff = malloc(ni), *m = malloc(2 * ni);
+	cs_insn *in = cs_malloc(c->csn);
+	for (i = 0; i < ni; i++) {
+		uint32_t w; memcpy(&w, code + 4 * i, 4);
+		int d = sp_imm_delta(w);
+		const uint8_t *p = code + 4 * i; size_t sz = 4; uint64_t va = lo + 4 * i;
+		if (d < 0 && cs_disasm_iter(c->csn, &p, &sz, &va, in)) {
+			const char *o = in->op_str, *b = strstr(o, "[sp");
+			int wr = (!strncmp(o, "sp,", 3) || !strncmp(o, "wsp,", 4)) && strcmp(in->mnemonic, "cmp") && strcmp(in->mnemonic, "cmn");
+			if (wr || (b && (strstr(b, "]!") || strstr(b, "],")))) d = -1; else d = 0;
+		} else if (d < 0) d = 0;  // undecodable: no sp write
+		eff[i] = (int8_t)d;
+		m[i] = (int8_t)((g->guess ? i == 0 : has_start(c, lo + 4 * i)) ? 0 : -2);  // -2: not reached yet
+	}
+	cs_free(in, 1);
+#define JOIN(j, v) do { if ((g->guess ? (j) != 0 : !has_start(c, lo + 4 * (j))) && m[j] != (v) && m[j] != -1) { m[j] = m[j] == -2 ? (int8_t)(v) : -1; ch = 1; } } while (0)
+	for (int ch = 1; ch;) {
+		ch = 0;
+		for (i = 0; i < ni; i++) {
+			if (m[i] == -2) continue;
+			uint32_t w; memcpy(&w, code + 4 * i, 4);
+			int v = m[i] < 0 || eff[i] < 0 ? -1 : (m[i] + eff[i]) & 15;
+			int rk = br_kind(w), b = (w & 0xFC000000u) == 0x14000000u, bl = (w & 0xFC000000u) == 0x94000000u;
+			if (!bl && direct_target(w, lo + 4 * i, &to) && to >= lo && to < g->hi) JOIN((to - lo) / 4, v);
+			if (!b && (rk == 0 || rk == 2) && i + 1 < ni) JOIN(i + 1, v);
+		}
+	}
+#undef JOIN
+	for (i = 0; i < ni; i++) {
+		if (m[i] == -2) m[i] = -1;
+		m[ni + i] = (int8_t)(m[i] < 0 || eff[i] < 0 ? -1 : (m[i] + eff[i]) & 15);
+	}
+	free(eff);
+	return g->spm = m;
+}
+
+// Code outside every function region (hand-written asm without symbols or CFI, e.g. pixman's NEON fast paths):
+// guess the function as the ret-delimited spans around va, merged while a direct branch (not bl) links one to
+// the next (early-exit rets inside a function). A wrong guess only costs speed in x18/tp stubs (lxk emulates
+// their pushes); svc stubs don't use it (lxk_entry needs a really aligned sp).
+static int is_ret(uint32_t w) { return (w & 0xFFFFFC1Fu) == 0xD65F0000u; }
+static uint32_t word_at(struct ctx *c, uint64_t va) { uint32_t w; memcpy(&w, code_at(c, va, 4), 4); return w; }
+static int guess_ok(struct ctx *c, uint64_t va) { return code_at(c, va, 4) && !find_rgn(c, va); }
+static uint64_t span_lo(struct ctx *c, uint64_t x) {  // first word of the span holding x
+	for (int k = 0; k < 1 << 14 && guess_ok(c, x - 4) && !is_ret(word_at(c, x - 4)); k++) x -= 4;
+	return x;
+}
+static uint64_t span_hi(struct ctx *c, uint64_t x) {  // just past the span holding x (its ret included)
+	for (int k = 0; k < 1 << 14 && !is_ret(word_at(c, x)) && guess_ok(c, x + 4); k++) x += 4;
+	return x + 4;
+}
+static int links(struct ctx *c, uint64_t a, uint64_t b, uint64_t tlo, uint64_t thi) {  // branch in [a,b) to [tlo,thi)
+	uint64_t to;
+	for (uint64_t x = a; x < b; x += 4) {
+		uint32_t w = word_at(c, x);
+		if ((w & 0xFC000000u) != 0x94000000u && direct_target(w, x, &to) && to >= tlo && to < thi) return 1;
+	}
+	return 0;
+}
+enum { MIS_WINDOW = 16 << 10 };
+// Whether an op that leaves sp misaligned (add/sub sp, sp, #imm or sp writeback, not a multiple of 16) sits in
+// the MIS_WINDOW bytes up to va. Compilers never emit one, so this keeps guessing off compiled code (Chromium has
+// almost no FDEs). Incremental: sites come in ascending order.
+static int mis_near(struct ctx *c, uint64_t va) {
+	uint64_t from = va > MIS_WINDOW ? va - MIS_WINDOW : 0;
+	if (va < c->mis_lo || from > c->mis_hi) c->mis_lo = c->mis_hi = from, c->mis_last = 0;
+	for (uint64_t x = c->mis_hi; x < va; x += 4) {
+		const uint8_t *p = code_at(c, x, va - x);
+		if (!p) continue;
+		for (; x < va; x += 4, p += 4) { uint32_t w; memcpy(&w, p, 4); if (sp_imm_delta(w) > 0) c->mis_last = x; }
+	}
+	if (va > c->mis_hi) c->mis_hi = va;
+	return c->mis_last && c->mis_last >= from;
+}
+static struct rgn *guess_rgn(struct ctx *c, uint64_t va) {
+	for (size_t k = c->nsg; k--;) if (va >= c->sg[k].lo && va < c->sg[k].hi) return &c->sg[k];
+	if (!mis_near(c, va)) return NULL;
+	uint64_t lo = span_lo(c, va), hi = span_hi(c, va);
+	for (int ch = 1; ch && hi - lo < 1u << 18;) {
+		ch = 0;
+		if (guess_ok(c, hi)) {
+			uint64_t nhi = span_hi(c, hi);
+			if (links(c, lo, hi, hi, nhi) || links(c, hi, nhi, lo, hi)) hi = nhi, ch = 1;
+		}
+		if (guess_ok(c, lo - 4)) {
+			uint64_t plo = span_lo(c, lo - 4);
+			if (links(c, plo, lo, lo, hi) || links(c, lo, hi, plo, lo)) lo = plo, ch = 1;
+		}
+	}
+	while (lo < va && word_at(c, lo) == 0xD503201Fu) lo += 4;  // alignment nops
+	if (c->nsg == c->capsg) { c->capsg = c->capsg ? 2 * c->capsg : 64; c->sg = realloc(c->sg, c->capsg * sizeof *c->sg); }
+	c->sg[c->nsg] = (struct rgn){.lo = lo, .hi = hi, .guess = 1};
+	return &c->sg[c->nsg++];
+}
+
+// Bytes a stub at va must drop sp by to align it (sp % 16 there), 0 if aligned or unknown. after: past the
+// instruction at va (its own sp writeback applied). svc: no guessed functions.
+static int sp_fix_at(struct ctx *c, uint64_t va, int after, int svc) {
+	struct rgn *g = find_rgn(c, va);
+	if (!g && !svc) g = guess_rgn(c, va);
+	int8_t *m = g ? sp_mis(c, g) : NULL;
+	if (!m) return 0;
+	int v = m[(after ? (g->hi - g->lo) / 4 : 0) + (va - g->lo) / 4];
+	if (v > 0 && c->o->verbose) logf_(c, "sp: 0x%llx: stub realigns sp by %d%s", (unsigned long long)va, v, after ? " (after it)" : "");
+	return v < 0 ? 0 : v;
+}
 
 // ---- x18 spill webs ---------------------------------------------------------------------------------------
 // A web without a free register can still be renamed to a register R it never names: R's own value waits in
@@ -739,11 +898,14 @@ static int is_tp(uint32_t w) { return (w & 0xFFDFFFE0u) == 0xD51BD040u; }
 // Stub for word w (x18 already renamed to r) at va with spill actions act.
 static void stub_spill(struct ctx *c, uint32_t w, uint64_t va, int r, int act) {
 	uint64_t to;
+	c->spfix = sp_fix_at(c, va, 0, 0);
 	if (act & A_RBEFORE) e_spill(c, r, 0);
 	if (act & A_SAVE) e_spill(c, r, 1);
+	c->spfix = sp_fix_at(c, va, 1, 0);  // the instruction itself may move sp (branches don't)
 	if ((w & 0xFC000000u) == 0x14000000u && direct_target(w, va, &to)) {  // b
 		if (act & A_RTGT) e_spill(c, r, 0);
 		e_b(c, to);
+		c->spfix = 0;
 		return;
 	}
 	if (direct_target(w, va, &to)) {  // b.cond, cbz/cbnz, tbz/tbnz: same test with a local target
@@ -754,6 +916,7 @@ static void stub_spill(struct ctx *c, uint32_t w, uint64_t va, int r, int act) {
 		c->stub[at] = (w & ((w & 0x7E000000u) == 0x36000000u ? 0xFFF8001Fu : 0xFF00001Fu)) | (uint32_t)(c->nstub - at) << 5;
 		if (act & A_RTGT) e_spill(c, r, 0);
 		e_b(c, to);
+		c->spfix = 0;
 		return;
 	}
 	if (is_adr(w)) {
@@ -766,6 +929,7 @@ static void stub_spill(struct ctx *c, uint32_t w, uint64_t va, int r, int act) {
 	}
 	if (act & A_RFALL) e_spill(c, r, 0);
 	e_b(c, va + 4);
+	c->spfix = 0;
 }
 
 // Try to spill web S (linked by snext from s0) in region g. Returns the register, or -1 (nothing changed).
@@ -1033,15 +1197,19 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 			}
 			uint64_t stub = pc_of(&c);
 			int handled = 0;
+			c.spfix = 0;
 			if (w == 0xD4000001u) {
+				c.spfix = sp_fix_at(&c, va, 0, 1);
 				stub_svc(&c, va + 4); c.st->svc++; handled = 1;
 			} else if ((w & 0xFFFFFFE0u) == 0xD53BD040u) {
 				int d = (int)(w & 31), dn, x = d == 18 ? x18_reg_at(&c, va, &dn) : -1;
 				stub = pc_of(&c);  // deciding may have emitted spill stubs
+				c.spfix = sp_fix_at(&c, va, 0, 0);
 				stub_mrs_tp(&c, x >= 0 ? x : d, va + 4); c.st->mrs_tp++; handled = 1;
 			} else if ((w & 0xFFFFFFE0u) == 0xD51BD040u) {
 				int d = (int)(w & 31), dn, x = d == 18 ? x18_reg_at(&c, va, &dn) : -1;
 				stub = pc_of(&c);  // deciding may have emitted spill stubs
+				c.spfix = sp_fix_at(&c, va, 0, 0);
 				stub_msr_tp(&c, x >= 0 ? x : d, va + 4); c.st->msr_tp++; handled = 1;
 			} else if (((w & 31) == 18 || ((w >> 5) & 31) == 18 || ((w >> 10) & 31) == 18 || ((w >> 16) & 31) == 18)) {
 				const uint8_t *p = in + off; size_t sz = 4; uint64_t a = va;
@@ -1054,7 +1222,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 					if ((f = x18_fields(&c, w, va, insn, x)) < 0) { logf_(&c, "x18 rename failed at 0x%llx", (unsigned long long)va); c.failed = 1; continue; }
 					uint32_t nw = set_fields(w, f, x); memcpy(o + off, &nw, 4);
 					c.st->x18_renamed++;
-				} else if (stub_x18(&c, w, va, insn)) {
+				} else if ((c.spfix = sp_fix_at(&c, va, 0, 0)), stub_x18(&c, w, va, insn)) {
 					handled = 1;
 				} else {
 					c.nstub = mark;
@@ -1064,6 +1232,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 					if (!opts->allow_unsupported) c.failed = 1;
 				}
 			}
+			c.spfix = 0;
 			if (handled) {
 				if (b_ok(va, stub)) { uint32_t bw = enc_b(va, stub); memcpy(o + off, &bw, 4); }
 				else add_fix(&c, va, stub);
@@ -1073,8 +1242,9 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	cs_free(insn, 1);
 	cs_close(&c.cs);
 	cs_close(&c.csn);
-	for (size_t i = 0; i < c.nrg; i++) { free(c.rg[i].rr); free(c.rg[i].act); }
-	free(dr); free(c.rg); free(c.starts); free(c.xe);
+	for (size_t i = 0; i < c.nrg; i++) { free(c.rg[i].rr); free(c.rg[i].act); free(c.rg[i].spm); }
+	for (size_t i = 0; i < c.nsg; i++) free(c.sg[i].spm);
+	free(dr); free(c.rg); free(c.starts); free(c.xe); free(c.sg);
 
 	// Resolve far branches: from -> island (one slot, `b to`) -> to. Slots are in ascending vaddr order.
 	size_t used_from = 0;

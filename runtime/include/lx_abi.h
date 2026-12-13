@@ -24,5 +24,8 @@
 //            ldp x16, x30, [sp], #16; b <site+4>
 // The runtime entry is called with x16 = lx_thread*, x30 = address of the stub's ldp, guest x0-x8 intact,
 // guest x16/x30 at [sp]/[sp+8], guest sp = sp+16. It returns x0 and preserves everything else.
+// Where lxconv knows the guest's sp is k = sp % 16 != 0 (Darwin faults sp-based accesses then), the stub (any
+// stub) opens with `sub sp, sp, #k` and has `add sp, sp, #k` right after its pop: the entry then sees guest sp - k
+// as "guest sp", and resuming at the ldp with sp = that - 16 stays correct. [lxconv format v3]
 
 #endif

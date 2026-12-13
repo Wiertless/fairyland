@@ -50,6 +50,44 @@ done
 for args in "" "--stomp=50"; do
   if r=$($q "$h" $args "$out/rename.lx" 2>&1); then echo "PASS rename $args: $r" | head -1; else echo "FAIL rename $args (exit $?): $r"; fail=1; fi
 done
+# sp alignment: stubs at sites where sp % 16 is known non-zero realign sp around their pushes (Darwin faults
+# sp-based accesses otherwise; qemu doesn't, so check the emitted words, then run for the results)
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/spalign" "$here/spalign.S"
+"$lx" -v -t ios "$out/spalign" "$out/spalign.ios" 2> "$out/spalign.log"
+"$lx" -q "$out/spalign" "$out/spalign.lx"
+llvm-nm "$out/spalign" | grep -E ' (realign|keep)_' | while read -r a t n; do
+  case $n in realign_*) k=${n#realign_}; k=${k%%_*}; grep -q "sp: 0x$(printf %x $((0x$a))): stub realigns sp by $k\$" "$out/spalign.log" || echo "FAIL spalign log $n";;
+             *) ! grep -q "sp: 0x$(printf %x $((0x$a))):" "$out/spalign.log" || echo "FAIL spalign log $n";; esac
+  for f in "$out/spalign.ios" "$out/spalign.lx"; do echo "$a $n $f"; done
+done | python3 -c '
+import struct, sys
+fail = 0
+for line in sys.stdin:
+    if line.startswith("FAIL"): print(line.strip()); fail = 1; continue
+    a, n, path = line.split(); a = int(a, 16)
+    f = open(path, "rb").read()
+    phoff, = struct.unpack_from("<Q", f, 32); phnum, = struct.unpack_from("<H", f, 56)
+    ph = [struct.unpack_from("<IIQQQQQQ", f, phoff + 56 * i) for i in range(phnum)]
+    def word(va):
+        for p in ph:
+            if p[0] == 1 and p[3] <= va < p[3] + p[5]: return struct.unpack_from("<I", f, p[2] + va - p[3])[0]
+    def btgt(va, w): return va + (((w & 0x3ffffff) ^ 0x2000000) - 0x2000000) * 4
+    w = word(a)
+    ok = w >> 26 == 5
+    if ok:
+        s = btgt(a, w); first = word(s)
+        k = int(n.split("_")[1]) if n.startswith("realign_") else 0
+        if k:  # opens with sub sp, sp, #k; the word before the branch back to a+4 is add sp, sp, #k
+            ok = first == 0xD10003FF | k << 10
+            i = s
+            while ok and not (word(i) >> 26 == 5 and btgt(i, word(i)) == a + 4): i += 4
+            ok = ok and word(i - 4) == 0x910003FF | k << 10
+        else:
+            ok = first & 0xFFC003FF != 0xD10003FF
+    print(("PASS" if ok else "FAIL") + f" spalign stub {n} ({path.rsplit(".", 1)[1]})")
+    fail |= not ok
+sys.exit(fail)' || fail=1
+if r=$($q "$h" --stomp=50 "$out/spalign.lx" 2>&1); then echo "PASS spalign run: $r" | head -1; else echo "FAIL spalign run (exit $?): $r"; fail=1; fi
 # SVE (harness only)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"
