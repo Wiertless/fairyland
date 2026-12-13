@@ -103,7 +103,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	lxproc_host_init(lib, docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn,
 	                         .present = spike_display_present};
-	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
+	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
 		{"^Linux fairyland .*aarch64", {"/bin/uname", "-a"}},
@@ -192,7 +192,7 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn,
 	                         .strace = flag_on(dflag)};
-	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
+	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
 	char *argv[] = {"/opt/lxtest/bench", NULL};
 	char src[1100], dst[1100];  // Documents/bench (pushed by devloop) replaces the rootfs copy, rootfs untouched
 	snprintf(src, sizeof src, "%s/bench", docs);
@@ -284,7 +284,7 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
 	                         .present = spike_display_present};
 	spike_display_init();  // the guest's DRM mode = this window's size in pixels
-	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
+	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};
 	char *argv[] = {"/bin/sh", "-l", NULL};
 	for (;;) {

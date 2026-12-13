@@ -21,6 +21,7 @@ if [ -n "${FAIRY_PKGS:-}" ]; then
     --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
     && chown -R $(id -u):$(id -g) /mnt"
 fi
+cp -R "$here/overlay/." "$work/root/"  # fairyland's own files (startdesktop, labwc autostart)
 n=0
 find "$work/root" -type f -size +64c | while read -r f; do
   # aarch64 (183 = 0xb7) ET_EXEC/ET_DYN only
