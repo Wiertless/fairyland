@@ -423,6 +423,14 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (pty_path(S(1)) != -1) return 0;  // pty nodes: no file underneath (shortcut: mode not kept)
 		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
 		return chmod_meta(-1, hp, (mode_t)A(2));
+	case 452: {  // fchmodat2: AT_SYMLINK_NOFOLLOW (symlinks have no mode on Linux: EOPNOTSUPP), AT_EMPTY_PATH
+		if ((A(3) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : chmod_meta(H(0), NULL, (mode_t)A(2));
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		struct stat st;
+		if ((A(3) & 0x100) && !lstat(hp, &st) && S_ISLNK(st.st_mode)) return -95;
+		return chmod_meta(-1, hp, (mode_t)A(2));
+	}
 	case 52: if (lx_fd_tty((int)A(0))) return 0; return chmod_meta(H(0), NULL, (mode_t)A(1));
 	case 54:  // fchownat
 		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : chown_meta(H(0), NULL, 0, (long)A(2), (long)A(3));
