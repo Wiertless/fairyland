@@ -32,3 +32,6 @@ jobs:
         with: {name: root-ios}
       - run: brew install capstone pkg-config
       - run: make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: desktop-log, path: desktop.log, retention-days: 3, if-no-files-found: ignore}

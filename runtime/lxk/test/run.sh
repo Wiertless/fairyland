@@ -91,6 +91,7 @@ if [ -x "$w/root/usr/bin/labwc" ]; then
   # leftovers in other sessions; fork children run as "<resolved path>/lxkrun --fork-child", not always "$run"
   pkill -9 -f lxkrun 2>/dev/null
   got=$(cat "$w/out")
+  [ -n "${GITHUB_WORKSPACE:-}" ] && cp "$w/err" "$GITHUB_WORKSPACE/desktop.log"  # full strace: CI artifact
   if grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -q foot-up; then
     echo "PASS desktop: $(grep -c '\[lxkrun\] present' "$w/err") present log lines, foot started"
   else
