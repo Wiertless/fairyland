@@ -99,8 +99,8 @@ Syscall stub: save x0–x30, sp, NZCV, q0–q31 into `lx_thread` (the Linux sysc
 registers), switch to the host stack, call `lx_syscall(lx_thread*)`, restore, `b site+4`. `rt_sigreturn`
 and `execve` return paths are special-cased.
 
-Host-call gates for gfx thunks use a distinct immediate (e.g. `svc #0x4C58`) that the converter routes to a
-host-call table instead of the syscall table.
+Host calls from gfx thunks do not go through stubs or svc: a thunk loads its host function from a per-process
+table that `lx_thread` points to (`LX_THREAD_GL`) and calls it directly (§6 "Thunk call path").
 
 ## 4. lxk (syscall layer)
 Reference implementations to read before writing: iSH `kernel/` (GPL), ios-linuxkit, gVisor (design),
@@ -152,9 +152,66 @@ LinuxRunner's documented scope.
   `EGL_ANGLE_iosurface_client_buffer`. Cross-process sharing: IOSurface mach port over XPC.
 - **G3, Vulkan via MoltenVK** (KosmicKrisp once it supports iOS): guest Vulkan ICD thunk → MoltenVK. Zink for
   desktop GL where MoltenVK features allow it.
-- Thunk generator: generate marshalling code from Khronos XML (gl.xml, egl.xml, vk.xml). It must handle Apple
-  vs AAPCS64 calling convention differences: Apple packs stack arguments to natural alignment (Linux uses
-  8-byte slots), and variadics go on the stack on Apple. Functions with >8 integer args (e.g. glTexImage2D) hit this.
+- Thunk generator (`gfx/thunkgen/thunkgen.py`): guest C from Khronos XML (gl.xml, egl.xml; vk.xml later), fetched
+  at pinned commits (sha256) by `gfx/build.sh`. It handles the Apple vs AAPCS64 differences on the guest side:
+  Apple packs stack arguments at natural size/alignment (Linux: 8-byte slots) and expects integer arguments
+  narrower than 32 bits extended by the caller; variadics (none in GL/EGL) would differ too.
+
+### Thunk call path (M6 phase 1, implemented)
+```
+guest app ──bl──> libGLESv2.so.2 (ours, guest ELF, converted like any lib)
+                    glFoo: t = lx_thread(TSD slot)->gl_tab; f = t[idx] ?: t[0](idx, "glFoo")   // resolve once
+                           repack args (only when needed), br/blr f  ───────>  ANGLE glFoo (host, Apple ABI)
+```
+- **Guest side** (generated, one C file per library): each exported entry point has the registry prototype with
+  canonical C types. It calls the host function through a prototype that is ABI-identical under AAPCS64 to the
+  host's under Apple's ABI: 8/16-bit integer parameters become 32-bit (the guest compiler extends them); if any
+  argument goes to the stack, integer registers are padded to x7 and the stack arguments are packed into 64-bit words
+  at Apple offsets, passed as the only stack arguments. 33 GLES/EGL functions have stack args (glTexImage2D/3D,
+  glTexSubImage2D/3D, glCompressedTex*, glCopyTexSubImage3D, glBlitFramebuffer*, glCopyImageSubData, ...); for
+  glTexSubImage3D and glBlitFramebuffer the layouts really differ (two 4-byte args share one Apple slot).
+  Floats need nothing: both ABIs use v0-v7 and no GL/EGL function has more than 8 FP args.
+- **Host side** (`runtime/lxk/gl.c`): `lx_gl_tab[8192]`, slot 0 = resolver, slot 1 = "missing" (returns 0). The
+  resolver asks `lxk_config.gl_proc(name)` (the app: ANGLE `eglGetProcAddress`, S9; lxkrun: the same from a macOS
+  ANGLE in `$LXK_ANGLE`), stores and returns it. Nothing runs per call: the guest calls ANGLE on its own thread and
+  stack, like the vDSO trampoline. Guest x18 is virtual, so ANGLE may clobber the real one; callee-saved registers
+  are the same set in both ABIs.
+- **Pointers** pass through (one address space): guest buffers to ANGLE, ANGLE strings / mapped buffers to the guest.
+- **EGL** (hand-written overrides, `gfx/thunk/egl_extra.c`): `eglGetDisplay(EGL_DEFAULT_DISPLAY)` and
+  `eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` → ANGLE's Metal display; `EGL_MESA_platform_surfaceless`
+  is added to the client extensions; other native displays and all window/pixmap surfaces → `EGL_NO_*` until phase 2;
+  pbuffers and surfaceless contexts pass through. `eglGetProcAddress` returns our guest entry points (never host
+  addresses, which would skip the marshalling), NULL for names the host lacks.
+- **Callbacks** (glDebugMessageCallback*, eglDebugMessageControlKHR, blob-cache funcs): passed to the host as NULL.
+- **Library choice**: thunks live in `/usr/lib/fairyland`; `/etc/ld-musl-aarch64.path` (rootfs overlay) lists it
+  before `/lib:/usr/local/lib:/usr/lib`, so every `libEGL.so.1`/`libGLESv2.so.2` lookup (DT_NEEDED and dlopen by
+  name) finds ours, and apk upgrades of mesa (which own `/usr/lib/libEGL.so.1` etc.) do not touch them. Risks:
+  a binary with an RPATH/RUNPATH naming /usr/lib, `LD_LIBRARY_PATH=/usr/lib`, or a package that installs its own
+  `/etc/ld-musl-aarch64.path` (none in Alpine main today [VERIFY on upgrade]); dlopen by full path
+  (`/usr/lib/libEGL.so.1`) gets mesa.
+- Known limits: async guest signals land inside ANGLE as they would inside mesa on Linux (handlers must not call
+  GL), and lxk's KICK may make an ANGLE host call see EINTR [VERIFY]; ANGLE runs on the guest stack (musl threads
+  default to 128 KiB) [VERIFY: shader translation depth]; GL state does not survive fork (as on Linux).
+
+### Window surfaces for Wayland (M6 phase 2, design only)
+- Client side (guest `wl_egl_window` + `eglCreateWindowSurface`/`eglCreatePlatformWindowSurface` on a display from
+  `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)`): our libEGL keeps a guest-side surface object
+  backed by an ANGLE pbuffer-like render target bound to an **IOSurface** (`EGL_ANGLE_iosurface_client_buffer`,
+  `eglCreatePbufferFromClientBuffer`), N=2-3 buffers per window. `eglSwapBuffers` = glFlush + hand the current
+  IOSurface to the compositor as a `linux-dmabuf` buffer (`zwp_linux_buffer_params_v1`, one plane, a DRM fourcc
+  matching the IOSurface pixel format) over the guest's own `wl_display` connection, wait for `wl_buffer.release`.
+  This needs libEGL to speak Wayland: link libwayland-client in the thunk library (guest side) or write the few
+  requests by hand on the `wl_display` fd.
+- dma-buf fds: a new lxk fd kind "IOSurface handle" (guest fd ↔ IOSurface id / mach port). Same process: id lookup.
+  Across processes (client in one extension, compositor in another): the IOSurface mach port travels with the fd in
+  SCM_RIGHTS emulation, i.e. through the app over aux XPC (S5/S6: IOSurfaces pass over XPC; fork/exec jobs already
+  carry fds this way). `mmap` of such an fd maps the IOSurface base address (for pixman fallbacks).
+- Compositor side (wlroots gles2 renderer on our EGL + GBM): `libgbm.so.1` thunk allocates IOSurfaces for
+  `gbm_bo`s and exports them as dma-buf fds; `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` imports a dma-buf fd →
+  IOSurface → `EGL_ANGLE_iosurface_client_buffer` pbuffer → texture (`eglBindTexImage`) or an EGLImage. KMS output:
+  lxk's DRM card accepts a PRIME fd that is an IOSurface and presents it directly (no copy) through `cfg->present`
+  → the app's CAMetalLayer (§6 G1 path, already IOSurface-based).
+- `EGL_EXT_image_dma_buf_import_modifiers`: linear only (DRM_FORMAT_MOD_LINEAR).
 - No llvmpipe (it JITs). softpipe/pixman only as fallback.
 - Shader compilation is fine: Metal compiles shaders in Apple's own processes, not under our code-signing limits.
 
@@ -235,5 +292,6 @@ GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; gli
 | 2026-12-12 | Event fds: epoll on a kqueue, timerfd = dgram socketpair fed by a dispatch timer, signalfd takes blocked signals, memfd = unlinked file | Smallest mapping onto XNU primitives that libwayland/glib loops need; per process only (not inherited across fork) |
 | 2026-12-13 | inotify: dgram socketpair per instance (one datagram per `inotify_event`), each watch a dispatch VNODE source on the path opened `O_EVTONLY`; directories keep a listing snapshot diffed on NOTE_WRITE/NOTE_LINK into IN_CREATE/IN_DELETE/IN_MOVED_FROM+TO (same inode, new name); regular children get their own VNODE sources (max 256 per process) for named IN_MODIFY/IN_ATTRIB; IN_CLOSE_WRITE is sent with every IN_MODIFY (no close tracking). Rejected: periodic polling (wakeups on battery) | glib GFileMonitor, foot/labwc config reload, fish; kqueue gives no names or child writes for a directory, so names come from the diff. Per process, like the other event fds [VERIFY on iPad: inotify] |
 | 2026-12-13 | Stub sp realignment in lxconv (format v3): lxconv tracks sp % 16 forward through each function (0 at a function start per AAPCS64; `add/sub sp, sp, #imm` and pre/post-index sp writebacks move it; any other sp write, an entry that is not a function start, or disagreeing merges make it unknown). Where it is known non-zero, stubs `sub sp, sp, #k` before their sp push and `add sp, sp, #k` after the pop (the generic x18 stub also accounts for its instruction's own pre-index). Code without symbols or FDEs (hand-written asm: pixman NEON) gets a guessed function (ret-delimited spans merged while a local direct branch links them) for x18/tp stubs only, and only when an sp-misaligning op sits within 16 KiB before the site; svc stubs use real function bounds only. Unknown keeps the old stubs; lxk's SIGBUS emulation (signal.c `sp_align_fixup`) stays as the fallback, so a wrong guess costs speed, not correctness. Rejected: a stub prologue that needs no sp alignment (no free register or memory reachable without clobbering one first: TPIDR_EL0 is guest TLS, TPIDRRO_EL0 is read-only) | pixman's NEON fast paths (`stp x29, x30, [sp, #-16]!; sub sp, sp, #0xe8`) took one SIGBUS per x18 stub; libpixman: 132 stub sites now realign, which is all of the x18 stubs in its asm. Conversion time within noise (QtWebEngineCore 1.95 s, LLVM 5.4 s, unchanged): the analysis only runs on functions that contain such an op. Known limit: clone/vfork with a new stack issued from a realigning svc stub would give the child sp+k (no such code seen) [VERIFY on iPad: spalign] |
+| 2026-12-13 | GLES/EGL thunks (M6 phase 1): guest `libEGL.so.1`/`libGLESv2.so.2` generated from the Khronos XML (fetched at pinned commits, sha256) call host ANGLE **directly** through a per-process table in lxk (`lx_thread` + `LX_THREAD_GL`, slot filled by name via `lxk_config.gl_proc` = ANGLE `eglGetProcAddress`); ABI marshalling is done in the guest thunk by giving the host function a prototype that is AAPCS64-identical to its Apple layout (sub-32-bit ints widened; stack args packed into words at Apple offsets). Installed in `/usr/lib/fairyland`, put first by `/etc/ld-musl-aarch64.path`. Rejected: a syscall-number range / "host call" svc with lxk-side marshallers (a full register save + lxk_entry per GL call, and lxk would need generated per-function code; the direct call costs ~5 instructions and needs nothing generated in lxk); replacing `/usr/lib/libEGL.so.1` (mesa upgrades would overwrite it silently); host function pointers cached in guest memory (a fork child has ANGLE at another address) | Same precedent as the vDSO: guest x18 is virtual, so host code can run on the guest thread unchanged; one table read per call keeps fork/recycle correct. CI (macos-15, macOS ANGLE `chromium-7151_rev1`): `gles` guest test |
 | 2026-12-13 | Guest vDSO: lxk writes a 528-byte ELF (`<cache>/vdso.so`: Ehdr, PT_LOAD + PT_DYNAMIC, DT_HASH/SYMTAB/STRTAB, one symbol `__kernel_clock_gettime`, no versions) and maps it as signed guest code (normal wrapper path), passed as AT_SYSINFO_EHDR. Its code is a 4-instruction trampoline: TSD slot -> lx_thread -> `pad[2]` (`lx_vdso_clock_gettime`, Darwin C) -> `br`; that runs on the guest thread and stack with no register save (guest x18 is virtual, so Darwin code may use the real one; a signal there is delivered as in guest code). Also: hot syscall numbers (read, write, clock_gettime, gettimeofday, sched_yield, getpid, getppid) jump straight to their handler instead of walking the sys_* chain. Rejected: pointing the vDSO symbol at an lxk address (a forked child is a new host process with a new ASLR slide but inherits musl's cached vDSO pointer) | CI (macos-15): clock_gettime 90 -> 30 ns, getpid 50 -> 23 ns, getppid 43 -> 23 ns. [VERIFY on iPad: bench] |
 | 2026-12-13 | Sparse fork images: fork writes only pages the child could not get as zero: per private/anon-backed range, `mincore` (any bit but Darwin's MINCORE_ANONYMOUS, which untouched anon pages also carry) marks touched or compressed pages; in a fork child, ranges mapped from its own image also count `SEEK_DATA` extents of that file (kept open as `lx_img_fd`, closed when no range maps it). Everything else stays a hole in the (ftruncated) sparse image, which the child maps copy-on-write as before. File-backed private mappings (ELF .data, guest MAP_PRIVATE files) and MAP_SHARED file mappings (DRM dumb buffers) are still copied whole. Rejected: anon memory as MAP_SHARED on a cache file so fork can hand over the file and both sides remap MAP_PRIVATE (every guest write becomes a dirty file page with writeback to flash; after the first fork the parent's own COW pages are again private and need copying; remap races with the parent's other threads); Mach VM transfer (no task ports between iOS extensions) | CI (macos-15, 3 interleaved runs each, old writer vs new): fork with a 1 GiB reservation, 1 page touched per MiB 806-1250 -> 88-97 ms; fork+exit+wait (small) 7-10 -> 6.4-6.9 ms; 64 MiB touched heap unchanged (50-71 ms, the bytes still go through the file); fork+exec / vfork+exec / posix_spawn unchanged (busybox ash uses vfork). Freeing a fragmented sparse image after its child exits slows the next few process starts (vfork+exec 8 -> ~25 ms right after the 1 GiB case) [VERIFY on iPad: mincore on compressed pages, APFS holes] |
