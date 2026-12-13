@@ -19,6 +19,8 @@
 #include <unistd.h>
 #include <termios.h>
 #include <errno.h>
+#include <dlfcn.h>
+#include <EGL/egl.h>
 
 static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f) { (void)st; (void)type; (void)f; return remove(p); }
 
@@ -27,6 +29,13 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd);
 void lxproc_host_init(const char *lib, const char *docs);
 int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds);
+
+// Guest GL/EGL thunks (gfx/thunk) get ANGLE's functions by name through eglGetProcAddress (S9: in an extension a
+// direct gl* import binds to the other embedded libGLESv2 copy); core EGL functions also via dlsym if ANGLE omits them.
+static void *gl_proc(const char *name) {
+	void *p = (void *)eglGetProcAddress(name);
+	return p || strncmp(name, "egl", 3) ? p : dlsym(RTLD_DEFAULT, name);
+}
 
 // Documents/strace switches syscall logging: on if present and not starting with '0' (pushing "0" turns it off
 // without deleting anything on the device)
@@ -102,7 +111,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	memcpy(&s, ss, sizeof s);
 	lxproc_host_init(lib, docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn,
-	                         .present = spike_display_present};
+	                         .present = spike_display_present, .gl_proc = gl_proc};
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
@@ -129,6 +138,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^inotify ok$", {"/opt/lxtest/inotify"}},
 		{"^spalign ok$", {"/opt/lxtest/spalign"}},
 		{"^forkmem ok$", {"/opt/lxtest/forkmem"}},
+		{"^gles ok", {"/opt/lxtest/gles"}},
 		{"^apk-tools ", {"/sbin/apk", "--version"}},
 		{"^x18 42 svc ok$", {"/bin/sh", "-c", "gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv"}},
 		{"^script /tmp/s.sh arg$", {"/bin/sh", "-c", "printf '#!/bin/sh -e\\necho script $0 $1\\n' > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg"}},
@@ -192,7 +202,7 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 	char dflag[1100];
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn,
-	                         .strace = flag_on(dflag)};
+	                         .strace = flag_on(dflag), .gl_proc = gl_proc};
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
 	char *argv[] = {"/opt/lxtest/bench", NULL};
 	char src[1100], dst[1100];  // Documents/bench (pushed by devloop) replaces the rootfs copy, rootfs untouched
@@ -245,7 +255,7 @@ void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	snprintf(flag, sizeof flag, "%s/../strace", cache);
 	cfg = (struct lxk_config){.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
 	                          .strace = access(flag, F_OK) == 0,
-	                          .spawn = lxproc_spawn};
+	                          .spawn = lxproc_spawn, .gl_proc = gl_proc};
 	// A plain pthread, not the GCD worker this request runs on: pthread_kill (lxk's signal kick) is refused for
 	// workqueue threads, so a guest there could not be interrupted by signals.
 	pthread_t th;
@@ -283,7 +293,7 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	if (st) close(open(flag, O_CREAT | O_WRONLY, 0644)); else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
-	                         .present = spike_display_present};
+	                         .present = spike_display_present, .gl_proc = gl_proc};
 	spike_display_init();  // the guest's DRM mode = this window's size in pixels
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};

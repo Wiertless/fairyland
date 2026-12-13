@@ -28,4 +28,17 @@
 // stub) opens with `sub sp, sp, #k` and has `add sp, sp, #k` right after its pop: the entry then sees guest sp - k
 // as "guest sp", and resuming at the ldp with sp = that - 16 stays correct. [lxconv format v3]
 
+// Host calls from guest GL/EGL thunk libraries (gfx/thunk, M6). lx_thread at LX_THREAD_GL holds this process's
+// table of host function pointers (void *[LX_GL_SLOTS], lxk gl.c). A thunk loads slot idx and calls it directly
+// with the guest's own registers and stack (no svc, no register save): slot LX_GL_RESOLVE is
+// `void *resolve(unsigned idx, const char *name)`, which fills an empty slot (host eglGetProcAddress) and returns it;
+// a name the host lacks resolves to the function in slot LX_GL_MISSING (returns 0).
+// EGL entry points use indices LX_GL_EGL_BASE.., GL ones LX_GL_GL_BASE.. (gfx/thunkgen/thunkgen.py).
+#define LX_THREAD_GL 48
+#define LX_GL_RESOLVE 0
+#define LX_GL_MISSING 1
+#define LX_GL_EGL_BASE 2
+#define LX_GL_GL_BASE 1024
+#define LX_GL_SLOTS 8192
+
 #endif
