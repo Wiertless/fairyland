@@ -198,14 +198,16 @@ void lx_sysfs_touch(const char *guest_path);
 long lx_input_local(int n, int *fd_out);  // K_INPUT, server side
 long lk_input(int n, int *fd_out);
 long lx_input_ioctl(int n, unsigned long req, void *arg);
-// events.c: epoll (kqueue), timerfd, signalfd, memfd
+// events.c: epoll (kqueue), timerfd, signalfd, inotify, memfd
 #define LX_DEV_TIMERFD 100  // lx_file.tty of a timerfd (reads sum expirations)
 #define LX_DEV_SIGNALFD 101
 #define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (net.c)
-#define LX_DEV_EPOLL 103     // an epoll fd (a kqueue)
+#define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
+#define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
 void lx_epoll_closed(int host);  // fd.c: host fd is being closed
 long sys_events(long nr, struct lx_regs *r, int *handled);
 long lx_timerfd_read(int host, void *buf, size_t n);
+long lx_inotify_read(int host, void *buf, size_t n);
 int lx_signalfd_take(int sig);  // 1: a signalfd took the (blocked) signal
 void lx_events_closed(int host);
 void lx_input_sysfs(void);

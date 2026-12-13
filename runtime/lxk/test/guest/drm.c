@@ -90,6 +90,8 @@ int main(void) {
 	uint64_t pvals[4];
 	gc.modes = (uintptr_t)&m; gc.enc = (uintptr_t)encs; gc.props = (uintptr_t)pids; gc.vals = (uintptr_t)pvals;
 	if (IO(fd, 0xC05064A7, &gc) || !m.h[0] || !m.v[0] || m.vrefresh != 60) FAIL("mode");
+	struct { uint64_t value; uint32_t prop, conn; } dpms = {0, pids[0], conn_id};  // DPMS on (wlroots legacy modeset)
+	if (gc.nprops < 1 || IO(fd, 0xC01064AB, &dpms)) FAIL("set DPMS");
 	uint32_t enc[5] = {enc_id};
 	if (IO(fd, 0xC01464A6, enc) || enc[2] != crtc_id) FAIL("encoder");
 
@@ -127,6 +129,8 @@ int main(void) {
 
 	struct fb2 f = {.w = w, .h = h, .fmt = 0x34325258 /* XR24 */, .handles = {d.handle}, .pitches = {d.pitch}};
 	if (IO(fd, 0xC06864B8, &f) || !f.id) FAIL("addfb2");
+	struct { uint32_t handle, pad; } gc_ = {d.handle};  // wlroots drops the handle at once: the fb keeps the buffer
+	if (IO(fd, 0x40086409, &gc_)) FAIL("gem close");
 	struct crtc c = {.conns = (uintptr_t)&conn_id, .nconns = 1, .crtc_id = crtc_id, .fb_id = f.id, .valid = 1, .mode = m};
 	if (IO(fd, 0xC06864A2, &c)) FAIL("setcrtc");
 	struct crtc g = {.crtc_id = crtc_id};
@@ -146,8 +150,6 @@ int main(void) {
 
 	uint32_t id = f.id;
 	if (IO(fd, 0xC00464AF, &id)) FAIL("rmfb");
-	uint32_t hd = d.handle;
-	if (IO(fd, 0xC00464B4, &hd)) FAIL("destroy dumb");
 	printf("drm ok %ux%u\n", w, h);
 	return 0;
 }

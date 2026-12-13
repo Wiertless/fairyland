@@ -170,6 +170,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	switch (nr) {
 	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD) return lx_timerfd_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: RET(write(H(0), (const void *)A(1), A(2)));
@@ -317,7 +318,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			else if (ty < 0) strcpy(g, "/dev/ptmx");
 			else if (ty == LX_DEV_DRM) strcpy(g, "/dev/dri/card0");
 			else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, sizeof g, "/dev/input/event%d", ty - LX_DEV_INPUT);
-			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
 			else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 				snprintf(g, sizeof g, "%s", hp[rootlen] ? hp + rootlen : "/");
 			else snprintf(g, sizeof g, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
@@ -442,6 +443,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				int fl = fcntl(fd, F_GETFL);
 				RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
 			}
+			if (req == 0x541b && ty == LX_DEV_INOTIFY) { int n = 0; if (ioctl(fd, FIONREAD, &n)) return lx_err(errno); *(int *)A(2) = n; return 0; }
 			return ty < LX_DEV_TIMERFD ? lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2)) : -25;
 		}
 		if (ty > 0 && req == 0x540e) {  // TIOCSCTTY: remember it for /dev/tty opens in this process

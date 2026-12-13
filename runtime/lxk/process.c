@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/event.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,7 +77,8 @@ static void *watch(void *p) {  // one per child: its status pipe gets 4 bytes at
 	return NULL;
 }
 
-static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
+// nowait (waitid WNOWAIT): report the child but leave it waitable
+static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int nowait) {
 	struct lx_thread *t = lx_self();
 	pthread_mutex_lock(&cl);
 	for (;;) {
@@ -86,12 +88,11 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 			if (pid > 0 && c->pid != pid) continue;  // shortcut: pid 0 / < -1 (process groups) = any child
 			any = 1;
 			if (!c->done) continue;
-			*pp = c->next;
+			int r = c->pid, ws = c->ws;
+			if (!nowait) { *pp = c->next; free(c); }
 			pthread_mutex_unlock(&cl);
-			if (wstatus) *wstatus = c->ws;
+			if (wstatus) *wstatus = ws;
 			if (rusage) memset(rusage, 0, 144);
-			int r = c->pid;
-			free(c);
 			return r;
 		}
 		if (!any) { pthread_mutex_unlock(&cl); return -10; }  // ECHILD
@@ -165,8 +166,12 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		cr->sp = r->sp - 16;
 	}
 	int hfd[LX_MAXFD];
+	struct timespec z = {0, 0};
 	for (int i = 0; i < LX_MAXFD; i++) {
 		hfd[i] = lx_fd_host(i);
+		// epoll fds are kqueues, which XNU will not pass to another process (posix_spawn dup2 -> EBADF)
+		// shortcut: the fork child has no epoll fd at that number; fine for fork+exec, wrong for fork-and-keep-polling
+		if (hfd[i] >= 0 && kevent(hfd[i], NULL, 0, NULL, 0, &z) == 0) hfd[i] = -1;
 		if (hfd[i] >= 0) {
 			h->nfd = i + 1;
 			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
@@ -232,7 +237,7 @@ long lx_fork(struct lx_regs *r) {
 	int pid = lk_alloc_pid(0);
 	if (pid < 0) return pid;
 	long e = spawn_image(r, NULL, NULL, NULL, pid);
-	if (e < 0) lk_exit(pid);
+	if (e < 0) { LOG("[lxk] fork failed: %ld", e); lk_exit(pid); }
 	return e;
 }
 
@@ -464,7 +469,25 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 long sys_process(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	switch (nr) {
-	case 260: return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2], (void *)r->x[3]);
+	case 260: return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2], (void *)r->x[3], 0);
+	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1 (P_PGID 2 = any, as in wait4)
+		int idt = (int)r->x[0], opt = (int)r->x[3], ws = 0;
+		uint8_t *si = (uint8_t *)r->x[2];
+		if (idt < 0 || idt > 2 || !(opt & 4)) return -22;  // shortcut: only WEXITED (no WSTOPPED/WCONTINUED)
+		long pid = wait4_(idt == 1 ? (int)r->x[1] : -1, &ws, opt & 1, (void *)r->x[4], (opt & 0x1000000) != 0);
+		if (pid < 0) return pid;
+		if (si) {
+			memset(si, 0, 128);
+			if (pid > 0) {
+				int killed = (ws & 0x7f) != 0;
+				*(int32_t *)si = 17;                          // si_signo SIGCHLD
+				*(int32_t *)(si + 8) = killed ? 2 : 1;        // si_code CLD_KILLED / CLD_EXITED
+				*(int32_t *)(si + 16) = (int32_t)pid;         // si_pid
+				*(int32_t *)(si + 24) = killed ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
+			}
+		}
+		return 0;
+	}
 	case 173: return lx_ppid;  // getppid
 	}
 	*handled = 0;

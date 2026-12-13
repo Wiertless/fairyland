@@ -49,7 +49,8 @@ static struct modeinfo mode(void) {
 #define NGEM 256
 #define NFB 256
 static struct gem { int fd; uint64_t size; uint32_t w, h, pitch; } gems[NGEM];  // handle = index + 1; fd -1 = free
-static struct fb { uint32_t handle, w, h, pitch, format, offset; } fbs[NFB];   // fb id = index + 1; handle 0 = free
+// fd: the fb's own dup of the buffer file (Linux fbs hold a BO reference: wlroots GEM_CLOSEs right after ADDFB2)
+static struct fb { uint32_t handle, w, h, pitch, format, offset; int fd; } fbs[NFB];   // fb id = index + 1; handle 0 = free
 static struct card { ino_t ino; int evw; } cards[8];                            // event write end per open card
 static uint32_t cur_fb;                                                         // scanned out (this process's view)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -143,11 +144,9 @@ static uint32_t new_gem(int fd, uint64_t size, uint32_t w, uint32_t h, uint32_t 
 static long show(uint32_t id) {  // caller holds lock
 	struct fb *f = fb(id);
 	if (!f) return -2;
-	struct gem *g = gem(f->handle);
-	if (!g) return -2;
 	cur_fb = id;
 	uint32_t geo[5] = {f->w, f->h, f->pitch, f->format, f->offset};
-	return lk_drm_present(g->fd, geo);
+	return lk_drm_present(f->fd, geo);
 }
 
 static void put_ids(uint64_t ptr, uint32_t count, const uint32_t *ids, uint32_t n) {
@@ -290,6 +289,16 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		pr->count_enum = 0;  // shortcut: no enum names (wlroots reads plane type by value)
 		break;
 	}
+	case 0xC01064AB: {  // MODE_CONNECTOR_SETPROPERTY {u64 value; u32 prop_id, connector_id}: wlroots legacy DPMS
+		struct { uint64_t value; uint32_t prop, conn; } *sp = arg;
+		r = sp->conn == CONN_ID && sp->prop == PROP_DPMS && sp->value <= 3 ? 0 : -22;  // shortcut: display never sleeps
+		break;
+	}
+	case 0xC01864BA: {  // MODE_OBJ_SETPROPERTY {u64 value; u32 prop_id, obj_id, obj_type}
+		struct { uint64_t value; uint32_t prop, obj, type; } *sp = arg;
+		r = sp->obj == CONN_ID && sp->prop == PROP_DPMS && sp->value <= 3 ? 0 : -22;
+		break;
+	}
 	case 0xC02064B9: {  // MODE_OBJ_GETPROPERTIES
 		uint64_t *p = arg;
 		uint32_t pid[4];
@@ -320,7 +329,9 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		uint32_t i = 0;
 		while (i < NFB && fbs[i].handle) i++;
 		if (i == NFB) { r = -28; break; }
-		fbs[i] = (struct fb){u[6], u[1], u[2], u[3], u[5] == 32 ? formats[1] : formats[0], 0};
+		int d = fcntl(g->fd, F_DUPFD_CLOEXEC, 3);
+		if (d < 0) { r = lx_err(errno); break; }
+		fbs[i] = (struct fb){u[6], u[1], u[2], u[3], u[5] == 32 ? formats[1] : formats[0], 0, d};
 		u[0] = i + 1;
 		break;
 	}
@@ -330,7 +341,9 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		uint32_t i = 0;
 		while (i < NFB && fbs[i].handle) i++;
 		if (i == NFB) { r = -28; break; }
-		fbs[i] = (struct fb){u[5], u[1], u[2], u[9], u[3], u[13]};
+		int d = fcntl(g->fd, F_DUPFD_CLOEXEC, 3);
+		if (d < 0) { r = lx_err(errno); break; }
+		fbs[i] = (struct fb){u[5], u[1], u[2], u[9], u[3], u[13], d};
 		u[0] = i + 1;
 		break;
 	}
@@ -338,6 +351,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		struct fb *f = fb(u[0]);
 		if (!f) { r = -2; break; }
 		if (cur_fb == u[0]) cur_fb = 0;
+		close(f->fd);
 		f->handle = 0;
 		break;
 	}

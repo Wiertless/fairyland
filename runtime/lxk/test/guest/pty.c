@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -59,6 +60,7 @@ static pid_t child_on(int s, int m, int mode) {
 
 int main(void) {
 	alarm(30);
+	if (epoll_create1(EPOLL_CLOEXEC) < 0) FAIL("epoll");  // open while forking (labwc): a kqueue on Darwin
 	int m, s;
 	char name[64];
 	if (openpty(&m, &s, name, NULL, NULL)) FAIL("openpty: %s", strerror(errno));
@@ -86,7 +88,12 @@ int main(void) {
 	usleep(200000);  // the child is reading
 	if (write(m, "\x04", 1) != 1) FAIL("write ^D");
 	if (expect(m, "eof:0")) FAIL("^D: [%s]", got);
-	waitpid(c, &ws_, 0);
+	// waitid (labwc's spawn): WNOWAIT leaves the child waitable for the waitpid after it
+	siginfo_t si = {0};
+	if (waitid(P_PID, c, &si, WEXITED | WNOWAIT) || si.si_pid != c || si.si_signo != SIGCHLD || si.si_code != CLD_EXITED)
+		FAIL("waitid: pid %d signo %d code %d", si.si_pid, si.si_signo, si.si_code);
+	if (waitpid(c, &ws_, 0) != c) FAIL("waitpid after WNOWAIT");
+	if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG) != -1 || errno != ECHILD) FAIL("waitid ECHILD");
 	printf("pty ok\n");
 	return 0;
 }
