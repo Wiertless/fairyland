@@ -52,7 +52,7 @@ t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
 # vDSO: musl's clock_gettime (date's time()) never reaches lxk as a syscall, and tells the host's time
-got=$("$run" "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
+got=$("$run" -s "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
 if [ -n "$got" ] && [ $((got - $(date +%s))) -le 2 ] && [ $(($(date +%s) - got)) -le 2 ] && ! grep -q 'clock_gettime(113)' "$w/err" &&
    grep -q '\] writev*(6[46])' "$w/err"; then echo "PASS vdso clock_gettime"  # strace on: output logged, clock_gettime not
 else echo "FAIL vdso clock_gettime ($got)"; grep -E 'clock_gettime|vdso|write' "$w/err" | head -5; fail=1; fi

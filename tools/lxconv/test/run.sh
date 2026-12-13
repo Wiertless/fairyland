@@ -87,7 +87,10 @@ for line in sys.stdin:
     print(("PASS" if ok else "FAIL") + f" spalign stub {n} ({path.rsplit(".", 1)[1]})")
     fail |= not ok
 sys.exit(fail)' || fail=1
-if r=$($q "$h" --stomp=50 "$out/spalign.lx" 2>&1); then echo "PASS spalign run: $r" | head -1; else echo "FAIL spalign run (exit $?): $r"; fail=1; fi
+# keep_* sites leave sp unaligned for lxk's SIGBUS fallback (signal.c sp_align_fixup); the harness has none, and
+# real arm64 hardware (unlike qemu) faults on them
+if [ "$(uname -m)" = aarch64 ] && [ -z "$q" ]; then echo "SKIP spalign run (native arm64: needs lxk's sp fixup)"
+elif r=$($q "$h" --stomp=50 "$out/spalign.lx" 2>&1); then echo "PASS spalign run: $r" | head -1; else echo "FAIL spalign run (exit $?): $r"; fail=1; fi
 # SVE (harness only)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"
