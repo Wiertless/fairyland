@@ -280,8 +280,14 @@ static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp)
 		*lenp = 8;
 		return 0;
 	}
-	case OPT_PEERCRED: {  // shortcut: the peer's guest pid is unknown (it may be in another process): pid 0, root
+	case OPT_PEERCRED: {  // root inside the guest; pid: Darwin's LOCAL_PEERPID mapped to the guest pid running there.
+		// Like Linux, a socketpair reports its creator (glycin's D-Bus server checks this, pid 0 failed it) [VERIFY on iOS]
+		pid_t hp = 0;
+		socklen_t pl = sizeof hp;
 		int32_t cred[3] = {0, 0, 0};
+		if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
+			cred[0] = hp == getpid() ? (int32_t)lx_getpid() : (int32_t)lk_peerpid(hp);
+		if (!cred[0]) cred[0] = (int32_t)lx_getpid();  // unknown: socketpair semantics (the creator, usually us)
 		uint32_t n = *lenp < 12 ? *lenp : 12;
 		memcpy(val, cred, n);
 		*lenp = 12;

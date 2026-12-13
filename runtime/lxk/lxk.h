@@ -193,6 +193,7 @@ long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
 void lk_exit(int pid);
+long lk_peerpid(int hpid);  // guest pid running in host process hpid, 0 if none
 void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server

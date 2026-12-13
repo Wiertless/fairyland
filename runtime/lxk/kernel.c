@@ -19,7 +19,7 @@ int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
-       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE };
+       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -60,7 +60,7 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 
 // ---- server ----
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects)
-struct kproc { int pid, ppid, pgid, sid, conn; uint64_t queued; };
+struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued; };  // hpid: host process (HELLO / root), 0 unknown
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
@@ -79,7 +79,7 @@ static int srv_alloc(int ppid, int thread, int conn) {
 			procs = realloc(procs, sizeof *procs * (size_t)capprocs);
 		}
 		struct kproc *p = find(ppid);
-		procs[nprocs++] = (struct kproc){pid, ppid, p ? p->pgid : pid, p ? p->sid : pid, conn, 0};
+		procs[nprocs++] = (struct kproc){pid, ppid, p ? p->pgid : pid, p ? p->sid : pid, conn, conn == -1 ? getpid() : 0, 0};
 	}
 	pthread_mutex_unlock(&sl);
 	return pid;
@@ -159,6 +159,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		struct kproc *p = find((int)m->a);
 		if (p) {
 			p->conn = conn;
+			p->hpid = (int)m->b;
 			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s);
 			p->queued = 0;
 		}
@@ -173,6 +174,13 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
 	case K_INPUT: return lx_input_local((int)m->a, fd_out);
 	case K_DRMSIZE: return lx_drm_size_local();
+	case K_PEERPID: {  // host pid -> guest pid of the process running there (newest if several)
+		pthread_mutex_lock(&sl);
+		long r = 0;
+		for (int i = 0; i < nprocs; i++) if (procs[i].hpid == (int)m->a && procs[i].pid > r) r = procs[i].pid;
+		pthread_mutex_unlock(&sl);
+		return r;
+	}
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
 	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
 		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
@@ -288,7 +296,7 @@ void lx_kernel_client_init(int fd, int pid) {
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
 	pthread_create(&th, &at, reader, (void *)(intptr_t)fd);
 	pthread_attr_destroy(&at);
-	struct kmsg m = {.type = K_HELLO, .a = pid};
+	struct kmsg m = {.type = K_HELLO, .a = pid, .b = getpid()};
 	request(&m, NULL);
 }
 
@@ -300,6 +308,7 @@ long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NU
 long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return request(&m, NULL); }
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
 void lk_pending(int pid) { struct kmsg m = {.type = K_PENDING, .a = pid}; request(&m, NULL); }
+long lk_peerpid(int hpid) { struct kmsg m = {.type = K_PEERPID, .a = hpid}; return request(&m, NULL); }
 void lk_exit(int pid) { struct kmsg m = {.type = K_EXIT, .a = pid}; request(&m, NULL); }
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};
