@@ -77,7 +77,7 @@ if [ -x "$w/root/usr/bin/labwc" ]; then
   # outer limit (host side, macOS has no timeout(1)): after 60 s kill lxkrun's whole process group (guest children too)
   # output to a file, not $(...): guests that setsid (foot) leave the group and would keep a pipe open forever
   perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV } $SIG{ALRM} = sub { kill "KILL", -$p };
-    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
+    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" -s "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
     export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 HOME=/root;
     timeout 20 labwc -d -s "foot sh -c \"echo foot-up > /tmp/foot-up; sleep 8\""; cat /tmp/foot-up' >"$w/out" 2>"$w/err"
   # leftovers in other sessions; fork children run as "<resolved path>/lxkrun --fork-child", not always "$run"
@@ -86,7 +86,13 @@ if [ -x "$w/root/usr/bin/labwc" ]; then
   if grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -q foot-up; then
     echo "PASS desktop: $(grep -c '\[lxkrun\] present' "$w/err") present log lines, foot started"
   else
-    echo "FAIL desktop"; printf '%s\n' "$got" | tail -5; grep -vE '^\[lxk\] (lxconv|arena)' "$w/err" | tail -60; fail=1
+    echo "FAIL desktop"; printf '%s\n' "$got" | tail -5
+    grep -vE '^\[lxk\] (lxconv|arena)|^\[lxk [0-9]' "$w/err" | tail -40
+    # strace (-s): where each guest process/thread stopped
+    for id in $(grep -oE '^\[lxk [0-9]+/[0-9]+\]' "$w/err" | sort -u | tr -d '[]' | cut -d' ' -f2); do
+      echo "-- $id"; grep -F "[lxk $id]" "$w/err" | grep -vE 'clock_gettime|rt_sigprocmask' | tail -6 | cut -c1-200
+    done
+    fail=1
   fi
 fi
 [ $fail = 0 ] && echo "lxk: all passed"

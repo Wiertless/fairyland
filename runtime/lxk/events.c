@@ -553,6 +553,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		unlink(p);
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}
+	case 223: return 0;   // fadvise64: advice only
 	case 47: return -95;  // fallocate: EOPNOTSUPP (posix_fallocate callers fall back to ftruncate)
 	case 26: return inotify_init_((int)A(0));  // inotify_init1(flags)
 	case 27: {  // inotify_add_watch(fd, path, mask)
