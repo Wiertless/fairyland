@@ -26,7 +26,7 @@ int lx_fd_is_tty(int g) { int t = lx_fd_tty(g); return t > 0 && t < LX_DEV_DRM; 
 
 static void release(struct lx_file *f) {  // caller holds lock
 	if (f->dir) closedir(f->dir);  // owns a dup of host
-	if (f->host >= 0) close(f->host);
+	if (f->host >= 0) { lx_epoll_closed(f->host); close(f->host); }
 	*f = (struct lx_file){.host = -1};
 }
 

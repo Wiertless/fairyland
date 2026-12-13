@@ -28,65 +28,98 @@ struct l_epoll_event { uint32_t events, pad; uint64_t data; };  // arm64: not pa
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- epoll ----
-// Registrations per epoll instance (kqueue fd) for EEXIST/ENOENT and to know which filters to remove.
+// Registrations per epoll instance (kqueue fd): EEXIST/ENOENT, the requested events (results are filtered by
+// them), the data, and which filters to remove. EPOLLIN/PRI/RDHUP -> EVFILT_READ, EPOLLOUT -> EVFILT_WRITE.
+// Own lock: fd.c calls lx_epoll_closed with its lock held.
 #define NREG 4096
-static struct reg { int kq, fd; uint32_t events; } regs[NREG];
+static struct reg { int kq, fd; uint32_t events; uint64_t data; } regs[NREG];
 static int nregs;
+static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
+#define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
 
-static struct reg *find_reg(int kq, int fd) {  // caller holds lock
+static struct reg *find_reg(int kq, int fd) {  // caller holds eplock
 	for (int i = 0; i < nregs; i++) if (regs[i].kq == kq && regs[i].fd == fd) return &regs[i];
 	return NULL;
 }
 
-static void forget_kq(int kq) {  // caller holds lock: a closed epoll fd's number may come back as a new kqueue
-	for (int i = 0; i < nregs; i++) if (regs[i].kq == kq) regs[i--] = regs[--nregs];
+// A host fd is being closed (fd.c): kqueue drops its knotes, so drop our entries too (and an epoll fd's own).
+// shortcut: Linux keeps a registration until the last dup of the file closes; here closing the registered guest
+// fd ends it even if a dup is still open (each guest fd has its own host fd). Upgrade if a loop relies on it.
+void lx_epoll_closed(int host) {
+	pthread_mutex_lock(&eplock);
+	for (int i = 0; i < nregs; i++) if (regs[i].kq == host || regs[i].fd == host) regs[i--] = regs[--nregs];
+	pthread_mutex_unlock(&eplock);
 }
 
 static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev) {
-	pthread_mutex_lock(&lock);
-	struct reg *g = find_reg(kq, fd);
-	long rc = 0;
-	// shortcut: ADD over an existing registration replaces it instead of EEXIST: closing an fd drops its knotes
-	// but not our entry, and fd numbers are reused at once (no close hook per epoll set).
-	if (op != 1 && !g) rc = -2;                // ENOENT
-	else if (op == 1 && nregs == NREG) rc = -28;
-	if (rc) { pthread_mutex_unlock(&lock); return rc; }
+	struct stat st;
+	if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;  // EPERM: not pollable
 	uint32_t want = op == 2 ? 0 : ev->events;
+	pthread_mutex_lock(&eplock);
+	struct reg *g = find_reg(kq, fd);
+	long rc = op == 1 ? (g ? -17 : nregs == NREG ? -28 : 0) : g ? 0 : -2;  // EEXIST, ENOSPC, ENOENT
+	if (rc) { pthread_mutex_unlock(&eplock); return rc; }
+	// MOD drops and re-adds the filters: EV_CLEAR / EV_DISPATCH cannot be changed on an existing knote.
+	// shortcut: events without IN/PRI/RDHUP/OUT (only HUP/ERR wanted) add no filter, so they report nothing.
 	uint16_t fl = (want & EPOLLET ? EV_CLEAR : 0) | (want & EPOLLONESHOT ? EV_DISPATCH : 0);
-	void *ud = op == 2 ? NULL : (void *)(uintptr_t)ev->data;
-	struct kevent ch[2];
+	struct kevent ch[4];
 	int n = 0;
-	int rd = (want & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)) != 0, wr = (want & EPOLLOUT) != 0;
-	int had_rd = g && (g->events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP)), had_wr = g && (g->events & EPOLLOUT);
-	if (rd) EV_SET(&ch[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE | fl, 0, 0, ud);
-	else if (had_rd) EV_SET(&ch[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-	if (wr) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | fl, 0, 0, ud);
-	else if (had_wr) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+	if (g && RD(g->events)) EV_SET(&ch[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+	if (g && (g->events & EPOLLOUT)) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+	if (RD(want)) EV_SET(&ch[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE | fl, 0, 0, NULL);
+	if (want & EPOLLOUT) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | fl, 0, 0, NULL);
 	for (int i = 0; i < n; i++)  // one at a time: a failed delete must not drop the add
 		if (kevent(kq, &ch[i], 1, NULL, 0, NULL) < 0 && !(ch[i].flags & EV_DELETE)) rc = lx_err(errno);
-	if (!rc) {
-		if (op == 2) *g = regs[--nregs];
-		else if (g) g->events = want;
-		else regs[nregs++] = (struct reg){kq, fd, want};
+	if (op == 2 || (rc && g)) *g = regs[--nregs];
+	else if (!rc) {
+		if (!g) g = &regs[nregs++];
+		*g = (struct reg){kq, fd, want, ev->data};
 	}
-	pthread_mutex_unlock(&lock);
+	pthread_mutex_unlock(&eplock);
 	return rc;
 }
 
+// One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
 static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
+	static const struct timespec zero;
 	struct kevent kev[64];
-	int n = kevent(kq, NULL, 0, kev, max < 64 ? max : 64, ts);
-	if (n < 0) return lx_err(errno);
 	int m = 0;
-	for (int i = 0; i < n; i++) {
-		uint32_t e = kev[i].filter == EVFILT_READ ? EPOLLIN : kev[i].filter == EVFILT_WRITE ? EPOLLOUT : 0;
-		if (kev[i].flags & EV_EOF) e |= EPOLLHUP | (kev[i].filter == EVFILT_READ ? EPOLLRDHUP : 0);
-		if (kev[i].flags & EV_ERROR) e = EPOLLERR;
-		int j = 0;
-		while (j < m && !(out[j].data == (uint64_t)(uintptr_t)kev[i].udata && out[j].pad == (uint32_t)kev[i].ident)) j++;
-		if (j == m) out[m++] = (struct l_epoll_event){0, (uint32_t)kev[i].ident, (uint64_t)(uintptr_t)kev[i].udata};
-		out[j].events |= e;
+	for (int first = 1;; first = 0) {  // after the first batch, poll for the rest without blocking
+		int want = max - m < 64 ? max - m : 64;
+		int n = kevent(kq, NULL, 0, kev, want, first ? ts : &zero);
+		if (n < 0) { if (!first) break; return lx_err(errno); }
+		pthread_mutex_lock(&eplock);
+		for (int i = 0; i < n; i++) {
+			int fd = (int)kev[i].ident, eof = (kev[i].flags & EV_EOF) != 0;
+			struct reg *g = find_reg(kq, fd);
+			if (!g) continue;  // deleted or closed since the event was queued
+			struct stat st;
+			int sock = eof && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
+			uint32_t e;
+			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
+			// OUT|ERR; a socket whose peer closed is IN|RDHUP|HUP (shortcut: also after a mere shutdown(SHUT_WR),
+			// where Linux gives no HUP: kqueue's EV_EOF does not tell the two apart).
+			if (kev[i].filter == EVFILT_READ)
+				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
+				    (eof ? EPOLLHUP | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
+			else e = EPOLLOUT | (eof ? (sock ? EPOLLHUP : EPOLLERR) : 0);
+			e &= g->events | EPOLLHUP | EPOLLERR;  // HUP and ERR are always reported
+			if (!e) continue;
+			int j = 0;
+			while (j < m && out[j].pad != (uint32_t)fd) j++;
+			if (j == m) out[m++] = (struct l_epoll_event){0, (uint32_t)fd, g->data};
+			out[j].events |= e;
+			if (g->events & EPOLLONESHOT) {  // disarm the whole registration, not only the filter that fired
+				struct kevent d[2];
+				int k = 0;
+				if (RD(g->events)) EV_SET(&d[k++], fd, EVFILT_READ, EV_DISABLE, 0, 0, NULL);
+				if (g->events & EPOLLOUT) EV_SET(&d[k++], fd, EVFILT_WRITE, EV_DISABLE, 0, 0, NULL);
+				for (int x = 0; x < k; x++) kevent(kq, &d[x], 1, NULL, 0, NULL);
+			}
+		}
+		pthread_mutex_unlock(&eplock);
+		if (n < want || m == max) break;
 	}
 	for (int j = 0; j < m; j++) out[j].pad = 0;
 	return m;
@@ -254,27 +287,30 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	switch (nr) {
 	case 20: {  // epoll_create1
+		if (A(0) & ~02000000ul) return -22;
 		int kq = kqueue();
 		if (kq < 0) return lx_err(errno);
-		pthread_mutex_lock(&lock);
-		forget_kq(kq);
-		pthread_mutex_unlock(&lock);
-		return lx_fd_install(kq, 0, -1, (A(0) & 02000000) != 0, 0);
+		lx_epoll_closed(kq);  // the number may still carry entries of an fd closed outside fd.c
+		return lx_fd_install(kq, 0, -1, (A(0) & 02000000) != 0, LX_DEV_EPOLL);
 	}
 	case 21: {  // epoll_ctl(epfd, op, fd, event)
 		int kq = lx_fd_host((int)A(0)), h = lx_fd_host((int)A(2));
 		if (kq < 0 || h < 0) return -9;
-		if (A(1) < 1 || A(1) > 3) return -22;
+		if (lx_fd_tty((int)A(0)) != LX_DEV_EPOLL || A(0) == A(2) || A(1) < 1 || A(1) > 3) return -22;
+		if (A(1) != 2 && !A(3)) return -14;
 		return epoll_ctl_(kq, (int)A(1), h, (const struct l_epoll_event *)A(3));
 	}
-	case 22: case 441: {  // epoll_pwait(epfd, events, max, timeout ms, sigmask), epoll_pwait2 (timespec timeout)
+	case 22: case 441: {  // epoll_pwait(epfd, events, max, timeout ms, sigmask, size), epoll_pwait2 (timespec timeout)
 		int kq = lx_fd_host((int)A(0));
 		if (kq < 0) return -9;
+		if (lx_fd_tty((int)A(0)) != LX_DEV_EPOLL || (int)A(2) <= 0) return -22;
 		struct timespec ts, *tp = NULL;
 		if (nr == 22 && (int)A(3) >= 0) { ts = (struct timespec){(int)A(3) / 1000, (long)((int)A(3) % 1000) * 1000000}; tp = &ts; }
 		if (nr == 441 && A(3)) { ts = *(const struct timespec *)A(3); tp = &ts; }
-		// shortcut: the temporary sigmask is not applied (event loops pass NULL)
-		return epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);
+		const uint64_t *mask = (const uint64_t *)A(4);
+		long v = lx_sigmask_begin(mask, A(5));
+		if (!v) v = epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);
+		return lx_sigmask_end(mask, v);
 	}
 	case 85: return timerfd_create_((int)A(0), (int)A(1));  // timerfd_create(clockid, flags)
 	case 86: {                                   // timerfd_settime(fd, flags, new, old)
