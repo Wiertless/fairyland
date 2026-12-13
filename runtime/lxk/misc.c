@@ -1,5 +1,6 @@
 // Identity, time, random, limits, and the signal/process calls that are stubs until M2's later steps.
 #include "lxk.h"
+#include <sys/resource.h>
 #include <errno.h>
 #include <poll.h>
 #include <sched.h>
@@ -58,6 +59,15 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 172: return lx_getpid();
 	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
 	case 158: return 0;        // getgroups
+	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
+		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
+		static int nice_;
+		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
+		if (nr == 141) return 20 - nice_;
+		int v = (int)r->x[2] < -20 ? -20 : (int)r->x[2] > 19 ? 19 : (int)r->x[2];
+		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) { setpriority(PRIO_PROCESS, 0, v); nice_ = v; }
+		return 0;
+	}
 	// setregid, setgid, setreuid, setuid, setresuid, setresgid, setfsuid, setfsgid, setgroups
 	// shortcut: one identity (root); set*id succeeds and changes nothing, so privilege drops (sshd, su) are no-ops.
 	case 143: case 144: case 145: case 146: case 147: case 149: case 151: case 152: case 159: return 0;

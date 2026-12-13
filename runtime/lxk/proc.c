@@ -123,7 +123,7 @@ long lx_proc_open(const char *g) {
 		getloadavg(l, 3);
 		fprintf(f, "%.2f %.2f %.2f 1/1 %d\n", l[0], l[1], l[2], getpid());
 	} else if (!strcmp(p, "mounts") || !strcmp(p, "self/mounts"))
-		fprintf(f, "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n");
+		fprintf(f, "/dev/root / ext4 rw,relatime 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n");  // not "rootfs": df hides that
 	else if (!strcmp(p, "filesystems")) fprintf(f, "nodev\tproc\n\text4\n");
 	else if (!strcmp(p, "sys/kernel/overflowuid") || !strcmp(p, "sys/kernel/overflowgid")) fprintf(f, "65534\n");
 	else if (!strcmp(p, "sys/kernel/osrelease")) fprintf(f, "6.6.0-fairyland\n");

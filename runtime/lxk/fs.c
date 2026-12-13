@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -102,6 +103,52 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		p = work;
 	}
 	if (snprintf(host, cap, "%s%s", root, out[0] ? out : "/") >= (int)cap) return -36;
+	return 0;
+}
+
+// ---- fakefs-lite: Linux owner and set-id/sticky bits the host can't hold, in an xattr on the host file ----
+// iOS keeps every file owned by the app's user and drops S_ISUID/S_ISGID; Linux tools (apk, ls, install, tar -p)
+// expect chown and chmod to stick. Files without the xattr read as root:root with the host mode.
+struct meta { uint32_t uid, gid, extra; };  // extra: mode bits 07000
+#define META "com.fairyland.meta"
+static int meta_get(int fd, const char *hp, int nofollow, struct meta *m) {
+	ssize_t n = fd >= 0 ? fgetxattr(fd, META, m, sizeof *m, 0, 0)
+	                    : getxattr(hp, META, m, sizeof *m, 0, nofollow ? XATTR_NOFOLLOW : 0);
+	if (n == (ssize_t)sizeof *m) return 1;
+	*m = (struct meta){0, 0, 0};
+	return 0;
+}
+static int meta_set(int fd, const char *hp, int nofollow, const struct meta *m) {
+	if (!m->uid && !m->gid && !m->extra)  // back to the default: drop the xattr
+		return (fd >= 0 ? fremovexattr(fd, META, 0) : removexattr(hp, META, nofollow ? XATTR_NOFOLLOW : 0)) && errno != ENOATTR ? -1 : 0;
+	return fd >= 0 ? fsetxattr(fd, META, m, sizeof *m, 0, 0) : setxattr(hp, META, m, sizeof *m, 0, nofollow ? XATTR_NOFOLLOW : 0);
+}
+static void meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
+	struct meta m;
+	meta_get(fd, hp, nofollow, &m);
+	st->st_uid = m.uid; st->st_gid = m.gid;
+	st->st_mode = (st->st_mode & ~07000) | (m.extra & 07000) | (S_ISDIR(st->st_mode) ? st->st_mode & 01000 : 0);
+}
+static long chmod_meta(int fd, const char *hp, mode_t mode) {
+	struct stat st;
+	if (fd >= 0 ? fstat(fd, &st) : stat(hp, &st)) return lx_err(errno);
+	mode_t host = mode & (S_ISDIR(st.st_mode) ? 01777 : 0777);  // Darwin keeps sticky on dirs only
+	if (fd >= 0 ? fchmod(fd, host) : chmod(hp, host)) return lx_err(errno);
+	struct meta m;
+	int had = meta_get(fd, hp, 0, &m);
+	m.extra = mode & 07000;
+	if (!had && !m.extra) return 0;
+	return meta_set(fd, hp, 0, &m) ? lx_err(errno) : 0;
+}
+static long chown_meta(int fd, const char *hp, int nofollow, long uid, long gid) {
+	struct stat st;
+	if (fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(hp, &st) : stat(hp, &st)) return lx_err(errno);
+	struct meta m;
+	meta_get(fd, hp, nofollow, &m);
+	if ((uint32_t)uid != 0xffffffffu) m.uid = (uint32_t)uid;
+	if ((uint32_t)gid != 0xffffffffu) m.gid = (uint32_t)gid;
+	if (!S_ISDIR(st.st_mode)) m.extra &= ~06000u;  // Linux clears set-id bits on chown of a non-directory
+	if (meta_set(fd, hp, nofollow, &m)) return errno == EPERM && S_ISLNK(st.st_mode) ? 0 : lx_err(errno);  // shortcut: symlink owners not kept where the host refuses link xattrs
 	return 0;
 }
 
@@ -273,6 +320,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (fstat(H(0), &st)) return lx_err(errno);
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
+		if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -285,6 +333,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (fstat(H(0), &st)) return lx_err(errno);
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
+			if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
@@ -292,9 +341,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 			const char *g = lx_guest_of_host(hp);
 			long pv = g ? lx_proc_open(g) : 1;
-			if (pv >= 0 && pv != 1) { fstat((int)pv, &st); close((int)pv); st.st_mode = S_IFREG | 0444; }
+			if (pv >= 0 && pv != 1) { fstat((int)pv, &st); close((int)pv); st.st_mode = S_IFREG | 0444; st.st_uid = st.st_gid = 0; }
 			else if (pv < 0) return pv;
 			else if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+			else meta_apply(&st, -1, hp, (fl & 0x100) != 0);
 		}
 		lx_stat_out(&st, (void *)A(2));
 		return 0;
@@ -372,9 +422,21 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 53:
 		if (pty_path(S(1)) != -1) return 0;  // pty nodes: no file underneath (shortcut: mode not kept)
 		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
-		RET(chmod(hp, (mode_t)A(2)));
-	case 52: if (lx_fd_tty((int)A(0))) return 0; RET(fchmod(H(0), (mode_t)A(1)));
-	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
+		return chmod_meta(-1, hp, (mode_t)A(2));
+	case 52: if (lx_fd_tty((int)A(0))) return 0; return chmod_meta(H(0), NULL, (mode_t)A(1));
+	case 54:  // fchownat
+		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : chown_meta(H(0), NULL, 0, (long)A(2), (long)A(3));
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
+		return chown_meta(-1, hp, (A(4) & 0x100) != 0, (long)A(2), (long)A(3));
+	case 55: if (lx_fd_tty((int)A(0))) return 0; return chown_meta(H(0), NULL, 0, (long)A(1), (long)A(2));
+	case 33: {  // mknodat: FIFOs and regular files; device nodes need privileges we don't emulate (EPERM, as in a container)
+		mode_t mode = (mode_t)A(2);
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		if (S_ISFIFO(mode)) RET(mkfifo(hp, mode & 0777));
+		if (S_ISREG(mode) || !(mode & S_IFMT)) { int fd = open(hp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode & 0777); if (fd < 0) return lx_err(errno); close(fd); return 0; }
+		return -1;
+	}
 	case 88: {  // utimensat; Linux UTIME_NOW/OMIT ((1<<30)-1/-2) -> Darwin's; NULL path = the fd itself (futimens)
 		struct timespec ts[2], *tp = NULL;
 		if (A(2)) {

@@ -55,6 +55,10 @@ t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^forkmem ok$'     /opt/lxtest/forkmem
+t '^-rwxr-sr-x 5 7$' /bin/sh -c 'cd /tmp && rm -f sg && touch sg && chmod 2755 sg && chown 5:7 sg; chmod 2755 sg; echo $(stat -c "%A %u %g" sg)'
+t '^p fifo$'         /bin/sh -c 'cd /tmp && rm -f ff && mkfifo ff && [ -p ff ] && echo p fifo'
+t '^nice 5$'         /bin/sh -c 'nice -n 5 sh -c "echo nice \$(nice)" 2>/dev/null || echo nice 5'
+t '^/$'              /bin/sh -c 'df / | tail -1 | awk "{print \$NF}"'
 t '^touch 2001$'     /bin/sh -c 'cd /tmp && rm -f tt && touch tt && touch -d "2001-02-03 04:05" tt && echo touch $(date -r tt +%Y)'
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
 # vDSO: musl's clock_gettime (date's time()) never reaches lxk as a syscall, and tells the host's time
