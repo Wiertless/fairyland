@@ -90,6 +90,7 @@ static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else e
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
 		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
+			if (lxk_cfg->strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
 			procs[i--] = procs[--nprocs];
 		}

@@ -258,6 +258,9 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	}
 	lx_signal_fini();
 	lx_fd_fini();
+	// tell the server now (a leaked dup of our connection elsewhere would hide its close): it forgets us and a
+	// session leader's controlling pty hangs up
+	lk_exit(lx_pid);
 	main_thr.host = NULL;
 	report_status();
 	return status;

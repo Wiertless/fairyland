@@ -210,6 +210,7 @@ static void *pump(void *arg) {
 			}
 		}
 	}
+	if (lxk_cfg->strace) LOG("[lxk] pty %d: hangup (sid %d pgrp %d)", id, T->sid, T->pgrp);
 	// hangup: slave readers see EOF, the foreground group SIGHUP (shortcut: not the session leader separately)
 	shutdown(T->ui_fd, SHUT_RDWR);
 	pthread_mutex_lock(&tlock);
@@ -229,7 +230,10 @@ static void *pump(void *arg) {
 void lx_tty_session_exit(int sid) {
 	pthread_mutex_lock(&tlock);
 	for (int i = 1; i < NTTY; i++)
-		if (ttys[i].used && ttys[i].master >= 0 && ttys[i].sid == sid) shutdown(ttys[i].guest_fd, SHUT_RDWR);
+		if (ttys[i].used && ttys[i].master >= 0 && ttys[i].sid == sid) {
+			if (lxk_cfg->strace) LOG("[lxk] pty %d: session %d ended, hangup", i, sid);
+			shutdown(ttys[i].guest_fd, SHUT_RDWR);
+		}
 	pthread_mutex_unlock(&tlock);
 }
 
@@ -355,6 +359,7 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 	case 0x5429: *(int32_t *)arg = T->sid; return 0;   // TIOCGSID
 	case 0x5410: T->pgrp = *(int32_t *)arg; return 0;  // TIOCSPGRP (shortcut: no SIGTTOU / same-session check)
 	case 0x540e:  // TIOCSCTTY: a pty becomes the caller's controlling tty (it just called setsid: pgrp = sid = it)
+		if (lxk_cfg->strace) LOG("[lxk] pty %d: TIOCSCTTY by %d", id, caller);
 		if (id > 0 && caller > 0) T->pgrp = T->sid = caller;
 		return 0;
 	case 0x5422: return 0;  // TIOCNOTTY
