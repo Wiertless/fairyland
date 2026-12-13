@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #ifndef BENCH_NATIVE
@@ -121,12 +124,47 @@ static void b_sys(void) {
 	for (long i = 0; i < n; i++) sink += (uint64_t)getppid();  // a real syscall on both (musl and Darwin don't cache it)
 	t = now() - t;
 	out("syscall-getppid", t / n * 1e9, "ns");
+	t = now();
+	for (long i = 0; i < n; i++) sink += (uint64_t)getpid();
+	t = now() - t;
+	out("getpid", t / n * 1e9, "ns");
 	struct timespec ts;
 	t = now();
 	for (long i = 0; i < n; i++) { clock_gettime(CLOCK_MONOTONIC, &ts); sink += (uint64_t)ts.tv_nsec; }
 	t = now() - t;
 	out("clock_gettime", t / n * 1e9, "ns");
-	int fd = open("/dev/zero", O_RDONLY);
+	t = now();
+	for (long i = 0; i < n; i++) { clock_gettime(CLOCK_REALTIME, &ts); sink += (uint64_t)ts.tv_nsec; }
+	t = now() - t;
+	out("clock_realtime", t / n * 1e9, "ns");
+	struct timeval tv;
+	t = now();
+	for (long i = 0; i < n; i++) { gettimeofday(&tv, NULL); sink += (uint64_t)tv.tv_usec; }
+	t = now() - t;
+	out("gettimeofday", t / n * 1e9, "ns");
+	t = now();
+	for (long i = 0; i < n; i++) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); sink += (uint64_t)ts.tv_nsec; }
+	t = now() - t;
+	out("clock_cputime", t / n * 1e9, "ns");
+	t = now();
+	for (long i = 0; i < n; i++) sched_yield();
+	t = now() - t;
+	out("sched_yield", t / n * 1e9, "ns");
+#ifndef BENCH_NATIVE
+	static int fw;
+	t = now();
+	for (long i = 0; i < n; i++) sink += (uint64_t)syscall(SYS_futex, &fw, 1 | 128, 1);  // FUTEX_WAKE_PRIVATE, no waiters
+	t = now() - t;
+	out("futex-wake-0", t / n * 1e9, "ns");
+#endif
+	int fd = open("/dev/null", O_WRONLY);
+	const long m0 = 300000;
+	t = now();
+	for (long i = 0; i < m0; i++) sink += (uint64_t)write(fd, "x", 1);
+	t = now() - t;
+	close(fd);
+	out("write-null-1B", t / m0 * 1e9, "ns");
+	fd = open("/dev/zero", O_RDONLY);
 	char c;
 	const long m = 300000;
 	t = now();
@@ -207,8 +245,10 @@ static void b_proc(void) {
 }
 #endif
 
+static int sys_only;  // `bench sys`: syscall lines only (CI)
 int bench_main(void (*e)(const char *)) {
 	emit = e;
+	if (sys_only) { b_sys(); return 0; }
 	b_int();
 	b_fp();
 	b_mem();
@@ -223,5 +263,5 @@ int bench_main(void (*e)(const char *)) {
 
 #ifndef BENCH_NATIVE
 static void put(const char *s) { puts(s); fflush(stdout); }
-int main(void) { return bench_main(put); }
+int main(int argc, char **argv) { sys_only = argc > 1 && !strcmp(argv[1], "sys"); return bench_main(put); }
 #endif

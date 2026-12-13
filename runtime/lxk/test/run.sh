@@ -48,6 +48,8 @@ t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
+# syscall costs in the log (informational, never fails the run): "bench <name> <value> <unit>"
+"$run" "$w/root" "$w/cache" /opt/lxtest/bench sys 2>/dev/null | grep '^bench '
 
 # interactive sh on the lxk tty: line editing, ^C interrupting a builtin read, ^D ending one, then exit
 tt() {  # tt WANT SCRIPT CMD...
