@@ -32,6 +32,7 @@ t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^events ok$'            /opt/lxtest/events
 t '^spalign ok$'           /opt/lxtest/spalign
+t '^vdso ok$'              /opt/lxtest/vdso
 t '^script /tmp/s.sh arg$' /bin/sh -c 'printf "#!/bin/sh -e\necho script \$0 \$1\n" > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg'
 t '^x18 42 svc ok$'      /bin/sh -c 'gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv'
 t '^apk-tools '           /sbin/apk --version
@@ -48,6 +49,11 @@ t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
+# vDSO: musl's clock_gettime (date's time()) never reaches lxk as a syscall, and tells the host's time
+got=$("$run" -s "$w/root" "$w/cache" /bin/date +%s 2>"$w/err")
+if [ -n "$got" ] && [ $((got - $(date +%s))) -le 2 ] && [ $(($(date +%s) - got)) -le 2 ] && ! grep -q 'clock_gettime(113)' "$w/err" &&
+   grep -q '^\[lxk [0-9/]*\] exit_group' "$w/err"; then echo "PASS vdso clock_gettime"
+else echo "FAIL vdso clock_gettime ($got)"; grep -E 'clock_gettime|vdso' "$w/err" | head -5; fail=1; fi
 # syscall costs in the log (informational, never fails the run): "bench <name> <value> <unit>"
 "$run" "$w/root" "$w/cache" /opt/lxtest/bench sys 2>/dev/null | grep '^bench '
 
