@@ -133,6 +133,8 @@ int main(void) {
 	if (IO(fd, 0x40086409, &gc_)) FAIL("gem close");
 	struct crtc c = {.conns = (uintptr_t)&conn_id, .nconns = 1, .crtc_id = crtc_id, .fb_id = f.id, .valid = 1, .mode = m};
 	if (IO(fd, 0xC06864A2, &c)) FAIL("setcrtc");
+	uint32_t cur[7] = {1 /* BO */, crtc_id, 0, 0, 0, 0, 0};  // hide the cursor (wlroots legacy commit)
+	if (IO(fd, 0xC01C64A3, cur)) FAIL("cursor");
 	struct crtc g = {.crtc_id = crtc_id};
 	if (IO(fd, 0xC06864A1, &g) || g.fb_id != f.id) FAIL("getcrtc");
 

@@ -289,6 +289,11 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		pr->count_enum = 0;  // shortcut: no enum names (wlroots reads plane type by value)
 		break;
 	}
+	case 0xC01C64A3:    // MODE_CURSOR {u32 flags, crtc_id; i32 x, y; u32 w, h, handle}
+	case 0xC02464BB:    // MODE_CURSOR2 (+ hot_x, hot_y): wlroots legacy fails the whole commit if these fail
+		// shortcut: no hardware cursor plane; the cursor is not drawn unless the compositor draws it (WLR_NO_HARDWARE_CURSORS)
+		r = u[1] == CRTC_ID ? 0 : -2;
+		break;
 	case 0xC01064AB: {  // MODE_CONNECTOR_SETPROPERTY {u64 value; u32 prop_id, connector_id}: wlroots legacy DPMS
 		struct { uint64_t value; uint32_t prop, conn; } *sp = arg;
 		r = sp->conn == CONN_ID && sp->prop == PROP_DPMS && sp->value <= 3 ? 0 : -22;  // shortcut: display never sleeps
