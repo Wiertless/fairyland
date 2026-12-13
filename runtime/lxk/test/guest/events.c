@@ -207,12 +207,13 @@ int main(void) {
 	if (epoll_wait(ep, out, 4, 1000) != 1 || out[0].data.u64 != 9) FAIL("signalfd wait");
 	if (read(sf, &si, sizeof si) != sizeof si || si.ssi_signo != SIGUSR1) FAIL("siginfo %u", si.ssi_signo);
 
-	int mf = memfd_create("buf", MFD_CLOEXEC);
+	int mf = memfd_create("buf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (mf < 0 || ftruncate(mf, 16384)) FAIL("memfd");
 	char *a = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, mf, 0), b[4] = {0};
 	if (a == MAP_FAILED) FAIL("memfd mmap");
 	strcpy(a, "abc");
 	if (pread(mf, b, 3, 0) != 3 || strcmp(b, "abc")) FAIL("memfd shared");
+	if (fcntl(mf, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL) || fcntl(mf, F_GET_SEALS) < 0) FAIL("memfd seals");
 	int so = shm_open("/lxk-test", O_RDWR | O_CREAT | O_EXCL, 0600);  // musl: /dev/shm/lxk-test
 	if (so < 0 || shm_unlink("/lxk-test") || ftruncate(so, 4096)) FAIL("shm_open");
 	close(so);

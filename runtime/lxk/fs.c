@@ -406,6 +406,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return lx_fd_dup(g, (int)A(2), -1, A(1) == 1030);
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
+		// shortcut: seals are accepted but not enforced (foot/wayland seal their shm pools against shrinking)
+		case 1033: return 0;  // F_ADD_SEALS
+		case 1034: return 0;  // F_GET_SEALS: none
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);
