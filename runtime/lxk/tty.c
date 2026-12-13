@@ -223,6 +223,16 @@ static void *pump(void *arg) {
 	return NULL;
 }
 
+// A session leader exited (server side): hang up its controlling pty, as Linux does. Shutting the slave socket down
+// lets the pump drain what was already written, then take its hangup path (SIGHUP to the foreground group, master
+// sees EOF). busybox script / expect / python pty wait for this.
+void lx_tty_session_exit(int sid) {
+	pthread_mutex_lock(&tlock);
+	for (int i = 1; i < NTTY; i++)
+		if (ttys[i].used && ttys[i].master >= 0 && ttys[i].sid == sid) shutdown(ttys[i].guest_fd, SHUT_RDWR);
+	pthread_mutex_unlock(&tlock);
+}
+
 // K_PTY (server). op 0: new pty -> its id, *fd_out = the master end. op 1: open pty `id`'s slave -> *fd_out.
 long lx_pty_local(int op, int id, int *fd_out) {
 	*fd_out = -1;

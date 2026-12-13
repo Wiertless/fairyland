@@ -178,7 +178,8 @@ struct iovec;
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt);
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg);
 long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
-long lx_pty_local(int op, int id, int *fd_out);  // K_PTY, server side (tty.c)
+long lx_pty_local(int op, int id, int *fd_out);
+void lx_tty_session_exit(int sid);  // server: a session leader exited, hang up its controlling pty  // K_PTY, server side (tty.c)
 void lx_tty_set_pgrp(int pid);
 void lx_tty_eof_local(int id);
 // kernel.c: cross-process state (server in the root process, clients elsewhere)

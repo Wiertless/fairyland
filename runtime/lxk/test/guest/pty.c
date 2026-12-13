@@ -98,6 +98,29 @@ int main(void) {
 		FAIL("waitid: pid %d signo %d code %d", si.si_pid, si.si_signo, si.si_code);
 	if (waitpid(c, &ws_, 0) != c) FAIL("waitpid after WNOWAIT");
 	if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG) != -1 || errno != ECHILD) FAIL("waitid ECHILD");
+	{  // session leader exit hangs up its controlling pty: the master reads the output, then EOF/EIO (busybox script)
+		int hm, hs;
+		if (openpty(&hm, &hs, NULL, NULL, NULL)) FAIL("openpty 2");
+		pid_t h = fork();
+		if (h == 0) {
+			setsid();
+			ioctl(hs, TIOCSCTTY, 0);
+			write(hs, "bye", 3);
+			_exit(0);
+		}
+		close(hs);  // the parent keeps no slave fd (Linux would also hang up while one is open)
+		char hb[64];
+		size_t hn = 0;
+		for (;;) {
+			ssize_t k = read(hm, hb + hn, sizeof hb - 1 - hn);
+			if (k <= 0) break;
+			hn += (size_t)k;
+		}
+		hb[hn] = 0;
+		if (!strstr(hb, "bye")) FAIL("hangup: output lost [%s]", hb);
+		waitpid(h, NULL, 0);
+		close(hm);
+	}
 	printf("pty ok\n");
 	return 0;
 }

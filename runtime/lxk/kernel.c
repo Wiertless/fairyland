@@ -86,10 +86,15 @@ static int srv_alloc(int ppid, int thread, int conn) {
 }
 
 static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else every process on conn
+	int leaders[64], nl = 0;
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
-		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) procs[i--] = procs[--nprocs];
+		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
+			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
+			procs[i--] = procs[--nprocs];
+		}
 	pthread_mutex_unlock(&sl);
+	for (int i = 0; i < nl; i++) lx_tty_session_exit(leaders[i]);  // its controlling tty hangs up
 }
 
 static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
