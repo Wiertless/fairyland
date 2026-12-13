@@ -11,7 +11,20 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/eventfd.h>
+#include <sys/wait.h>
 #define FAIL(...) do { printf("events FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
+
+// fish: an I/O thread polls an eventfd while main runs a child (posix_spawn = vfork) and then writes it.
+// lxk once swapped the parent's host fds on vfork: the thread kept polling closed fds and never woke.
+static int vf_efd;
+static void *vf_poller(void *x) {
+	struct pollfd f = {vf_efd, POLLIN, 0};
+	return (void *)(long)poll(&f, 1, 5000);
+}
 
 int main(void) {
 	int ep = epoll_create1(EPOLL_CLOEXEC), p[2];
@@ -65,6 +78,17 @@ int main(void) {
 	int so = shm_open("/lxk-test", O_RDWR | O_CREAT | O_EXCL, 0600);  // musl: /dev/shm/lxk-test
 	if (so < 0 || shm_unlink("/lxk-test") || ftruncate(so, 4096)) FAIL("shm_open");
 	close(so);
+	vf_efd = eventfd(0, EFD_CLOEXEC);
+	pthread_t th;
+	if (vf_efd < 0 || pthread_create(&th, NULL, vf_poller, NULL)) FAIL("eventfd/thread");
+	usleep(100000);  // poller is inside poll
+	pid_t cp;
+	char *av[] = {"/bin/true", NULL};
+	int st;
+	if (posix_spawn(&cp, "/bin/true", NULL, NULL, av, NULL) || waitpid(cp, &st, 0) != cp) FAIL("posix_spawn");
+	uint64_t one = 1;
+	void *pr;
+	if (write(vf_efd, &one, 8) != 8 || pthread_join(th, &pr) || (long)pr != 1) FAIL("poll across vfork: %ld", (long)pr);
 	printf("events ok\n");
 	return 0;
 }

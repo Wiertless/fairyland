@@ -71,12 +71,16 @@ void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory stream
 	pthread_mutex_unlock(&lock);
 }
 
+// The parent keeps its own entries (moved to out): its other threads may sit in poll/read on those host fds,
+// and Darwin does not wake a poll whose fd gets closed. The vfork child works on dups.
 void lx_fd_snapshot(struct lx_file *out) {
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < LX_MAXFD; i++)
-		out[i] = lx_files[i].host < 0 ? (struct lx_file){.host = -1}
-		                              : (struct lx_file){.host = fcntl(lx_files[i].host, F_DUPFD_CLOEXEC, 3),
-		                                                 .cloexec = lx_files[i].cloexec, .tty = lx_files[i].tty};
+	for (int i = 0; i < LX_MAXFD; i++) {
+		out[i] = lx_files[i];
+		if (out[i].host >= 0)
+			lx_files[i] = (struct lx_file){.host = fcntl(out[i].host, F_DUPFD_CLOEXEC, 3),
+			                               .cloexec = out[i].cloexec, .tty = out[i].tty};
+	}
 	pthread_mutex_unlock(&lock);
 }
 

@@ -229,7 +229,7 @@ long lx_fd_close(int g);
 long lx_fd_dup(int g, int min, int at, int cloexec);
 void lx_fd_exec(void);
 void lx_fd_fini(void);
-void lx_fd_snapshot(struct lx_file *out);  // dup of every guest fd
+void lx_fd_snapshot(struct lx_file *out);  // moves the table out, leaves dups in place (vfork child)
 void lx_fd_restore(struct lx_file *in);    // replaces the table (takes ownership)
 void lx_signal_process(int sig);
 void lx_kick_thread(struct lx_thread *t);
