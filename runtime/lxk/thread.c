@@ -242,6 +242,9 @@ static void *thread_main(void *p) {
 
 static long sys_clone(struct lx_regs *r) {
 	uint64_t flags = r->x[0], newsp = r->x[1], ptid = r->x[2], tls = r->x[3], ctid = r->x[4];
+	// CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}: no namespaces, EPERM as for an unprivileged process. Ignoring them
+	// made bubblewrap believe it had a sandbox and hang (glycin's bwrap probe, gtk3-demo never mapped a window)
+	if (flags & 0x7e020000) return -1;
 	if (!(flags & CLONE_VM)) return lx_fork(r);  // shortcut: fork flags (SETTID, CLEARTID...) are not applied
 	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, newsp);
 	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // vfork/posix_spawn: next
