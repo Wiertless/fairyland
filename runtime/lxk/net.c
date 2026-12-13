@@ -424,6 +424,13 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 
 // ---- syscalls ----
 
+// Linux socket type (low bits) -> Darwin. Darwin AF_UNIX has no SOCK_SEQPACKET (glycin runs D-Bus over one).
+// shortcut: it becomes SOCK_STREAM, so message boundaries are lost; needs framing for boundary users (Chromium IPC)
+static int sock_type(int dom, uint64_t t) {
+	int ty = (int)(t & 0xf);
+	return dom == AF_UNIX && ty == 5 ? SOCK_STREAM : ty;
+}
+
 long sys_net(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	int h = -1;
@@ -455,7 +462,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			return g;
 		}
 		if (dom < 0) return -97;
-		int s = socket(dom, (int)(A(1) & 0xf), (int)A(2));
+		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
 		if (s < 0) return lx_err(errno);
 		return install(s, (long)A(1));
 	}
@@ -490,7 +497,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 199: {  // socketpair(domain, type, protocol, sv)
 		if (A(0) != L_AF_UNIX) return -97;
 		int sv[2];
-		if (socketpair(AF_UNIX, (int)(A(1) & 0xf), (int)A(2), sv)) return lx_err(errno);
+		if (socketpair(AF_UNIX, sock_type(AF_UNIX, A(1)), (int)A(2), sv)) return lx_err(errno);
 		long a = install(sv[0], (long)A(1));
 		if (a < 0) { close(sv[1]); return a; }
 		long b = install(sv[1], (long)A(1));

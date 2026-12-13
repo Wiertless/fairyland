@@ -51,6 +51,10 @@ int main(void) {
 	CHECK(read(ev, &got64, 8) == 8 && got64 == 1);
 	CHECK(read(ev, &got64, 8) < 0 && errno == EAGAIN);
 	close(ev);
+	int sq[2];  // SOCK_SEQPACKET (glycin's D-Bus peer): creatable and carries data
+	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sq) == 0);
+	CHECK(pair_io(sq[0], sq[1]));
+	close(sq[0]); close(sq[1]);
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
 	CHECK(pair_io(sv[0], sv[1]));
 	CHECK(pipe(p) == 0);
