@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a converted Alpine aarch64 minirootfs for lxk: fetch (pinned, sha256-checked), extract, convert every
 # aarch64 ET_EXEC/ET_DYN in place with `lxconv -t ios`, tar the result (symlinks preserved).
-# Usage: sh rootfs/mkroot.sh OUT.tar   (needs tools/lxconv/lxconv built; work dir $FAIRY_WORK or ~/.cache/fairyland)
+# Usage: sh rootfs/mkroot.sh OUT.tar   (needs tools/lxconv/lxconv built, clang, ld.lld, python3; work dir $FAIRY_WORK
+# or ~/.cache/fairyland)
 set -eu
 VER=3.25.0
 SHA=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
@@ -13,6 +14,7 @@ mkdir -p "$work"
 echo "$SHA  $tgz" | sha256sum -c - >/dev/null
 rm -rf "$work/root" && mkdir "$work/root"
 tar -xzf "$tgz" -C "$work/root" --no-same-owner
+sh "$here/../gfx/build.sh" "$work/root"  # GL/EGL thunks -> /usr/lib/fairyland (before the tests: gles links them)
 [ "${FAIRY_TESTS:-}" = 1 ] && sh "$here/../runtime/lxk/test/guest/build.sh" "$work/root"
 # FAIRY_PKGS="pkg ...": install aarch64 packages from the pinned release's repositories with an x86_64 Alpine apk
 # (docker; package scripts are skipped: they would run aarch64 code). Converted below like everything else.
@@ -21,7 +23,7 @@ if [ -n "${FAIRY_PKGS:-}" ]; then
     --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
     && chown -R $(id -u):$(id -g) /mnt"
 fi
-cp -R "$here/overlay/." "$work/root/"  # fairyland's own files (startdesktop, labwc autostart)
+cp -R "$here/overlay/." "$work/root/"  # fairyland's own files (startdesktop, labwc autostart, ld-musl path)
 n=0
 find "$work/root" -type f -size +64c | while read -r f; do
   # aarch64 (183 = 0xb7) ET_EXEC/ET_DYN only

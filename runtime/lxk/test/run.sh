@@ -34,6 +34,8 @@ t '^events ok$'            /opt/lxtest/events
 t '^inotify ok$'           /opt/lxtest/inotify
 t '^spalign ok$'           /opt/lxtest/spalign
 t '^vdso ok$'              /opt/lxtest/vdso
+# GL/EGL thunks -> host ANGLE (macOS build in $LXK_ANGLE, see lxkrun.c); skipped without it
+if [ -n "${LXK_ANGLE:-}" ]; then t '^gles ok' /opt/lxtest/gles; else echo "SKIP gles (no LXK_ANGLE)"; fi
 t '^script /tmp/s.sh arg$' /bin/sh -c 'printf "#!/bin/sh -e\necho script \$0 \$1\n" > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg'
 t '^x18 42 svc ok$'      /bin/sh -c 'gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv'
 t '^apk-tools '           /sbin/apk --version

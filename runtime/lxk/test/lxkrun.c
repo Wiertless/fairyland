@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include <dlfcn.h>
 
 extern char **environ;
 static char self[1024];
@@ -82,6 +83,26 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
 	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x", frames, w, h, format, sum);
 }
 
+// GL for guest thunk libraries: $LXK_ANGLE = directory with ANGLE's libEGL.dylib + libGLESv2.dylib (macOS build).
+// Forked children inherit the environment. Without it, guest GL calls fail (the gles test is skipped).
+static void *egl_lib;
+static void *(*egl_proc)(const char *);
+static void *angle_proc(const char *name) {
+	void *p = egl_proc(name);
+	return p || strncmp(name, "egl", 3) ? p : dlsym(egl_lib, name);  // core EGL functions, if ANGLE does not list them
+}
+static void *(*angle_init(void))(const char *) {
+	const char *dir = getenv("LXK_ANGLE");
+	char path[1100];
+	if (!dir) return NULL;
+	snprintf(path, sizeof path, "%s/libEGL.dylib", dir);
+	if (!(egl_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL)) || !(egl_proc = dlsym(egl_lib, "eglGetProcAddress"))) {
+		fprintf(stderr, "lxkrun: ANGLE: %s\n", dlerror());
+		return NULL;
+	}
+	return angle_proc;
+}
+
 static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
 	int hi[LX_MAXFD + 2], n = 0, r;
@@ -118,7 +139,7 @@ int main(int argc, char **argv) {
 	adhoc_.ident = "fairyland.lx";
 	if (argc == 6 && !strcmp(argv[1], "--fork-child")) {
 		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[5]), .log = logf_,
-		                         .signer = &adhoc_, .spawn = spawn_child};
+		                         .signer = &adhoc_, .spawn = spawn_child, .gl_proc = angle_init()};
 		int nfds = atoi(argv[4]), fds[LX_MAXFD];
 		for (int i = 0; i < nfds && i < LX_MAXFD; i++) fds[i] = fcntl(10 + i, F_GETFD) < 0 ? -1 : 10 + i;
 		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4, 5);
@@ -132,7 +153,7 @@ int main(int argc, char **argv) {
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
 	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
-	                         .spawn = spawn_child, .present = present};
+	                         .spawn = spawn_child, .present = present, .gl_proc = angle_init()};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];
 	if (script) {

@@ -1,7 +1,7 @@
 name: lxk
 on:
   push:
-    paths: [runtime/**, tools/lxconv/**, rootfs/**, .github/workflows/lxk.yml]
+    paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
 jobs:
   rootfs:
     runs-on: ubuntu-24.04
@@ -16,7 +16,7 @@ jobs:
           cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
       # labwc + foot: the desktop smoke test (wlroots on lxk's DRM/evdev; libudev-zero: device properties from sysfs)
       - run: |
-          make -C tools/lxconv lxconv
+          python3 gfx/thunkgen/thunkgen.py --selftest && make -C tools/lxconv lxconv
           FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_PKGS="labwc foot font-dejavu libudev-zero" sh rootfs/mkroot.sh root-ios.tar
       - uses: actions/upload-artifact@v4
         with: {name: root-ios, path: root-ios.tar, retention-days: 3}
@@ -31,6 +31,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with: {name: root-ios}
       - run: brew install capstone pkg-config
+      # ANGLE (macOS arm64 build) for the guest GL thunk test (gles)
+      - run: sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"
       - run: make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
       - uses: actions/upload-artifact@v4
         if: always()
