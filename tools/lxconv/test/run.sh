@@ -65,6 +65,10 @@ fail = 0
 for line in sys.stdin:
     if line.startswith("FAIL"): print(line.strip()); fail = 1; continue
     a, n, path = line.split(); a = int(a, 16)
+    o = open(path.rsplit(".", 1)[0], "rb").read()  # lxconv rebases an ET_EXEC to 0: by its lowest page
+    if o[16] == 2:
+        ophoff, = struct.unpack_from("<Q", o, 32); ophnum, = struct.unpack_from("<H", o, 56)
+        a -= min(v for t, _, _, v, *_ in (struct.unpack_from("<IIQQQQQQ", o, ophoff + 56 * i) for i in range(ophnum)) if t == 1) & ~0x3fff
     f = open(path, "rb").read()
     phoff, = struct.unpack_from("<Q", f, 32); phnum, = struct.unpack_from("<H", f, 56)
     ph = [struct.unpack_from("<IIQQQQQQ", f, phoff + 56 * i) for i in range(phnum)]
@@ -113,6 +117,41 @@ if python3 "$here/csverify.py" "$out/sites.w" "$out/sites.lx" "$out" && \
    openssl cms -verify -binary -inform DER -in "$out/cms.der" -content "$out/cd.bin" -noverify -out /dev/null 2>/dev/null && \
    llvm-objdump --macho --private-headers "$out/sites.w" | grep -q LC_CODE_SIGNATURE && \
    r=$($q "$h" --stomp=50 "$out/sites.w" 2>&1); then echo "PASS wrap: $r" | head -1; else echo "FAIL wrap"; fail=1; fi
+# ET_EXEC rebasing: non-PIE programs (runtime/lxk/test/guest/nopie.c) become ET_DYN at 0 plus PT_LX_RELR; the
+# harness loads them at its own base. Output must match the unconverted program. Needs a musl sysroot
+# (runtime/lxk/test/guest/build.sh makes one; LXSYSROOT overrides).
+sr=${LXSYSROOT:-$HOME/.cache/fairyland/mkroot/sysroot}
+if [ -f "$sr/usr/lib/crt1.o" ] && [ -f "$sr/lib/ld-musl-aarch64.so.1" ]; then
+  g=$root/runtime/lxk/test/guest/nopie.c
+  clang --target=aarch64-linux-musl --sysroot="$sr" -O2 -fno-pie -mno-outline-atomics -c -o "$out/nopie.o" "$g"
+  crt="$sr/usr/lib/crt1.o $sr/usr/lib/crti.o $out/nopie.o"; lib="-L$sr/usr/lib -lc $sr/usr/lib/crtn.o"
+  ld.lld --dynamic-linker /lib/ld-musl-aarch64.so.1 -o "$out/nopie" $crt $lib
+  # static: no aarch64 libgcc for musl's long double helpers (unused here)
+  st="-static --unresolved-symbols=ignore-all"
+  ld.lld $st -o "$out/nopie-static" $crt $lib
+  ld.lld $st --emit-relocs -o "$out/nopie-er" $crt $lib
+  ld.lld $st --no-rosegment -T "$here/split.ld" -o "$out/nopie-front" $crt $lib
+  ld.lld $st --no-rosegment -T "$here/back.ld" -o "$out/nopie-back" $crt $lib
+  mkdir -p "$out/nroot/lib"; "$lx" -q "$sr/lib/ld-musl-aarch64.so.1" "$out/nroot/lib/ld-musl-aarch64.so.1"
+  for n in nopie nopie-static nopie-er nopie-front nopie-back; do
+    "$lx" -v "$out/$n" "$out/$n.lx" 2> "$out/$n.log" || { echo "FAIL $n: convert: $(grep rebase "$out/$n.log" | tail -1)"; fail=1; continue; }
+    python3 -c 'import struct, sys; f = open(sys.argv[1], "rb").read(); o, = struct.unpack_from("<Q", f, 32)
+sys.exit(not (f[16] == 3 and any(struct.unpack_from("<I", f, o + 56 * i)[0] == 0x6c780001 for i in range(f[56]))))' "$out/$n.lx" ||
+      { echo "FAIL $n: not ET_DYN with PT_LX_RELR"; fail=1; continue; }
+    $q -L "$sr" "$out/$n" > "$out/$n.want" 2>&1 || true
+    for args in "" "--stomp=50"; do
+      $q -L "$out/nroot" "$h" $args "$out/$n.lx" > "$out/$n.got" 2> "$out/$n.err" || true  # stderr: stomp counts
+      if grep -q '^nopie ok$' "$out/$n.want" && diff "$out/$n.want" "$out/$n.got" > /dev/null; then echo "PASS $n $args"
+      else echo "FAIL $n $args:"; diff "$out/$n.want" "$out/$n.got" | head -10; head -3 "$out/$n.err"; fail=1; fi
+    done
+  done
+  # with --emit-relocs the scan is checked against the linker's relocations
+  if grep -q 'scan vs relocations: [0-9]* pointers, 0 false positives, 0 missed' "$out/nopie-er.log"; then echo "PASS nopie scan = relocations"
+  else echo "FAIL nopie scan vs relocations: $(grep 'scan vs' "$out/nopie-er.log")"; fail=1; fi
+  # .rodata sharing a page with code: refused (signed code pages can't be relocated)
+  ld.lld $st --no-rosegment -o "$out/nopie-rx" $crt $lib
+  if "$lx" -q "$out/nopie-rx" "$out/nopie-rx.lx" 2>/dev/null; then echo "FAIL nopie-rx: converted"; fail=1; else echo "PASS nopie-rx refused"; fi
+else echo "WARN: no musl sysroot at $sr: ET_EXEC rebasing tests skipped"; fi
 for b in "$@"; do  # extra static binaries: run.sh /path/to/busybox.static ...
   n=$(basename "$b"); n=${n%.static}; "$lx" -q "$b" "$out/$n"
   for args in "" "--stomp"; do

@@ -98,6 +98,9 @@ int main(int argc, char **argv) {
 		                "unsupported %zu, islands %zu; stubs %llu bytes at 0x%llx\n", st.scanned_insns, st.svc, st.mrs_tp, st.msr_tp,
 		        st.x18, st.x18_branch, st.x18_pcrel, st.x18_renamed, st.x18_spilled, st.x18_rename_funcs, st.unsupported, st.islands, (unsigned long long)st.stub_size,
 		        (unsigned long long)st.stub_vaddr);
+	if (!quiet && st.rebase_from)
+		fprintf(stderr, "lxconv: ET_EXEC rebased from 0x%llx to 0 (ET_DYN), %zu pointers for the loader\n",
+		        (unsigned long long)st.rebase_from, st.rebase_ptrs);
 	free(in); free(out);
 	return 0;
 }

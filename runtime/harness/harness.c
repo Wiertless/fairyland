@@ -187,7 +187,7 @@ __asm__(
 	"  mov x29, #0\n  mov x30, #0\n  br x16\n");
 
 // ---- ELF loading -------------------------------------------------------------------------------------------
-struct image { uint64_t bias, entry, phdr, phnum; char interp[256]; };
+struct image { uint64_t bias, entry, phdr, phnum, rebased; char interp[256]; };
 
 static void load(const char *path, struct image *im) {
 	long fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0, 0);
@@ -220,7 +220,7 @@ static void load(const char *path, struct image *im) {
 		if (r < 0 && r > -4096) die("reserve failed");
 		im->bias = (((uint64_t)r + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1)) - lo;
 	}
-	im->phdr = 0;
+	im->phdr = 0; im->rebased = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type == PT_PHDR) im->phdr = im->bias + ph[i].p_vaddr;
 		if (ph[i].p_type != PT_LOAD) continue;
@@ -242,6 +242,28 @@ static void load(const char *path, struct image *im) {
 			long r = sys6(SYS_mmap, (long)fpage, (long)(gend - fpage), prot, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
 			if (r < 0 && r > -4096) die("bss mmap failed");
 		}
+	}
+	// PT_LX_RELR (rebased ET_EXEC, lx_abi.h): add the load base to the listed pointers, then protect the segments.
+	for (int i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LX_RELR) continue;
+		im->rebased = 1;
+		uint64_t buf[64], *where = 0;
+		for (uint64_t o = 0; o < ph[i].p_filesz; o += sizeof buf) {
+			long k = sys6(SYS_pread64, fd, (long)buf, (long)sizeof buf, (long)(ph[i].p_offset + o) + fb, 0, 0);
+			if (k <= 0) die("PT_LX_RELR read failed");
+			for (long j = 0; j < k / 8 && o + 8 * (uint64_t)j < ph[i].p_filesz; j++) {
+				uint64_t e = buf[j];
+				if (!(e & 1)) { where = (uint64_t *)(im->bias + e); *where++ += im->bias; continue; }
+				for (int b = 0; e >>= 1; b++) if (e & 1) where[b] += im->bias;
+				where += 63;
+			}
+		}
+	}
+	for (int i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD) continue;
+		int prot = (ph[i].p_flags & PF_R ? PROT_READ : 0) | (ph[i].p_flags & PF_W ? PROT_WRITE : 0) | (ph[i].p_flags & PF_X ? PROT_EXEC : 0);
+		uint64_t start = (im->bias + ph[i].p_vaddr) & ~(GUEST_PAGE - 1);
+		uint64_t gend = (im->bias + ph[i].p_vaddr + ph[i].p_memsz + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
 		sys(226 /* mprotect */, start, gend - start, prot);
 	}
 	im->entry = im->bias + eh.e_entry;
@@ -299,6 +321,17 @@ void lx_main(uint64_t *sp0) {
 		if (x[0] == AT_GID) gid = x[1];
 		if (x[0] == AT_EGID) egid = x[1];
 	}
+	uint64_t at_phdr = main_im.phdr;
+	if (main_im.rebased && !main_im.interp[0]) {  // static rebased ET_EXEC: absolute phdrs (as lxk's lx_load)
+		top = (char *)(((uint64_t)top - main_im.phnum * sizeof(Elf64_Phdr)) & ~7ull);
+		Elf64_Phdr *c = (Elf64_Phdr *)top;
+		memcpy(c, (void *)main_im.phdr, main_im.phnum * sizeof(Elf64_Phdr));
+		for (uint64_t i = 0; i < main_im.phnum; i++) {
+			uint64_t to = c[i].p_type == PT_PHDR ? (uint64_t)c : c[i].p_memsz ? main_im.bias + c[i].p_vaddr : c[i].p_vaddr;
+			c[i].p_vaddr = c[i].p_paddr = to;
+		}
+		at_phdr = (uint64_t)c;
+	}
 	top -= 16; memcpy(top, (void *)rnd_src, 16);
 	char *rnd = top;
 	long gargc = argc - a;
@@ -312,7 +345,7 @@ void lx_main(uint64_t *sp0) {
 	for (uint64_t i = 0; i < nenv; i++) *w++ = (uint64_t)envp[i];
 	*w++ = 0;
 #define AUX(k, v) (*w++ = (k), *w++ = (uint64_t)(v))
-	AUX(AT_PHDR, main_im.phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main_im.phnum);
+	AUX(AT_PHDR, at_phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main_im.phnum);
 	AUX(AT_PAGESZ, 16384); AUX(AT_BASE, base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main_im.entry);
 	AUX(AT_UID, uid); AUX(AT_EUID, euid); AUX(AT_GID, gid); AUX(AT_EGID, egid);
 	AUX(AT_HWCAP, hwcap); AUX(AT_HWCAP2, hwcap2); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd); AUX(AT_SECURE, 0);

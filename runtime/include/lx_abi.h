@@ -41,4 +41,11 @@
 #define LX_GL_GL_BASE 1024
 #define LX_GL_SLOTS 8192
 
+// Rebased non-PIE executables [lxconv format v4]: lxconv turns an ET_EXEC into an ET_DYN linked at 0 (iOS keeps
+// the low 4 GiB unmapped, S10). The absolute pointers in its data are listed in a PT_LX_RELR segment, encoded like
+// SHT_RELR (even word: address of a pointer; odd word: bitmap, bit i = a pointer at the next address + (i-1)*8,
+// then that address advances by 63*8). The loader of the main program adds the load base to each listed word
+// before it protects the segments. They all lie in non-executable PT_LOADs; ld.so knows nothing about them.
+#define PT_LX_RELR 0x6c780001
+
 #endif

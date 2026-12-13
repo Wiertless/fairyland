@@ -12,6 +12,9 @@
 #include <string.h>
 
 #define PAGE16K 0x4000ull
+#ifndef R_AARCH64_IRELATIVE  // musl's elf.h lacks it
+#define R_AARCH64_IRELATIVE 1032
+#endif
 #define B_RANGE (128ull << 20)
 
 static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
@@ -1101,6 +1104,397 @@ static int x18_reg_at(struct ctx *c, uint64_t va, int *done) {
 	return g->rr[(va - g->lo) / 4];
 }
 
+// ---- ET_EXEC rebasing -------------------------------------------------------------------------------------
+// iOS keeps the low 4 GiB unmapped (__PAGEZERO, S10), where non-PIE executables are linked (0x400000), so an
+// ET_EXEC becomes an ET_DYN linked at 0: every address field lxconv can see moves down by the original base B
+// (headers, dynamic tags, symbols, dynamic relocations), and the absolute pointers in the image's data go into a
+// PT_LX_RELR table the loader applies (lx_abi.h). Code needs nothing: the small code model addresses everything
+// pc-relatively, and B is a multiple of 16 KiB, so :lo12: offsets stay. Pointers come from --emit-relocs
+// relocations when the file has them; otherwise from a scan: an aligned 8-byte word in a data section whose value
+// is a plausible address in the image (rb_plausible). The scan can mistake an integer for a pointer (and then
+// corrupts it) or miss a pointer stored unaligned or as 32 bits (which then faults in __PAGEZERO when used).
+// Pointers must lie outside code pages (signed, immutable on iOS): a code PT_LOAD that also holds data (GNU ld puts
+// .rodata after .text in the R+X segment) is split at 16 KiB page bounds into R / R+X / R parts.
+
+struct rb {
+	uint64_t B, lo, hi, entry;              // base removed; image range [lo, hi] (original vaddrs)
+	const uint8_t *in; size_t n; const Elf64_Ehdr *eh;
+	const Elf64_Shdr *sh; int shnum; const char *shstr; size_t shstrsz;
+	uint64_t *p; size_t np, capp;           // original vaddrs of pointer words, sorted
+	uint64_t *dyn; size_t ndyn, capdyn;     // r_offsets of dynamic relocations (ld.so writes those), sorted
+	uint64_t *relr; size_t nrelr;           // PT_LX_RELR contents (rebased addresses)
+	struct rbx { int ph; uint64_t f, s; int front, back; } x[8]; int nx;  // code PT_LOADs: code pages [f, s)
+	int add_phdr, extra;                    // PT_PHDR missing; program headers added
+};
+
+static const char *rb_name(const struct rb *r, const Elf64_Shdr *s) { return s->sh_name < r->shstrsz ? r->shstr + s->sh_name : ""; }
+// Sections no program data points into.
+static int rb_nonptr(const struct rb *r, const Elf64_Shdr *s) {
+	switch (s->sh_type) {
+	case SHT_DYNSYM: case SHT_STRTAB: case SHT_GNU_HASH: case SHT_HASH: case SHT_RELA: case SHT_REL: case SHT_NOTE:
+	case SHT_GNU_versym: case SHT_GNU_verneed: case SHT_GNU_verdef: case 19 /* SHT_RELR */: return 1;
+	}
+	const char *nm = rb_name(r, s);
+	return !strcmp(nm, ".eh_frame_hdr") || !strcmp(nm, ".eh_frame") || !strcmp(nm, ".interp") || !strcmp(nm, ".gcc_except_table");
+}
+// Allocated section holding address v (or ending at it, if no section contains it), or NULL.
+static const Elf64_Shdr *rb_sec(const struct rb *r, uint64_t v) {
+	const Elf64_Shdr *best = NULL;
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if (!(s->sh_flags & SHF_ALLOC) || (s->sh_type == SHT_NOBITS && (s->sh_flags & SHF_TLS)) || v < s->sh_addr ||
+		    v > s->sh_addr + s->sh_size) continue;
+		if (!best || v < s->sh_addr + s->sh_size) best = s;
+	}
+	return best;
+}
+// w reads as a short NUL-padded string ("-EL", "\e[K").
+static int text_byte(unsigned b) { return (b >= 0x20 && b != 0x7f) || b == '\t' || b == '\n' || b == '\r' || b == 033; }
+static int ascii_word(uint64_t w) {
+	int k = 0;
+	for (; k < 8 && (w >> 8 * k & 0xff); k++) {
+		unsigned b = w >> 8 * k & 0xff;
+		if ((b < 0x20 || b > 0x7e) && b != '\t' && b != '\n' && b != 033) return 0;
+	}
+	return k >= 2 && (k == 8 || !(w >> 8 * k));
+}
+// Whether a data word w is a pointer into the image. Code targets must be function starts (symbols, FDEs, the
+// entry point) or PLT entries; no target in symbol/string/hash/relocation/unwind tables or between sections; and an
+// unaligned target that is not the start of a string, by a word that itself reads as a short string, is text
+// (common in .rodata: "-EL", "\e[K", the "ONS" tail of "COLLECT_GCC_OPTIONS"), and an odd target must be text (cc1's
+// uint16 table 0x0231 0x0242 read as 0x2420231).
+static int rb_plausible(const struct ctx *c, const struct rb *r, uint64_t w) {
+	if (w < r->lo || w > r->hi) return 0;
+	const Elf64_Shdr *s = rb_sec(r, w);
+	if (!s || rb_nonptr(r, s)) return 0;
+	if (s->sh_flags & SHF_EXECINSTR)
+		return has_start(c, w) || w == r->entry || (!strcmp(rb_name(r, s), ".plt") && !((w - s->sh_addr) & 15));
+	if ((w & 7) && ascii_word(w)) {  // then only the start of a string: NUL before it, not at it
+		const uint8_t *e, *b = va_ptr(r->in, r->n, r->eh, w - 1, &e);
+		if (b && (*b || e - b < 2 || !b[1])) return 0;
+	}
+	if (w & 1) {  // odd: only into text (a string or a merged string's tail), else it is packed small integers
+		const uint8_t *e, *b = va_ptr(r->in, r->n, r->eh, w - 1, &e);
+		if (!b || !(*b == 0 || text_byte(*b))) return 0;
+		for (b++; b < e && *b; b++)
+			if (!text_byte(*b)) return 0;
+	}
+	return 1;
+}
+static void rb_add(uint64_t **v, size_t *n, size_t *cap, uint64_t a) {
+	if (*n == *cap) { *cap = *cap ? 2 * *cap : 1024; *v = realloc(*v, *cap * sizeof **v); }
+	(*v)[(*n)++] = a;
+}
+static int rb_is_dyn(const struct rb *r, uint64_t a) { return r->ndyn && bsearch(&a, r->dyn, r->ndyn, sizeof *r->dyn, cmp_u64); }
+static void rb_sort(uint64_t *v, size_t *n) {
+	if (!*n) return;
+	qsort(v, *n, sizeof *v, cmp_u64);
+	size_t k = 1;
+	for (size_t i = 1; i < *n; i++) if (v[i] != v[k - 1]) v[k++] = v[i];
+	*n = k;
+}
+
+// Scans the data sections i with cov[i] == want (all with cov NULL).
+static void rb_scan_data(const struct ctx *c, struct rb *r, const uint8_t *cov, int want) {
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if ((cov && cov[i] != want) || !(s->sh_flags & SHF_ALLOC) || (s->sh_flags & SHF_EXECINSTR) || rb_nonptr(r, s) || s->sh_offset + s->sh_size > r->n ||
+		    (s->sh_type != SHT_PROGBITS && s->sh_type != SHT_INIT_ARRAY && s->sh_type != SHT_FINI_ARRAY && s->sh_type != SHT_PREINIT_ARRAY))
+			continue;
+		for (uint64_t a = align_up(s->sh_addr, 8); a + 8 <= s->sh_addr + s->sh_size; a += 8) {
+			uint64_t w; memcpy(&w, r->in + s->sh_offset + (a - s->sh_addr), 8);
+			const uint8_t *e, *p;
+			if (rb_plausible(c, r, w) && !rb_is_dyn(r, a) && (p = va_ptr(r->in, r->n, r->eh, a, &e)) && e - p >= 8)
+				rb_add(&r->p, &r->np, &r->capp, a);
+		}
+	}
+}
+
+// --emit-relocs: link-time relocations say exactly where pointers are, except in what the linker makes itself (.got).
+// 1: the file has them (cov[i] = 1: section i has relocations); -1: one that cannot be rebased (an absolute address
+// in code, or one narrower than 64 bits).
+static int rb_emitted(struct ctx *c, struct rb *r, uint8_t *cov) {
+	int have = 0, bad = 0;
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if (s->sh_type != SHT_RELA || (s->sh_flags & SHF_ALLOC) || s->sh_info >= (unsigned)r->shnum ||
+		    s->sh_offset + s->sh_size > r->n || !(r->sh[s->sh_info].sh_flags & SHF_ALLOC)) continue;
+		int code = !!(r->sh[s->sh_info].sh_flags & SHF_EXECINSTR);
+		const Elf64_Rela *ra = (const Elf64_Rela *)(r->in + s->sh_offset);
+		have = cov[s->sh_info] = 1;
+		for (size_t k = 0; k < s->sh_size / sizeof *ra; k++) {
+			unsigned ty = ELF64_R_TYPE(ra[k].r_info);
+			uint64_t a = ra[k].r_offset, w = 0;
+			int sz = ty == R_AARCH64_ABS64 ? 8 : ty == R_AARCH64_ABS32 ? 4 : ty == R_AARCH64_ABS16 ? 2 : 0;
+			const uint8_t *e, *p = va_ptr(r->in, r->n, r->eh, a, &e);
+			if (sz && p && e - p >= sz) memcpy(&w, p, (size_t)sz);
+			if (ty >= R_AARCH64_MOVW_UABS_G0 && ty <= R_AARCH64_MOVW_SABS_G2) w = r->lo;  // movz/movk of an absolute address
+			else if (!sz || !p || w < r->lo || w > r->hi) continue;                         // not one, or not into the image
+			if (sz == 8 && !code && !(a & 7)) { if (!rb_is_dyn(r, a)) rb_add(&r->p, &r->np, &r->capp, a); continue; }
+			if (bad++ < 5) logf_(c, "rebase: absolute address the loader cannot relocate at 0x%llx (relocation type %u%s)",
+			                     (unsigned long long)a, ty, code ? ", in code: -mcmodel=large?" : "");
+		}
+	}
+	return bad ? -1 : have;
+}
+
+// Code built for the large code model (or hand-written asm) holds absolute addresses in code pages: literal-pool
+// words loaded by `ldr xN, =sym` and movz/movk chains. Counts the plausible ones.
+static size_t rb_code_abs(struct ctx *c, const struct rb *r) {
+	size_t bad = 0;
+	for (size_t ri = 0; ri < c->nxr; ri++) {
+		const struct range *x = &c->xr[ri];
+		for (uint64_t off = x->off; off + 4 <= x->end; off += 4) {
+			uint64_t va = x->vaddr + (off - x->off), v = 0;
+			uint32_t w; memcpy(&w, r->in + off, 4);
+			int hit = 0;
+			if ((w & 0xFF000000u) == 0x58000000u) {  // ldr xN, literal
+				uint64_t t = va + (uint64_t)((int64_t)((uint64_t)(w >> 5 & 0x7ffff) << 45) >> 43);
+				const uint8_t *e, *p = va_ptr(r->in, r->n, r->eh, t, &e);
+				if (p && e - p >= 8) {
+					memcpy(&v, p, 8);
+					for (int k = 0; k < r->nx && !hit; k++) hit = t >= r->x[k].f && t < r->x[k].s && rb_plausible(c, r, v);
+				}
+			} else if ((w & 0x7F800000u) == 0x52800000u) {  // movz, then movk to the same register
+				int rd = (int)(w & 31), len = 1;
+				v = (uint64_t)(w >> 5 & 0xffff) << (16 * (w >> 21 & 3));
+				for (uint64_t o2 = off + 4; o2 + 4 <= x->end && len < 4; o2 += 4, len++) {
+					uint32_t k; memcpy(&k, r->in + o2, 4);
+					if ((k & 0x7F800000u) != 0x72800000u || (int)(k & 31) != rd) break;
+					int sh = 16 * (int)(k >> 21 & 3);
+					v = (v & ~(0xffffull << sh)) | (uint64_t)(k >> 5 & 0xffff) << sh;
+				}
+				hit = len == 4 && rb_plausible(c, r, v);  // all four halfwords, as clang's large model does: shorter chains are constants
+			}
+			if (hit && bad++ < 5)
+				logf_(c, "rebase: absolute address 0x%llx in code at 0x%llx (-mcmodel=large?)", (unsigned long long)v, (unsigned long long)va);
+		}
+	}
+	return bad;
+}
+
+// Absolute (not pc-/data-relative) pointer encodings in .eh_frame CIEs. GCC and clang use pc-relative ones on aarch64.
+static int rb_eh_abs(const struct rb *r) {
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if (strcmp(rb_name(r, s), ".eh_frame") || s->sh_type != SHT_PROGBITS || s->sh_offset + s->sh_size > r->n) continue;
+		const uint8_t *p = r->in + s->sh_offset, *end = p + s->sh_size;
+		while (end - p >= 8) {
+			uint32_t len, id;
+			memcpy(&len, p, 4);
+			if (!len) break;
+			if (len == 0xffffffffu || len > (uint64_t)(end - p) - 4) return 1;
+			const uint8_t *q = p + 8, *e = p + 4 + len;
+			memcpy(&id, p + 4, 4);
+			p = e;
+			if (id || e - q < 2) continue;  // FDE
+			int ver = *q++;
+			const char *aug = (const char *)q;
+			size_t al = strnlen(aug, (size_t)(e - q));
+			uint64_t t;
+			if (al == (size_t)(e - q) || aug[0] != 'z') continue;
+			q += al + 1;
+			if (!leb(&q, e, 0, &t) || !leb(&q, e, 1, &t)) return 1;
+			if (ver == 1) q++; else if (!leb(&q, e, 0, &t)) return 1;
+			if (!leb(&q, e, 0, &t)) return 1;
+			for (const char *a = aug + 1; *a && q < e; a++) {
+				if (*a == 'S' || *a == 'B' || *a == 'G') continue;
+				if (*a != 'R' && *a != 'L' && *a != 'P') break;
+				int enc = *q++;
+				if (enc != 0xff && !(enc & 0x70)) return 1;
+				if (*a != 'P') continue;
+				int f = enc & 7;  // skip the personality pointer
+				if (f == 1) { if (!leb(&q, e, 0, &t)) return 1; }
+				else q += f == 2 ? 2 : f == 3 ? 4 : 8;
+			}
+		}
+	}
+	return 0;
+}
+
+static int dyn_is_addr(int64_t t) {
+	switch (t) {
+	case DT_PLTGOT: case DT_HASH: case DT_STRTAB: case DT_SYMTAB: case DT_RELA: case DT_INIT: case DT_FINI: case DT_REL:
+	case DT_JMPREL: case DT_INIT_ARRAY: case DT_FINI_ARRAY: case DT_PREINIT_ARRAY: case DT_SYMTAB_SHNDX: case 36 /* DT_RELR */:
+	case DT_VERSYM: case DT_VERDEF: case DT_VERNEED: return 1;
+	}
+	return t >= DT_ADDRRNGLO && t <= DT_ADDRRNGHI;
+}
+
+// Finds the pointers and decides the layout; 0 or -1 (reason logged).
+static int rb_scan(struct ctx *c, struct rb *r, const uint8_t *in, size_t n, const Elf64_Ehdr *eh) {
+	const Elf64_Phdr *ph = (const Elf64_Phdr *)(in + eh->e_phoff);
+	*r = (struct rb){.in = in, .n = n, .eh = eh, .entry = eh->e_entry, .lo = ~0ull, .add_phdr = 1};
+	// shortcut: needs section headers (to tell data from tables and code); sstrip'ed files are refused
+	if (!eh->e_shoff || eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shstrndx >= eh->e_shnum ||
+	    eh->e_shoff + (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > n) {
+		logf_(c, "rebase: ET_EXEC without section headers");
+		return -1;
+	}
+	r->sh = (const Elf64_Shdr *)(in + eh->e_shoff);
+	r->shnum = eh->e_shnum;
+	const Elf64_Shdr *ss = &r->sh[eh->e_shstrndx];
+	if (ss->sh_offset + ss->sh_size <= n) { r->shstr = (const char *)in + ss->sh_offset; r->shstrsz = ss->sh_size; }
+	if (r->shstrsz && r->shstr[r->shstrsz - 1]) r->shstrsz = 0;  // names must end inside the table
+	for (int i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_PHDR) r->add_phdr = 0;
+		if (ph[i].p_type != PT_LOAD) continue;
+		if (ph[i].p_vaddr < r->lo) r->lo = ph[i].p_vaddr;
+		if (ph[i].p_vaddr + ph[i].p_memsz > r->hi) r->hi = ph[i].p_vaddr + ph[i].p_memsz;
+	}
+	if (r->lo < 0x10000 || r->lo > r->hi) { logf_(c, "rebase: ET_EXEC linked at 0x%llx", (unsigned long long)r->lo); return -1; }
+	r->B = r->lo & ~(PAGE16K - 1);
+	// Dynamic relocations: the types ld.so applies to a main program; their targets are its job.
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if (!(s->sh_flags & SHF_ALLOC)) continue;
+		if (s->sh_type == SHT_REL || s->sh_type == 19 /* SHT_RELR */ || (s->sh_type == SHT_RELA && s->sh_offset + s->sh_size > n)) {
+			logf_(c, "rebase: unsupported dynamic relocation section %s", rb_name(r, s));
+			return -1;
+		}
+		if (s->sh_type != SHT_RELA) continue;
+		const Elf64_Rela *ra = (const Elf64_Rela *)(in + s->sh_offset);
+		for (size_t k = 0; k < s->sh_size / sizeof *ra; k++) {
+			unsigned ty = ELF64_R_TYPE(ra[k].r_info);
+			if (!(ty == R_AARCH64_NONE || (ty == R_AARCH64_ABS64 && ELF64_R_SYM(ra[k].r_info)) || (ty >= R_AARCH64_COPY && ty <= R_AARCH64_IRELATIVE))) {
+				logf_(c, "rebase: unsupported dynamic relocation type %u at 0x%llx", ty, (unsigned long long)ra[k].r_offset);
+				return -1;
+			}
+			rb_add(&r->dyn, &r->ndyn, &r->capdyn, ra[k].r_offset);
+		}
+	}
+	rb_sort(r->dyn, &r->ndyn);
+	// Code pages per executable PT_LOAD: from its first to its last SHF_EXECINSTR section, in whole 16 KiB pages.
+	for (int i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+		uint64_t v = ph[i].p_vaddr, ve = v + ph[i].p_memsz, xlo = ~0ull, xhi = 0;
+		for (int k = 1; k < r->shnum; k++) {
+			const Elf64_Shdr *s = &r->sh[k];
+			if (!(s->sh_flags & SHF_EXECINSTR) || !(s->sh_flags & SHF_ALLOC) || s->sh_addr < v || s->sh_addr >= ve) continue;
+			if (s->sh_addr < xlo) xlo = s->sh_addr;
+			if (s->sh_addr + s->sh_size > xhi) xhi = s->sh_addr + s->sh_size;
+		}
+		if (xlo > xhi) { xlo = v; xhi = ve; }
+		if (r->nx == 8) { logf_(c, "rebase: too many executable segments"); return -1; }
+		uint64_t f = xlo & ~(PAGE16K - 1), s = align_up(xhi, PAGE16K);
+		r->x[r->nx++] = (struct rbx){.ph = i, .f = f > v ? f : v, .s = s < ve ? s : ve};
+	}
+	// Pointers: from emitted relocations if any (the scan then only checks itself in -v), else the scan.
+	uint8_t *cov = calloc((size_t)r->shnum, 1);
+	int em = rb_emitted(c, r, cov);
+	if (em < 0) { free(cov); return -1; }
+	const char *how = em ? "relocations" : "scan";
+	if (em && c->o->verbose) {
+		uint64_t *e = r->p; size_t ne = r->np;
+		r->p = NULL; r->np = r->capp = 0;
+		rb_scan_data(c, r, cov, 1);
+		rb_sort(e, &ne); rb_sort(r->p, &r->np);
+		size_t fp = 0, fn = 0, i = 0, j = 0;
+		while (i < r->np || j < ne) {
+			if (j == ne || (i < r->np && r->p[i] < e[j])) { if (fp++ < 10) logf_(c, "rebase: scan false positive at 0x%llx", (unsigned long long)r->p[i]); i++; }
+			else if (i == r->np || e[j] < r->p[i]) { if (fn++ < 10) logf_(c, "rebase: scan missed 0x%llx", (unsigned long long)e[j]); j++; }
+			else i++, j++;
+		}
+		logf_(c, "rebase: scan vs relocations: %zu pointers, %zu false positives, %zu missed", ne, fp, fn);
+		free(r->p);
+		r->p = e; r->np = r->capp = ne;
+	}
+	if (em) rb_scan_data(c, r, cov, 0);
+	free(cov);
+	if (!em) {
+		rb_scan_data(c, r, NULL, 0);
+		size_t k = rb_code_abs(c, r);
+		if (k) {
+			logf_(c, "rebase: %zu absolute addresses in code%s", k, c->o->allow_unsupported ? ", left as they are" : "");
+			if (!c->o->allow_unsupported) return -1;
+		}
+		if (rb_eh_abs(r)) { logf_(c, "rebase: .eh_frame uses absolute pointer encodings"); return -1; }
+	}
+	rb_sort(r->p, &r->np);
+	// Pointers in code pages cannot be relocated; the other parts of a code segment get their own PT_LOADs.
+	size_t k = 0, incode = 0;
+	for (size_t i = 0; i < r->np; i++) {
+		int keep = 1;
+		for (int j = 0; j < r->nx; j++) {
+			const Elf64_Phdr *p = &ph[r->x[j].ph];
+			uint64_t a = r->p[i];
+			if (a < p->p_vaddr || a >= p->p_vaddr + p->p_memsz) continue;
+			if (a < r->x[j].f) r->x[j].front = 1;
+			else if (a >= r->x[j].s) r->x[j].back = 1;
+			else {
+				keep = 0;
+				if (incode++ < 5) logf_(c, "rebase: pointer in a code page at 0x%llx", (unsigned long long)a);
+			}
+		}
+		if (keep) r->p[k++] = r->p[i];
+	}
+	r->np = k;
+	if (incode) {
+		logf_(c, "rebase: %zu pointers in code pages (%s)%s", incode, how, c->o->allow_unsupported ? ", left as they are" : "");
+		if (!c->o->allow_unsupported) return -1;
+	}
+	r->extra = r->add_phdr + (r->np > 0);
+	for (int j = 0; j < r->nx; j++) r->extra += r->x[j].front + r->x[j].back;
+	// PT_LX_RELR (lx_abi.h): never more words than pointers.
+	r->relr = malloc((r->np ? r->np : 1) * sizeof *r->relr);
+	for (size_t i = 0; i < r->np;) {
+		uint64_t at = r->p[i++] - r->B;
+		r->relr[r->nrelr++] = at;
+		at += 8;
+		for (uint64_t bm = 1; bm;) {
+			bm = 0;
+			while (i < r->np && r->p[i] - r->B - at < 63 * 8) bm |= 1ull << ((r->p[i++] - r->B - at) / 8);
+			if (bm) { r->relr[r->nrelr++] = bm << 1 | 1; at += 63 * 8; }
+		}
+	}
+	if (c->o->verbose)
+		logf_(c, "rebase: base 0x%llx, %zu pointers (%s), %zu relr words", (unsigned long long)r->B, r->np, how, r->nrelr);
+	return 0;
+}
+
+// Moves every address field of the output image o down by B and stores the pointers rebased.
+static void rb_apply(const struct rb *r, uint8_t *o, Elf64_Phdr *np, int nph) {
+	uint64_t B = r->B;
+	Elf64_Ehdr *oe = (Elf64_Ehdr *)o;
+	oe->e_type = ET_DYN;
+	oe->e_entry -= B;
+	for (int i = 0; i < nph; i++) {
+		if (np[i].p_type == PT_GNU_STACK) continue;
+		if (np[i].p_vaddr >= B) np[i].p_vaddr -= B;
+		if (np[i].p_paddr >= B) np[i].p_paddr -= B;
+	}
+	Elf64_Shdr *sh = (Elf64_Shdr *)(o + oe->e_shoff);
+	for (int i = 1; i < r->shnum; i++) {
+		Elf64_Shdr *s = &sh[i];
+		if ((s->sh_flags & SHF_ALLOC) && s->sh_addr >= B) s->sh_addr -= B;
+		if (s->sh_offset + s->sh_size > r->n) continue;
+		uint8_t *d = o + s->sh_offset;
+		if (s->sh_type == SHT_DYNAMIC) {
+			for (Elf64_Dyn *y = (Elf64_Dyn *)d; (uint8_t *)(y + 1) <= d + s->sh_size && y->d_tag != DT_NULL; y++)
+				if (dyn_is_addr(y->d_tag) && y->d_un.d_ptr >= B) y->d_un.d_ptr -= B;
+		} else if (s->sh_type == SHT_SYMTAB || s->sh_type == SHT_DYNSYM) {
+			// undefined ones too: a nonzero value is a canonical PLT entry (non-PIC code took the function's
+			// address), which ld.so binds the other modules' references to
+			for (Elf64_Sym *y = (Elf64_Sym *)d; (uint8_t *)(y + 1) <= d + s->sh_size; y++)
+				if (y->st_shndx < SHN_LORESERVE && ELF64_ST_TYPE(y->st_info) != STT_TLS && y->st_value >= B)
+					y->st_value -= B;
+		} else if (s->sh_type == SHT_RELA && (s->sh_flags & SHF_ALLOC)) {
+			for (Elf64_Rela *y = (Elf64_Rela *)d; (uint8_t *)(y + 1) <= d + s->sh_size; y++) {
+				unsigned ty = ELF64_R_TYPE(y->r_info);
+				y->r_offset -= B;
+				if (ty == R_AARCH64_RELATIVE || ty == R_AARCH64_IRELATIVE) y->r_addend -= (int64_t)B;
+			}
+		}
+	}
+	for (size_t i = 0; i < r->np; i++) {
+		const uint8_t *e, *p = va_ptr(r->in, r->n, r->eh, r->p[i], &e);  // in file: the scan read it there
+		uint64_t w;
+		memcpy(&w, o + (p - r->in), 8);
+		w -= B;
+		memcpy(o + (p - r->in), &w, 8);
+	}
+}
+
 int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
                    struct lxconv_stats *stats) {
 	struct lxconv_stats st0;
@@ -1138,8 +1532,6 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	uint64_t new_vaddr = align_up(vend, PAGE16K);
 	if (align_up(n, PAGE16K) + delta > new_vaddr) new_vaddr = align_up(n, PAGE16K) + delta;
 	uint64_t new_off = new_vaddr - delta;
-	size_t phsz = (size_t)(eh->e_phnum + 1) * sizeof(Elf64_Phdr);
-	c.stub_base = new_vaddr + align_up(phsz, 16);
 
 	if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &c.cs) != CS_ERR_OK) { logf_(&c, "capstone init failed"); return -1; }
 	cs_option(c.cs, CS_OPT_DETAIL, CS_OPT_ON);
@@ -1153,6 +1545,11 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	cs_insn *insn = cs_malloc(c.cs);
 	c.in = in; c.out = o; c.xr = r; c.nxr = nr; c.dr = dr; c.ndr = ndr;
 	func_regions(&c, in, n, eh);
+	struct rb rb = {0};
+	if (eh->e_type == ET_EXEC && rb_scan(&c, &rb, in, n, eh)) c.failed = 1;
+	int nph = eh->e_phnum + 1 + rb.extra;
+	size_t phsz = (size_t)nph * sizeof(Elf64_Phdr);
+	c.stub_base = new_vaddr + align_up(phsz, 16);
 	// Direct branches into a function region from outside it: mark it called; keep those not to a start (cold parts).
 	size_t capxe = 0;
 	for (size_t ri = 0; ri < nr && c.nrg; ri++)
@@ -1171,7 +1568,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	if (c.nxe) qsort(c.xe, c.nxe, sizeof *c.xe, cmp_edge);
 
 	uint64_t *slot = NULL, run[8]; size_t nslot = 0, capslot = 0; int nrun = 0, after_uncond = 0;
-	for (size_t ri = 0; ri < nr; ri++) {
+	for (size_t ri = 0; ri < nr && !c.failed; ri++) {
 		nrun = 0; after_uncond = 0;
 		for (uint64_t off = r[ri].off; off + 4 <= r[ri].end; off += 4) {
 			uint64_t va = r[ri].vaddr + (off - r[ri].off);
@@ -1274,29 +1671,60 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 		c.st->islands++;
 	}
 	free(used); free(slot); free(c.fix);
-	if (c.failed) { free(o); free(c.stub); return -1; }
+	free(rb.dyn);
+	if (c.failed) { free(o); free(c.stub); free(rb.p); free(rb.relr); return -1; }
 
-	// Assemble the new segment.
-	uint64_t seg_size = (c.stub_base - new_vaddr) + 4 * c.nstub;
+	// Assemble the new segment: [program headers] [stubs] [PT_LX_RELR words].
+	uint64_t relr_at = align_up((c.stub_base - new_vaddr) + 4 * c.nstub, 8);
+	uint64_t seg_size = rb.nrelr ? relr_at + 8 * rb.nrelr : (c.stub_base - new_vaddr) + 4 * c.nstub;
 	size_t total = (size_t)(new_off + seg_size);
 	o = realloc(o, total);
 	memset(o + n, 0, total - n);
 	Elf64_Ehdr *oe = (Elf64_Ehdr *)o;
 	Elf64_Phdr *np = (Elf64_Phdr *)(o + new_off);
-	memcpy(np, ph, (size_t)eh->e_phnum * sizeof *np);
-	np[eh->e_phnum] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = new_off, .p_vaddr = new_vaddr,
-	                               .p_paddr = new_vaddr, .p_filesz = seg_size, .p_memsz = seg_size, .p_align = PAGE16K};
-	for (int i = 0; i < eh->e_phnum; i++)
+	int k = 0;
+	if (rb.add_phdr) np[k++] = (Elf64_Phdr){.p_type = PT_PHDR, .p_flags = PF_R, .p_align = 8};
+	for (int i = 0; i < eh->e_phnum; i++) {
+		Elf64_Phdr p = ph[i];
+		int j = 0;
+		while (j < rb.nx && rb.x[j].ph != i) j++;
+		if (j < rb.nx && (rb.x[j].front || rb.x[j].back)) {  // code segment split: R part / R+X part / R part
+			uint64_t cut[4] = {p.p_vaddr, rb.x[j].front ? rb.x[j].f : p.p_vaddr, rb.x[j].back ? rb.x[j].s : p.p_vaddr + p.p_memsz,
+			                   p.p_vaddr + p.p_memsz};
+			for (int part = 0; part < 3; part++) {
+				if (cut[part + 1] <= cut[part]) continue;
+				uint64_t d = cut[part] - p.p_vaddr, fs = p.p_filesz > d ? p.p_filesz - d : 0, ms = cut[part + 1] - cut[part];
+				np[k++] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = part == 1 ? p.p_flags : p.p_flags & ~PF_X,
+				                       .p_offset = p.p_offset + d, .p_vaddr = cut[part], .p_paddr = p.p_paddr + d,
+				                       .p_filesz = fs < ms ? fs : ms, .p_memsz = ms, .p_align = p.p_align};
+			}
+			continue;
+		}
+		np[k++] = p;
+	}
+	np[k++] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = new_off, .p_vaddr = new_vaddr,
+	                       .p_paddr = new_vaddr, .p_filesz = seg_size, .p_memsz = seg_size, .p_align = PAGE16K};
+	if (rb.nrelr) {
+		np[k++] = (Elf64_Phdr){.p_type = PT_LX_RELR, .p_flags = PF_R, .p_offset = new_off + relr_at, .p_vaddr = new_vaddr + relr_at,
+		                       .p_paddr = new_vaddr + relr_at, .p_filesz = 8 * rb.nrelr, .p_memsz = 8 * rb.nrelr, .p_align = 8};
+		memcpy(o + new_off + relr_at, rb.relr, 8 * rb.nrelr);
+	}
+	for (int i = 0; i < k; i++)
 		if (np[i].p_type == PT_PHDR) {
 			np[i].p_offset = new_off; np[i].p_vaddr = np[i].p_paddr = new_vaddr;
 			np[i].p_filesz = np[i].p_memsz = phsz;
 		}
 	memcpy(o + new_off + (c.stub_base - new_vaddr), c.stub, 4 * c.nstub);
 	oe->e_phoff = new_off;
-	oe->e_phnum = (Elf64_Half)(eh->e_phnum + 1);
+	oe->e_phnum = (Elf64_Half)nph;
+	if (k != nph) abort();
+	if (rb.B) rb_apply(&rb, o, np, nph);
 	free(c.stub);
-	c.st->stub_vaddr = c.stub_base;
+	c.st->stub_vaddr = c.stub_base - rb.B;
 	c.st->stub_size = 4 * c.nstub;
+	c.st->rebase_from = rb.B;
+	c.st->rebase_ptrs = rb.np;
+	free(rb.p); free(rb.relr);
 	*out = o;
 	*outn = total;
 	return 0;

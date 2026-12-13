@@ -71,7 +71,7 @@ void lx_conv_maybe(const char *hp) {
 	if (r) {
 		LOG("[lxk] lxconv: %s: conversion failed, left as it is", guest ? guest : hp);
 		mark(hp, "failed");
-	} else if (!(s.svc + s.mrs_tp + s.msr_tp + s.x18)) {
+	} else if (!(s.svc + s.mrs_tp + s.msr_tp + s.x18) && !s.rebase_from) {
 		mark(hp, "ok");  // nothing to rewrite (already converted, or clean code)
 	} else {
 		char tmp[1200];
@@ -81,8 +81,8 @@ void lx_conv_maybe(const char *hp) {
 		if (w >= 0) { fchmod(w, st.st_mode & 07777); ok = !close(w) && ok; }
 		if (ok && !rename(tmp, hp)) {
 			mark(hp, "ok");
-			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu)", guest ? guest : hp, s.svc,
-			    s.mrs_tp + s.msr_tp, s.x18);
+			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu%s)", guest ? guest : hp, s.svc,
+			    s.mrs_tp + s.msr_tp, s.x18, s.rebase_from ? ", rebased ET_EXEC" : "");
 		} else {
 			unlink(tmp);
 			LOG("[lxk] lxconv: %s: cannot write the converted file (%s)", guest ? guest : hp, strerror(errno));

@@ -187,10 +187,35 @@ long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
 	return a;
 }
 
-struct image { uint64_t base, entry, phdr; uint16_t phnum; char interp[256]; };
+struct image { uint64_t base, entry, phdr; uint16_t phnum, rebased; char interp[256]; };
+
+// Adds base to the 8-byte word at va, which must lie in a non-executable PT_LOAD (mapped writable so far).
+static int relocate(const Elf64_Phdr *ph, int phnum, uint64_t base, uint64_t va) {
+	for (int i = 0; i < phnum; i++)
+		if (ph[i].p_type == PT_LOAD && !(ph[i].p_flags & PF_X) && va >= ph[i].p_vaddr && va + 8 <= ph[i].p_vaddr + ph[i].p_memsz) {
+			*(uint64_t *)(base + va) += base;
+			return 0;
+		}
+	return -1;
+}
+
+// PT_LX_RELR of a rebased ET_EXEC (lx_abi.h): the absolute pointers in its data get the load base.
+static int apply_relr(int fd, const Elf64_Phdr *r, const Elf64_Phdr *ph, int phnum, uint64_t base) {
+	if (r->p_filesz % 8 || r->p_filesz > (64u << 20)) return -1;
+	uint64_t *t = malloc(r->p_filesz + 8), where = 0;
+	int bad = !t || pread(fd, t, r->p_filesz, (off_t)r->p_offset) != (ssize_t)r->p_filesz;
+	for (size_t i = 0; !bad && i < r->p_filesz / 8; i++) {
+		uint64_t e = t[i];
+		if (!(e & 1)) { bad = relocate(ph, phnum, base, e); where = e + 8; continue; }
+		for (int b = 0; e >>= 1; b++) if (e & 1) bad |= relocate(ph, phnum, base, where + 8 * (uint64_t)b);
+		where += 63 * 8;
+	}
+	free(t);
+	return bad ? -1 : 0;
+}
 
 // Maps the ELF at host path `hp`. Only ET_DYN (PIE / shared objects): iOS reserves the low 4 GiB
-// (__PAGEZERO) where non-PIE executables want to live.
+// (__PAGEZERO) where non-PIE executables want to live; lxconv rebases those to ET_DYN (PT_LX_RELR).
 static int map_image(const char *hp, struct image *im) {
 	lx_conv_maybe(hp);
 	int fd = open(hp, O_RDONLY | O_CLOEXEC);
@@ -251,8 +276,19 @@ static int map_image(const char *hp, struct image *im) {
 			if (p->p_filesz) memset((void *)(base + fend), 0, fpage - fend);  // bss start inside the last file page
 			if (mend > fpage && lx_vm_map(base + fpage, mend - fpage, prot | PROT_WRITE, 0, -1, 0, 1, LX_VMA_ANON, NULL) < 0)
 				goto fail;
-			if (!(p->p_flags & PF_W)) lx_vm_protect(base + start, mend - start, prot);
 		}
+	}
+	im->rebased = 0;
+	for (int i = 0; i < eh.e_phnum; i++)
+		if (ph[i].p_type == PT_LX_RELR && (im->rebased = 1) && apply_relr(fd, &ph[i], ph, eh.e_phnum, base)) {
+			LOG("[lxk] %s: bad PT_LX_RELR", hp);
+			goto fail;
+		}
+	for (int i = 0; i < eh.e_phnum; i++) {  // read-only data: after the relocations
+		const Elf64_Phdr *p = &ph[i];
+		if (p->p_type == PT_LOAD && !(p->p_flags & (PF_X | PF_W)))
+			lx_vm_protect(base + (p->p_vaddr & ~(PG - 1)), ((p->p_vaddr + p->p_memsz + PG - 1) & ~(PG - 1)) - (p->p_vaddr & ~(PG - 1)),
+			              p->p_flags & PF_R ? PROT_READ : 0);
 	}
 	if (w >= 0) close(w);
 	close(fd);
@@ -369,6 +405,21 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	uint64_t execfn = PUSH_STR(guest_path);
 	for (int i = 0; i < argc; i++) ptrs[i] = PUSH_STR(argv[i]);
 	for (int i = 0; i < envc; i++) ptrs[argc + i] = PUSH_STR(envp[i]);
+	uint64_t at_phdr = main.phdr;
+	if (main.rebased && !main.interp[0]) {
+		// Static rebased ET_EXEC: its libc takes the load base from PT_DYNAMIC (none) or PT_PHDR (musl versions
+		// differ), so it gets ET_EXEC-style program headers: a copy with absolute addresses, PT_PHDR naming the
+		// copy (base 0 either way). Else static musl's TLS image (PT_TLS) is read from an unrelocated address.
+		size_t n = main.phnum * sizeof(Elf64_Phdr);
+		s = (char *)(((uint64_t)s - n) & ~7ull);
+		Elf64_Phdr *c = (Elf64_Phdr *)s;
+		memcpy(c, (void *)main.phdr, n);
+		for (int i = 0; i < main.phnum; i++) {
+			uint64_t to = c[i].p_type == PT_PHDR ? (uint64_t)c : c[i].p_memsz ? main.base + c[i].p_vaddr : c[i].p_vaddr;
+			c[i].p_vaddr = c[i].p_paddr = to;
+		}
+		at_phdr = (uint64_t)c;
+	}
 	s -= 16;
 	arc4random_buf(s, 16);
 	uint64_t rnd = (uint64_t)s;
@@ -381,7 +432,7 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	*q++ = 0;
 	free(ptrs);
 #define AUX(k, v) (*q++ = (k), *q++ = (uint64_t)(v))
-	AUX(AT_PHDR, main.phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main.phnum); AUX(AT_PAGESZ, PG);
+	AUX(AT_PHDR, at_phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main.phnum); AUX(AT_PAGESZ, PG);
 	AUX(AT_BASE, at_base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main.entry); AUX(AT_UID, 0); AUX(AT_EUID, 0);
 	AUX(AT_GID, 0); AUX(AT_EGID, 0); AUX(AT_SECURE, 0); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
 	uint64_t hw, hw2;

@@ -21,6 +21,8 @@ struct lxconv_stats {
 	size_t unsupported;
 	size_t islands;  // far branches routed through nop padding
 	uint64_t stub_vaddr, stub_size;
+	uint64_t rebase_from;  // ET_EXEC rebased to an ET_DYN at 0: its original base (0: not rebased)
+	size_t rebase_ptrs;    // absolute pointers listed for the loader (PT_LX_RELR)
 };
 
 // Converts `in` (n bytes). On success returns 0 and a malloc'd buffer in *out (caller frees).
@@ -29,7 +31,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
                    struct lxconv_stats *stats);
 
 // Bumped whenever converter output changes for the same input (stub shapes, layout). Part of the cache key.
-#define LXCONV_VERSION 3
+#define LXCONV_VERSION 4
 
 // Cache key for a conversion: hex SHA-256 over the input, LXCONV_VERSION, LX_ABI_VERSION and the options that
 // change output. Converted (and wrapped) images are cached under it; a new key = reconvert.
