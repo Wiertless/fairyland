@@ -176,6 +176,7 @@ long lxk_syscall(struct lx_regs *r) {
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2], (unsigned long long)r->x[3], v,
 		    h ? "" : " (unimplemented)");
 	}
+	if (!v && (nr == 49 || nr == 50)) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes
 	if (v == -32 && (nr == 64 || nr == 66 || nr == 68)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
 	return v;
@@ -251,6 +252,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_signal_init();
 	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
+	if (mode == 1) lx_proc_push();  // exec image: lx_load could not tell the server yet
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image

@@ -17,7 +17,7 @@ jobs:
       # labwc + foot: the desktop smoke test (wlroots on lxk's DRM/evdev; libudev-zero: device properties from sysfs)
       - run: |
           python3 gfx/thunkgen/thunkgen.py --selftest && make -C tools/lxconv lxconv
-          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_PKGS="labwc foot font-dejavu libudev-zero" sh rootfs/mkroot.sh root-ios.tar
+          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_PKGS="labwc foot font-dejavu libudev-zero procps-ng" sh rootfs/mkroot.sh root-ios.tar
       - uses: actions/upload-artifact@v4
         with: {name: root-ios, path: root-ios.tar, retention-days: 3}
 

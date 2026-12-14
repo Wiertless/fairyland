@@ -291,3 +291,11 @@ const struct lx_vma *lx_vm_find(uint64_t addr) {
 	for (int i = 0; i < lx_nvma; i++) if (addr >= lx_vmas[i].start && addr < lx_vmas[i].end) return &lx_vmas[i];
 	return NULL;
 }
+
+uint64_t lx_vm_size(void) {  // bytes mapped for the guest (/proc VmSize)
+	pthread_mutex_lock(&lock);
+	uint64_t n = 0;
+	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].kind != LX_VMA_DEAD) n += lx_vmas[i].end - lx_vmas[i].start;
+	pthread_mutex_unlock(&lock);
+	return n;
+}

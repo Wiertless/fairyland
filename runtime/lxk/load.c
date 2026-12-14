@@ -442,5 +442,6 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	AUX(AT_NULL, 0);
 #undef AUX
 	*spp = (uint64_t)sp;
+	lx_proc_exec(guest_path, argv, envp);
 	return 0;
 }

@@ -6,6 +6,7 @@
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -14,12 +15,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <time.h>
 
 int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
-       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID };
+       K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
+       K_SETINFO, K_PROCINFO };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -60,7 +63,8 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 
 // ---- server ----
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects)
-struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued; };  // hpid: host process (HELLO / root), 0 unknown
+// hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
+struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4]; };
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
@@ -70,6 +74,14 @@ static struct kproc *find(int pid) {
 	return NULL;
 }
 
+static uint64_t mono_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);  // the clock of /proc/uptime
+	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static void kfree(struct kproc *p) { for (int i = 0; i < 4; i++) free(p->str[i]); }
+
 static int srv_alloc(int ppid, int thread, int conn) {
 	pthread_mutex_lock(&sl);
 	int pid = next_pid++;
@@ -78,8 +90,15 @@ static int srv_alloc(int ppid, int thread, int conn) {
 			capprocs = capprocs ? capprocs * 2 : 64;
 			procs = realloc(procs, sizeof *procs * (size_t)capprocs);
 		}
-		struct kproc *p = find(ppid);
-		procs[nprocs++] = (struct kproc){pid, ppid, p ? p->pgid : pid, p ? p->sid : pid, conn, conn == -1 ? getpid() : 0, 0};
+		struct kproc *p = find(ppid), n = {.pid = pid, .ppid = ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid,
+		                                   .conn = conn, .hpid = conn == -1 ? getpid() : 0, .start_ns = mono_ns()};
+		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
+			memcpy(n.comm, p->comm, sizeof n.comm);
+			for (int i = 0; i < 4; i++)
+				if ((n.len[i] = p->len[i]) && (n.str[i] = malloc(p->len[i]))) memcpy(n.str[i], p->str[i], p->len[i]);
+				else n.len[i] = 0;
+		}
+		procs[nprocs++] = n;
 	}
 	pthread_mutex_unlock(&sl);
 	return pid;
@@ -92,6 +111,7 @@ static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else e
 		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
 			if (lxk_cfg->strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
+			kfree(&procs[i]);
 			procs[i--] = procs[--nprocs];
 		}
 	pthread_mutex_unlock(&sl);
@@ -139,6 +159,82 @@ static long srv_pg(int type, int caller, int pid, int pgid) {
 }
 
 static void *serve(void *arg);
+
+// K_SETINFO data (from a pipe the caller filled and closed: everything is there, so never block on it)
+static void srv_setinfo(struct kproc *p, int what, const uint8_t *b, size_t n) {
+	const uint8_t *part[5] = {0};  // comm, then str[0..3]: exe, cwd, cmdline, environ
+	uint32_t len[5] = {0};
+	if (what == LK_INFO_COMM) { part[0] = b; len[0] = (uint32_t)n; }
+	else if (what == LK_INFO_CWD) { part[2] = b; len[2] = (uint32_t)n; }
+	else if (what == LK_INFO_EXEC && n >= 20) {  // u32 lengths of comm, exe, cwd, cmdline, environ, then those bytes
+		size_t at = 20;
+		for (int i = 0; i < 5; i++) {
+			memcpy(&len[i], b + 4 * i, 4);
+			if (len[i] > n - at) len[i] = (uint32_t)(n - at);  // truncated in the pipe
+			part[i] = b + at;
+			at += len[i];
+		}
+	} else return;
+	if (part[0]) {
+		memset(p->comm, 0, sizeof p->comm);
+		memcpy(p->comm, part[0], len[0] < 15 ? len[0] : 15);
+		p->comm[strcspn(p->comm, "\n")] = 0;
+	}
+	for (int i = 0; i < 4; i++) {
+		if (!part[i + 1]) continue;
+		free(p->str[i]);
+		p->str[i] = NULL;
+		p->len[i] = 0;
+		if (len[i + 1] && (p->str[i] = malloc(len[i + 1]))) { memcpy(p->str[i], part[i + 1], len[i + 1]); p->len[i] = len[i + 1]; }
+	}
+}
+
+// Host-side numbers of a process: CPU time, RSS. [VERIFY] iOS: proc_pidinfo on another app extension's pid may be
+// refused by the sandbox; the fields stay 0 then (a process reports its own numbers itself, proc.c).
+struct ptaskinfo {  // struct proc_taskinfo (sys/proc_info.h; not in the iOS SDK)
+	uint64_t virtual_size, resident_size, total_user, total_system, threads_user, threads_system;
+	int32_t policy, faults, pageins, cow_faults, msgs_sent, msgs_recv, sys_mach, sys_unix, csw, threadnum, numrunning, prio;
+};
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+
+static void host_stats(int hpid, struct lk_pinfo *o) {
+	struct ptaskinfo ti;
+	if (hpid <= 0 || proc_pidinfo(hpid, 4 /* PROC_PIDTASKINFO */, 0, &ti, sizeof ti) != (int)sizeof ti) return;
+	static mach_timebase_info_data_t tb;
+	if (!tb.denom) mach_timebase_info(&tb);
+	o->utime_ns = ti.total_user * tb.numer / tb.denom;  // Mach ticks on Apple silicon (1:1 ns on Intel)
+	o->stime_ns = ti.total_system * tb.numer / tb.denom;
+	o->rss = ti.resident_size;
+}
+
+// Records of process pid (0: every process) into a temp file; full: with the strings. Returns the count.
+static long srv_procinfo(int pid, int full, int *fd_out) {
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	FILE *f = fdopen(dup(fd), "w");
+	if (!f) { close(fd); return -12; }
+	pthread_mutex_lock(&sl);
+	long n = 0;
+	for (int i = 0; i < nprocs; i++) {
+		struct kproc *p = &procs[i];
+		if (pid && p->pid != pid) continue;
+		struct lk_pinfo o = {.pid = p->pid, .ppid = p->ppid, .pgid = p->pgid, .sid = p->sid, .starting = p->conn == -2,
+		                     .start_ns = p->start_ns};
+		memcpy(o.comm, p->comm, sizeof o.comm);
+		if (full) {
+			host_stats(p->hpid, &o);
+			memcpy(o.len, p->len, sizeof o.len);
+		}
+		fwrite(&o, sizeof o, 1, f);
+		for (int k = 0; full && k < 4; k++) if (p->len[k]) fwrite(p->str[k], 1, p->len[k], f);
+		n++;
+	}
+	pthread_mutex_unlock(&sl);
+	fclose(f);
+	lseek(fd, 0, SEEK_SET);
+	*fd_out = fd;
+	return n;
+}
 
 static int srv_newconn(void) {
 	int sv[2];
@@ -188,6 +284,21 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return r;
 	}
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
+	case K_SETINFO: {
+		if (fd_in < 0) return -22;
+		uint8_t *b = malloc(LK_INFO_MAX);
+		size_t n = 0;
+		ssize_t k;
+		fcntl(fd_in, F_SETFL, O_NONBLOCK);  // a leaked write end (a concurrent spawn) must not hang this thread
+		while (b && n < LK_INFO_MAX && (k = read(fd_in, b + n, LK_INFO_MAX - n)) > 0) n += (size_t)k;
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find(caller);
+		if (p && b) srv_setinfo(p, (int)m->a, b, n);
+		pthread_mutex_unlock(&sl);
+		free(b);
+		return p ? 0 : -3;
+	}
+	case K_PROCINFO: return srv_procinfo((int)m->a, (int)m->b, fd_out);
 	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
 		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
 		int v = m->a ? connect(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b) : bind(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b);
@@ -228,6 +339,7 @@ void lx_kernel_server_init(void) {
 	is_server = 1;
 	kfd = -1;
 	pthread_mutex_lock(&sl);
+	for (int i = 0; i < nprocs; i++) kfree(&procs[i]);
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	pthread_mutex_unlock(&sl);
 	lx_pid = srv_alloc(1, 0, -1);
@@ -322,6 +434,22 @@ long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	memcpy(m.d, addr, len);
 	return request_fd(&m, fd, NULL);
 }
+long lk_procinfo(int pid, int full, int *fd_out) { struct kmsg m = {.type = K_PROCINFO, .a = pid, .b = full}; return request(&m, fd_out); }
+
+long lk_setinfo(int what, const void *data, size_t len) {
+	int p[2];
+	if (pipe(p)) return lx_err(errno);
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	fcntl(p[1], F_SETFL, O_NONBLOCK);  // more than the pipe holds is cut off (the server bounds-checks)
+	if (len) (void)!write(p[1], data, len);
+	close(p[1]);
+	struct kmsg m = {.type = K_SETINFO, .a = what};
+	long r = request_fd(&m, p[0], NULL);
+	close(p[0]);
+	return r;
+}
+
 int lk_newconn(void) { struct kmsg m = {.type = K_NEWCONN}; int fd; request(&m, &fd); return fd; }
 
 long lk_tty(int id, unsigned long req, void *arg, size_t len) {

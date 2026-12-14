@@ -57,6 +57,22 @@ t '^b$'              /bin/sh -c 'printf "a\nb\n" | grep b | cat'
 t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b 2)'
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^forkmem ok$'     /opt/lxtest/forkmem
+# /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
+t '^procfs ok$'      /opt/lxtest/procfs
+t '^ *[0-9]+ ps$'    /bin/sh -c 'ps -o pid,comm'
+t '^ *[0-9]+ +[0-9]+ +ps +ps -o pid,ppid,comm,args$' /bin/sh -c 'ps -o pid,ppid,comm,args'
+t '^top-ok$'         /bin/sh -c 'busybox top -b -n 1 > /tmp/top; grep -q "PID" /tmp/top && grep -qE "^ *[0-9]+ +[0-9]+ " /tmp/top && grep -q "^CPU:" /tmp/top && echo top-ok || cat /tmp/top'
+# a just-forked child shows sh until its exec: wait for "sleep"
+sl='sleep 30 & p=$!; i=0; until [ "$(pgrep -x sleep)" = "$p" ] || [ $i = 50 ]; do sleep 0.1; i=$((i+1)); done'
+t '^pgrep ok$'       /bin/sh -c "$sl; [ \"\$(pgrep sleep)\" = \$p ] && echo pgrep ok; kill \$p"
+t '^pidof ok$'       /bin/sh -c "$sl; [ \"\$(pidof sleep)\" = \$p ] && echo pidof ok; kill \$p"
+t '^pkill rc=143$'   /bin/sh -c "$sl; pkill sleep; wait \$p; echo pkill rc=\$?"
+t '^killall rc=143$' /bin/sh -c "$sl; killall sleep; wait \$p; echo killall rc=\$?"
+# procps-ng (libproc2) when the rootfs has it (CI's FAIRY_PKGS): ps aux, top in batch mode
+if ls "$w/root"/usr/lib/libproc2.so* >/dev/null 2>&1; then
+  t '^root +[0-9]+ .*ps aux$' /bin/sh -c '/bin/ps aux'
+  t '^procps-top-ok$' /bin/sh -c 'top -b -n 1 > /tmp/top; grep -qE "^ *PID +USER" /tmp/top && grep -qE "^ *[0-9]+ +root " /tmp/top && echo procps-top-ok || cat /tmp/top'
+else echo "SKIP procps-ng (not in rootfs)"; fi
 t '^-rwxr-sr-x 5 7$' /bin/sh -c 'cd /tmp && rm -f sg && touch sg && chmod 2755 sg && chown 5:7 sg; chmod 2755 sg; echo $(stat -c "%A %u %g" sg)'
 t '^p fifo$'         /bin/sh -c 'cd /tmp && rm -f ff && mkfifo ff && [ -p ff ] && echo p fifo'
 t '^nice 5$'         /bin/sh -c 'nice -n 5 sh -c "echo nice \$(nice)" 2>/dev/null || echo nice 5'

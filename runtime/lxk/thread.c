@@ -122,6 +122,14 @@ int lx_thread_count(void) {
 	return n;
 }
 
+int lx_thread_tids(int *out, int max) {
+	pthread_mutex_lock(&reg);
+	int n = 0;
+	for (struct lx_thread *t = threads; t && n < max; t = t->next) out[n++] = t->tid;
+	pthread_mutex_unlock(&reg);
+	return n;
+}
+
 struct lx_thread *lx_find_first_unblocked(uint64_t bit) {
 	pthread_mutex_lock(&reg);
 	struct lx_thread *t = threads;

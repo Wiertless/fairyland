@@ -155,6 +155,7 @@ static long chown_meta(int fd, const char *hp, int nofollow, long uid, long gid)
 static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
 	char base[1024];
 	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", gcwd);
+	else if (lx_fd_tty((int)dirfd) == LX_DEV_PROCDIR) { if (lx_proc_dirpath(lx_fd_host((int)dirfd), base, sizeof base)) return -9; }
 	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
 	return resolve(base, g, follow, host, cap);
 }
@@ -178,10 +179,29 @@ const char *lx_guest_of_host(const char *hp) {
 	return hp[rootlen] ? hp + rootlen : "/";
 }
 
+// /proc/self/fd/N (ttyname, realpath of an fd): the guest path of what guest fd N is. -1: not open.
+int lx_fd_guest_path(int pfd, char *g, size_t cap) {
+	char hp[1200];
+	if (lx_fd_host(pfd) < 0) return -1;
+	int ty = lx_fd_tty(pfd);
+	if (ty == 1) snprintf(g, cap, "/dev/console");
+	else if (ty > 1 && ty < LX_DEV_DRM) snprintf(g, cap, "/dev/pts/%d", ty - 2);
+	else if (ty < 0) snprintf(g, cap, "/dev/ptmx");
+	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
+	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
+	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
+	else if (ty) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
+		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
+	else snprintf(g, cap, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
+	return 0;
+}
+
 // ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
 static long getdents64(int g, uint8_t *buf, size_t cap) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
+	if (lx_fd_tty(g) == LX_DEV_PROCDIR) return lx_proc_getdents(h, buf, cap);
 	DIR *dir = lx_files[g].dir;
 	if (!dir) {
 		int d = dup(h);
@@ -307,9 +327,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
-		long pv = g ? lx_proc_open(g) : 1;
+		int pd = 0;
+		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;
-		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, 0);
+		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd ? LX_DEV_PROCDIR : 0);
 		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
 		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
 		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
@@ -321,6 +342,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
 		if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -334,17 +356,19 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
 			if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
 		} else {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 			const char *g = lx_guest_of_host(hp);
-			long pv = g ? lx_proc_open(g) : 1;
-			if (pv >= 0 && pv != 1) { fstat((int)pv, &st); close((int)pv); st.st_mode = S_IFREG | 0444; st.st_uid = st.st_gid = 0; }
-			else if (pv < 0) return pv;
-			else if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
-			else meta_apply(&st, -1, hp, (fl & 0x100) != 0);
+			long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;
+			if (pv < 0) return pv;
+			if (pv == 1) {
+				if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+				meta_apply(&st, -1, hp, (fl & 0x100) != 0);
+			}
 		}
 		lx_stat_out(&st, (void *)A(2));
 		return 0;
@@ -352,31 +376,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 291: return -38;  // statx: musl falls back to fstatat
 	case 61: return getdents64((int)A(0), (uint8_t *)A(1), A(2));
 	case 78: {  // readlinkat
-		if (!strcmp(S(1), "/proc/self/exe")) {
-			extern char lx_exe_path[];
-			size_t n = strlen(lx_exe_path); if (n > A(3)) n = A(3);
-			memcpy((void *)A(2), lx_exe_path, n);
-			return (long)n;
-		}
-		int pfd;  // /proc/self/fd/N (ttyname, realpath of an fd): the guest path of what fd N is
-		char tail;
-		if (sscanf(S(1), "/proc/self/fd/%d%c", &pfd, &tail) == 1 && lx_fd_host(pfd) >= 0) {
-			char g[1100];
-			int ty = lx_fd_tty(pfd);
-			if (ty == 1) strcpy(g, "/dev/console");
-			else if (ty > 1 && ty < LX_DEV_DRM) snprintf(g, sizeof g, "/dev/pts/%d", ty - 2);
-			else if (ty < 0) strcpy(g, "/dev/ptmx");
-			else if (ty == LX_DEV_DRM) strcpy(g, "/dev/dri/card0");
-			else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, sizeof g, "/dev/input/event%d", ty - LX_DEV_INPUT);
-			else if (ty) snprintf(g, sizeof g, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
-			else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
-				snprintf(g, sizeof g, "%s", hp[rootlen] ? hp + rootlen : "/");
-			else snprintf(g, sizeof g, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
-			size_t n = strlen(g); if (n > A(3)) n = A(3);
-			memcpy((void *)A(2), g, n);
-			return (long)n;
-		}
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		const char *g = lx_guest_of_host(hp);
+		long pv = g ? lx_proc_readlink(g, (char *)A(2), A(3)) : 1;  // /proc/self/exe, /proc/PID/fd/N, ...
+		if (pv != 1) return pv;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
 	case 48: case 439: {  // faccessat(2)

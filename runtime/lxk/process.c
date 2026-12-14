@@ -124,6 +124,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 			int r = c->pid, ws = c->ws;
 			if (!nowait) { *pp = c->next; free(c); }
 			pthread_mutex_unlock(&cl);
+			if (!nowait) lk_exit(r);  // reaped: gone from /proc now (its connection may close later)
 			if (wstatus) *wstatus = ws;
 			if (rusage) memset(rusage, 0, 144);
 			return r;

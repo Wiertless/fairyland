@@ -51,9 +51,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	// recognise it and fall back to running unsandboxed
 	case 97: return -1;   // unshare
 	case 268: return -1;  // setns
-	case 167:                  // prctl: thread name accepted and dropped; a full capability bounding set
-		if (a[0] == 15 || a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // SET_NAME, PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
-		if (a[0] == 16) { strcpy((char *)a[1], "lxk"); return 0; }  // PR_GET_NAME
+	case 167:                  // prctl: process name; a full capability bounding set
+		// PR_SET_NAME names the calling thread; only the main thread's name is the process's (/proc/PID/comm)
+		// shortcut: other threads' names are dropped, PR_GET_NAME returns the process's name in every thread
+		if (a[0] == 15) { if (lx_self() == lx_main_thread) lx_proc_set_comm((const char *)a[1]); return 0; }
+		if (a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
+		if (a[0] == 16) { snprintf((char *)a[1], 16, "%s", lx_proc_comm()); return 0; }  // PR_GET_NAME
 		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
 		return -22;
 	case 172: return lx_getpid();

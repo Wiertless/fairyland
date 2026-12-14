@@ -141,6 +141,7 @@ long lx_vm_unmap(uint64_t addr, uint64_t len);
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
+uint64_t lx_vm_size(void);
 int lx_thread_count(void);
 void lx_vm_add_dead(uint64_t start, uint64_t end);
 // process.c
@@ -265,7 +266,33 @@ void lx_signal_process(int sig);
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
 // proc.c
-long lx_proc_open(const char *guest_path);  // fd, -errno, or 1 = not a /proc path
+long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -errno, or 1 = not a /proc path.
+                                                                       // *dir: the fd is a /proc directory
+long lx_proc_stat(const char *guest_path, int follow, struct stat *st);   // 0, -errno, 1 = not a /proc path
+long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // length, -errno, 1 = not a /proc path
+#define LX_DEV_PROCDIR 105  // lx_file.tty of an open /proc directory (a temp file of linux_dirent64 records)
+long lx_proc_getdents(int host, uint8_t *buf, size_t cap);
+int lx_proc_dirpath(int host, char *out, size_t cap);  // guest path of a LX_DEV_PROCDIR fd
+int lx_proc_tmp(void);  // an unlinked temp file (in cfg->cache), or -errno
+// Process info /proc shows for other processes, held by the kernel server: a process pushes it at exec (also as
+// the first thing after connecting, for an exec image), chdir and PR_SET_NAME; fork copies the parent's.
+void lx_proc_exec(const char *exe, char *const argv[], char *const envp[]);
+void lx_proc_push(void);  // the last exec's info again (exec image: lx_load ran before the connection)
+void lx_proc_set_comm(const char *name);
+const char *lx_proc_comm(void);
+void lx_proc_cwd_changed(void);
+int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd/g links to
+int lx_thread_tids(int *out, int max);  // thread.c
+enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
+#define LK_INFO_MAX 16384
+struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
+	int32_t pid, ppid, pgid, sid, starting, pad;
+	uint64_t start_ns, utime_ns, stime_ns, rss;  // start: CLOCK_MONOTONIC; utime..rss: 0 if the host would not say
+	char comm[16];
+	uint32_t len[4];
+};
+long lk_procinfo(int pid, int full, int *fd_out);  // pid 0: every process. -> number of records in *fd_out
+long lk_setinfo(int what, const void *data, size_t len);
 void lx_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);
 void lx_meminfo(uint64_t *total, uint64_t *avail);
 const char *lx_guest_of_host(const char *host_path);
