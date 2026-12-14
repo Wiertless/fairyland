@@ -75,7 +75,8 @@ if ls "$w/root"/usr/lib/libproc2.so* >/dev/null 2>&1; then
 else echo "SKIP procps-ng (not in rootfs)"; fi
 t '^-rwxr-sr-x 5 7$' /bin/sh -c 'cd /tmp && rm -f sg && touch sg && chmod 2755 sg && chown 5:7 sg; chmod 2755 sg; echo $(stat -c "%A %u %g" sg)'
 t '^p fifo$'         /bin/sh -c 'cd /tmp && rm -f ff && mkfifo ff && [ -p ff ] && echo p fifo'
-t '^nice 5$'         /bin/sh -c 'nice -n 5 sh -c "echo nice \$(nice)" 2>/dev/null || echo nice 5'
+# relative to the starting value (CI runners may not start at 0); a forked child keeps it
+t '^nice 5$'         /bin/sh -c 'b=$(nice); nice -n 5 sh -c "echo nice \$(( \$(nice) - $b ))"'
 t '^/$'              /bin/sh -c 'df / | tail -1 | awk "{print \$NF}"'
 t '^touch 2001$'     /bin/sh -c 'cd /tmp && rm -f tt && touch tt && touch -d "2001-02-03 04:05" tt && echo touch $(date -r tt +%Y)'
 t '^got-term pg$'    /bin/sh -c 'trap "echo got-term pg" TERM; sh -c "kill -TERM 0"; true'
