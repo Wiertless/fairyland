@@ -61,11 +61,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 158: return 0;        // getgroups
 	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
 		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
-		static int nice_;
+		// nice_ only when the host refused the value (lowering it); else the host's own, which spawned children inherit
+		// (Linux: niceness survives fork and exec) [VERIFY: inherited into iOS extension processes]
+		static int nice_, nice_set;
 		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
-		if (nr == 141) return 20 - nice_;
+		if (nr == 141) return 20 - (nice_set ? nice_ : getpriority(PRIO_PROCESS, 0));
 		int v = (int)r->x[2] < -20 ? -20 : (int)r->x[2] > 19 ? 19 : (int)r->x[2];
-		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) { setpriority(PRIO_PROCESS, 0, v); nice_ = v; }
+		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) { nice_set = setpriority(PRIO_PROCESS, 0, v) != 0; nice_ = v; }
 		return 0;
 	}
 	// setregid, setgid, setreuid, setuid, setresuid, setresgid, setfsuid, setfsgid, setgroups
