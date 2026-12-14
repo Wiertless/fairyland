@@ -161,6 +161,22 @@ static long pipe_check(long v, long linux_flags) {  // send on a broken stream r
 	return v;
 }
 
+// ICMP datagram sockets ("ping sockets"): Darwin hands recv the IPv4 header in front of the ICMP message, Linux
+// does not (busybox ping drops every reply as malformed). Known by socket inode, which dups share.
+// shortcut: 16 slots, entries never removed; a recycled inode only matters if it also gets an IPv4+ICMP packet
+static ino_t icmp_ino[16];
+static int is_icmp(int h) {
+	struct stat st;
+	if (fstat(h, &st)) return 0;
+	for (int i = 0; i < 16; i++) if (icmp_ino[i] && icmp_ino[i] == st.st_ino) return 1;
+	return 0;
+}
+static void icmp_mark(int h) {
+	struct stat st;
+	static _Atomic unsigned n;
+	if (!fstat(h, &st)) icmp_ino[n++ % 16] = st.st_ino;
+}
+
 static long install(int h, long lflags) {
 	if (lflags & L_SOCK_NONBLOCK) fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
 	int one = 1;
@@ -258,7 +274,7 @@ static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp)
 		getsockopt(h, SOL_SOCKET, SO_TYPE, &type, &l);
 		int fam = ss.ss_family == AF_INET6 ? L_AF_INET6 : ss.ss_family == AF_INET ? L_AF_INET : L_AF_UNIX;
 		if (o.kind == OPT_DOMAIN) iv = fam;
-		else iv = fam == L_AF_UNIX ? 0 : type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? IPPROTO_UDP : 0;
+		else iv = fam == L_AF_UNIX ? 0 : type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? (is_icmp(h) ? IPPROTO_ICMP : IPPROTO_UDP) : 0;
 		break;
 	}
 	case OPT_TV: {
@@ -393,6 +409,15 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 	}
 	ssize_t v = recvmsg(h, &m, msg_in(lflags));
 	if (v < 0) return lx_err(errno);
+	if (v >= 20 && m.msg_iovlen >= 1 && m.msg_iov[0].iov_len >= 20 && is_icmp(h)) {  // drop the IPv4 header
+		uint8_t *b = m.msg_iov[0].iov_base;
+		size_t hl = (size_t)(b[0] & 0xf) * 4;
+		// shortcut: only when the whole datagram sits in the first iovec (recvfrom; ping uses that)
+		if (b[0] >> 4 == 4 && b[9] == 1 && hl >= 20 && (size_t)v <= m.msg_iov[0].iov_len && (size_t)v >= hl) {
+			memmove(b, b + hl, (size_t)v - hl);
+			v -= (ssize_t)hl;
+		}
+	}
 	if (lm->name) sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
 	int fl = msg_out(m.msg_flags);
 	uint64_t used = 0;
@@ -470,6 +495,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (dom < 0) return -97;
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
 		if (s < 0) return lx_err(errno);
+		if (dom == AF_INET && (A(1) & 0xf) == 2 && A(2) == 1) icmp_mark(s);
 		return install(s, (long)A(1));
 	}
 	case 19: {  // eventfd2(initval, flags): EFD_NONBLOCK/EFD_CLOEXEC have the SOCK_* values

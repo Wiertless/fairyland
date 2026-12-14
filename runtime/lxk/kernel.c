@@ -104,16 +104,28 @@ static int srv_alloc(int ppid, int thread, int conn) {
 	return pid;
 }
 
+// A connection no process uses any more (its last one exited or exec'd onto a new one): end its serve thread.
+// The client's close does not always reach us: a reused host process only shuts its end down (a datagram
+// socket's shutdown does not wake the peer) and stray dups elsewhere keep it open; each was a leaked app thread,
+// ~2 per command, until thread creation failed (~1000) and every spawn hung. Caller holds sl.
+static void conn_release(int c) {
+	if (c < 0) return;
+	for (int i = 0; i < nprocs; i++) if (procs[i].conn == c) return;
+	shutdown(c, SHUT_RD);  // wakes serve's recvmsg with 0 [VERIFY: on iOS as on macOS]
+}
+
 static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else every process on conn
-	int leaders[64], nl = 0;
+	int leaders[64], nl = 0, gone[64], ng = 0;
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
 		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
 			if (lxk_cfg->strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
+			if (pid > 0 && ng < 64) gone[ng++] = procs[i].conn;
 			kfree(&procs[i]);
 			procs[i--] = procs[--nprocs];
 		}
+	for (int i = 0; i < ng; i++) conn_release(gone[i]);
 	pthread_mutex_unlock(&sl);
 	for (int i = 0; i < nl; i++) lx_tty_session_exit(leaders[i]);  // its controlling tty hangs up
 }
@@ -260,8 +272,10 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find((int)m->a);
 		if (p) {
+			int old = p->conn;
 			p->conn = conn;
 			p->hpid = (int)m->b;
+			if (old != conn) conn_release(old);  // exec: the old image's connection
 			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s);
 			p->queued = 0;
 		}
