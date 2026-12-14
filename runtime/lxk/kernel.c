@@ -338,8 +338,9 @@ static void *serve(void *arg) {
 	int in;
 	// Darwin gives a datagram socketpair no EOF when the client closes its end, so a connection nobody ever
 	// uses would keep this thread forever (iOS: the fork's connection, as the child gets its own over XPC).
-	// One with no message for 60 s ends; once used, it lives until its process ends (conn_release).
-	struct timeval tv = {60, 0}, none = {0, 0};
+	// One with no message for 10 s ends (a child says hello as soon as it has it; a smoke run's burst of unused
+	// ones peaked near the ~1000 thread limit at 60 s); once used, it lives until its process ends (conn_release).
+	struct timeval tv = {10, 0}, none = {0, 0};
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 	for (int first = 1; !krecv(s, &m, &in); first = 0) {
 		if (first) setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
