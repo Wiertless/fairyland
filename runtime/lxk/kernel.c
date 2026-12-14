@@ -329,11 +329,20 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	return -38;
 }
 
+static _Atomic int nserve;  // live serve threads (diagnostic)
 static void *serve(void *arg) {
 	int s = (int)(intptr_t)arg;
+	int live = ++nserve;
+	if (live % 250 == 0) LOG("[lxk] server: %d connections", live);
 	struct kmsg m;
 	int in;
-	while (!krecv(s, &m, &in)) {
+	// Darwin gives a datagram socketpair no EOF when the client closes its end, so a connection nobody ever
+	// uses would keep this thread forever (iOS: the fork's connection, as the child gets its own over XPC).
+	// One with no message for 60 s ends; once used, it lives until its process ends (conn_release).
+	struct timeval tv = {60, 0}, none = {0, 0};
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	for (int first = 1; !krecv(s, &m, &in); first = 0) {
+		if (first) setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
 		int fd;
 		// shortcut: a connect here blocks this connection's requests until it completes (unix: immediate or
 		// ECONNREFUSED/EAGAIN, so short)
@@ -346,6 +355,7 @@ static void *serve(void *arg) {
 	}
 	srv_remove_if(0, s);  // the process is gone (its last fd to us closed)
 	close(s);
+	nserve--;
 	return NULL;
 }
 
