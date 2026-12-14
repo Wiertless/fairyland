@@ -61,7 +61,7 @@ t tty-stty     'speed|rows' 'script -qc "stty -a" /dev/null 2>&1 || echo "no scr
 t tput         '^[0-9]+$' 'have() { command -v "$1" >/dev/null; }; have tput || { echo 80; exit; }; TERM=xterm tput cols'
 # networking
 t lo-tcp       '^pong$'  'nc -l -p 5555 -e echo pong & sleep 1; nc 127.0.0.1 5555 < /dev/null; wait'
-t dns          'Address|[0-9]+\.[0-9]+' 'nslookup github.com 2>&1 | tail -3'
+t dns          '^Address: [0-9]+\.' 'nslookup github.com 2>&1 | grep -v "#53"'  # A and empty AAAA answers come in either order
 t ping         '1 packets received|bytes from' 'ping -c 1 -W 3 1.1.1.1'
 t wget         '^200$|<html|<!doctype' 'wget -qO- https://example.com | head -3'
 have curl && t curl '^200$' 'curl -s -o /dev/null -w "%{http_code}" https://example.com'

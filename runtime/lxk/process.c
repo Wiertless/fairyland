@@ -23,7 +23,7 @@ int lx_ppid = 1;
 
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
-	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, pad2;  // exec: no memory; start `exe` with the argv/envp blob
+	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, nice_;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
 	char cwd[1024], exe[1024];
 	int16_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..LX_DEV_DRM)
@@ -184,6 +184,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	mode_t um = umask(0);
 	umask(um);
 	h->umask_ = (int32_t)um;
+	h->nice_ = lx_nice_get();
 	h->blocked = t->blocked;
 	h->tp = t->tp;
 	h->x18 = t->x18;
@@ -372,6 +373,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] - (h->fdfl[i] & 1)) / 2);
 	lx_fs_set_cwd(h->cwd);
 	umask((mode_t)h->umask_);
+	lx_nice_set(h->nice_);
 	lx_signal_load(h->acts);
 	extern char lx_exe_path[];
 	snprintf(lx_exe_path, 1024, "%s", h->exe);
