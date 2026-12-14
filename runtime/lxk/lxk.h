@@ -263,6 +263,7 @@ void lx_fd_fini(void);
 void lx_fd_snapshot(struct lx_file *out);  // moves the table out, leaves dups in place (vfork child)
 void lx_fd_restore(struct lx_file *in);    // replaces the table (takes ownership)
 void lx_signal_process(int sig);
+void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL (reused host process)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
 // proc.c

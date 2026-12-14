@@ -248,6 +248,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
+	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
+		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;
+		for (uint64_t g = A(0); g <= A(1) && g < LX_MAXFD; g++)
+			if (lx_files[g].host >= 0) { if (A(2) & 4) lx_files[g].cloexec = 1; else lx_fd_close((int)g); }
+		return 0;
+	}
 	case 32: RET(flock(H(0), (int)A(1)));
 	case 71: {  // sendfile(out, in, offset*, count): copy through a buffer (Darwin sendfile only does file -> socket)
 		int out = H(0), in = H(1);

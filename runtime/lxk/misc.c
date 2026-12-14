@@ -3,6 +3,7 @@
 #include <sys/resource.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -33,6 +34,73 @@ long lx_clock_gettime(long id, void *ts) {
 // __kernel_clock_gettime of the guest vDSO (load.c): called straight from guest code (AAPCS64, guest stack, guest
 // x18 is virtual so the real one is free; a signal here is delivered as in guest code). Same clocks as syscall 113.
 int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, ts); }
+
+// ---- ITIMER_REAL (alarm, setitimer): a thread that raises SIGALRM at the deadline, then rearms by the interval.
+// Linux: not inherited by fork (a child host process starts disarmed); kept across exec there [VERIFY: lost here].
+static pthread_mutex_t itl = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t itc = PTHREAD_COND_INITIALIZER;
+static uint64_t it_due, it_every;  // CLOCK_MONOTONIC ns; 0: disarmed
+static int it_thread;
+
+static uint64_t now_ns(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void *itimer_main(void *arg) {
+	(void)arg;
+	pthread_mutex_lock(&itl);
+	for (;;) {
+		uint64_t n = now_ns();
+		if (!it_due) { pthread_cond_wait(&itc, &itl); continue; }
+		if (n < it_due) {
+			uint64_t d = it_due - n;
+			struct timespec rel = {(time_t)(d / 1000000000u), (long)(d % 1000000000u)};
+			pthread_cond_timedwait_relative_np(&itc, &itl, &rel);
+			continue;
+		}
+		it_due = it_every ? (it_due + it_every > n ? it_due + it_every : n + it_every) : 0;
+		pthread_mutex_unlock(&itl);
+		lx_signal_process(14);  // SIGALRM
+		pthread_mutex_lock(&itl);
+	}
+	return NULL;
+}
+
+static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
+static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
+
+// struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
+static long itimer_real(const uint64_t *nv, uint64_t *old) {
+	if (nv && (nv[1] >= 1000000 || nv[3] >= 1000000)) return -22;
+	pthread_mutex_lock(&itl);
+	uint64_t n = now_ns();
+	if (old) { tv_put(old, it_every); tv_put(old + 2, it_due > n ? it_due - n : it_due ? 1000 : 0); }
+	if (nv) {
+		uint64_t v = tv_get(nv + 2);
+		it_every = v ? tv_get(nv) : 0;
+		it_due = v ? n + v : 0;
+		if (v && !it_thread) {
+			pthread_t th;
+			pthread_attr_t at;
+			pthread_attr_init(&at);
+			pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+			it_thread = !pthread_create(&th, &at, itimer_main, NULL);
+			pthread_attr_destroy(&at);
+		}
+		pthread_cond_signal(&itc);
+	}
+	pthread_mutex_unlock(&itl);
+	return 0;
+}
+
+void lx_itimer_reset(void) {  // a reused host process: the next guest starts disarmed
+	pthread_mutex_lock(&itl);
+	it_due = it_every = 0;
+	pthread_cond_signal(&itc);
+	pthread_mutex_unlock(&itl);
+}
 
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
@@ -131,6 +199,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];
+		s[0] = now_ns() / 1000000000u;  // uptime, the /proc/uptime clock (busybox ps ELAPSED = uptime - starttime)
 		lx_meminfo(&s[4], &s[5]);  // totalram, freeram
 		((uint32_t *)a[0])[26] = 1;            // mem_unit
 		return 0;
@@ -172,10 +241,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		return count;
 	}
-	case 103: case 102:  // setitimer, getitimer
-		// shortcut: interval timers never fire (no SIGALRM); old/current value reads as disarmed
-		if (a[nr == 103 ? 2 : 1]) memset((void *)a[nr == 103 ? 2 : 1], 0, 32);
-		return 0;
+	case 103: case 102: {  // setitimer(which, new, old), getitimer(which, cur)
+		uint64_t *out = (uint64_t *)a[nr == 103 ? 2 : 1];
+		if (a[0] != 0) {  // shortcut: ITIMER_VIRTUAL/PROF never fire; they read as disarmed
+			if (out) memset(out, 0, 32);
+			return a[0] <= 2 ? 0 : -22;
+		}
+		return itimer_real(nr == 103 ? (const uint64_t *)a[1] : NULL, out);
+	}
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		int ms = t ? (int)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1;

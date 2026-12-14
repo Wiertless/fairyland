@@ -75,14 +75,10 @@ have python3 && t python-mp '^\[1, 4, 9\]$' 'python3 -c "import multiprocessing 
 have python3 && t python-sqlite '^3$' 'python3 -c "import sqlite3;c=sqlite3.connect(\"db\");c.execute(\"create table t(x)\");c.executemany(\"insert into t values(?)\",[(1,),(2,),(3,)]);c.commit();print(c.execute(\"select count(*) from t\").fetchone()[0])"'
 have make && t make '^built$' 'printf "all: o\n\t@echo built\no: i\n\t@touch o\n" > Makefile; touch i; make -s; touch i; make -s | tail -1'
 have fish && t fish '^fish ok$' 'fish -c "echo fish ok"'
-have vi && t vi-batch '^edited$' 'echo orig > v; printf ":%%s/orig/edited/\n:wq\n" | vi -s /dev/stdin v >/dev/null 2>&1 || ex -s v <<EOF
-%s/orig/edited/
-wq
-EOF
-cat v'
+have vi && t vi-batch '^edited$' 'echo orig > v; vi -c ":%s/orig/edited/" -c ":wq" v </dev/null >/dev/null 2>&1; cat v'
 t crond-like '^tick$' 'sleep 1 && echo tick'
 t ldd 'libc' 'ldd /bin/busybox 2>&1'
-t proc-self 'smoke|sh' 'cat /proc/self/status 2>&1 | head -3; ls -l /proc/self/exe 2>&1'
+t proc-self 'Name: head .*-> /bin/busybox' 'echo $(head -1 /proc/self/status) $(ls -l /proc/self/exe)'
 t proc-mounts '/' 'cat /proc/mounts'
 t proc-pid-cmdline 'sleep' 'sleep 5 & p=$!; tr "\0" " " < /proc/$p/cmdline; kill $p'
 t dev-null '^$' 'echo x > /dev/null; cat /dev/null'

@@ -203,13 +203,32 @@ static struct timespec *to_abs(const struct timespec *t, int absolute, int realt
 	return out;
 }
 
+// A wait without FUTEX_PRIVATE_FLAG is on memory other processes may share (sem_open semaphores, pshared
+// mutexes: Python multiprocessing). Their wake never reaches this process's waiter list, so wait in slices,
+// 1 ms growing to 20 ms; futex_wait rechecks the value each time (EAGAIN once it changed, which callers retry).
+// shortcut: polling, up to 20 ms late for a cross-process wake; a wake channel through the kernel server if that hurts
+static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl) {
+	for (long ms = 1;; ms = ms < 20 ? ms * 2 : 20) {
+		struct timespec sl;
+		clock_gettime(CLOCK_REALTIME, &sl);
+		long long ns = sl.tv_nsec + ms * 1000000LL;
+		sl.tv_sec += ns / 1000000000LL;
+		sl.tv_nsec = ns % 1000000000LL;
+		int last = dl && (dl->tv_sec < sl.tv_sec || (dl->tv_sec == sl.tv_sec && dl->tv_nsec <= sl.tv_nsec));
+		long v = futex_wait(a, val, last ? dl : &sl);
+		if (v != -110 || last) return v;
+	}
+}
+
 static long sys_futex(struct lx_regs *r) {
 	uint32_t *a = (uint32_t *)r->x[0];
-	int op = (int)r->x[1] & 127, rt = (int)r->x[1] & 256;
+	int op = (int)r->x[1] & 127, rt = (int)r->x[1] & 256, shared = !((int)r->x[1] & 128);
 	struct timespec ts;
 	switch (op) {
-	case 0: return futex_wait(a, (uint32_t)r->x[2], to_abs((const struct timespec *)r->x[3], 0, 0, &ts));
-	case 9: return futex_wait(a, (uint32_t)r->x[2], to_abs((const struct timespec *)r->x[3], 1, rt, &ts));
+	case 0: case 9: {
+		const struct timespec *dl = to_abs((const struct timespec *)r->x[3], op == 9, op == 9 && rt, &ts);
+		return shared ? futex_wait_shared(a, (uint32_t)r->x[2], dl) : futex_wait(a, (uint32_t)r->x[2], dl);
+	}
 	case 1: case 10: return futex_wake((uint64_t)a, (long)(int)r->x[2], 0, 0);
 	case 3: return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3]);  // REQUEUE
 	case 4:                                                                          // CMP_REQUEUE

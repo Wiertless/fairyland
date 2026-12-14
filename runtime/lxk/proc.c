@@ -251,7 +251,7 @@ const char *lx_proc_comm(void) {
 }
 
 enum { P_NONE, P_FILE, P_DIR, P_LINK };
-static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts"};
+static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "auxv"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "filesystems", "stat"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
@@ -425,6 +425,13 @@ static void gen_pid(FILE *f, int pid, const char *what) {
 	else if (!strcmp(what, "comm")) fprintf(f, "%s\n", i->comm);
 	else if (!strcmp(what, "cmdline")) fwrite(p.s[2], 1, i->len[2], f);
 	else if (!strcmp(what, "environ")) fwrite(p.s[3], 1, i->len[3], f);
+	else if (!strcmp(what, "auxv")) {  // busybox ps reads AT_CLKTCK here (garbage ELAPSED without it)
+		// shortcut: the value entries every process shares; no address ones (AT_PHDR, AT_ENTRY, AT_RANDOM...)
+		uint64_t hw, hw2;
+		lx_hwcaps(&hw, &hw2);
+		uint64_t v[] = {6, 16384, 17, 100, 11, 0, 12, 0, 13, 0, 14, 0, 23, 0, 16, hw, 26, hw2, 0, 0};
+		fwrite(v, sizeof v, 1, f);  // PAGESZ CLKTCK UID EUID GID EGID SECURE HWCAP HWCAP2 NULL
+	}
 	pfree(&p);
 }
 

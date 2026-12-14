@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t got, spin_stop;
@@ -90,6 +91,26 @@ int main(void) {
 	double acc = 0;
 	for (int i = 0; i < 1000; i++) { acc += d * i; if (i == 500) raise(SIGALRM); }
 	CHECK(acc > 49949.9 && acc < 49950.1 && got == SIGALRM + 1, "fp across handler: %f got %d", acc, got);
+
+	// alarm (ITIMER_REAL): SIGALRM interrupts a blocking read (no SA_RESTART: EINTR), and setitimer rearms
+	{
+		struct sigaction sa = {.sa_handler = h_usr1};  // records the signal in got
+		sigaction(SIGALRM, &sa, NULL);
+		int pf[2];
+		pipe(pf);
+		got = 0;
+		alarm(1);
+		char c;
+		ssize_t r = read(pf[0], &c, 1);
+		CHECK(r == -1 && errno == EINTR && got == SIGALRM, "alarm: read %zd errno %d got %d", r, errno, (int)got);
+		struct itimerval it = {{0, 50000}, {0, 50000}}, cur;
+		setitimer(ITIMER_REAL, &it, NULL);
+		int n = 0;
+		for (int i = 0; i < 4; i++) { got = 0; if (read(pf[0], &c, 1) < 0 && got == SIGALRM) n++; }
+		setitimer(ITIMER_REAL, &(struct itimerval){0}, &cur);
+		CHECK(n == 4 && cur.it_interval.tv_usec == 50000, "itimer: %d ticks, interval %ld", n, (long)cur.it_interval.tv_usec);
+		close(pf[0]); close(pf[1]);
+	}
 
 	puts("signals ok");
 	return 0;
