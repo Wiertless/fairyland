@@ -224,17 +224,21 @@ static void *pump(void *arg) {
 	return NULL;
 }
 
-// A session leader exited (server side): hang up its controlling pty, as Linux does. Shutting the slave socket down
-// lets the pump drain what was already written, then take its hangup path (SIGHUP to the foreground group, master
-// sees EOF). busybox script / expect / python pty wait for this.
+// A session leader exited (server side). Linux (disassociate_ctty): for a pty only SIGHUP to its foreground group;
+// no vhangup, the pty stays usable (a new session can take it). Master EOF/EIO comes from the last slave close.
+// shortcut: lxk can't see the last slave close (dups live in other processes), so that EIO never comes; readers that
+// wait for it rather than for SIGCHLD hang
 void lx_tty_session_exit(int sid) {
+	int pg[NTTY], n = 0;
 	pthread_mutex_lock(&tlock);
 	for (int i = 1; i < NTTY; i++)
 		if (ttys[i].used && ttys[i].master >= 0 && ttys[i].sid == sid) {
-			if (lxk_cfg->strace) LOG("[lxk] pty %d: session %d ended, hangup", i, sid);
-			shutdown(ttys[i].guest_fd, SHUT_RDWR);
+			if (lxk_cfg->strace) LOG("[lxk] pty %d: session %d ended", i, sid);
+			if (ttys[i].pgrp > 0) pg[n++] = ttys[i].pgrp;
+			ttys[i].sid = ttys[i].pgrp = 0;
 		}
 	pthread_mutex_unlock(&tlock);
+	for (int i = 0; i < n; i++) lk_tty_signal(pg[i], 1);
 }
 
 // K_PTY (server). op 0: new pty -> its id, *fd_out = the master end. op 1: open pty `id`'s slave -> *fd_out.

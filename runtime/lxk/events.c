@@ -224,6 +224,11 @@ long lx_timerfd_read(int host, void *buf, size_t n) {
 #define NSIGFD 16
 static struct sigfd { ino_t ino; int w; uint64_t mask; } sigfds[NSIGFD];
 
+// The latest child exit, for SIGCHLD's ssi_pid/ssi_code/ssi_status (util-linux script/expect act on those).
+// shortcut: one slot; two children exiting at once can pair a record with the other one's info (waitpid still sees both)
+static _Atomic int64_t chld_pid, chld_code_status;
+void lx_sigchld_note(int pid, int code, int status) { chld_code_status = (int64_t)code << 32 | (uint32_t)status; chld_pid = pid; }
+
 // A signal sent to a thread that blocks it: if a signalfd watches it, it becomes a record there (consumed).
 int lx_signalfd_take(int sig) {
 	pthread_mutex_lock(&lock);
@@ -233,6 +238,12 @@ int lx_signalfd_take(int sig) {
 		uint8_t rec[128] = {0};  // struct signalfd_siginfo: ssi_signo first
 		uint32_t s = (uint32_t)sig;
 		memcpy(rec, &s, 4);
+		if (sig == 17) {  // ssi_code @8, ssi_pid @12, ssi_status @40
+			int64_t cs = chld_code_status;
+			int32_t code = (int32_t)(cs >> 32), st = (int32_t)cs;
+			uint32_t pid = (uint32_t)chld_pid;
+			memcpy(rec + 8, &code, 4); memcpy(rec + 12, &pid, 4); memcpy(rec + 40, &st, 4);
+		}
 		if (send(sigfds[i].w, rec, sizeof rec, 0) == (ssize_t)sizeof rec) done = 1;
 	}
 	pthread_mutex_unlock(&lock);

@@ -233,7 +233,8 @@ void lx_epoll_closed(int host);  // fd.c: host fd is being closed
 long sys_events(long nr, struct lx_regs *r, int *handled);
 long lx_timerfd_read(int host, void *buf, size_t n);
 long lx_inotify_read(int host, void *buf, size_t n);
-int lx_signalfd_take(int sig);  // 1: a signalfd took the (blocked) signal
+int lx_signalfd_take(int sig);
+void lx_sigchld_note(int pid, int code, int status);  // child exit info for the next SIGCHLD record  // 1: a signalfd took the (blocked) signal
 void lx_events_closed(int host);
 void lx_input_sysfs(void);
 int lx_input_path(const char *g);

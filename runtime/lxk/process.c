@@ -104,6 +104,8 @@ static void *watch(void *p) {  // one per child: its status pipe gets 4 bytes at
 	c->done = 1;
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
+	int sig = ws & 0x7f;  // Linux wait status: low 7 bits = terminating signal, else exit code in bits 8-15
+	lx_sigchld_note(c->pid, sig ? 2 : 1, sig ? sig : (ws >> 8) & 0xff);  // CLD_KILLED / CLD_EXITED
 	lx_signal_process(17);  // SIGCHLD
 	return NULL;
 }
