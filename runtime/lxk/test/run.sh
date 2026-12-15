@@ -110,32 +110,43 @@ tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 # Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (legacy KMS), libseat noop,
-# libudev-zero over lxk's /sys; foot starts inside it. Pass: frames reached present, foot ran. Renderers: pixman
-# (dumb buffers), and gles2 with LXK_ANGLE (GBM bos rendered by ANGLE/Metal through dma-buf EGLImages, scanned out).
-desktop() {  # desktop RENDERER
-  echo "desktop ($1): starting labwc (60 s limit)"
+# libudev-zero over lxk's /sys; a client starts inside it (foot, or with wlegl the Wayland EGL test client). Pass:
+# frames reached present, the client ran. Renderers: pixman (dumb buffers), and gles2 with LXK_ANGLE (GBM bos
+# rendered by ANGLE/Metal through dma-buf EGLImages, scanned out).
+desktop() {  # desktop RENDERER [wlegl]
+  c=${2:-foot}
+  echo "desktop ($1, $c): starting labwc (60 s limit)"
+  # the client's output goes to /tmp/client-out
+  if [ "$c" = wlegl ]; then echo '/opt/lxtest/wlegl > /tmp/client-out 2>&1' > "$w/root/tmp/client.sh"
+  else echo 'foot sh -c "echo foot-up > /tmp/client-out; sleep 8"' > "$w/root/tmp/client.sh"; fi
   # outer limit (host side, macOS has no timeout(1)): after 60 s kill lxkrun's whole process group (guest children too)
   # output to a file, not $(...): guests that setsid (foot) leave the group and would keep a pipe open forever
   perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV } $SIG{ALRM} = sub { kill "KILL", -$p };
-    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/foot-up;
+    alarm 60; waitpid($p, 0); exit($? >> 8)' "$run" "$w/root" "$w/cache" /bin/sh -c 'mkdir -p /tmp/xdg && chmod 700 /tmp/xdg && rm -f /tmp/client-out;
     export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_RENDERER='"$1"' WLR_NO_HARDWARE_CURSORS=1 HOME=/root;
-    timeout 20 labwc -d -s "foot sh -c \"echo foot-up > /tmp/foot-up; sleep 8\""; cat /tmp/foot-up' >"$w/out" 2>"$w/err"
+    timeout 20 labwc -d -s "sh /tmp/client.sh"; cat /tmp/client-out' >"$w/out" 2>"$w/err"
   # leftovers in other sessions; fork children run as "<resolved path>/lxkrun --fork-child", not always "$run"
   pkill -9 -f lxkrun 2>/dev/null
   got=$(cat "$w/out")
-  [ -n "${GITHUB_WORKSPACE:-}" ] && cp "$w/err" "$GITHUB_WORKSPACE/desktop-$1.log"  # full strace: CI artifact
+  [ -n "${GITHUB_WORKSPACE:-}" ] && cp "$w/err" "$GITHUB_WORKSPACE/desktop-$1-$c.log"  # full strace: CI artifact
   ok=1
   # gles2: wlroots must really render with GLES on the GBM display (no fallback), into GBM bos
   [ "$1" = gles2 ] && { grep -q 'Using EGL_PLATFORM_GBM_KHR' "$w/err" && grep -q 'Allocated .* GBM buffer' "$w/err" || ok=0; }
   # the GPU's frames reach present: the middle row (foot's window) appears in gles2 frames iff it did with pixman
   sums=$(grep -oE 'mid-row sum [0-9a-f]+' "$w/err" | grep -vc ' 00000000$')
   [ "$1" = pixman ] && pixman_drawn=$sums
-  [ "$1" = gles2 ] && [ "${pixman_drawn:-0}" -gt 0 ] && [ "$sums" = 0 ] && { echo "gles2: only empty frames presented"; ok=0; }
-  if [ $ok = 1 ] && grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -q foot-up; then
-    echo "PASS desktop ($1): $(grep -c '\[lxkrun\] present' "$w/err") present log lines ($sums with content), foot started"
+  [ "$1" = gles2 ] && [ "$c" = foot ] && [ "${pixman_drawn:-0}" -gt 0 ] && [ "$sums" = 0 ] && { echo "gles2: only empty frames presented"; ok=0; }
+  want=foot-up
+  # wlegl: its maximized window covers the screen; a quarter of the height from the top it shows GL's top half
+  # (0x3366cc) iff it arrived upright (0xcc6633 if flipped)
+  if [ "$c" = wlegl ]; then want='^wlegl ok'
+    grep -qE 'upper ..3366cc$' "$w/err" || { echo "wlegl: no presented frame with 3366cc in the upper half"; ok=0; }
+  fi
+  if [ $ok = 1 ] && grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -qE "$want"; then
+    echo "PASS desktop ($1, $c): $(grep -c '\[lxkrun\] present' "$w/err") present log lines ($sums with content): $(printf '%s\n' "$got" | grep -E "$want")"
     grep -E 'Using EGL_PLATFORM|EGL vendor|GL renderer|Allocated .* GBM buffer|\[lxkrun\] present' "$w/err" | head -6
   else
-    echo "FAIL desktop ($1)"; printf '%s\n' "$got" | tail -5
+    echo "FAIL desktop ($1, $c)"; printf '%s\n' "$got" | tail -5
     grep -vE '^\[lxk\] (lxconv|arena)|^\[lxk [0-9]' "$w/err" | tail -40
     # strace (-s): where each guest process/thread stopped
     for id in $(grep -oE '^\[lxk [0-9]+/[0-9]+\]' "$w/err" | sort -u | tr -d '[]' | cut -d' ' -f2); do
@@ -146,7 +157,7 @@ desktop() {  # desktop RENDERER
 }
 if [ -x "$w/root/usr/bin/labwc" ]; then
   desktop pixman
-  if [ -n "${LXK_ANGLE:-}" ]; then desktop gles2; else echo "SKIP desktop (gles2) (no LXK_ANGLE)"; fi
+  if [ -n "${LXK_ANGLE:-}" ]; then desktop gles2; desktop gles2 wlegl; else echo "SKIP desktop (gles2) (no LXK_ANGLE)"; fi
 fi
 [ $fail = 0 ] && echo "lxk: all passed"
 rm -rf "$w"

@@ -44,6 +44,7 @@
 #define LX_GL_LXK_BASE (LX_GL_SLOTS - 16)
 #define LX_GL_LXK_DMABUF_TEXTURE (LX_GL_LXK_BASE + 0)  // gl.c lx_mtl_dmabuf_texture
 #define LX_GL_LXK_RELEASE (LX_GL_LXK_BASE + 1)         // gl.c lx_mtl_release
+#define LX_GL_LXK_REQUEST_EXT (LX_GL_LXK_BASE + 2)     // ANGLE's glRequestExtensionANGLE (not in gl.xml)
 
 // Rebased non-PIE executables [lxconv format v4]: lxconv turns an ET_EXEC into an ET_DYN linked at 0 (iOS keeps
 // the low 4 GiB unmapped, S10). The absolute pointers in its data are listed in a PT_LX_RELR segment, encoded like

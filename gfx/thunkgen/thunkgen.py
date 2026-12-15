@@ -58,8 +58,10 @@ OVERRIDES = {
                "eglCreateWindowSurface eglCreatePlatformWindowSurface eglCreatePlatformWindowSurfaceEXT "
                "eglCreatePixmapSurface eglCreatePlatformPixmapSurface eglCreatePlatformPixmapSurfaceEXT "
                "eglCreateImage eglCreateImageKHR eglDestroyImage eglDestroyImageKHR eglQueryDmaBufFormatsEXT "
-               "eglQueryDmaBufModifiersEXT".split()),
-    "gles2": {"glFlush", "glGetString"},
+               "eglQueryDmaBufModifiersEXT eglMakeCurrent eglGetCurrentSurface eglQuerySurface eglSurfaceAttrib "
+               "eglDestroySurface eglSwapInterval eglSwapBuffers eglSwapBuffersWithDamageKHR "
+               "eglSwapBuffersWithDamageEXT".split()),
+    "gles2": {"glFlush", "glGetString", "glShaderSource"},
 }
 
 

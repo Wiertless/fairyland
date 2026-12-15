@@ -184,7 +184,8 @@ guest app ──bl──> libGLESv2.so.2 (ours, guest ELF, converted like any li
 - **Pointers** pass through (one address space): guest buffers to ANGLE, ANGLE strings / mapped buffers to the guest.
 - **EGL** (hand-written overrides, `gfx/thunk/egl_extra.c`): `eglGetDisplay(EGL_DEFAULT_DISPLAY)` and
   `eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA)` → ANGLE's Metal display; `EGL_MESA_platform_surfaceless`
-  is added to the client extensions; other native displays and all window/pixmap surfaces → `EGL_NO_*` until phase 2;
+  is added to the client extensions; Wayland displays and window surfaces: phase 2b below; other native displays and
+  pixmap surfaces → `EGL_NO_*`;
   pbuffers and surfaceless contexts pass through. `eglGetProcAddress` returns our guest entry points (never host
   addresses, which would skip the marshalling), NULL for names the host lacks.
 - **Callbacks** (glDebugMessageCallback*, eglDebugMessageControlKHR, blob-cache funcs): passed to the host as NULL.
@@ -240,17 +241,46 @@ labwc/wlroots ── gbm_bo_create_with_modifiers (libgbm.so.1, ours) ── MOD
 - [VERIFY on iPad] no-copy MTLBuffers over MAP_SHARED file mappings in an app extension (files in the app group /
   Documents container); render-target usage on buffer-backed linear textures; `minimumLinearTextureAlignment` ≤ 256.
 
-### Window surfaces for Wayland clients (M6 phase 2b, design only)
-- Client side (guest `wl_egl_window` + `eglCreateWindowSurface`/`eglCreatePlatformWindowSurface` on a display from
-  `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)`): our libEGL keeps a guest-side surface object with
-  N=2-3 GBM-style buffers (dumb buffers on `/dev/dri/card0` or a render node), each imported as a dma-buf EGLImage and
-  bound to an FBO that ANGLE renders into (same path as the compositor). `eglSwapBuffers` = glFlush (implicit sync) +
-  hand the buffer's dma-buf fd to the compositor as a `linux-dmabuf` buffer (`zwp_linux_buffer_params_v1`, one plane,
-  LINEAR) over the guest's own `wl_display` connection, wait for `wl_buffer.release`. libEGL must speak Wayland: link
-  libwayland-client in the thunk library or write the few requests by hand on the `wl_display` fd.
-- The compositor imports the client's fd exactly like its own buffers (above): the client's GPU writes reach the
-  compositor's GPU reads through the same file pages, across extension processes, with no XPC.
-- `EGL_EXT_image_dma_buf_import_modifiers`: linear only (DRM_FORMAT_MOD_LINEAR).
+### Window surfaces for Wayland clients (M6 phase 2b, implemented)
+A GLES app on Wayland (`eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)` or `eglGetDisplay(wl_display)`,
+`wl_egl_window`, `eglCreate(Platform)WindowSurface`) renders on the GPU and hands frames to the compositor as
+linux-dmabuf buffers that the compositor imports like its own (above). Code: `gfx/thunk/egl_wayland.c`.
+```
+app ── draws into FBO 0 = an ANGLE pbuffer of the window's size (our EGLSurface handle stands for it)
+    eglSwapBuffers ── glBlitFramebuffer (y-flip) into a dumb buffer's dma-buf EGLImage FBO ── glFinish
+                   ── wl_surface.frame / attach(wl_buffer) / damage_buffer / commit   (app's wl_display, own queue)
+compositor (wlroots gles2) ── imports the wl_buffer's fd: same file pages, Metal texture ── wl_buffer.release
+```
+- **Why a pbuffer + blit**: ANGLE makes window surfaces only for its own native windows, and pbuffers from client
+  buffers only from IOSurfaces (not from MTLTextures), so it cannot render FBO 0 straight into our buffers. Redirecting
+  FBO 0 to our FBO in the thunks would need every framebuffer-binding query, `glReadPixels`, `glInvalidateFramebuffer`,
+  `glDrawBuffers(GL_BACK)` etc. rewritten. The blit is one GPU copy per frame inside the client; the hand-off to the
+  compositor stays zero-copy. shortcut: upgrade = FBO-0 redirection, or an ANGLE pbuffer over a Metal texture.
+- **Surfaces**: our handle → `struct wlsurf` (pbuffer, up to 3 buffers, a wrapper of the app's `wl_surface` and of the
+  `zwp_linux_dmabuf_v1` proxy on a per-surface event queue). `eglMakeCurrent`, `eglGetCurrentSurface`, `eglQuerySurface`,
+  `eglSurfaceAttrib`, `eglDestroySurface`, `eglSwapInterval`, `eglSwapBuffers(WithDamageKHR/EXT)` map it to the
+  pbuffer. Resize (`wl_egl_window_resize`): a new pbuffer at once if the surface is current on the calling thread
+  (apps resize before drawing), else at the next `eglMakeCurrent` or after the next swap.
+- **Buffers**: `MODE_CREATE_DUMB` on `/dev/dri/card0` (opened by libEGL) → `PRIME_HANDLE_TO_FD` → our dma-buf
+  EGLImage (renderbuffer + FBO in the swapping context) + `create_immed` wl_buffer (one plane, LINEAR, XR24, or AR24
+  when the config has alpha). A busy buffer waits for `wl_buffer.release`; buffers of an old size are dropped.
+- **Pacing**: swap interval 1 (default) waits for the previous swap's frame callback; 0 waits only for a free buffer.
+- **Wayland without libwayland at link time**: libEGL `dlopen`s `libwayland-client.so.0` (already loaded by every
+  Wayland app; `RTLD_NOLOAD` for `eglGetDisplay`'s `wl_display_interface` check) and has its own
+  `wl_interface` tables for linux-dmabuf v3. `wl_egl_window` is Alpine's libwayland-egl (struct version 3).
+- **Sync**: `glFinish` before the commit (implicit sync, as in phase 2a).
+- **Compositor side**: wlroots textures from a client dma-buf only if `GL_OES_EGL_image_external` is named (else it
+  never loads `glEGLImageTargetTexture2DOES`: "Failed to create texture"). ANGLE's Metal backend did not enable it in CI
+  (we request it when ANGLE lists it as requestable), so our `glGetString` names it anyway and `glShaderSource`
+  turns `samplerExternalOES` into `sampler2D` (wlroots compiles an external-texture shader); our dma-bufs are never external-only, so wlroots
+  binds them as `GL_TEXTURE_2D` (`gfx/thunk/gles2_extra.c`).
+- shortcut: one Wayland connection per process (the last display passed in); `eglGetPlatformDisplay(WAYLAND, NULL)`
+  (connect to `$WAYLAND_DISPLAY` ourselves) is not supported; the flipping blit needs an ES3 context (ANGLE's default
+  for ES2 requests: backwards-compatible contexts) and a single-sampled config; `EGL_EXT_buffer_age`,
+  `EGL_KHR_partial_update`, `EGL_EXT_present_opaque` are not offered.
+- Test: guest `wlegl` (an xdg_toplevel, maximized; resize; 120 frames with intervals 1 and 0) inside labwc with
+  `WLR_RENDERER=gles2` in CI (`run.sh` desktop `gles2 wlegl`); lxkrun's present log must show its top-half colour in the
+  screen's upper half (upright). [VERIFY on iPad] the same, plus glmark2/GTK4 apps.
 - No llvmpipe (it JITs). softpipe/pixman only as fallback.
 - Shader compilation is fine: Metal compiles shaders in Apple's own processes, not under our code-signing limits.
 
@@ -338,3 +368,4 @@ GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; gli
 | 2026-12-13 | /proc for processes: the kernel server holds per-process records (comm, exe, cwd, cmdline, environ, start time) next to pid/ppid/pgid/sid. A process **pushes** them (`K_SETINFO`, data in a pipe passed with the request) at exec (`lx_load`; an exec image pushes again right after connecting), chdir/fchdir and main-thread `PR_SET_NAME`; fork copies the parent's record. Readers ask the server (`K_PROCINFO` → unlinked temp file of `lk_pinfo` records); CPU time/RSS of other processes come from the server's `proc_pidinfo` on the host pid ([VERIFY] iOS sandbox; 0 if refused), a process's own from `getrusage`/`task_info`. `/proc` and `/proc/PID[/fd,/task]` open as temp files of `linux_dirent64` records behind a 64-byte guest-path header (`LX_DEV_PROCDIR`: getdents, `openat` relative to it, fstat as a directory). | pull (server asks the owning process) needs a second request path on client connections; pushes are rare (exec/chdir/prctl) and keep the server the single source for every process. Not modelled: zombies, other processes' thread counts, VmSize and fds. |
 | 2026-12-13 | GPU compositing (M6 phase 2a): a dma-buf is the dumb buffer's shared file; each process maps it and wraps it in a no-copy MTLBuffer → linear MTLTexture → ANGLE EGLImage (`EGL_ANGLE_metal_texture_client_buffer`); our libgbm allocates dumb buffers; implicit sync = `glFlush` waits for the GPU once a process imported a dma-buf. Replaces the IOSurface-over-XPC plan | fds already cross processes (SCM_RIGHTS emulation, fork) and files are already shared mappings (S5), so no new IPC; one buffer kind for CPU (pixman, present) and GPU; Metal's no-copy buffers make the file pages the texture [VERIFY on iPad: file-backed no-copy buffers, render targets on linear textures] |
 | 2026-12-15 | ET_EXEC scan: column check against integer fields. Alpine cc1 crashed at `-O3` (SIGBUS in `set_option`, on the iPad and, with the driver's `-mabi=lp64`, under the harness): 36 words of `cl_options` (`flags` and `flag_var_offset`, two uint16 in one word, e.g. 0x1ec0200 for offset 0x1ec) hit the image and were rebased, so the option's variable moved past `global_options`. Rule: in a data object with a sized symbol (`.symtab`/`.dynsym` STT_OBJECT, so exact extents) the element size is the period (≤ 64 words, divides the object, explains ≥ 90% of it) of the word kinds 0 / plausible / small (\|w\| < 64 KiB) / other; a plausible word in a column where `other` outnumbers `plausible` is an integer. cc1: 44 words dropped (the 36 plus 8 packed `insn_data` counts), `-O0/2/3/s/fast` output identical to the original under the harness. Corpus with `--emit-relocs` (sqlite, lua, capstone; clang+lld and gcc+bfd): no new misses, false positives unchanged (3 in unsized `.rodata`, 1 in musl's byte table `wtable`) | Struct arrays are where packed integers sit next to pointers; with exact extents one integer-majority column is strong evidence, and small values (NULL-ish, intptr tags) are no evidence so `void *` fields that mostly hold small integers keep their pointers. shortcut: objects without sized symbols (stripped ET_EXEC) get no column check; computed-goto tables (`&&label`, lua's `disptab`) are still missed by the scan. |
+| 2026-12-15 | Wayland EGL window surfaces (M6 phase 2b): the app renders into an ANGLE pbuffer; eglSwapBuffers blits it (y-flipped) into a dumb-buffer dma-buf and attaches it as a linux-dmabuf wl_buffer; libEGL dlopens libwayland-client and carries its own linux-dmabuf interface tables | ANGLE cannot make a window or pbuffer surface over our Metal textures; redirecting FBO 0 means rewriting many GL calls. One GPU blit per frame in the client, zero-copy to the compositor; no link-time libwayland dependency for non-Wayland users of libEGL |

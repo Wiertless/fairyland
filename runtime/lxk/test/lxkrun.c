@@ -71,7 +71,7 @@ static void *reader(void *p) {
 }
 
 // Display: count frames; log the first, every 60th and (up to 30) those whose middle row changed, with a checksum
-// of that row (the test greps these).
+// of that row, its centre pixel and the pixel a quarter of the height above it (the test greps these).
 static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
                     uint32_t offset) {
 	(void)cfg;
@@ -79,13 +79,17 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
 	static uint32_t last;
 	uint32_t sum = 0, row[4096];
 	size_t n = w < 4096 ? w : 4096;
-	if (pread(fd, row, n * 4, (off_t)offset + (off_t)pitch * (h / 2)) == (ssize_t)(n * 4))
+	int got = pread(fd, row, n * 4, (off_t)offset + (off_t)pitch * (h / 2)) == (ssize_t)(n * 4);
+	if (got)
 		for (size_t i = 0; i < n; i++) sum = sum * 31 + row[i];
 	int changed = frames && sum != last && changes < 30;
 	changes += changed;
 	last = sum;
 	if (frames++ % 60 && !changed) return;
-	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x", frames, w, h, format, sum);
+	uint32_t up = 0;
+	if (pread(fd, &up, 4, (off_t)offset + (off_t)pitch * (h / 4) + (off_t)(w / 2) * 4) != 4) up = 0;
+	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x", frames, w, h, format, sum,
+	      got && n > w / 2 ? row[w / 2] : 0, up);
 }
 
 // GL for guest thunk libraries: $LXK_ANGLE = directory with ANGLE's libEGL.dylib + libGLESv2.dylib (macOS build).

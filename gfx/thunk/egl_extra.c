@@ -1,6 +1,7 @@
 // Hand-written part of libEGL.so.1 (included at the end of the generated file): displays and surfaces that need a
 // window system, dma-buf import, and eglGetProcAddress (it must return our guest entry points, never host addresses).
 #include <pthread.h>
+#include <stdio.h>
 #define EGL_EXTENSIONS 0x3055
 #define EGL_WIDTH 0x3057
 #define EGL_HEIGHT 0x3056
@@ -30,13 +31,24 @@ static void *angle_display(void) {
 	return lxh_eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, 0, (void *)metal);
 }
 
-// shortcut: only EGL_DEFAULT_DISPLAY, the surfaceless and the GBM platform (no window surfaces: gbm_surface is not
-// implemented; wlroots renders into its own gbm bos through dma-buf EGLImages); Wayland displays (a guest
-// wl_display*) get EGL_NO_DISPLAY until window surfaces exist (M6 phase 2b, ARCHITECTURE §6).
-void *eglGetDisplay(void *native) { return native ? 0 : angle_display(); }
+// EGL_DEFAULT_DISPLAY and a wl_display (Wayland window surfaces, egl_wayland.c) -> ANGLE's Metal display.
+// shortcut: other native displays (X11, GBM) get EGL_NO_DISPLAY here; GBM works through eglGetPlatformDisplay.
+static int is_wl_display(void *native);
+static void *wl_dpy;
+void *eglGetDisplay(void *native) {
+	if (!native) return angle_display();
+	if (!is_wl_display(native)) return 0;
+	wl_dpy = native;
+	return angle_display();
+}
 
 static void *platform_display(uint32_t platform, void *native, void *attribs, int ext) {
 	if (platform == EGL_PLATFORM_SURFACELESS_MESA || platform == EGL_PLATFORM_GBM_KHR) return angle_display();
+	if (platform == 0x31D8 /* EGL_PLATFORM_WAYLAND_KHR */) {
+		if (!native) return 0;  // shortcut: no connection of our own to $WAYLAND_DISPLAY (mesa makes one)
+		wl_dpy = native;
+		return angle_display();
+	}
 	if (platform == EGL_PLATFORM_ANGLE_ANGLE)
 		return ext ? lxh_eglGetPlatformDisplayEXT(platform, native, attribs)
 		           : lxh_eglGetPlatformDisplay(platform, native, attribs);
@@ -64,7 +76,7 @@ static const char *ext_edit(char *buf, size_t n, const char *s, const char *cons
 	return buf;
 }
 
-// Client extensions: ANGLE's plus the surfaceless and GBM platforms that eglGetPlatformDisplay maps onto ANGLE,
+// Client extensions: ANGLE's plus the surfaceless, GBM and Wayland platforms that eglGetPlatformDisplay maps onto ANGLE,
 // without EGL_EXT_platform_device (wlroots would look for a DRM EGLDevice and not use GBM). Display extensions:
 // ANGLE's plus dma-buf import (eglCreateImageKHR below), when ANGLE takes Metal textures as client buffers.
 // shortcut: one cached string per kind (ANGLE has one Metal display per process).
@@ -75,7 +87,8 @@ void *eglQueryString(void *dpy, int32_t name) {
 	static const char *cs, *ds;
 	static const char *const drop[] = {"EGL_EXT_platform_device", NULL}, *const none[] = {NULL};
 	if (!dpy) return (void *)(cs ? cs : (cs = ext_edit(cbuf, sizeof cbuf, s, drop,
-	                                                  "EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm EGL_MESA_platform_gbm")));
+	                                                  "EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm EGL_MESA_platform_gbm "
+	                                                  "EGL_KHR_platform_wayland EGL_EXT_platform_wayland")));
 	if (!strstr(s, "EGL_ANGLE_metal_texture_client_buffer")) return (void *)s;
 	return (void *)(ds ? ds : (ds = ext_edit(dbuf, sizeof dbuf, s, none,
 	                                         "EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers")));
@@ -128,7 +141,10 @@ static void *dmabuf_image(void *dpy, const void *attrs, int wide) {
 		default: break;                                    // EGL_IMAGE_PRESERVED_KHR, YUV hints
 		}
 	}
-	if (fd < 0 || (has_mod && (mod[0] || mod[1]))) return 0;  // modifier other than LINEAR
+	if (fd < 0 || (has_mod && (mod[0] || mod[1]))) {  // modifier other than LINEAR
+		dprintf(2, "libEGL (fairyland): dma-buf import: fd %d modifier %#x%08x unsupported\n", fd, mod[1], mod[0]);
+		return 0;
+	}
 	intptr_t dev = 0, mtl = 0;  // ANGLE's MTLDevice (ANGLE rejects textures of another device)
 	if (!(lxh_eglQueryDisplayAttribEXT(dpy, EGL_DEVICE_EXT, &dev) && dev &&
 	      lxh_eglQueryDeviceAttribEXT((void *)dev, EGL_METAL_DEVICE_ANGLE, &mtl)))
@@ -138,6 +154,9 @@ static void *dmabuf_image(void *dpy, const void *attrs, int wide) {
 	if (!tex) return 0;
 	static const int32_t none[] = {EGL_NONE};
 	void *img = lxh_eglCreateImageKHR(dpy, 0, EGL_METAL_TEXTURE_ANGLE, tex, (void *)none);
+	if (!img)  // the app's EGL debug callback is not wired up (thunkgen CALLBACKS): say why here
+		dprintf(2, "libEGL (fairyland): dma-buf import: ANGLE eglCreateImage(METAL_TEXTURE) failed: %#x (%ux%u %.4s)\n",
+		        lxh_eglGetError(), w, h, (const char *)&fourcc);
 	pthread_mutex_lock(&img_lock);
 	int i = 0;
 	while (img && i < NIMG && imgs[i].img) i++;
@@ -176,11 +195,13 @@ uint32_t eglDestroyImage(void *dpy, void *img) {
 	return r;
 }
 
-// Native windows/pixmaps are guest objects (wl_egl_window, ...) that ANGLE cannot use: EGL_NO_SURFACE.
-// shortcut: no EGL error is set (the host's eglGetError stays EGL_SUCCESS); phase 2 implements Wayland windows.
-void *eglCreateWindowSurface(void *d, void *c, void *w, void *a) { return 0; }
-void *eglCreatePlatformWindowSurface(void *d, void *c, void *w, void *a) { return 0; }
-void *eglCreatePlatformWindowSurfaceEXT(void *d, void *c, void *w, void *a) { return 0; }
+#include "egl_wayland.c"
+
+// Window surfaces: Wayland only (a wl_egl_window on the display from a wl_display). Pixmaps: EGL_NO_SURFACE.
+// shortcut: no EGL error is set on failure (the host's eglGetError stays EGL_SUCCESS).
+void *eglCreateWindowSurface(void *d, void *c, void *w, void *a) { return wl_dpy ? create_window(d, c, w) : 0; }
+void *eglCreatePlatformWindowSurface(void *d, void *c, void *w, void *a) { return eglCreateWindowSurface(d, c, w, a); }
+void *eglCreatePlatformWindowSurfaceEXT(void *d, void *c, void *w, void *a) { return eglCreateWindowSurface(d, c, w, a); }
 void *eglCreatePixmapSurface(void *d, void *c, void *p, void *a) { return 0; }
 void *eglCreatePlatformPixmapSurface(void *d, void *c, void *p, void *a) { return 0; }
 void *eglCreatePlatformPixmapSurfaceEXT(void *d, void *c, void *p, void *a) { return 0; }

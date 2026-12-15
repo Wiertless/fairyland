@@ -72,7 +72,10 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   lxk's DRM card (ARCHITECTURE §6 "GPU compositing"). CI: guest test `gbm` (GPU write seen through the dma-buf
   mapping and back) and the labwc+foot desktop test with gles2 next to pixman. Present in the app still memcpys
   the frame into an IOSurface (documented shortcut).
-  Phase 2b (designed): Wayland client window surfaces (`wl_egl_window`, linux-dmabuf) on the same dma-buf path.
+- **Status 2026-12-15: phase 2b (Wayland EGL window surfaces) done off-device (CI), iPad check pending.** GLES apps
+  on Wayland get window surfaces: ANGLE pbuffer, blitted on swap into a dma-buf dumb buffer that goes to the
+  compositor as a linux-dmabuf wl_buffer (frame callbacks, releases, resize, swap interval; ARCHITECTURE §6
+  "Window surfaces"). CI: guest client `wlegl` inside labwc (gles2): its pixels reach the screen upright.
 
 ## M7 — GPU: Vulkan
 - Vulkan ICD thunk → MoltenVK (switch to KosmicKrisp if it ships for iOS). Try Zink for desktop GL.
