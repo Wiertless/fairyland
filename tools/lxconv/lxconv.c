@@ -1565,8 +1565,9 @@ static void rb_apply(const struct rb *r, uint8_t *o, Elf64_Phdr *np, int nph) {
 	}
 }
 
-int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
-                   struct lxconv_stats *stats) {
+// hole: place the new segment in the vaddr gap after the last executable PT_LOAD instead of after vend.
+static int convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
+                   struct lxconv_stats *stats, int hole) {
 	struct lxconv_stats st0;
 	struct ctx c = {.o = opts, .st = stats ? stats : &st0};
 	memset(c.st, 0, sizeof *c.st);
@@ -1601,7 +1602,25 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 		if (ph[i].p_type == PT_LOAD) { delta = ph[i].p_vaddr - ph[i].p_offset; break; }
 	uint64_t new_vaddr = align_up(vend, PAGE16K);
 	if (align_up(n, PAGE16K) + delta > new_vaddr) new_vaddr = align_up(n, PAGE16K) + delta;
-	uint64_t new_off = new_vaddr - delta;
+	uint64_t new_off = new_vaddr - delta, hole_end = 0;
+	if (hole) {
+		// A huge bss (scudo: 512 MiB) puts vend out of branch range of the code. Use the 16K-page gap between the
+		// last executable PT_LOAD and the next one; the file offset only needs to be congruent mod 16 KiB, which
+		// loaders that locate phdrs per segment (musl map_library, lxk, harness) accept. ld.so itself (base +
+		// e_phoff) never takes this path unless it has such a bss.
+		uint64_t xend = 0;
+		for (int i = 0; i < eh->e_phnum; i++)
+			if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X) && ph[i].p_vaddr + ph[i].p_memsz > xend)
+				xend = ph[i].p_vaddr + ph[i].p_memsz;
+		if (new_vaddr - xend < B_RANGE) return -2;  // code can reach stubs after vend (via islands): usual layout
+		new_vaddr = align_up(xend, PAGE16K);
+		hole_end = UINT64_MAX;
+		for (int i = 0; i < eh->e_phnum; i++)
+			if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr >= xend && (ph[i].p_vaddr & ~(PAGE16K - 1)) < hole_end)
+				hole_end = ph[i].p_vaddr & ~(PAGE16K - 1);
+		if (hole_end == UINT64_MAX || hole_end <= new_vaddr) return -2;
+		new_off = align_up(n, PAGE16K);
+	}
 
 	if (cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &c.cs) != CS_ERR_OK) { logf_(&c, "capstone init failed"); return -1; }
 	cs_option(c.cs, CS_OPT_DETAIL, CS_OPT_ON);
@@ -1747,6 +1766,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	// Assemble the new segment: [program headers] [stubs] [PT_LX_RELR words].
 	uint64_t relr_at = align_up((c.stub_base - new_vaddr) + 4 * c.nstub, 8);
 	uint64_t seg_size = rb.nrelr ? relr_at + 8 * rb.nrelr : (c.stub_base - new_vaddr) + 4 * c.nstub;
+	if (hole && new_vaddr + seg_size > hole_end) { free(o); free(c.stub); free(rb.p); free(rb.relr); return -2; }
 	size_t total = (size_t)(new_off + seg_size);
 	o = realloc(o, total);
 	memset(o + n, 0, total - n);
@@ -1774,6 +1794,13 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	}
 	np[k++] = (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_offset = new_off, .p_vaddr = new_vaddr,
 	                       .p_paddr = new_vaddr, .p_filesz = seg_size, .p_memsz = seg_size, .p_align = PAGE16K};
+	for (int j = 0; j < k - 1; j++)  // hole: insert before the first higher PT_LOAD (LOADs stay sorted by vaddr)
+		if (np[j].p_type == PT_LOAD && np[j].p_vaddr > new_vaddr) {
+			Elf64_Phdr t = np[k - 1];
+			memmove(np + j + 1, np + j, (size_t)(k - 1 - j) * sizeof *np);
+			np[j] = t;
+			break;
+		}
 	if (rb.nrelr) {
 		np[k++] = (Elf64_Phdr){.p_type = PT_LX_RELR, .p_flags = PF_R, .p_offset = new_off + relr_at, .p_vaddr = new_vaddr + relr_at,
 		                       .p_paddr = new_vaddr + relr_at, .p_filesz = 8 * rb.nrelr, .p_memsz = 8 * rb.nrelr, .p_align = 8};
@@ -1807,4 +1834,10 @@ void lxconv_cache_key(const uint8_t *in, size_t n, const struct lxconv_opts *opt
 	memcpy(buf + 32, meta, sizeof meta);
 	lx_sha256(buf, sizeof buf, h);
 	for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", h[i]);
+}
+
+int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
+                   struct lxconv_stats *stats) {
+	int r = convert(in, n, opts, out, outn, stats, 1);  // -2: no hole needed or it is too small
+	return r == -2 ? convert(in, n, opts, out, outn, stats, 0) : r;
 }
