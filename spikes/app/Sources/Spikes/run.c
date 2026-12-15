@@ -65,6 +65,7 @@ void spike_run(enum spike_id id, const struct spike_signer *signer, const char *
 		return;
 	}
 	case SPIKE_S7: spike_mem_probe("S7 app"); break;
+	case SPIKE_TXM: spike_txm(spike_log); break;
 	case SPIKE_LXCHILD: spike_lxchild(spike_log, s); break;
 	case SPIKE_TERM: {
 		char docs[1024], lib[1024], real[1024], real2[1024];
