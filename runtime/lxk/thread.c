@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -151,9 +152,27 @@ static void unregister(struct lx_thread *t) {
 
 // ---- futex: one global lock and a waiter list. Correct (no lost wakeups: WAIT compares under the lock that
 // WAKE takes); shortcut: O(waiters) per wake, fine until profiles say otherwise.
-struct waiter { uint64_t addr; pthread_cond_t cv; int woken; struct waiter *next; };
+// Shared (non-FUTEX_PRIVATE) waits sleep in the host kernel instead (futex_wait_shared) and are listed only so
+// lx_futex_kick and a private wake of the same address reach them (os: 1).
+struct waiter { uint64_t addr; pthread_cond_t cv; int woken, os; struct waiter *next; };
 static pthread_mutex_t fx = PTHREAD_MUTEX_INITIALIZER;
 static struct waiter *waiters;
+
+static int os_sync_ok(void) {
+	if (__builtin_available(macOS 14.4, iOS 17.4, *)) return 1;
+	return 0;
+}
+
+// Wakes up to n host-kernel waiters on a (this and other processes); returns how many (all past 64: counts 64).
+static long os_wake(uint64_t a, long n) {
+	long k = 0;
+	if (n <= 0) return 0;
+	if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+		while (k < n && k < 64 && !os_sync_wake_by_address_any((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED)) k++;
+		if (k == 64 && n > 64) os_sync_wake_by_address_all((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+	}
+	return k;
+}
 
 static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt) {
 	pthread_mutex_lock(&fx);
@@ -173,21 +192,30 @@ static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt)
 }
 
 // Wakes up to n waiters on a; then moves up to n2 of the rest to a2 (requeue). Returns the number woken (+moved).
-static long futex_wake(uint64_t a, long n, uint64_t a2, long n2) {
+// shared (or a host-kernel waiter on a): also wakes host-kernel waiters; those are never requeued but woken
+// (a spurious wakeup, which futex callers handle).
+static long futex_wake(uint64_t a, long n, uint64_t a2, long n2, int shared) {
 	long woke = 0, moved = 0;
+	int os = 0;
 	pthread_mutex_lock(&fx);
 	for (struct waiter *w = waiters; w; w = w->next) {
 		if (w->addr != a || w->woken) continue;
+		if (w->os) { os = 1; continue; }
 		if (woke < n) { w->woken = 1; pthread_cond_signal(&w->cv); woke++; }
 		else if (a2 && moved < n2) { w->addr = a2; moved++; }
 	}
 	pthread_mutex_unlock(&fx);
+	if (shared || os) woke += os_wake(a, a2 && os ? LONG_MAX : n - woke);
 	return woke + moved;
 }
 
 void lx_futex_kick(void) {
 	pthread_mutex_lock(&fx);
-	for (struct waiter *w = waiters; w; w = w->next) pthread_cond_signal(&w->cv);
+	for (struct waiter *w = waiters; w; w = w->next) {
+		pthread_cond_signal(&w->cv);
+		if (w->os)  // only listed where os_sync_ok
+			if (__builtin_available(macOS 14.4, iOS 17.4, *)) os_sync_wake_by_address_all((void *)w->addr, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+	}
 	pthread_mutex_unlock(&fx);
 }
 
@@ -207,11 +235,10 @@ static struct timespec *to_abs(const struct timespec *t, int absolute, int realt
 	return out;
 }
 
-// A wait without FUTEX_PRIVATE_FLAG is on memory other processes may share (sem_open semaphores, pshared
-// mutexes: Python multiprocessing). Their wake never reaches this process's waiter list, so wait in slices,
-// 1 ms growing to 20 ms; futex_wait rechecks the value each time (EAGAIN once it changed, which callers retry).
-// shortcut: polling, up to 20 ms late for a cross-process wake; a wake channel through the kernel server if that hurts
-static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl) {
+// Fallback before iOS 17.4 / macOS 14.4 (no shared wait-on-address): the wake never reaches this process's waiter
+// list, so wait in slices, 1 ms growing to 20 ms; futex_wait rechecks the value each time (EAGAIN once it changed).
+// shortcut: polling, up to 20 ms late for a cross-process wake; only where os_sync_wait_on_address is missing
+static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl) {
 	for (long ms = 1;; ms = ms < 20 ? ms * 2 : 20) {
 		struct timespec sl;
 		clock_gettime(CLOCK_REALTIME, &sl);
@@ -224,6 +251,43 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 	}
 }
 
+// A wait without FUTEX_PRIVATE_FLAG is on memory other processes may share (sem_open semaphores, pshared
+// mutexes: Python multiprocessing), each mapping the same file, maybe at different addresses. The host kernel's
+// shared wait-on-address keys on the memory, not the address, so a wake from any process reaches it [VERIFY on iOS:
+// two extension processes mapping one file MAP_SHARED; proven on macOS CI by the semaphore ping-pong test].
+// Sleeps in slices so a signal sent between the check and the wait (lx_futex_kick's wake missed) costs <= 50 ms.
+static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl) {
+	if (!os_sync_ok()) return futex_wait_poll(a, val, dl);
+	struct lx_thread *self = lx_self();
+	pthread_mutex_lock(&fx);
+	if (atomic_load((_Atomic uint32_t *)a) != val) { pthread_mutex_unlock(&fx); return -11; }  // EAGAIN
+	struct waiter w = {.addr = (uint64_t)a, .os = 1, .next = waiters};
+	waiters = &w;
+	pthread_mutex_unlock(&fx);
+	long rc;
+	for (;;) {
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(self)) { rc = -4; break; }
+		uint64_t ns = 50000000;
+		if (dl) {
+			struct timespec now;
+			clock_gettime(CLOCK_REALTIME, &now);
+			long long left = (dl->tv_sec - now.tv_sec) * 1000000000LL + (dl->tv_nsec - now.tv_nsec);
+			if (left <= 0) { rc = -110; break; }
+			if ((uint64_t)left < ns) ns = (uint64_t)left;
+		}
+		int k = -1;
+		if (__builtin_available(macOS 14.4, iOS 17.4, *))
+			k = os_sync_wait_on_address_with_timeout(a, val, 4, OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+		if (k >= 0) { rc = 0; break; }  // woken, or the value changed
+		if (errno != ETIMEDOUT && errno != EINTR) { rc = lx_err(errno); break; }
+	}
+	pthread_mutex_lock(&fx);
+	for (struct waiter **p = &waiters; *p; p = &(*p)->next)
+		if (*p == &w) { *p = w.next; break; }
+	pthread_mutex_unlock(&fx);
+	return rc;
+}
+
 static long sys_futex(struct lx_regs *r) {
 	uint32_t *a = (uint32_t *)r->x[0];
 	int op = (int)r->x[1] & 127, rt = (int)r->x[1] & 256, shared = !((int)r->x[1] & 128);
@@ -233,11 +297,11 @@ static long sys_futex(struct lx_regs *r) {
 		const struct timespec *dl = to_abs((const struct timespec *)r->x[3], op == 9, op == 9 && rt, &ts);
 		return shared ? futex_wait_shared(a, (uint32_t)r->x[2], dl) : futex_wait(a, (uint32_t)r->x[2], dl);
 	}
-	case 1: case 10: return futex_wake((uint64_t)a, (long)(int)r->x[2], 0, 0);
-	case 3: return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3]);  // REQUEUE
+	case 1: case 10: return futex_wake((uint64_t)a, (long)(int)r->x[2], 0, 0, shared);
+	case 3: return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3], shared);  // REQUEUE
 	case 4:                                                                          // CMP_REQUEUE
 		if (atomic_load((_Atomic uint32_t *)a) != (uint32_t)r->x[5]) return -11;
-		return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3]);
+		return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3], shared);
 	}
 	return -38;
 }
@@ -265,7 +329,7 @@ static void *thread_main(void *p) {
 	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
 	if (t->clear_child_tid) {
 		atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
-		futex_wake(t->clear_child_tid, 1, 0, 0);
+		futex_wake(t->clear_child_tid, 1, 0, 0, 0);
 	}
 	free(t);
 	return NULL;
@@ -381,6 +445,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 		free(path);
 		lx_fd_exec();
 		lx_signal_exec();
+		lx_timers_exec();
 		t->tp = 0;
 		t->in_sys = 0;
 		lxk_enter(sp, entry);

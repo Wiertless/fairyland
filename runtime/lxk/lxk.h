@@ -274,7 +274,8 @@ void lx_fd_restore(struct lx_file *in);    // replaces the table (takes ownershi
 void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it
 void lx_nice_set(int v);
-void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL (reused host process)
+void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reused host process)
+void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
 // proc.c
@@ -333,6 +334,8 @@ int lx_signal_deliverable(struct lx_thread *t);
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size);
 long lx_sigmask_end(const uint64_t *mask, long rc);
 void lx_signal_thread(struct lx_thread *t, int sig);
+// siginfo for the next delivery of sig (si_code, the 8 bytes at offset 16 and at 24); call before lx_signal_*
+void lx_signal_info(int sig, int code, uint64_t a, uint64_t b);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // lxk.c asm
 void lxk_entry(void);

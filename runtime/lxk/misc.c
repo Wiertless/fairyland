@@ -35,11 +35,20 @@ long lx_clock_gettime(long id, void *ts) {
 // x18 is virtual so the real one is free; a signal here is delivered as in guest code). Same clocks as syscall 113.
 int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, ts); }
 
-// ---- ITIMER_REAL (alarm, setitimer): a thread that raises SIGALRM at the deadline, then rearms by the interval.
-// Linux: not inherited by fork (a child host process starts disarmed); kept across exec there [VERIFY: lost here].
+// ---- Timers: ITIMER_REAL (alarm, setitimer) and POSIX timers (timer_create). One host thread sleeps until the
+// earliest deadline, raises the signals that are due and rearms periodic timers by their interval.
+// Linux semantics kept: fork does not inherit timers (a child host process starts disarmed); execve keeps
+// ITIMER_REAL with its remaining time (in-process exec: the state below just stays) and deletes POSIX timers.
+// shortcut: CLOCK_REALTIME timers run on the monotonic clock from the moment they are set (a wall-clock jump does
+// not move them); CPU-time clocks are refused. Upgrade if a guest needs either.
+// shortcut: ITIMER_VIRTUAL/PROF never fire (sys_misc); no CPU-time accounting to drive them.
+// shortcut: a vfork child shares this state with its parent until it execs (its exec image starts disarmed, as a
+// Linux vfork child that set no timer); alarm() between vfork and exec (not allowed by POSIX) arms the parent's timer.
+#define NTIMERS 33  // [0] ITIMER_REAL; [1 + id] the POSIX timer `id`
+struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, overrun, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
+static struct ptimer tm[NTIMERS];
 static pthread_mutex_t itl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t itc = PTHREAD_COND_INITIALIZER;
-static uint64_t it_due, it_every;  // CLOCK_MONOTONIC ns; 0: disarmed
 static int it_thread;
 
 static uint64_t now_ns(void) {
@@ -52,52 +61,132 @@ static void *itimer_main(void *arg) {
 	(void)arg;
 	pthread_mutex_lock(&itl);
 	for (;;) {
-		uint64_t n = now_ns();
-		if (!it_due) { pthread_cond_wait(&itc, &itl); continue; }
-		if (n < it_due) {
-			uint64_t d = it_due - n;
+		uint64_t n = now_ns(), next = 0;
+		int fire = -1;
+		for (int i = 0; i < NTIMERS && fire < 0; i++) {
+			if (!tm[i].due) continue;
+			if (tm[i].due <= n) fire = i;
+			else if (!next || tm[i].due < next) next = tm[i].due;
+		}
+		if (fire < 0) {
+			if (!next) { pthread_cond_wait(&itc, &itl); continue; }
+			uint64_t d = next - n;
 			struct timespec rel = {(time_t)(d / 1000000000u), (long)(d % 1000000000u)};
 			pthread_cond_timedwait_relative_np(&itc, &itl, &rel);
 			continue;
 		}
-		it_due = it_every ? (it_due + it_every > n ? it_due + it_every : n + it_every) : 0;
+		struct ptimer *p = &tm[fire];
+		uint64_t miss = p->every ? (n - p->due) / p->every : 0;  // periods that went by unsignalled
+		p->overrun = miss > 0x7fffffff ? 0x7fffffff : (int)miss;
+		p->due = p->every ? p->due + (miss + 1) * p->every : 0;
+		struct ptimer f = *p;
 		pthread_mutex_unlock(&itl);
-		lx_signal_process(14);  // SIGALRM
+		if (!fire) lx_signal_process(14);  // SIGALRM
+		else if (f.notify != 1) {          // not SIGEV_NONE: SI_TIMER with si_timerid, si_overrun, si_value
+			lx_signal_info(f.sig, -2, (uint64_t)(uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.overrun << 32, f.val);
+			struct lx_thread *t = f.notify == 4 ? lx_find_thread(f.tid) : NULL;  // SIGEV_THREAD_ID
+			if (t) lx_signal_thread(t, f.sig);
+			else lx_signal_process(f.sig);
+		}
 		pthread_mutex_lock(&itl);
 	}
 	return NULL;
 }
 
+// Arms (v ns from now, then every `every` ns) or disarms (v == 0) timer i. Caller holds itl.
+static void arm(int i, uint64_t v, uint64_t every) {
+	tm[i].every = v ? every : 0;
+	tm[i].due = v ? now_ns() + v : 0;
+	if (v && !it_thread) {
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		it_thread = !pthread_create(&th, &at, itimer_main, NULL);
+		pthread_attr_destroy(&at);
+	}
+	pthread_cond_signal(&itc);
+}
+static uint64_t left(int i, uint64_t n) { return tm[i].due > n ? tm[i].due - n : tm[i].due ? 1000 : 0; }
+
 static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
 static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
+static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer_real(const uint64_t *nv, uint64_t *old) {
 	if (nv && (nv[1] >= 1000000 || nv[3] >= 1000000)) return -22;
 	pthread_mutex_lock(&itl);
-	uint64_t n = now_ns();
-	if (old) { tv_put(old, it_every); tv_put(old + 2, it_due > n ? it_due - n : it_due ? 1000 : 0); }
-	if (nv) {
-		uint64_t v = tv_get(nv + 2);
-		it_every = v ? tv_get(nv) : 0;
-		it_due = v ? n + v : 0;
-		if (v && !it_thread) {
-			pthread_t th;
-			pthread_attr_t at;
-			pthread_attr_init(&at);
-			pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-			it_thread = !pthread_create(&th, &at, itimer_main, NULL);
-			pthread_attr_destroy(&at);
-		}
-		pthread_cond_signal(&itc);
-	}
+	if (old) { tv_put(old, tm[0].every); tv_put(old + 2, left(0, now_ns())); }
+	if (nv) arm(0, tv_get(nv + 2), tv_get(nv));
 	pthread_mutex_unlock(&itl);
 	return 0;
 }
 
+// timer_create(clock, sigevent, id*) .. timer_delete. struct sigevent: sigev_value @0, signo @8, notify @12, tid @16.
+// struct itimerspec: {interval, value}, each a timespec {sec, nsec}.
+static long posix_timer(long nr, const uint64_t *a) {
+	if (nr == 107) {
+		long c = (long)(int)a[0];
+		if (c != 0 && c != 1 && c != 7 && c != 8 && c != 9) return -22;  // REALTIME, MONOTONIC, BOOTTIME(_ALARM)
+		const uint8_t *ev = (const uint8_t *)a[1];
+		struct ptimer p = {.used = 1, .sig = 14, .rt = c == 0 || c == 8};
+		if (ev) {
+			memcpy(&p.val, ev, 8);
+			memcpy(&p.sig, ev + 8, 4);
+			memcpy(&p.notify, ev + 12, 4);
+			memcpy(&p.tid, ev + 16, 4);
+			if (p.notify != 0 && p.notify != 1 && p.notify != 4) return -22;  // SIGEV_SIGNAL, NONE, THREAD_ID
+			if (p.notify != 1 && (p.sig < 1 || p.sig > 64)) return -22;
+			if (p.notify == 4 && !lx_find_thread(p.tid)) return -22;
+		}
+		pthread_mutex_lock(&itl);
+		int i = 1;
+		while (i < NTIMERS && tm[i].used) i++;
+		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; }
+		pthread_mutex_unlock(&itl);
+		if (i == NTIMERS) return -11;  // EAGAIN. shortcut: 32 timers per process, raise NTIMERS if a guest needs more
+		*(int32_t *)a[2] = i - 1;
+		return 0;
+	}
+	int i = (int)a[0] + 1;
+	if (i < 1 || i >= NTIMERS) return -22;
+	long r = 0;
+	pthread_mutex_lock(&itl);
+	if (!tm[i].used) r = -22;
+	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
+	else if (nr == 109) r = tm[i].overrun;
+	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
+	else {  // 110: timer_settime(id, flags, new, old)
+		const uint64_t *nv = (const uint64_t *)a[2];
+		uint64_t *o = (uint64_t *)a[3];
+		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
+		else {
+			if (o) { ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
+			uint64_t v = nv[2] * 1000000000u + nv[3];
+			if (v && (a[1] & 1)) {  // TIMER_ABSTIME: on the timer's own clock; already past = fire now
+				struct timespec c;
+				clock_gettime(tm[i].rt ? CLOCK_REALTIME : CLOCK_MONOTONIC, &c);
+				uint64_t cn = (uint64_t)c.tv_sec * 1000000000u + (uint64_t)c.tv_nsec;
+				v = v > cn ? v - cn : 1;
+			}
+			arm(i, v, nv[0] * 1000000000u + nv[1]);
+		}
+	}
+	pthread_mutex_unlock(&itl);
+	return r;
+}
+
+void lx_timers_exec(void) {  // execve: POSIX timers go, ITIMER_REAL stays
+	pthread_mutex_lock(&itl);
+	for (int i = 1; i < NTIMERS; i++) tm[i] = (struct ptimer){0};
+	pthread_cond_signal(&itc);
+	pthread_mutex_unlock(&itl);
+}
+
 void lx_itimer_reset(void) {  // a reused host process: the next guest starts disarmed
 	pthread_mutex_lock(&itl);
-	it_due = it_every = 0;
+	memset(tm, 0, sizeof tm);
 	pthread_cond_signal(&itc);
 	pthread_mutex_unlock(&itl);
 }
@@ -256,6 +345,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		return itimer_real(nr == 103 ? (const uint64_t *)a[1] : NULL, out);
 	}
+	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		int ms = t ? (int)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1;

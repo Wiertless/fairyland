@@ -127,6 +127,21 @@ long lx_sigmask_end(const uint64_t *mask, long rc) {
 	return rc;
 }
 
+// si_code and payload of a pending signal raised with lx_signal_info (timers: SI_TIMER); else SI_USER from this pid.
+// shortcut: one slot per signal for the process, as pending signals are not queued here (a later plain kill of the
+// same signal still reports the timer's info); per-thread queues if a guest tells them apart.
+static struct { int code; uint64_t a, b; } sinfo[65];
+void lx_signal_info(int sig, int code, uint64_t a, uint64_t b) {
+	if (sig < 1 || sig > 64) return;
+	sinfo[sig].a = a; sinfo[sig].b = b; sinfo[sig].code = code;
+}
+static void fill_info(struct l_siginfo *i, int sig) {
+	memset(i, 0, sizeof *i);
+	i->signo = sig;
+	i->a = (uint64_t)lx_getpid();
+	if (sinfo[sig].code) { i->code = sinfo[sig].code; i->a = sinfo[sig].a; i->b = sinfo[sig].b; sinfo[sig].code = 0; }
+}
+
 static int take_signal(struct lx_thread *t) {
 	uint64_t p = atomic_load(&t->pending) & ~t->blocked;
 	if (!p) return 0;
@@ -162,11 +177,8 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	uint64_t here = (uint64_t)__builtin_frame_address(0);
 	if (here < sp && sp - here < (64ull << 20) && lx_vm_find(here) == lx_vm_find(sp - 1)) sp = here - 1024;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
-	memset(&f->info, 0, sizeof f->info);
-	f->info.signo = sig;
-	f->info.code = code;
-	f->info.a = addr;  // si_addr for faults; si_pid/si_uid (0) for kill
-	if (code <= 0) f->info.a = (uint64_t)lx_getpid();
+	fill_info(&f->info, sig);  // si_pid/si_uid (0) for kill, timer fields for SI_TIMER
+	if (code > 0) { f->info.code = code; f->info.a = addr; f->info.b = 0; }  // fault: si_addr
 	f->uc.uc_flags = 0;
 	f->uc.uc_link = 0;
 	f->uc.uc_stack.sp = t->ss_sp;
@@ -484,6 +496,32 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 			nanosleep(&ts, NULL);
 		}
 		return -4;
+	}
+	case 137: {  // rt_sigtimedwait(set, info, timeout, sigsetsize): take a pending signal of set without its handler
+		if (a[3] != 8) return -22;
+		uint64_t set = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
+		const struct timespec *to = (const struct timespec *)a[2];
+		struct timespec now, end = {0, 0};
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (to) { end.tv_sec = now.tv_sec + to->tv_sec; end.tv_nsec = now.tv_nsec + to->tv_nsec; }
+		// shortcut: 1 ms polling as rt_sigsuspend (KICK cuts the sleep short); signals sent to the process go to
+		// a thread that does not block them or the main thread (lx_signal_process), so only a waiter there sees them
+		for (;;) {
+			uint64_t p = atomic_load(&t->pending) & set;
+			if (p) {
+				int sig = __builtin_ctzll(p) + 1;
+				atomic_fetch_and(&t->pending, ~BIT(sig));
+				struct l_siginfo i;
+				fill_info(&i, sig);
+				if (a[1]) memcpy((void *)a[1], &i, sizeof i);
+				return sig;
+			}
+			if (lx_signal_deliverable(t)) return -4;  // another signal: EINTR, its handler runs
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (to && (now.tv_sec - end.tv_sec) * 1000000000LL + (now.tv_nsec - end.tv_nsec) >= 0) return -11;
+			struct timespec ts = {0, 1000000};
+			nanosleep(&ts, NULL);
+		}
 	}
 	case 132: {  // sigaltstack(ss, old_ss)
 		if (a[1]) {
