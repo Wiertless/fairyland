@@ -1,6 +1,7 @@
 // /proc for processes: a forked child names itself (prctl) and sleeps; the parent finds both pids in the /proc
 // listing, parses /proc/CHILD/stat (comm, ppid), reads its cmdline and comm (also relative to an open /proc/CHILD
 // directory, as htop does), and checks the self links, its own fd directory and /proc/stat. Prints "procfs ok".
+// Also: the argv and envp strings lie ascending and contiguous, as on Linux (libuv's process title relies on it).
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,7 +25,12 @@ static ssize_t slurp(const char *path, char *buf, size_t cap) {
 	return n;
 }
 
+extern char **environ;
+
 int main(int argc, char **argv) {
+	for (int i = 1; i < argc; i++)
+		if (argv[i] != argv[i - 1] + strlen(argv[i - 1]) + 1) return fail("argv strings not contiguous");
+	if (environ[0] && environ[0] != argv[argc - 1] + strlen(argv[argc - 1]) + 1) return fail("envp not after argv");
 	int sp[2];
 	char x, p[64], b[4096], t[256];
 	if (pipe(sp)) return fail("pipe");

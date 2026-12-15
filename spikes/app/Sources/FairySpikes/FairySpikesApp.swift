@@ -1,3 +1,4 @@
+import Foundation
 import Security
 import SpikeKit
 import Spikes
@@ -81,7 +82,15 @@ struct ContentView: View {
     @State private var importing = false
     @State private var p12: Data?
     @State private var password = ""
-    @State private var previous = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+    // Only the log's tail: strace runs grow spike.log past 80 MiB, and one Text of all of it got the app
+    // jetsam-killed at launch (2.5 GiB resident).
+    @State private var previous: String = {
+        guard let h = try? FileHandle(forReadingFrom: logURL) else { return "" }
+        defer { try? h.close() }
+        let end = (try? h.seekToEnd()) ?? 0
+        try? h.seek(toOffset: end > 32768 ? end - 32768 : 0)
+        return String(decoding: (try? h.readToEnd()) ?? Data(), as: UTF8.self)
+    }()
 
     var body: some View {
         NavigationStack {

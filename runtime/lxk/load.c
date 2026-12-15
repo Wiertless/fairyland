@@ -400,11 +400,19 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	while (argv[argc]) argc++;
 	while (envp[envc]) envc++;
 	uint64_t *ptrs = malloc(sizeof *ptrs * (size_t)(argc + envc + 1));
-	char *s = top;
-#define PUSH_STR(str) (s -= strlen(str) + 1, memcpy(s, (str), strlen(str) + 1), (uint64_t)s)
-	uint64_t execfn = PUSH_STR(guest_path);
-	for (int i = 0; i < argc; i++) ptrs[i] = PUSH_STR(argv[i]);
-	for (int i = 0; i < envc; i++) ptrs[argc + i] = PUSH_STR(envp[i]);
+	// As Linux, ascending: argv strings, envp strings, execfn, 8 zero bytes. libuv's process title takes the argv
+	// strings as one contiguous run from argv[0] up (pushed downward, node's memset ran off the stack's top).
+	size_t tot = strlen(guest_path) + 1 + 8;
+	for (int i = 0; i < argc + envc; i++) tot += strlen(i < argc ? argv[i] : envp[i - argc]) + 1;
+	char *s = top - tot, *w = s;
+	for (int i = 0; i < argc + envc; i++) {
+		const char *a = i < argc ? argv[i] : envp[i - argc];
+		ptrs[i] = (uint64_t)w;
+		w = stpcpy(w, a) + 1;
+	}
+	uint64_t execfn = (uint64_t)w;
+	w = stpcpy(w, guest_path) + 1;
+	memset(w, 0, 8);
 	uint64_t at_phdr = main.phdr;
 	if (main.rebased && !main.interp[0]) {
 		// Static rebased ET_EXEC: its libc takes the load base from PT_DYNAMIC (none) or PT_PHDR (musl versions

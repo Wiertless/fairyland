@@ -47,7 +47,11 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	case 226: return lx_vm_protect(addr, len, prot);
 	case 233: return 0;    // madvise: advisory
 	case 214: return -12;  // brk: ENOMEM, musl falls back to mmap
-	case 216: return -12;  // mremap: ENOMEM, callers fall back to copy
+	case 216:  // mremap: ENOMEM (callers fall back to copy). As Linux, EFAULT for a range that isn't mapped: node
+		// probes downward with mremap until EFAULT, and an ENOMEM-only answer had it walk the whole address space
+		if (addr & 16383) return -22;
+		if (!len || !lx_vm_find(addr) || !lx_vm_find(addr + len - 1)) return -14;
+		return -12;
 	}
 	*handled = 0;
 	return 0;

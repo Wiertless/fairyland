@@ -90,7 +90,17 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 	for (int first = 1;; first = 0) {  // after the first batch, poll for the rest without blocking
 		int want = max - m < 64 ? max - m : 64;
 		int n = kevent(kq, NULL, 0, kev, want, first ? ts : &zero);
-		if (n < 0) { if (!first) break; return lx_err(errno); }
+		if (n < 0) {
+			if (lxk_cfg->strace) {
+				int er = errno;
+				struct stat st;
+				int fs = fstat(kq, &st);
+				LOG("[lxk] epoll: kevent(kq host %d) errno %d; fstat %d mode %o", kq, er, fs, fs ? 0 : (unsigned)st.st_mode);
+				errno = er;
+			}
+			if (!first) break;
+			return lx_err(errno);
+		}
 		pthread_mutex_lock(&eplock);
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident, eof = (kev[i].flags & EV_EOF) != 0;
