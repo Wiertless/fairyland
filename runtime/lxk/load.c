@@ -303,8 +303,9 @@ fail:
 	return -8;
 }
 
-// Guest vDSO (AT_SYSINFO_EHDR): what musl's __vdsosym and ld.so read (Ehdr, PT_LOAD then PT_DYNAMIC, DT_HASH,
-// DT_SYMTAB, DT_STRTAB; no versions: musl skips the check without DT_VERDEF), exporting __kernel_clock_gettime.
+// Guest vDSO (AT_SYSINFO_EHDR): what musl's __vdsosym, ld.so and Go's runtime read (Ehdr, PT_LOAD then PT_DYNAMIC,
+// DT_HASH, DT_SYMTAB, DT_STRTAB, and Linux's symbol versions: Go dereferences DT_VERDEF without a check), exporting
+// __kernel_clock_gettime@LINUX_2.6.39 as Linux's arm64 vDSO does.
 // Its code is a trampoline into lxk through the thread's lx_thread (pad[2]), not an lxk address: a forked child
 // has lxk elsewhere (ASLR) but inherits the guest's memory, musl's cached vDSO pointer included. The image is
 // written to the cache and mapped like any guest code (signed wrapper), so fork and exec carry it as an EXEC vma.
@@ -314,10 +315,17 @@ static const uint32_t vdso_code[] = {
 	0xF9400210u | (LX_THREAD_VDSO / 8 << 10),       // ldr x16, [x16, #LX_THREAD_VDSO]
 	0xD61F0200u,                                    // br x16
 };
+static uint32_t elf_hash(const char *n) {
+	uint32_t h = 0, g;
+	for (; *n; n++) { h = (h << 4) + (uint8_t)*n; if ((g = h & 0xf0000000u)) h ^= g >> 24; h &= ~g; }
+	return h;
+}
 static uint64_t map_vdso(void) {
-	enum { PH = 64, DYN = PH + 2 * 56, HASH = DYN + 6 * 16, SYM = HASH + 24, STR = SYM + 2 * 24, CODE = 512 };
+	enum { PH = 64, NDYN = 9, DYN = PH + 2 * 56, HASH = DYN + NDYN * 16, SYM = HASH + 24, STR = SYM + 2 * 24,
+	       VERSYM = 448, VERDEF = 456, CODE = 576 };
 	static uint8_t img[CODE + sizeof vdso_code];
-	static const char strs[] = "\0__kernel_clock_gettime";
+	static const char strs[] = "\0__kernel_clock_gettime\0linux-vdso.so.1\0LINUX_2.6.39";
+	enum { S_FN = 1, S_BASE = 24, S_VER = 40 };
 	memset(img, 0, sizeof img);
 	Elf64_Ehdr *eh = (Elf64_Ehdr *)img;
 	memcpy(eh->e_ident, "\x7f" "ELF\2\1\1", 7);
@@ -325,21 +333,29 @@ static uint64_t map_vdso(void) {
 	eh->e_ehsize = sizeof *eh; eh->e_phentsize = sizeof(Elf64_Phdr); eh->e_phnum = 2;
 	Elf64_Phdr *ph = (Elf64_Phdr *)(img + PH);
 	ph[0] = (Elf64_Phdr){PT_LOAD, PF_R | PF_X, 0, 0, 0, sizeof img, sizeof img, PG};
-	ph[1] = (Elf64_Phdr){2 /* PT_DYNAMIC */, PF_R, DYN, DYN, DYN, 6 * 16, 6 * 16, 8};
+	ph[1] = (Elf64_Phdr){2 /* PT_DYNAMIC */, PF_R, DYN, DYN, DYN, NDYN * 16, NDYN * 16, 8};
 	uint64_t *dyn = (uint64_t *)(img + DYN);
-	const uint64_t dv[] = {4, HASH, 5, STR, 6, SYM, 10, sizeof strs, 11, 24, 0, 0};  // HASH STRTAB SYMTAB STRSZ SYMENT
+	// HASH STRTAB SYMTAB STRSZ SYMENT VERSYM VERDEF VERDEFNUM
+	const uint64_t dv[NDYN * 2] = {4, HASH, 5, STR, 6, SYM, 10, sizeof strs, 11, 24,
+	                               0x6ffffff0, VERSYM, 0x6ffffffc, VERDEF, 0x6ffffffd, 2, 0, 0};
 	memcpy(dyn, dv, sizeof dv);
 	const uint32_t hash[] = {1, 2, 1, 0, 0};  // nbucket 1, nchain 2, bucket[0] = sym 1, chain[0..1] = end
 	memcpy(img + HASH, hash, sizeof hash);
 	uint8_t *sym = img + SYM + 24;  // sym 0 is null
-	*(uint32_t *)sym = 1;                       // st_name
+	*(uint32_t *)sym = S_FN;                    // st_name
 	sym[4] = 0x12;                              // STB_GLOBAL, STT_FUNC
 	*(uint16_t *)(sym + 6) = 1;                 // st_shndx: defined
 	*(uint64_t *)(sym + 8) = CODE;              // st_value
 	*(uint64_t *)(sym + 16) = sizeof vdso_code;
 	memcpy(img + STR, strs, sizeof strs);
+	((uint16_t *)(img + VERSYM))[1] = 2;        // sym 1 -> version index 2 (LINUX_2.6.39); sym 0 local
+	struct vd { uint16_t version, flags, ndx, cnt; uint32_t hash, aux, next; uint32_t name, auxnext; };
+	_Static_assert(sizeof(struct vd) == 28, "Elf64_Verdef + Elf64_Verdaux");
+	struct vd *v = (struct vd *)(img + VERDEF);
+	v[0] = (struct vd){1, 1 /* VER_FLG_BASE */, 1, 1, elf_hash("linux-vdso.so.1"), 20, 28, S_BASE, 0};
+	v[1] = (struct vd){1, 0, 2, 1, elf_hash("LINUX_2.6.39"), 20, 0, S_VER, 0};
 	memcpy(img + CODE, vdso_code, sizeof vdso_code);
-	_Static_assert(STR + sizeof strs <= CODE, "vdso layout");
+	_Static_assert(STR + sizeof strs <= VERSYM && VERSYM + 4 <= VERDEF && VERDEF + 2 * 28 <= CODE, "vdso layout");
 
 	char path[1200], tmp[1300];
 	snprintf(path, sizeof path, "%s/vdso.so", lxk_cfg->cache);
