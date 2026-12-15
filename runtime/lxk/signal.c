@@ -383,6 +383,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		return;
 	}
 	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
+	if ((hs == SIGSEGV || hs == SIGBUS) && lx_jit_on && in_guest_code(t, pc) && lx_jit_fault((uint64_t)si->si_addr, pc)) return;
 	if (hs == SIGBUS && in_guest_code(t, pc) && sp_align_fixup(uc)) return;
 	// iOS traps EL0 reads of CTR_EL0 (S11 step 6: SIGILL); Linux allows them (libgcc __clear_cache, JITs). Emulate:
 	// 64-byte I/D lines and granules, PIPT, IDC=DIC=0. Lines smaller than the real ones are safe for maintenance loops.

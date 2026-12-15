@@ -183,6 +183,7 @@ int main(int argc, char **argv) {
 		pthread_create(&th[0], NULL, reader, NULL);
 		pthread_create(&th[1], NULL, typist, NULL);
 	}
+	cfg.jit_mib = getenv("LXK_JIT") ? atoi(getenv("LXK_JIT")) : 0;  // JIT mode: window MiB
 	int st = lxk_run(&cfg, argv + 3, envp);
 	if (script) { usleep(200000); fflush(stdout); }
 	if (st < 0) fprintf(stderr, "lxkrun: guest status %d\n", st);

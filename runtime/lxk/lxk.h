@@ -76,6 +76,10 @@ struct lxk_config {
 	// GL/EGL for the guest thunk libraries (gfx/thunk): the host's function for an EGL/GLES entry point name, or
 	// NULL. On iOS: ANGLE's eglGetProcAddress (S9: never direct imports). NULL hook: every guest GL call fails.
 	void *(*gl_proc)(const char *name);
+	// JIT mode (docs/JIT.md, jit.c): window size in MiB for guest code made at run time (anonymous PROT_EXEC);
+	// 0 = off: anonymous PROT_EXEC gets EACCES. iOS: lxk_run waits up to 60 s for the brk #0xf00d broker
+	// (spikes/jit/jitbroker.py) to attach. Applies to the lxk_run process only, not to its fork children.
+	int jit_mib;
 };
 
 // Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
@@ -148,6 +152,15 @@ int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
 int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
 void lx_vm_add_dead(uint64_t start, uint64_t end);
+// jit.c: JIT window (lx_jit_on only after lx_jit_init succeeded)
+extern int lx_jit_on;
+int lx_jit_init(int mib);
+int lx_jit_owns(uint64_t addr, uint64_t len);  // the range touches the window
+long lx_jit_mmap(uint64_t addr, uint64_t len, int prot, int fixed);  // anonymous; -> address / -errno
+long lx_jit_unmap(uint64_t addr, uint64_t len);
+long lx_jit_protect(uint64_t addr, uint64_t len, int prot);
+int lx_jit_fault(uint64_t addr, uint64_t pc);  // fault handler: 1 = handled, retry
+void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);

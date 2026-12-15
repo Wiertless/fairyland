@@ -1,7 +1,8 @@
 # Optional JIT mode: research, design, spike plan
 
-Status: research, 2026-12-15. Nothing here has run on the iPad yet. Anything that is not in `docs/SPIKES.md`
-(Results table) is an assumption and is marked [VERIFY]. Spike: **S11** (NOT RUN).
+Status 2026-12-15: **S11 PASS (prepare protocol)**, see `docs/SPIKES.md`. Phase 2 (lxk JIT window) is implemented
+and tested off the device (§3.6); its device run is pending. Anything that is not in `docs/SPIKES.md` (Results
+table) is an assumption and is marked [VERIFY].
 
 Goal: let guest programs that generate machine code at run time (node/V8, Firefox SpiderMonkey, LuaJIT,
 OpenJDK, .NET, QEMU TCG, FEX, llvmpipe, PCRE2 JIT, CPython 3.13+ JIT) run with their JIT on, **when the user
@@ -235,6 +236,12 @@ How each guest JIT treats code memory:
 | LLVM ORC (llvmpipe) | RW → `mprotect` RX per object, write-once | state machine or signed JIT |
 | FEX | large RWX code cache [VERIFY] | state machine; ROADMAP side track |
 
+### 3.3a What S11 decided
+S11 step 5 failed: a prepared page runs only at the address where it was prepared. Remapping it anywhere else,
+or swapping RX and RW mappings at a fixed address, gives a page that does not run. So the per-page state machine
+above cannot move pages to guest-chosen addresses. Guest executable memory must have window addresses. §3.6
+describes what lxk does instead.
+
 ### 3.4 Cache maintenance and membarrier
 - Linux JITs flush caches in user space (`__clear_cache`: `mrs ctr_el0`, `dc cvau`, `ic ivau`, `dsb`, `isb`).
   No syscall happens, so lxk cannot hook it. Exec faults are what tell lxk that code is about to run.
@@ -257,6 +264,80 @@ How each guest JIT treats code memory:
   dual mapping, code with `svc`, `mrs tpidr_el0`, and code rewritten in place. It runs with
   `--stomp` like every rewriter change.
 - Then LuaJIT `-jon` against `-joff` output, and node without `--jitless` running a small test suite.
+
+### 3.6 Implemented: lxk JIT window (phase 2, 2026-12-15)
+Code: `runtime/lxk/jit.c`, `lxconv_patch_jit` in `tools/lxconv/lxconv.c`, hooks in `mem.c`, `signal.c`, `vm.c`.
+
+**Turning it on.** Set `lxk_config.jit_mib` to the window size in MiB (`lxkrun`: environment `LXK_JIT=MiB`).
+The default is 0, which keeps today's behaviour: anonymous `PROT_EXEC` gets `EACCES`. JIT mode covers the
+`lxk_run` process only. Fork children do not get it.
+
+**Window setup** (`lx_jit_init`, at `lxk_run`):
+- iOS:
+  1. lxk logs `JIT WAITING who=lxk pid=N` and polls `CS_DEBUGGED` for up to 60 s.
+  2. It calls `JIT26PrepareRegion(0, len)` and makes the `vm_remap` RW alias while the debugger is still
+     attached, as S11 did. Then it calls `JIT26Detach`.
+- macOS (CI): anonymous r-x memory plus a `vm_remap` alias. There is no TXM, and the process has no hardened
+  runtime.
+- The layout:
+  - the guest pages;
+  - a 256 KiB stub pool;
+  - one self-test page.
+- The window is at most 128 MiB, so every page is in `b` range of the pool.
+
+**Guest view: one address per page, the prepared one.** For guest RWX memory we pick the "guest address = RX
+address" approach and switch the protection of that same mapping. S11 5d/5e showed that protection changes on
+the prepared mapping work.
+- **W** state: host rw-. The guest stores directly.
+- **X** state: host r-x.
+- An exec fault on a W page whose guest protection allows exec (`lx_jit_fault`) moves it to X. lxk then:
+  1. sets the page r--, so other threads' stores wait;
+  2. patches it through the alias with `lxconv_patch_jit`;
+  3. invalidates the icache;
+  4. sets it r-x.
+- A write fault on an X page whose guest protection allows writing moves it back to W (rw-).
+- `mprotect(PROT_EXEC)` without `PROT_WRITE` patches at once. RWX keeps the current state.
+- New mappings are zeroed through the alias (prepared pages hold 0x69 per page). Freed pages are set r--.
+
+**[VERIFY]**: whether a prepared page that went rw- and back to r-x still runs. S11 5e showed only rw- plus a
+write. `lx_jit_init` therefore runs a self-test on its last page: rw-, store code, r-x, run, twice. If that fails,
+JIT mode stays off and the reason is logged. The fallback would be store emulation through the alias with pages
+kept r-x ("sticky X"). It is not built.
+
+**Guest requests served from the window:**
+- `mmap` of anonymous memory with `PROT_EXEC`, including RWX. The hint is used if it is free inside the window.
+- Anonymous `MAP_FIXED` inside the window. `MAP_FIXED` with `PROT_EXEC` outside it gets `EACCES`.
+- `munmap` and `mprotect` of ranges inside the window.
+
+**Patching.** `lxconv_patch_jit` patches `svc #0` and `mrs/msr tpidr_el0`, matched by exact encoding. It uses the
+same stub shapes as `lxconv_convert` (iOS target), placed in the pool. Stubs are keyed by (site, word): a page that
+is rewritten and patched again reuses them. It does not allocate, because it runs in the fault handler. x18 is
+not rewritten (§3.2). `mrs ctr_el0` in JIT code goes through the existing SIGILL emulation.
+
+**Tests:**
+- `tools/lxconv/test/jitpatch.c` runs in `make -C tools/lxconv test`, on Linux. It maps a memfd twice (writable,
+  and a read-only view standing in for RX) and checks the patched words, the stubs, stub reuse, a full pool and
+  the branch range.
+- `runtime/lxk/test/guest/jit.c` runs in lxk on macOS CI (`runtime/lxk/test/run.sh`). Without `LXK_JIT` it must
+  print `jit off`. With `LXK_JIT=16` it must print `jit ok`. It covers:
+  - getpid through a raw `svc` in RWX memory;
+  - `mrs/msr tpidr_el0`;
+  - code rewritten in place, with the svc at the same site and at a moved site;
+  - two pages;
+  - W^X through `mprotect`;
+  - `MAP_FIXED` into the window.
+- The same binary run under plain `qemu-aarch64` (real Linux) prints `jit ok`, which checks the test itself.
+- iPad: spike `JIT`, run with `spikes/jit/run_jit.sh`.
+
+**Limits** (each one is a `shortcut:` in the code):
+- Anonymous memory mapped outside the window cannot become executable (mmap RW then mprotect RX). This affects
+  LuaJIT and V8, so phase 3 needs hint placement in the window.
+- Syscalls that write into an X page get `EFAULT`.
+- Code that stores into its own page gets a signal (sticky X is not built).
+- Fork children lose the window. `/proc/PID/maps` does not show it.
+- Free pages are r--, not ---.
+- No memfd dual mapping (.NET, `qemu split-wx`).
+- `membarrier` still returns ENOSYS.
 
 ## 4. Processes: one debugger per process
 - Each guest process is its own extension process (S5), so each needs its own attach. With the TXM
@@ -307,7 +388,7 @@ How each guest JIT treats code memory:
 Phases (each needs the one before it):
 1. **S11 spike** (device, §6). It decides between the full state machine (if step 5c passes) and
    "window address + memfd guests only" (if it fails). No lxk changes.
-2. **lxk JIT window + harness emulation** (off the device): `mem.c` accepts anonymous `PROT_EXEC` in JIT
+2. **lxk JIT window + harness emulation** (off the device; done 2026-12-15 as §3.6, device run pending): `mem.c` accepts anonymous `PROT_EXEC` in JIT
    mode, plus the window allocator, the W/X state machine, `lxconv_patch_jit`, and `jit.c` guest tests under
    qemu with `--stomp`. Device run: the `jit.c` test in an extension with the laptop broker.
 3. **LuaJIT** (first real app: small, `mprotect` W^X, easy to compare with `-joff`). If step 5c fails:
