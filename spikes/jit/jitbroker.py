@@ -110,6 +110,7 @@ def le_hex(v: int) -> str:
 # debugserver reports Mach exceptions as pseudo-signals 0x91.. (EXC_BAD_ACCESS, EXC_BAD_INSTRUCTION, EXC_ARITHMETIC).
 # Continuing with that number delivers nothing, so the faulting instruction re-runs forever: hand the process the
 # BSD signal the kernel would have raised instead.
+IGNORED_EXC = "EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC"
 MACH_EXC_SIGNAL = {0x91: 10, 0x92: 4, 0x93: 8}  # SIGBUS, SIGILL, SIGFPE
 
 
@@ -179,6 +180,11 @@ def run(host, port, pid, timeout) -> int:
     if rem.cmd("QStartNoAckMode") == "OK":
         rem.ack = False
     rem.cmd("QThreadSuffixSupported")
+    # Let the app's own SIGBUS/SIGILL/SIGFPE handlers see faults: by default debugserver takes these Mach exceptions,
+    # and continuing (with any signal) re-runs the faulting instruction (as lldb's ignored-exceptions setting)
+    r = rem.cmd(f"QSetIgnoredExceptions:{IGNORED_EXC}")
+    if r != "OK":
+        log(f"QSetIgnoredExceptions -> {r!r}: faults will loop through the broker")
     t = time.monotonic()
     r = rem.cmd(f"vAttach;{pid:x}")
     if r.startswith("E") or r[:1] not in ("T", "S"):

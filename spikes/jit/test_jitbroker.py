@@ -79,7 +79,7 @@ class Fake:
         self.log.append(p)
         if p == "QStartNoAckMode":
             return "OK"
-        if p == "QThreadSuffixSupported":
+        if p == "QThreadSuffixSupported" or p.startswith("QSetIgnoredExceptions:"):
             return "OK"
         if p.startswith("vAttach;"):
             assert int(p[8:], 16) == 4242, p
@@ -157,7 +157,9 @@ def main():
     check(f.err is None, f"fake server raised nothing ({f.err!r})")
     check(r.returncode == 0, "broker exit 0 after detach")
     log = f.log
-    check(log[:3] == ["QStartNoAckMode", "QThreadSuffixSupported", "vAttach;1092"], "handshake + attach")
+    check(log[:4] == ["QStartNoAckMode", "QThreadSuffixSupported",
+                      "QSetIgnoredExceptions:EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC", "vAttach;1092"],
+          "handshake + ignored exceptions + attach")
     blessed = sorted(a for a, v in f.mem.items() if v == 0x69)
     check(blessed == sorted([RX + k * 16384 for k in range(4)] + [0x5000000]), f"0x69 written to each 16 KiB page {[hex(a) for a in blessed]}")
     check("_M10000,rx" in log, "rx allocation of 4 pages")
