@@ -149,6 +149,10 @@ long lxk_syscall(struct lx_regs *r) {
 	int h = 0;
 	struct lx_thread *t = lx_self();
 	t->pad[1] = 0;  // any lx_restore before this syscall has finished
+	t->sc[0] = (uint64_t)nr;  // /proc/PID/syscall; every way out of a syscall clears in_sys
+	memcpy(&t->sc[1], r->x, 6 * sizeof *r->x);
+	t->sc[7] = r->sp;
+	t->sc[8] = r->pad;  // shortcut: the svc stub's return address, not the guest pc after the svc; fine for wchan-style debugging, upgrade if a tool needs the exact pc
 	t->in_sys = 1;
 	lx_check_exiting(t);
 	// calls that may block: also log the entry, so a thread stuck inside one shows what it waits on

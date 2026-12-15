@@ -4,6 +4,7 @@
 #define LXK_H
 #include "lx_abi.h"
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -36,6 +37,7 @@ struct lx_thread {
 	void *exit_jb;              // jmp_buf in thread_main (host stack) that thread exit returns to
 	uint64_t unmap_addr, unmap_len;  // munmap of the thread's own stack, deferred to its exit
 	void *vfork, *vfork_done;   // process.c: vfork child running on this thread (stack of saved parents)
+	uint64_t sc[9];             // syscall in flight (valid while in_sys): nr, x0-x5, sp, pc. /proc/PID/syscall
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");
@@ -143,6 +145,8 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 uint64_t lx_vm_size(void);
 int lx_thread_count(void);
+struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
+int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
 void lx_vm_add_dead(uint64_t start, uint64_t end);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
@@ -285,7 +289,6 @@ void lx_proc_set_comm(const char *name);
 const char *lx_proc_comm(void);
 void lx_proc_cwd_changed(void);
 int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd/g links to
-int lx_thread_tids(int *out, int max);  // thread.c
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384
 struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
@@ -296,6 +299,8 @@ struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ:
 };
 long lk_procinfo(int pid, int full, int *fd_out);  // pid 0: every process. -> number of records in *fd_out
 long lk_setinfo(int what, const void *data, size_t len);
+long lk_procdbg(int pid, int *fd_out);  // pid's threads and fds (lx_proc_dbg text), read from *fd_out until EOF
+void lx_proc_dbg(FILE *f);    // proc.c: this process's lx_proc_dbg text
 void lx_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);
 void lx_meminfo(uint64_t *total, uint64_t *avail);
 const char *lx_guest_of_host(const char *host_path);

@@ -193,7 +193,13 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
-	else snprintf(g, cap, "socket:[%d]", pfd);  // shortcut: pipes/sockets/outside-root files all look like this
+	else {  // pipe:[ino] / socket:[ino] as Linux; [VERIFY] iOS gives pipes and sockets a nonzero st_ino
+		struct stat st;
+		int ok = !fstat(lx_fd_host(pfd), &st);
+		unsigned long long ino = ok && st.st_ino ? (unsigned long long)st.st_ino : (unsigned long long)pfd;
+		// shortcut: files outside the guest root show as sockets, upgrade if a tool needs their real kind
+		snprintf(g, cap, "%s:[%llu]", ok && S_ISFIFO(st.st_mode) ? "pipe" : "socket", ino);
+	}
 	return 0;
 }
 

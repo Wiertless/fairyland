@@ -22,7 +22,7 @@ static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
-       K_SETINFO, K_PROCINFO };
+       K_SETINFO, K_PROCINFO, K_PROCDBG };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -248,6 +248,38 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 	return n;
 }
 
+// /proc/PID/{syscall,wchan,fd,task} of another process: only that process knows them. The root process writes
+// them here; a client gets K_PROCDBG with a pipe's write end and fills it (lx_proc_dbg), the caller reads to EOF.
+static long srv_procdbg(int pid, int *fd_out) {
+	pthread_mutex_lock(&sl);
+	struct kproc *p = find(pid);
+	int conn = p ? p->conn : -3;
+	if (conn == -3) { pthread_mutex_unlock(&sl); return -3; }
+	if (conn == -1) {
+		pthread_mutex_unlock(&sl);
+		int fd = lx_proc_tmp();
+		if (fd < 0) return fd;
+		FILE *f = fdopen(dup(fd), "w");
+		if (f) { lx_proc_dbg(f); fclose(f); }
+		lseek(fd, 0, SEEK_SET);
+		*fd_out = fd;
+		return 0;
+	}
+	int pp[2] = {-1, -1};
+	long r = conn < 0 ? -11 : pipe(pp) ? lx_err(errno) : 0;  // conn -2: still starting (EAGAIN)
+	if (!r) {
+		fcntl(pp[0], F_SETFD, FD_CLOEXEC);
+		fcntl(pp[1], F_SETFD, FD_CLOEXEC);
+		struct kmsg q = {.type = K_PROCDBG, .a = pid};
+		if (ksend(conn, &q, pp[1])) r = -3;
+	}
+	pthread_mutex_unlock(&sl);
+	if (pp[1] >= 0) close(pp[1]);
+	if (r) { if (pp[0] >= 0) close(pp[0]); return r; }
+	*fd_out = pp[0];
+	return 0;
+}
+
 static int srv_newconn(void) {
 	int sv[2];
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -1;
@@ -313,6 +345,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return p ? 0 : -3;
 	}
 	case K_PROCINFO: return srv_procinfo((int)m->a, (int)m->b, fd_out);
+	case K_PROCDBG: return srv_procdbg((int)m->a, fd_out);
 	case K_SOCKOP: {  // bind (a = 0) / connect (a = 1) the caller's socket to the host address in d
 		if (fd_in < 0 || m->b <= 0 || m->b > (int64_t)sizeof m->d) return -22;
 		int v = m->a ? connect(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b) : bind(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b);
@@ -378,6 +411,14 @@ static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 static _Atomic uint32_t next_id = 1;
 
+static void *procdbg(void *arg) {  // K_PROCDBG: off the reader thread, which must stay free for replies
+	int fd = (int)(intptr_t)arg;
+	fcntl(fd, F_SETNOSIGPIPE, 1);  // the asker may give up (timeout) and close its end
+	FILE *f = fdopen(fd, "w");
+	if (f) { lx_proc_dbg(f); fclose(f); } else close(fd);
+	return NULL;
+}
+
 static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by a reused process's next one)
 	int kc = (int)(intptr_t)arg;
 	struct kmsg m;
@@ -388,6 +429,15 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			continue;
 		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
+		if (m.type == K_PROCDBG) {
+			pthread_t th;
+			pthread_attr_t at;
+			pthread_attr_init(&at);
+			pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+			if (fd >= 0 && pthread_create(&th, &at, procdbg, (void *)(intptr_t)fd)) close(fd);
+			pthread_attr_destroy(&at);
+			continue;
+		}
 		pthread_mutex_lock(&cl);
 		for (int i = 0; i < NW; i++)
 			if (waits[i].used && waits[i].id == (int)m.id) { waits[i].m = m; waits[i].fd = fd; waits[i].done = 1; fd = -1; }
@@ -460,6 +510,8 @@ long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	return request_fd(&m, fd, NULL);
 }
 long lk_procinfo(int pid, int full, int *fd_out) { struct kmsg m = {.type = K_PROCINFO, .a = pid, .b = full}; return request(&m, fd_out); }
+
+long lk_procdbg(int pid, int *fd_out) { struct kmsg m = {.type = K_PROCDBG, .a = pid}; return request(&m, fd_out); }
 
 long lk_setinfo(int what, const void *data, size_t len) {
 	int p[2];

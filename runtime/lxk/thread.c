@@ -122,10 +122,14 @@ int lx_thread_count(void) {
 	return n;
 }
 
-int lx_thread_tids(int *out, int max) {
+int lx_thread_snap(struct lx_tsnap *out, int max) {
 	pthread_mutex_lock(&reg);
 	int n = 0;
-	for (struct lx_thread *t = threads; t && n < max; t = t->next) out[n++] = t->tid;
+	for (struct lx_thread *t = threads; t && n < max; t = t->next, n++) {  // racy reads of sc: debugging only
+		out[n].tid = t->tid;
+		out[n].in_sys = t->in_sys;
+		memcpy(out[n].sc, t->sc, sizeof out[n].sc);
+	}
 	pthread_mutex_unlock(&reg);
 	return n;
 }

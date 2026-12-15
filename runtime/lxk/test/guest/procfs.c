@@ -2,6 +2,8 @@
 // listing, parses /proc/CHILD/stat (comm, ppid), reads its cmdline and comm (also relative to an open /proc/CHILD
 // directory, as htop does), and checks the self links, its own fd directory and /proc/stat. Prints "procfs ok".
 // Also: the argv and envp strings lie ascending and contiguous, as on Linux (libuv's process title relies on it).
+// Debugging another process: the child blocks in read() on a pipe; the parent sees that in /proc/CHILD/syscall
+// (63 = read on aarch64, fd as first argument), wchan, fd/ (pipe:[ino]) and task/CHILD/stat.
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,15 +33,15 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++)
 		if (argv[i] != argv[i - 1] + strlen(argv[i - 1]) + 1) return fail("argv strings not contiguous");
 	if (environ[0] && environ[0] != argv[argc - 1] + strlen(argv[argc - 1]) + 1) return fail("envp not after argv");
-	int sp[2];
+	int sp[2], bp[2];
 	char x, p[64], b[4096], t[256];
-	if (pipe(sp)) return fail("pipe");
+	if (pipe(sp) || pipe(bp)) return fail("pipe");
 	pid_t c = fork();
 	if (c < 0) return fail("fork");
 	if (!c) {
 		prctl(PR_SET_NAME, "procfs-kid-long-name");  // 15 characters stay
 		write(sp[1], "x", 1);
-		for (;;) pause();
+		for (;;) read(bp[0], &x, 1);  // blocks: nothing is written to bp
 	}
 	if (read(sp[0], &x, 1) != 1) return fail("sync");
 	pid_t me = getpid();
@@ -57,7 +59,43 @@ int main(int argc, char **argv) {
 	closedir(d);
 	if (!seen_me || !seen_c || !seen_self) return fail("listing");
 
+	// the child reaches its read() soon after the sync byte
+	unsigned long long a0 = ~0ull;
+	for (int i = 0; i < 200; i++) {
+		snprintf(p, sizeof p, "/proc/%d/syscall", c);
+		if (slurp(p, b, sizeof b) <= 0) return fail("read syscall");
+		if (!strncmp(b, "63 ", 3)) break;
+		usleep(10000);
+	}
+	if (strncmp(b, "63 ", 3) || sscanf(b + 3, "%llx", &a0) != 1 || a0 != (unsigned long long)bp[0])
+		return printf("procfs FAIL syscall: %s\n", b), 1;
+	int fields = 0;
+	for (char *s = b; *s; s++) fields += *s == ' ';
+	if (fields != 8) return printf("procfs FAIL syscall has %d fields: %s\n", fields + 1, b), 1;
+	snprintf(p, sizeof p, "/proc/%d/wchan", c);
+	if (slurp(p, b, sizeof b) <= 0 || strchr(b, '\n')) return fail("wchan");  // a name (or 0), no newline
+	snprintf(p, sizeof p, "/proc/%d/fd/%d", c, bp[0]);
+	ssize_t n = readlink(p, t, sizeof t - 1);
+	if (n <= 0 || (t[n] = 0, strncmp(t, "pipe:[", 6))) return printf("procfs FAIL %s -> %s\n", p, n > 0 ? t : "?"), 1;
 	struct stat st;
+	if (lstat(p, &st) || !S_ISLNK(st.st_mode)) return fail("lstat fd link");
+	snprintf(p, sizeof p, "%d", bp[0]);
+	int fd_seen = 0, task_seen = 0;
+	snprintf(t, sizeof t, "/proc/%d/fd", c);
+	d = opendir(t);
+	for (struct dirent *e; d && (e = readdir(d));) fd_seen |= !strcmp(e->d_name, p);
+	if (d) closedir(d);
+	snprintf(p, sizeof p, "%d", c);
+	snprintf(t, sizeof t, "/proc/%d/task", c);
+	d = opendir(t);
+	for (struct dirent *e; d && (e = readdir(d));) task_seen |= !strcmp(e->d_name, p);
+	if (d) closedir(d);
+	if (!fd_seen || !task_seen) return fail("/proc/CHILD/fd or task listing");
+	snprintf(p, sizeof p, "/proc/%d/task/%d/stat", c, c);
+	if (slurp(p, b, sizeof b) <= 0 || atoi(b) != c) return fail("task/CHILD/stat");
+	snprintf(p, sizeof p, "/proc/%d/task/%d/syscall", c, c);
+	if (slurp(p, b, sizeof b) <= 0 || strncmp(b, "63 ", 3)) return fail("task/CHILD/syscall");
+
 	snprintf(p, sizeof p, "/proc/%d", c);
 	if (stat(p, &st) || !S_ISDIR(st.st_mode) || st.st_uid) return fail("stat /proc/CHILD");
 	snprintf(p, sizeof p, "/proc/%d/stat", c);
@@ -71,7 +109,7 @@ int main(int argc, char **argv) {
 	if (nf != 50) return printf("procfs FAIL stat has %d fields after comm: %s\n", nf, b), 1;  // 52 in all
 
 	snprintf(p, sizeof p, "/proc/%d/cmdline", c);
-	ssize_t n = slurp(p, b, sizeof b);
+	n = slurp(p, b, sizeof b);
 	if (n <= 0 || strcmp(b, argv[0]) || b[n - 1]) return fail("cmdline");  // the parent's, copied at fork
 
 	snprintf(p, sizeof p, "/proc/%d", c);
