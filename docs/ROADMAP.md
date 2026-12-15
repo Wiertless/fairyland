@@ -86,8 +86,8 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   clipboard bridge, file sharing with Files app, state persistence across app suspension.
 - **Exit:** daily-usable desktop session on the iPad.
 
-## Side track — JIT mode (M1 iPad is pre-TXM)
-- StikDebug attach/detach enables JIT. Allow anon PROT_EXEC with svc/x18 rewriting at mprotect time.
+## Side track — JIT mode (docs/JIT.md; spike S11)
+- Debugger-prepared JIT window per process (TXM protocol; M1 TXM status on iPadOS 27 [VERIFY]); svc/tpidr patched at W→X.
   Unlocks Firefox JIT, Node, llvmpipe. Never required for core functionality.
 
 ## Side track — x86_64 Linux apps via FEX (needs JIT mode)
