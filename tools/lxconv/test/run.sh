@@ -107,6 +107,11 @@ clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/far" "$
 "$lx" "$out/far" "$out/far.lx" 2>&1 | sed 's/^/  /'
 if $q "$h" --stomp=50 "$out/far.lx" >/dev/null 2>&1; then echo "PASS far (islands)"; else echo "FAIL far (islands)"; fail=1; fi
 rm -f "$out/far" "$out/far.lx"
+# Huge bss (libscudo): stubs go in the gap after the code, not after the bss (no islands there)
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/bigbss" "$here/bigbss.S"
+if "$lx" -q "$out/bigbss" "$out/bigbss.lx" && [ $(wc -c < "$out/bigbss.lx") -lt 1048576 ] &&
+   $q "$h" --stomp=50 "$out/bigbss.lx" >/dev/null 2>&1; then echo "PASS bigbss"; else echo "FAIL bigbss"; fail=1; fi
+rm -f "$out/bigbss" "$out/bigbss.lx"
 # Strategy A' wrapper: sign with a throwaway key, verify CMS + page hashes + Mach-O shape, run it
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$out/key.pem" -outform DER -out "$out/cert.der" \
 	-subj "/CN=Apple Development: Test/OU=TEAMID1234/O=Test/C=US" 2>/dev/null
