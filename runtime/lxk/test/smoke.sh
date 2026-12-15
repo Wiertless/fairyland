@@ -73,6 +73,8 @@ have python3 && t python-subprocess '^hi$' 'python3 -c "import subprocess;print(
 have python3 && t python-threads '^8$' 'python3 -c "import threading as t;r=[];ts=[t.Thread(target=r.append,args=(i,)) for i in range(8)];[x.start() for x in ts];[x.join() for x in ts];print(len(r))"'
 have python3 && t python-mp '^\[1, 4, 9\]$' 'python3 -c "import multiprocessing as m;p=m.Pool(2);print(p.map(abs,[1,-4,9]));p.close()"'
 have python3 && t python-sqlite '^3$' 'python3 -c "import sqlite3;c=sqlite3.connect(\"db\");c.execute(\"create table t(x)\");c.executemany(\"insert into t values(?)\",[(1,),(2,),(3,)]);c.commit();print(c.execute(\"select count(*) from t\").fetchone()[0])"'
+have node && t node '^42 npm$' 'NODE_OPTIONS=--jitless node -e "process.title=\"npm\"; console.log(6*7, process.title)"'
+have npm && t npm-version '^[0-9]+\.' 'NODE_OPTIONS=--jitless npm --version'
 have make && t make '^built$' 'printf "all: o\n\t@echo built\no: i\n\t@touch o\n" > Makefile; touch i; make -s; touch i; make -s | tail -1'
 have fish && t fish '^fish ok$' 'fish -c "echo fish ok"'
 have vi && t vi-batch '^edited$' 'echo orig > v; vi -c ":%s/orig/edited/" -c ":wq" v </dev/null >/dev/null 2>&1; cat v'
