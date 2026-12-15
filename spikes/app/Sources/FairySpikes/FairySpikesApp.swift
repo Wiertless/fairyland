@@ -40,13 +40,14 @@ struct FairySpikesApp: App {
         } else if let i = args.firstIndex(of: "--run"), i + 1 < args.count {
             let ids: [String: spike_id] = ["S1": SPIKE_S1, "S2": SPIKE_S2, "S2M": SPIKE_S2M,
                                            "S3A": SPIKE_S3A, "S3B": SPIKE_S3B, "S3C": SPIKE_S3C,
-                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9, "S4": SPIKE_S4, "M2": SPIKE_M2, "BENCH": SPIKE_BENCH, "TXM": SPIKE_TXM]
+                                           "S5": SPIKE_S5, "S6": SPIKE_S6, "S7": SPIKE_S7, "S9": SPIKE_S9, "S4": SPIKE_S4, "M2": SPIKE_M2, "BENCH": SPIKE_BENCH, "TXM": SPIKE_TXM, "S11": SPIKE_S11]
             let todo = args[i + 1].uppercased().split(separator: ",").compactMap { ids[String($0)] }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 spike_note("auto-run: \(args[i + 1])")
                 let identity = loadIdentity() ?? bundledIdentity()
-                // M2 starts extension processes, which needs the main queue free: run it on a thread
-                let main = todo.filter { $0 != SPIKE_M2 && $0 != SPIKE_BENCH }, bg = todo.filter { $0 == SPIKE_M2 || $0 == SPIKE_BENCH }
+                // M2/S11 start extension processes, which needs the main queue free (S11 also blocks for a debugger)
+                let onThread: Set<UInt32> = [SPIKE_M2.rawValue, SPIKE_BENCH.rawValue, SPIKE_S11.rawValue]
+                let main = todo.filter { !onThread.contains($0.rawValue) }, bg = todo.filter { onThread.contains($0.rawValue) }
                 for id in main { run(id, identity: identity) }
                 if !bg.isEmpty { Thread { for id in bg { run(id, identity: identity) } }.start() }
             }
@@ -122,6 +123,7 @@ struct ContentView: View {
                     Button("S9   ANGLE GLES3 triangle (~12 s)") { run(SPIKE_S9, identity: nil) }
                     Button("S7   memory limit") { run(SPIKE_S7, identity: nil) }
                     Button("S4   converted busybox, signed on device") { run(SPIKE_S4, identity: identity) }.disabled(identity == nil)
+                    Button("S11  JIT: waits 90 s for spikes/jit/jitbroker.py") { Thread { run(SPIKE_S11, identity: nil) }.start() }
                     Button("M2   lxk: Alpine busybox commands") { let i = identity; Thread { run(SPIKE_M2, identity: i) }.start() }.disabled(identity == nil)
                 }
                 Section("Log (also in Files → On My iPad → FairySpikes → spike.log)") {

@@ -3,7 +3,7 @@
 #include "spikes.h"
 
 typedef void (*spike_sink_fn)(const char *line);
-enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM, SPIKE_LXCHILD, SPIKE_BENCH, SPIKE_TXM };
+enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM, SPIKE_LXCHILD, SPIKE_BENCH, SPIKE_TXM, SPIKE_S11 };
 
 void spike_log_init(const char *path, spike_sink_fn fn);
 void spike_note(const char *msg);
@@ -13,6 +13,9 @@ void spike_s6(const char *docs_dir);
 void spike_s9(const char *docs_dir);
 void spike_s9_ext(int idx);
 void spike_s5_ext(int idx, const char *docs);
+// S11 (docs/JIT.md §6): ext 0 = app, 1 = extension; the host variant then starts one extension.
+void spike_s11(int ext);
+void spike_s11_host(const char *docs);
 void spike_s5_ext_aux(int idx, void *context, int s6);  // context: the request's NSExtensionContext
 void spike_s5_ext_xpc(int idx, void *endpoint);  // endpoint: NSXPCListenerEndpoint from the host
 void spike_run(enum spike_id id, const struct spike_signer *s, const char *workdir);

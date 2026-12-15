@@ -326,28 +326,43 @@ Rejected for now:
 - Signed JIT as the main path: write-once code only, §2.5.
 
 ## 6. Spike S11 (device, NOT RUN)
-Artifacts to build before the run (not built yet):
-- a `JIT` button and autorun ID `S11` in `spikes/app`, in the app and in one extension;
-- `spikes/jit/jitbroker.py`: gdb-remote client that does `vAttach;<pid>`, handles `brk #0xf00d` with x16 = 0/1
-  as `universal.js` does, logs the time of every step, and stops after a bounded time.
+Artifacts (built 2026-12-15; compile-checked with `xtool dev build`, not run on the device):
+- `spikes/app/Sources/Spikes/s11.c`: autorun ID / button `S11`. It runs in the app, then in one extension.
+- `spikes/jit/jitbroker.py`: gdb-remote client for debugserver. It sends `vAttach;<pid>` and services
+  `brk #0xf00d` (x16 = 1 prepare, x16 = 0 detach). It passes every other stop on to the process, and each
+  step has a timeout. Off-device test against a fake debugserver: `python3 -I spikes/jit/test_jitbroker.py`.
+- `spikes/jit/run_s11.sh`: one command for the whole run (below).
 
-The app logs to `spike.log` as the other spikes do. Each step logs errno and `kern.osversion`.
+TXM status is decided by behaviour, not by the device tree. SPIKE_TXM showed that apps on iPadOS 27 see a
+filtered `/chosen/memory-map`, so the `TXM` key check is inconclusive. Step 3 below tests the "plain" path:
+our own anonymous r-x mapping plus an RW alias while debugged, never prepared. The plain region and the
+prepared region are each called again after the detach, and the log ends with a line
+`S11 VERDICT <who>: ... -> attach+detach is enough | prepare protocol needed | no JIT path worked`.
 
-User steps (iPad plugged in and unlocked; DDI mounted with `pymobiledevice3 mounter auto-mount`):
-1. In `dev`: `sh spikes/app/devloop.sh S11 60`. Before any debugger, the app logs:
-   - the `TXM` key in `IODeviceTree:/chosen/memory-map` (present / absent / unknown);
+**Run** (in `dev`, iPad plugged in and unlocked, DDI mounted): `timeout 1900 sh spikes/jit/run_s11.sh`
+(add `--no-install` to skip the build). The script:
+- installs and launches the app with autorun `S11,N<nonce>`;
+- polls `spike.log` for `S11 WAITING who=app|ext pid=N`;
+- for each pid, starts `pymobiledevice3 developer debugserver start-server --local-port 5555` and runs
+  jitbroker against it;
+- prints this run's log. Broker logs go to `/tmp/fairyspikes-s11/`.
+
+What the app does, step by step:
+1. Before any debugger, the app logs:
    - `csops` flags (expect `CS_GET_TASK_ALLOW`, not `CS_DEBUGGED`);
-   - whether `mmap(MAP_ANON|MAP_JIT, RWX)` and anonymous `mmap(RX)` fail (expect EPERM/EACCES). Then it waits
-     up to 60 s for `CS_DEBUGGED`.
-2. In a second `dev` shell, while the app waits:
-   `timeout 120 ~/.local/opt/pmd3/bin/pymobiledevice3 developer debugserver start-server --local-port 5555`.
-3. In a third shell: `timeout 90 python3 spikes/jit/jitbroker.py 127.0.0.1:5555 <pid from spike.log>`.
-4. The app, once debugged:
+   - whether `mmap(MAP_ANON|MAP_JIT, RWX)`, anonymous `mmap(RX)` and `mprotect(rw- to r-x)` fail (expect
+     EPERM/EACCES).
+2. The app logs `S11 WAITING who=app pid=N` and waits up to 90 s for `CS_DEBUGGED`. run_s11.sh attaches
+   jitbroker.
+3. Plain path, while debugged: anonymous `mmap(r-x)` plus a `vm_remap` RW alias, then write and call
+   (expect 31). Also the single-mapping flip: anonymous rw-, written, `mprotect` r-x, call (expect 32).
+4. Prepared path:
    1. `JIT26PrepareRegion(0, 64 MiB)` then `vm_remap` RW alias;
    2. writes `mov w0,#42; ret` through the alias, flushes the icache and calls the RX copy (expect 42);
-   3. `JIT26Detach`;
-   4. calls it again after the detach;
-   5. repeats with 512 MiB in a second run (button option).
+   3. in the app only, `JIT26PrepareRegion(0, 512 MiB)`, timed, with memory before and after;
+   4. `JIT26Detach`;
+   5. writes 43 and calls the prepared copy again after the detach;
+   6. writes 33 and calls the plain region again (step 4f).
    Record: attach time, prepare time per MiB, `os_proc_available_memory()` before and after.
 5. After the detach, still in the app:
    - a. `vm_remap` an RX page anywhere, then call it;
@@ -360,13 +375,14 @@ User steps (iPad plugged in and unlocked; DDI mounted with `pymobiledevice3 moun
    - g. a write fault on an R page, emulated in a SIGBUS handler: µs per fault, 10,000 faults.
 6. EL0 cache maintenance: `mrs ctr_el0`, then `dc cvau` + `ic ivau` + `dsb ish` + `isb` over the RW and RX
    aliases. No fault is expected. Log the CTR_EL0 value.
-7. Steps 1 and 3–5 in one **extension** process (pid from the aux XPC hello): get-task-allow present, attach
-   works, prepare and alias work in the extension.
-8. Send back `spike.log` and the broker's stdout.
+7. The app then starts one **extension** process, which runs steps 1–6 (no 512 MiB region). This checks
+   that get-task-allow is present, the attach works, and prepare and alias work in an extension.
+8. Each process logs `S11 VERDICT`. Send back the printed log and `/tmp/fairyspikes-s11/broker-*.txt`.
 
 Pass criteria:
-- Step 4 returns 42 before and after the detach, in the app and in the extension (step 7). That gives
-  **S11 PASS (JIT possible)**.
+- Step 4 returns 42 before and 43 after the detach, or the plain path returns 33 after the detach, in the
+  app and in the extension. That gives **S11 PASS (JIT possible)**. The VERDICT line says which path the
+  device needs.
 - Step 5c decides the design branch (§5 phase 1).
 - Steps 4 timings and memory set the default window size.
 

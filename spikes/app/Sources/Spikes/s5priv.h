@@ -43,4 +43,4 @@
 
 void s6_host_got_surface(IOSurface *surface);
 void s6_ext_run(int idx, id<S5Host> host);
-extern int s5_count, s6_mode, s9_mode;
+extern int s5_count, s6_mode, s9_mode, s11_mode;
