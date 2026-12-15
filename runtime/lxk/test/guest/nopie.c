@@ -29,6 +29,15 @@ static __thread int tls_n = 7;
 static int ctor_ran;
 __attribute__((constructor)) static void ctor(void) { ctor_ran = 42; }  // .init_array
 static volatile int idx = 1;
+// Integer fields that read as addresses in the image: GCC's cl_options packs two uint16 (flags, a field offset)
+// into one word; cc1 -O3 crashed when lxconv took the ones in range for pointers. 256 offsets cover the first
+// 16 MiB: some land in this image's data. Read through a volatile pointer (else folded at compile time).
+struct opt { const char *name; unsigned short flags, off; unsigned n; };
+#define O4(i) {"o", 0x200, (i)}, {"p", 0x200, (i) + 1}, {"o", 0x200, (i) + 2}, {"p", 0x200, (i) + 3}
+#define O16(i) O4(i), O4((i) + 4), O4((i) + 8), O4((i) + 12)
+#define O64(i) O16(i), O16((i) + 16), O16((i) + 32), O16((i) + 48)
+static const struct opt opts[] = {O64(0), O64(64), O64(128), O64(192)};
+static const struct opt *volatile optp = opts;
 
 static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
@@ -50,6 +59,8 @@ int main(void) {
 	CHECK(sum == 6);
 	CHECK(bufp == buf + 5 && arr_end == &arr[4] && *namep == names[1] && !weakp);
 	CHECK(ctor_ran == 42);
+	for (int i = 0; i < 256; i++)
+		if (optp[i].flags != 0x200 || optp[i].off != i || optp[i].n || optp[i].name[0] != "op"[i & 1]) { CHECK(!"opts intact"); break; }
 	strcpy(bufp, "bss");
 	CHECK(!strcmp(buf + 5, "bss"));
 	CHECK(!strcmp(tls_name, "tls-init") && tls_n == 7);

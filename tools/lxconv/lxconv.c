@@ -1123,6 +1123,7 @@ struct rb {
 	uint64_t *p; size_t np, capp;           // original vaddrs of pointer words, sorted
 	uint64_t *dyn; size_t ndyn, capdyn;     // r_offsets of dynamic relocations (ld.so writes those), sorted
 	uint64_t *relr; size_t nrelr;           // PT_LX_RELR contents (rebased addresses)
+	uint64_t (*obj)[2]; size_t nobj, capobj; // data objects of sized symbols [start, end), sorted (rb_objects)
 	struct rbx { int ph; uint64_t f, s; int front, back; } x[8]; int nx;  // code PT_LOADs: code pages [f, s)
 	int add_phdr, extra;                    // PT_PHDR missing; program headers added
 };
@@ -1194,19 +1195,85 @@ static void rb_sort(uint64_t *v, size_t *n) {
 	*n = k;
 }
 
+// Column check: an array holds in each field of its element either pointers (and NULLs) in every element or in
+// none, so a plausible word in a field that holds, in most other elements, values that are neither 0 nor plausible
+// is an integer that happens to look like an address (cc1's cl_options: two uint16, flags and flag_var_offset,
+// packed into one word read 0x1ec0200 for an offset of 0x1ec; rebased, -O3 wrote past the end of global_options).
+// Arrays are the data objects of sized symbols (.symtab, .dynsym: exact extents); the element size is the period
+// of the word kinds (0, plausible, small, other), which must divide the object and explain 90% of its words.
+// Small values (|w| < 64 KiB) are no evidence: a void * field may hold small integers and a few real pointers.
+// shortcut: only objects with sized symbols (stripped binaries keep every plausible word: cl_options-like tables
+// there are still corrupted), and a field that holds mostly large integers loses its few real pointers (tagged
+// unions); emitted relocations (-Wl,-q) need no scan.
+enum { RB_ZERO, RB_PTR, RB_OTHER, RB_SMALL, RB_DROP, RB_MAXS = 64, RB_ROWS = 8 };
+static int cmp_obj(const void *a, const void *b) { return cmp_u64(a, b) ? cmp_u64(a, b) : cmp_u64((const uint64_t *)a + 1, (const uint64_t *)b + 1); }
+static void rb_objects(struct rb *r) {
+	for (int i = 1; i < r->shnum; i++) {
+		const Elf64_Shdr *s = &r->sh[i];
+		if ((s->sh_type != SHT_SYMTAB && s->sh_type != SHT_DYNSYM) || s->sh_offset + s->sh_size > r->n) continue;
+		const Elf64_Sym *sy = (const Elf64_Sym *)(r->in + s->sh_offset);
+		for (size_t k = 0; k < s->sh_size / sizeof *sy; k++) {
+			unsigned sx = sy[k].st_shndx;
+			if ((sy[k].st_info & 0xf) != 1 /* STT_OBJECT */ || sy[k].st_size < RB_ROWS * 8 || (sy[k].st_value & 7) ||
+			    sx >= (unsigned)r->shnum || !(r->sh[sx].sh_flags & SHF_ALLOC) || (r->sh[sx].sh_flags & SHF_EXECINSTR)) continue;
+			if (r->nobj == r->capobj) { r->capobj = r->capobj ? 2 * r->capobj : 512; r->obj = realloc(r->obj, r->capobj * sizeof *r->obj); }
+			r->obj[r->nobj][0] = sy[k].st_value; r->obj[r->nobj++][1] = sy[k].st_value + sy[k].st_size;
+		}
+	}
+	if (r->nobj) qsort(r->obj, r->nobj, sizeof *r->obj, cmp_obj);
+	size_t m = 0;  // aliases (.symtab and .dynsym, weak and strong) once
+	for (size_t i = 0; i < r->nobj; i++)
+		if (!m || r->obj[i][0] != r->obj[m - 1][0] || r->obj[i][1] != r->obj[m - 1][1]) memcpy(r->obj[m++], r->obj[i], sizeof *r->obj);
+	r->nobj = m;
+}
+// Kinds k[0..n) of one object: plausible words in integer fields become RB_DROP. Returns how many.
+static size_t rb_drop_ints(uint8_t *k, size_t n) {
+	size_t best = 0, drop = 0;
+	double bestf = 0.9;
+	for (size_t S = 1; S <= RB_MAXS && n >= RB_ROWS * S; S++) {
+		if (n % S) continue;
+		size_t same = 0;
+		for (size_t j = 0; j + S < n; j++) same += k[j] == k[j + S];
+		double f = (double)same / (double)(n - S);
+		if (f > bestf + 0.02) { bestf = f; best = S; }  // ties go to the smaller size (multiples of it agree too)
+	}
+	for (size_t col = 0; best && col < best; col++) {
+		size_t np = 0, no = 0;
+		for (size_t j = col; j < n; j += best) np += k[j] == RB_PTR, no += k[j] == RB_OTHER;
+		if (np && no > np)
+			for (size_t j = col; j < n; j += best) if (k[j] == RB_PTR) k[j] = RB_DROP, drop++;
+	}
+	return drop;
+}
+
 // Scans the data sections i with cov[i] == want (all with cov NULL).
-static void rb_scan_data(const struct ctx *c, struct rb *r, const uint8_t *cov, int want) {
+static void rb_scan_data(struct ctx *c, struct rb *r, const uint8_t *cov, int want) {
 	for (int i = 1; i < r->shnum; i++) {
 		const Elf64_Shdr *s = &r->sh[i];
 		if ((cov && cov[i] != want) || !(s->sh_flags & SHF_ALLOC) || (s->sh_flags & SHF_EXECINSTR) || rb_nonptr(r, s) || s->sh_offset + s->sh_size > r->n ||
 		    (s->sh_type != SHT_PROGBITS && s->sh_type != SHT_INIT_ARRAY && s->sh_type != SHT_FINI_ARRAY && s->sh_type != SHT_PREINIT_ARRAY))
 			continue;
-		for (uint64_t a = align_up(s->sh_addr, 8); a + 8 <= s->sh_addr + s->sh_size; a += 8) {
-			uint64_t w; memcpy(&w, r->in + s->sh_offset + (a - s->sh_addr), 8);
-			const uint8_t *e, *p;
-			if (rb_plausible(c, r, w) && !rb_is_dyn(r, a) && (p = va_ptr(r->in, r->n, r->eh, a, &e)) && e - p >= 8)
-				rb_add(&r->p, &r->np, &r->capp, a);
+		uint64_t a0 = align_up(s->sh_addr, 8), se = s->sh_addr + s->sh_size;
+		size_t n = a0 + 8 <= se ? (se - a0) / 8 : 0, drop = 0, shown = 0;
+		const uint8_t *base = r->in + s->sh_offset + (a0 - s->sh_addr);
+		uint8_t *k = malloc(n ? n : 1);
+		for (size_t j = 0; j < n; j++) {
+			uint64_t w; memcpy(&w, base + 8 * j, 8);
+			k[j] = !w ? RB_ZERO : rb_plausible(c, r, w) ? RB_PTR : w + 0x10000 < 0x20000 ? RB_SMALL : RB_OTHER;
 		}
+		for (size_t o = 0; o < r->nobj; o++)
+			if (r->obj[o][0] >= a0 && r->obj[o][1] <= se) drop += rb_drop_ints(k + (r->obj[o][0] - a0) / 8, (size_t)(r->obj[o][1] - r->obj[o][0]) / 8);
+		for (size_t j = 0; j < n; j++) {
+			uint64_t a = a0 + 8 * j, w;
+			const uint8_t *e, *p;
+			if (k[j] == RB_PTR && !rb_is_dyn(r, a) && (p = va_ptr(r->in, r->n, r->eh, a, &e)) && e - p >= 8)
+				rb_add(&r->p, &r->np, &r->capp, a);
+			else if (k[j] == RB_DROP && c->o->verbose && shown++ < 5)
+				logf_(c, "rebase: 0x%llx: 0x%llx is an integer field of an array, not a pointer", (unsigned long long)a,
+				      (unsigned long long)(memcpy(&w, base + 8 * j, 8), w));
+		}
+		if (drop && c->o->verbose) logf_(c, "rebase: %s: %zu plausible words in integer fields of arrays", rb_name(r, s), drop);
+		free(k);
 	}
 }
 
@@ -1380,6 +1447,7 @@ static int rb_scan(struct ctx *c, struct rb *r, const uint8_t *in, size_t n, con
 		r->x[r->nx++] = (struct rbx){.ph = i, .f = f > v ? f : v, .s = s < ve ? s : ve};
 	}
 	// Pointers: from emitted relocations if any (the scan then only checks itself in -v), else the scan.
+	rb_objects(r);
 	uint8_t *cov = calloc((size_t)r->shnum, 1);
 	int em = rb_emitted(c, r, cov);
 	if (em < 0) { free(cov); return -1; }
@@ -1671,7 +1739,7 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 		c.st->islands++;
 	}
 	free(used); free(slot); free(c.fix);
-	free(rb.dyn);
+	free(rb.dyn); free(rb.obj);
 	if (c.failed) { free(o); free(c.stub); free(rb.p); free(rb.relr); return -1; }
 
 	// Assemble the new segment: [program headers] [stubs] [PT_LX_RELR words].
