@@ -71,10 +71,20 @@ static void *reader(void *p) {
 }
 
 // Display: count frames; log the first, every 60th and (up to 30) those whose middle row changed, with a checksum
-// of that row, its centre pixel and the pixel a quarter of the height above it (the test greps these).
+// of that row, its centre pixel and the pixel a quarter of the height above it (the test greps these). Also the
+// zero-copy scanout texture the app presents (lx_mtl_scanout_texture): its centre pixel (must equal the file's) and
+// how many distinct buffers were wrapped so far (a swapchain's few, not one per frame).
 static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
                     uint32_t offset) {
 	(void)cfg;
+	static void *seen[64];
+	static int nseen;
+	void *tex = lx_mtl_scanout_texture(NULL, fd, w, h, pitch, format, offset);
+	int s = 0;
+	while (s < nseen && seen[s] != tex) s++;
+	if (tex && s == nseen && nseen < 64) seen[nseen++] = tex;  // by address: a freed one's reuse undercounts (fine for an upper bound)
+	uint32_t texc = tex ? lx_mtl_pixel(tex, w / 2, h / 2) : 0;
+	lx_mtl_release(tex);
 	static int frames, changes;
 	static uint32_t last;
 	uint32_t sum = 0, row[4096];
@@ -88,8 +98,8 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
 	if (frames++ % 60 && !changed) return;
 	uint32_t up = 0;
 	if (pread(fd, &up, 4, (off_t)offset + (off_t)pitch * (h / 4) + (off_t)(w / 2) * 4) != 4) up = 0;
-	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x", frames, w, h, format, sum,
-	      got && n > w / 2 ? row[w / 2] : 0, up);
+	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x tex %s%08x buffers %d", frames, w,
+	      h, format, sum, got && n > w / 2 ? row[w / 2] : 0, up, tex ? "" : "none ", texc, nseen);
 }
 
 // GL for guest thunk libraries: $LXK_ANGLE = directory with ANGLE's libEGL.dylib + libGLESv2.dylib (macOS build).

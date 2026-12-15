@@ -1,7 +1,9 @@
-// Linux display: frames from lxk's DRM emulation (cfg->present, kernel server = this app) are copied into an
-// IOSurface and blitted into a full-window CAMetalLayer on display-link ticks; hardware keyboard and pointer go back
-// as evdev events (lxk_input_event: 0 keyboard, 1 absolute pointer). The view appears with the first frame; its
-// corner button switches between it and the rest of the app.
+// Linux display: frames from lxk's DRM emulation (cfg->present, kernel server = this app) are the flipped dumb
+// buffer's own pages as a Metal texture (lx_mtl_scanout_texture: no-copy MTLBuffer over the shared file, cached per
+// buffer, so a flip is a texture swap), blitted by the GPU into a full-window CAMetalLayer on display-link ticks.
+// Fallback when Metal cannot wrap the file: the frame is copied into an IOSurface (the old path). Hardware keyboard
+// and pointer go back as evdev events (lxk_input_event: 0 keyboard, 1 absolute pointer). The view appears with the
+// first frame; its corner button switches between it and the rest of the app.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -11,8 +13,16 @@
 #include <sys/mman.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static IOSurfaceRef surf;  // latest frame (guarded by lock)
+static IOSurfaceRef surf;  // latest frame, copy fallback (guarded by lock)
+static void *scan;         // latest frame, zero-copy: retained id<MTLTexture> over the buffer (wins over surf)
 static int dirty;
+
+static id<MTLDevice> gpu(void) {
+	static id<MTLDevice> d;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ d = MTLCreateSystemDefaultDevice(); });
+	return d;
+}
 
 // HID usage (page 7) -> Linux keycode.
 static int linux_key(long hid) {
@@ -46,17 +56,27 @@ static int linux_key(long hid) {
 
 - (void)tick:(CADisplayLink *)link {
 	pthread_mutex_lock(&lock);
-	IOSurfaceRef s = dirty ? (IOSurfaceRef)CFRetain(surf) : NULL;
+	id<MTLTexture> tex = nil;
+	IOSurfaceRef s = NULL;
+	if (dirty && scan) tex = (__bridge id<MTLTexture>)scan;
+	else if (dirty && surf) s = (IOSurfaceRef)CFRetain(surf);
 	dirty = 0;
 	pthread_mutex_unlock(&lock);
-	if (!s) return;
-	size_t w = IOSurfaceGetWidth(s), h = IOSurfaceGetHeight(s);
-	id<MTLDevice> dev = self.metal.device;
-	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-	                                                                              width:w height:h mipmapped:NO];
-	td.storageMode = MTLStorageModeShared;
-	id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:s plane:0];
-	CFRelease(s);
+	// shortcut: the GPU reads the scanout buffer after the flip returned (next display-link tick), not before the
+	// guest's flip-complete event: a guest that flips again and reuses this buffer within that window shows a torn
+	// frame (wlroots renders into the *other* buffers until the next flip completes, so only >1 flip per tick
+	// races). Upgrade: hold FLIP_COMPLETE (drm.c ticker) until this command buffer has completed.
+	if (s) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                                              width:IOSurfaceGetWidth(s)
+		                                                                             height:IOSurfaceGetHeight(s)
+		                                                                          mipmapped:NO];
+		td.storageMode = MTLStorageModeShared;
+		tex = [gpu() newTextureWithDescriptor:td iosurface:s plane:0];
+		CFRelease(s);
+	}
+	if (!tex) return;
+	size_t w = tex.width, h = tex.height;
 	if (!CGSizeEqualToSize(self.metal.drawableSize, CGSizeMake(w, h))) self.metal.drawableSize = CGSizeMake(w, h);
 	id<CAMetalDrawable> d = [self.metal nextDrawable];
 	if (!d || !tex) return;
@@ -146,7 +166,7 @@ static void show_view(void) {  // main thread
 	view = [[LXDisplayView alloc] initWithFrame:win.bounds];
 	view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	view.metal = (CAMetalLayer *)view.layer;
-	view.metal.device = MTLCreateSystemDefaultDevice();
+	view.metal.device = gpu();  // the scanout textures' device
 	view.metal.pixelFormat = MTLPixelFormatBGRA8Unorm;
 	view.metal.framebufferOnly = NO;
 	view.metal.contentsGravity = kCAGravityResizeAspect;
@@ -178,11 +198,26 @@ static void show_view(void) {  // main thread
 	[win addSubview:toggle];
 }
 
-// cfg->present (kernel server: any thread). Copies the frame into an IOSurface of its size.
+// cfg->present (kernel server: any thread). Zero-copy: the buffer's texture becomes the latest frame. Else copies
+// the frame into an IOSurface of its size.
 void spike_display_present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch,
                            uint32_t format, uint32_t offset) {
-	(void)cfg; (void)format;  // XR24/AR24: BGRA bytes, as the layer wants (alpha ignored: opaque layer)
+	(void)cfg;  // XR24/AR24: BGRA bytes, as the layer wants (alpha ignored: opaque layer)
 	if (!w || !h || w > 16384 || h > 16384 || pitch < w * 4) return;
+	// [VERIFY on iPad: no-copy MTLBuffer over a MAP_SHARED mapping of a file made by the extension process, in the
+	// app process; NULL here = copy fallback, logged once]
+	void *t = lx_mtl_scanout_texture((__bridge void *)gpu(), fd, w, h, pitch, format, offset);
+	static int logged;
+	if (!logged && (logged = 1)) LOG("[display] present %ux%u: %s", w, h, t ? "zero-copy texture" : "copy fallback (IOSurface)");
+	pthread_mutex_lock(&lock);
+	lx_mtl_release(scan);
+	scan = t;
+	dirty |= t != NULL;
+	pthread_mutex_unlock(&lock);
+	if (t) {
+		if (!view) dispatch_async(dispatch_get_main_queue(), ^{ show_view(); });
+		return;
+	}
 	size_t len = (size_t)offset + (size_t)pitch * h;
 	void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
 	if (m == MAP_FAILED) return;
@@ -191,7 +226,7 @@ void spike_display_present(const struct lxk_config *cfg, int fd, uint32_t w, uin
 		if (surf) CFRelease(surf);
 		surf = (IOSurfaceRef)CFBridgingRetain([[IOSurface alloc] initWithProperties:@{
 		    IOSurfacePropertyKeyWidth: @(w), IOSurfacePropertyKeyHeight: @(h),
-		    IOSurfacePropertyKeyBytesPerElement: @4, IOSurfacePropertyKeyPixelFormat: @('BGRA')}]);
+		    IOSurfacePropertyKeyBytesPerElement: @4, IOSurfacePropertyKeyPixelFormat: @((int)'BGRA')}]);
 	}
 	if (surf) {
 		IOSurfaceLock(surf, 0, NULL);

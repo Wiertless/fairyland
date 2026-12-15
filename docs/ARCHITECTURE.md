@@ -234,12 +234,20 @@ labwc/wlroots ── gbm_bo_create_with_modifiers (libgbm.so.1, ours) ── MOD
 - **Sync**: no fences. wlroots' gles2 renderer ends a frame with `glFlush` (no DRM syncobj timeline: lxk reports
   none). Once a process has imported a dma-buf, our `glFlush` is `glFinish`, so KMS/present and other processes see
   finished frames (implicit-sync emulation; costs CPU/GPU overlap in that process).
-- **Scanout copy**: none in the compositor. The kernel server's present still copies: lxkrun reads one row for its
-  log; the app (`spikes/app/Sources/Spikes/display.m`) memcpys the frame into an IOSurface and blits it into the
-  CAMetalLayer. shortcut: that memcpy stays until present wraps the file in a no-copy MTLBuffer too (needs the
-  flip-complete event to wait for the host's GPU read, or a buffer the guest won't reuse before it).
-- [VERIFY on iPad] no-copy MTLBuffers over MAP_SHARED file mappings in an app extension (files in the app group /
-  Documents container); render-target usage on buffer-backed linear textures; `minimumLinearTextureAlignment` ≤ 256.
+- **Scanout (zero-copy present)**: no CPU copy from page flip to screen. The kernel server's `cfg->present` gets
+  the flipped buffer's file (fd over the kernel connection, SCM_RIGHTS from the compositor's extension process);
+  `lx_mtl_scanout_texture` (metal.m) wraps it like a dma-buf import (MAP_SHARED + no-copy MTLBuffer → linear
+  MTLTexture) and caches the texture per buffer (dev/ino + geometry, 4 entries LRU), so a swapchain's buffers are
+  wrapped once and a flip is a texture swap. The app (`display.m`) blits that texture into the CAMetalLayer drawable
+  on the next display-link tick (one GPU copy; a drawable cannot alias a foreign texture). Per frame before: mmap +
+  full-frame memcpy into an IOSurface (CPU, ~22 MiB at 2732×2048) + munmap, then the GPU blit; now: the GPU blit
+  only. Fallback when Metal cannot wrap the file: the old IOSurface copy (logged once as "copy fallback").
+  shortcut: the GPU reads the buffer at the next display-link tick, not before the guest's flip-complete event; a
+  guest flipping more than once per tick may see a buffer it reuses torn on screen; upgrade: hold FLIP_COMPLETE
+  until the host's blit of that buffer completed. lxkrun (CI desktop test) checks each presented texture reads the
+  file's centre pixel and that at most 8 buffers were wrapped.
+- [VERIFY on iPad] no-copy MTLBuffers over MAP_SHARED file mappings in an app extension and in the app over a
+  file the extension created (files in the app group / Documents container); render-target usage on buffer-backed linear textures; `minimumLinearTextureAlignment` ≤ 256.
 
 ### Window surfaces for Wayland clients (M6 phase 2b, implemented)
 A GLES app on Wayland (`eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, wl_display)` or `eglGetDisplay(wl_display)`,
@@ -371,3 +379,4 @@ GTK/glib: fine. Mesa: no llvmpipe. Distro: Alpine edge aarch64 (musl) first; gli
 | 2026-12-15 | Wayland EGL window surfaces (M6 phase 2b): the app renders into an ANGLE pbuffer; eglSwapBuffers blits it (y-flipped) into a dumb-buffer dma-buf and attaches it as a linux-dmabuf wl_buffer; libEGL dlopens libwayland-client and carries its own linux-dmabuf interface tables | ANGLE cannot make a window or pbuffer surface over our Metal textures; redirecting FBO 0 means rewriting many GL calls. One GPU blit per frame in the client, zero-copy to the compositor; no link-time libwayland dependency for non-Wayland users of libEGL |
 | 2026-12-15 | **Proposed** (not decided; waits for S11): optional per-process JIT mode = debugger-prepared JIT window (`brk #0xf00d` universal protocol, broker on the laptop over USB first, in the host app later), lxk-private RW alias, fault-driven per-page W/X states with `svc`/`tpidr_el0` patching at W→X, memfd path for dual-mapping guests, no x18 rewriting in JIT code. See docs/JIT.md | Only route to writable executable memory for a dev-signed app; StikDebug treats every iOS 27 device except iPad8,11/12 as TXM, so the TXM protocol is the safe common path |
 | 2026-12-15 | /proc/PID/{syscall,wchan,fd/,task/} for any pid: each thread records the syscall in flight (nr, x0-x5, sp, pc; valid while `in_sys`); another process's view is asked of that process: new kernel-server request `K_PROCDBG` forwards a pipe's write end to the target, whose reader thread hands it to a short-lived thread that writes threads + fd targets as text; the asker reads to EOF (2 s poll timeout). Pipes/sockets link as `pipe:[ino]`/`socket:[ino]` | Only the target knows its threads and fds; pushing them to the server on every syscall would tax the hot path, asking costs nothing until someone looks. The reader thread must stay free for replies (a vfork child asking its own host process would deadlock on a full pipe) [VERIFY on iPad: pipe st_ino nonzero; extension processes answer while in background] |
+| 2026-12-15 | Zero-copy present: the kernel server wraps the flipped dumb buffer's file in a cached no-copy MTLTexture (same path as dma-buf import) and the app blits it into the CAMetalLayer; IOSurface memcpy kept only as fallback | removes a full-frame CPU memcpy + mmap/munmap per flip with no new IPC (the fd already reaches the app); dumb buffers stay plain files, so pixman, guest mmap and gles2 import are unchanged. Not IOSurface-backed dumb buffers: guest mmap would need mach_vm_remap of IOSurface memory and an IOSurface port over XPC [VERIFY], for the same zero CPU copies |

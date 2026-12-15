@@ -70,8 +70,8 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   `WLR_RENDERER=gles2`: our `libgbm.so.1` (dumb buffers), EGL GBM platform + dma-buf import as zero-copy Metal
   textures (lxk `metal.m`, `EGL_ANGLE_metal_texture_client_buffer`), implicit sync on glFlush, scanout through
   lxk's DRM card (ARCHITECTURE §6 "GPU compositing"). CI: guest test `gbm` (GPU write seen through the dma-buf
-  mapping and back) and the labwc+foot desktop test with gles2 next to pixman. Present in the app still memcpys
-  the frame into an IOSurface (documented shortcut).
+  mapping and back) and the labwc+foot desktop test with gles2 next to pixman. Present is zero-copy since
+  2026-12-15 (scanout buffer wrapped as a cached Metal texture; IOSurface memcpy only as fallback), iPad check pending.
 - **Status 2026-12-15: phase 2b (Wayland EGL window surfaces) done off-device (CI), iPad check pending.** GLES apps
   on Wayland get window surfaces: ANGLE pbuffer, blitted on swap into a dma-buf dumb buffer that goes to the
   compositor as a linux-dmabuf wl_buffer (frame callbacks, releases, resize, swap interval; ARCHITECTURE §6

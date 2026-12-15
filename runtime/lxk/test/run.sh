@@ -136,14 +136,19 @@ desktop() {  # desktop RENDERER [wlegl]
   sums=$(grep -oE 'mid-row sum [0-9a-f]+' "$w/err" | grep -vc ' 00000000$')
   [ "$1" = pixman ] && pixman_drawn=$sums
   [ "$1" = gles2 ] && [ "$c" = foot ] && [ "${pixman_drawn:-0}" -gt 0 ] && [ "$sums" = 0 ] && { echo "gles2: only empty frames presented"; ok=0; }
+  # zero-copy scanout: every presented buffer wraps as a texture that reads the file's bytes, and a swapchain's
+  # buffers are wrapped once (a few textures, not one per frame)
+  zc=$(grep -oE 'centre [0-9a-f]+ upper [0-9a-f]+ tex [^ ]+ [0-9a-f]* ?buffers [0-9]+' "$w/err" |
+    awk '$6 == "none" || $2 != $6 { bad++ } { n = $NF } END { print (bad ? "bad" : "ok"), n + 0 }')
+  case $zc in "ok "[1-8]) ;; *) echo "zero-copy scanout: $zc (want ok, 1-8 buffers)"; ok=0 ;; esac
   want=foot-up
   # wlegl: its maximized window covers the screen; a quarter of the height from the top it shows GL's top half
   # (0x3366cc) iff it arrived upright (0xcc6633 if flipped)
   if [ "$c" = wlegl ]; then want='^wlegl ok'
-    grep -qE 'upper ..3366cc$' "$w/err" || { echo "wlegl: no presented frame with 3366cc in the upper half"; ok=0; }
+    grep -qE 'upper ..3366cc ' "$w/err" || { echo "wlegl: no presented frame with 3366cc in the upper half"; ok=0; }
   fi
   if [ $ok = 1 ] && grep -q '\[lxkrun\] present' "$w/err" && printf '%s\n' "$got" | grep -qE "$want"; then
-    echo "PASS desktop ($1, $c): $(grep -c '\[lxkrun\] present' "$w/err") present log lines ($sums with content): $(printf '%s\n' "$got" | grep -E "$want")"
+    echo "PASS desktop ($1, $c): $(grep -c '\[lxkrun\] present' "$w/err") present log lines ($sums with content, zero-copy $zc): $(printf '%s\n' "$got" | grep -E "$want")"
     grep -E 'Using EGL_PLATFORM|EGL vendor|GL renderer|Allocated .* GBM buffer|\[lxkrun\] present' "$w/err" | head -6
   else
     echo "FAIL desktop ($1, $c)"; printf '%s\n' "$got" | tail -5

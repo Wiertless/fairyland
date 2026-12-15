@@ -212,6 +212,11 @@ long lx_drm_size_local(void);   // K_DRMSIZE, server side
 void *lx_mtl_dmabuf_texture(void *device, int fd, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
                             uint32_t fourcc);
 void lx_mtl_release(void *obj);
+// metal.m: the scanout buffer (host fd of a dumb buffer's file, cfg->present's arguments) as a retained zero-copy
+// MTLTexture on `device` (NULL = system default), cached per buffer; NULL if Metal cannot wrap it (copy instead).
+void *lx_mtl_scanout_texture(void *device, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
+                             uint32_t offset);
+uint32_t lx_mtl_pixel(void *tex, uint32_t x, uint32_t y);
 long lk_drm_present(int fd, const uint32_t geo[5]);  // geo: w, h, pitch, format, offset
 long lx_drm_present_local(int fd, const uint32_t geo[5]);
 // drm.c
