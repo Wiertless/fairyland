@@ -11,6 +11,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 P=$HOME/.local/opt/pmd3/bin/pymobiledevice3
 BID=XTL-5A3NP8G3SM.com.fairyland.spikes
 PORT=${S11_PORT:-5555}
+# iOS 17+: debugserver is only reachable over RSD; force pymobiledevice3's no-root userspace tunnel (plain lockdown
+# forwarding connects, then the device closes it)
+export PYMOBILEDEVICE3_USERSPACE=1
 out=/tmp/fairyspikes-s11
 mkdir -p "$out"
 if command -v lsusb >/dev/null && ! lsusb | grep -qi 'apple'; then echo "run_s11: no Apple device on USB" >&2; exit 1; fi
