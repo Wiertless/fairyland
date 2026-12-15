@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +111,12 @@ int main(void) {
 		setitimer(ITIMER_REAL, &(struct itimerval){0}, &cur);
 		CHECK(n == 4 && cur.it_interval.tv_usec == 50000, "itimer: %d ticks, interval %ld", n, (long)cur.it_interval.tv_usec);
 		close(pf[0]); close(pf[1]);
+	}
+
+	{  // CTR_EL0 is readable at EL0 on Linux (iOS traps it: lxk emulates). Bit 31 is RES1; line sizes nonzero.
+		uint64_t ctr;
+		__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+		CHECK((ctr >> 31 & 1) && (ctr & 15) && (ctr >> 16 & 15), "ctr_el0 %#llx", (unsigned long long)ctr);
 	}
 
 	puts("signals ok");

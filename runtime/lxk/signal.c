@@ -384,6 +384,18 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	}
 	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
 	if (hs == SIGBUS && in_guest_code(t, pc) && sp_align_fixup(uc)) return;
+	// iOS traps EL0 reads of CTR_EL0 (S11 step 6: SIGILL); Linux allows them (libgcc __clear_cache, JITs). Emulate:
+	// 64-byte I/D lines and granules, PIPT, IDC=DIC=0. Lines smaller than the real ones are safe for maintenance loops.
+	if (hs == SIGILL && t && in_guest_code(t, pc) && (*(const uint32_t *)pc & 0xffffffe0u) == 0xd53b0020u) {
+		unsigned rt = *(const uint32_t *)pc & 31;
+		struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+		// shortcut: an x18 destination isn't routed to the guest's x18 slot, add it if a guest ever does that
+		if (rt < 29) ss->__x[rt] = 0x8444c004u;
+		else if (rt == 29) ss->__fp = 0x8444c004u;
+		else if (rt == 30) ss->__lr = 0x8444c004u;
+		uc->uc_mcontext->__ss.__pc = pc + 4;
+		return;
+	}
 	int sig = linux_sig(hs);
 	if (t && sig && in_guest_code(t, pc)) {
 		pthread_mutex_lock(&act_lock);
