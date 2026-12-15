@@ -168,6 +168,11 @@ def main():
     check(f"P0={le(0x5000000)};thread:1a2b;" in log, "x0 = given address when x0 != 0")
     check(log[-2:] == [f"P20={le(0x4004)};thread:1a2b;", "D"], "detach after the x16=0 brk")
     check("console: hi" in r.stdout, "console output packets skipped")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("jitbroker", os.path.join(HERE, "jitbroker.py"))
+    jb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(jb)
+    check((jb.unix_sig(0x91), jb.unix_sig(0x92), jb.unix_sig(11)) == (10, 4, 11), "Mach exception pseudo-signals -> SIGBUS/SIGILL, others unchanged")
     sys.exit(0 if ok else 1)
 
 

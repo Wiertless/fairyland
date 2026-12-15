@@ -107,6 +107,16 @@ def le_hex(v: int) -> str:
     return v.to_bytes(8, "little").hex()
 
 
+# debugserver reports Mach exceptions as pseudo-signals 0x91.. (EXC_BAD_ACCESS, EXC_BAD_INSTRUCTION, EXC_ARITHMETIC).
+# Continuing with that number delivers nothing, so the faulting instruction re-runs forever: hand the process the
+# BSD signal the kernel would have raised instead.
+MACH_EXC_SIGNAL = {0x91: 10, 0x92: 4, 0x93: 8}  # SIGBUS, SIGILL, SIGFPE
+
+
+def unix_sig(sig):
+    return MACH_EXC_SIGNAL.get(sig, sig)
+
+
 def parse_stop(r: str):
     """T/S stop reply -> (signal, fields dict). W/X (exit) -> (None, {})."""
     if r[:1] in ("W", "X"):
@@ -190,7 +200,7 @@ def run(host, port, pid, timeout) -> int:
         insn = int.from_bytes(bytes.fromhex(word), "little") if re.fullmatch(r"[0-9a-fA-F]{8}", word) else 0
         if insn & 0xFFE0001F != 0xD4200000:  # not a brk: hand the signal to the process
             log(f"stop {stops}: signal {sig} at pc 0x{pc:x} (insn {word}), passing it on")
-            nxt = f"vCont;S{sig:02x}" + (f":{tid}" if tid else "")
+            nxt = f"vCont;S{unix_sig(sig):02x}" + (f":{tid}" if tid else "")
             continue
         imm = (insn >> 5) & 0xFFFF
         if imm != 0xF00D:
