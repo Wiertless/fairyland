@@ -38,6 +38,19 @@ struct opt { const char *name; unsigned short flags, off; unsigned n; };
 #define O64(i) O16(i), O16((i) + 16), O16((i) + 32), O16((i) + 48)
 static const struct opt opts[] = {O64(0), O64(64), O64(128), O64(192)};
 static const struct opt *volatile optp = opts;
+// The same where most of the integers hit the image: g++'s ovl_op_info packs tree_code, ovl_op_code and flags
+// (uint16, uint8, uint8) after two string pointers; in cc1plus 35 of them read as .rodata addresses and 33 as large
+// non-addresses, and the rebased ones broke init_operators. Linked at 0x200000 (lld's default), 48 here land in
+// big[] (0x260200..0x31c200) and 32 lie above the image; big[] ends below the short strings ("INF\0" = 0x464e49).
+struct ovl { const char *name, *mangled; unsigned short code; unsigned char op, flags; unsigned pad; };
+#define V4(o) {"o", "m", 0x200, (o), 0}, {"o", "m", 0x4200, (o), 0}, {"o", "m", 0x8200, (o), 0}, {"o", "m", 0xc200, (o), 0}
+#define W4(o) {"o", "m", 0x200, (o), 0x41}, {"o", "m", 0x200, (o) + 1, 0x41}, {"o", "m", 0x200, (o) + 2, 0x41}, {"o", "m", 0x200, (o) + 3, 0x41}
+static const struct ovl ovls[] = {V4(0x26), V4(0x27), V4(0x28), V4(0x29), V4(0x2a), V4(0x2b), V4(0x2c), V4(0x2d),
+                                  V4(0x2e), V4(0x2f), V4(0x30), V4(0x31), W4(0), W4(4), W4(8), W4(12), W4(16), W4(20),
+                                  W4(24), W4(28)};
+static const struct ovl *volatile ovlp = ovls;
+static char big[1 << 20];  // .bss
+static char *volatile bigp = big;
 
 static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
@@ -61,6 +74,11 @@ int main(void) {
 	CHECK(ctor_ran == 42);
 	for (int i = 0; i < 256; i++)
 		if (optp[i].flags != 0x200 || optp[i].off != i || optp[i].n || optp[i].name[0] != "op"[i & 1]) { CHECK(!"opts intact"); break; }
+	for (int i = 0; i < 80; i++)
+		if (ovlp[i].code != (i < 48 ? 0x200 + 0x4000 * (i & 3) : 0x200) || ovlp[i].op != (i < 48 ? 0x26 + i / 4 : i - 48) ||
+		    ovlp[i].flags != (i < 48 ? 0 : 0x41) ||
+		    strcmp(ovlp[i].name, "o") || strcmp(ovlp[i].mangled, "m")) { CHECK(!"ovls intact"); break; }
+	bigp[sizeof big - 1] = 1;
 	strcpy(bufp, "bss");
 	CHECK(!strcmp(buf + 5, "bss"));
 	CHECK(!strcmp(tls_name, "tls-init") && tls_n == 7);

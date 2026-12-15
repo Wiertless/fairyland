@@ -1196,9 +1196,11 @@ static void rb_sort(uint64_t *v, size_t *n) {
 }
 
 // Column check: an array holds in each field of its element either pointers (and NULLs) in every element or in
-// none, so a plausible word in a field that holds, in most other elements, values that are neither 0 nor plausible
-// is an integer that happens to look like an address (cc1's cl_options: two uint16, flags and flag_var_offset,
-// packed into one word read 0x1ec0200 for an offset of 0x1ec; rebased, -O3 wrote past the end of global_options).
+// none, so a plausible word in a field that also holds many values that are neither 0, small nor plausible (more
+// than half as many as plausible ones) is an integer that happens to look like an address (cc1's cl_options: two
+// uint16, flags and flag_var_offset, packed into one word read 0x1ec0200 for an offset of 0x1ec; rebased, -O3 wrote
+// past the end of global_options. cc1plus's ovl_op_info: tree_code, ovl_op_code and flags packed as 0x2180053, 35
+// plausible against 33 not; rebased, init_operators failed an assertion at startup).
 // Arrays are the data objects of sized symbols (.symtab, .dynsym: exact extents); the element size is the period
 // of the word kinds (0, plausible, small, other), which must divide the object and explain 90% of its words.
 // Small values (|w| < 64 KiB) are no evidence: a void * field may hold small integers and a few real pointers.
@@ -1240,7 +1242,7 @@ static size_t rb_drop_ints(uint8_t *k, size_t n) {
 	for (size_t col = 0; best && col < best; col++) {
 		size_t np = 0, no = 0;
 		for (size_t j = col; j < n; j += best) np += k[j] == RB_PTR, no += k[j] == RB_OTHER;
-		if (np && no > np)
+		if (np && 2 * no > np)
 			for (size_t j = col; j < n; j += best) if (k[j] == RB_PTR) k[j] = RB_DROP, drop++;
 	}
 	return drop;
