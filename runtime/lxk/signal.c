@@ -104,8 +104,10 @@ static void fill_fpsimd(struct l_sigcontext *sc, const void *v, uint32_t fpsr, u
 	memcpy(sc->fp.v, v, 512);  // the zeroed header after it terminates the record list
 }
 
+// Also true once the guest is ending: every wait that polls this (wait4, sigsuspend...) ends with EINTR and the
+// thread leaves at lxk_syscall's lx_check_exiting.
 int lx_signal_deliverable(struct lx_thread *t) {
-	return t && (atomic_load(&t->pending) & ~t->blocked) != 0;
+	return t && ((atomic_load(&t->pending) & ~t->blocked) != 0 || atomic_load(&lx_exiting));
 }
 
 // The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to

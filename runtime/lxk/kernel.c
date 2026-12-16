@@ -410,6 +410,7 @@ static struct { int used, done, id, fd; struct kmsg m; } waits[NW];
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 static _Atomic uint32_t next_id = 1;
+static int kgone = -1;  // kfd whose reader saw the connection end (under cl)
 
 static void *procdbg(void *arg) {  // K_PROCDBG: off the reader thread, which must stay free for replies
 	int fd = (int)(intptr_t)arg;
@@ -445,6 +446,14 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 		pthread_mutex_unlock(&cl);
 		if (fd >= 0) close(fd);
 	}
+	if (kc == kfd) {  // fail the requests waiting for a reply that cannot come now (they hung the exit forever)
+		pthread_mutex_lock(&cl);
+		kgone = kc;
+		for (int i = 0; i < NW; i++)
+			if (waits[i].used && !waits[i].done) { waits[i].m.a = -5; waits[i].fd = -1; waits[i].done = 1; }
+		pthread_cond_broadcast(&cc);
+		pthread_mutex_unlock(&cl);
+	}
 	if (kc == kfd && !atomic_load(&lx_exiting)) LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
 	close(kc);
 	return NULL;
@@ -469,6 +478,7 @@ static long request_fd(struct kmsg *m, int fd_in, int *fd_out) {  // fd_in: sent
 	pthread_mutex_unlock(&cl);
 	if (ksend(kfd, m, fd_in)) { pthread_mutex_lock(&cl); waits[slot].used = 0; pthread_mutex_unlock(&cl); return -5; }
 	pthread_mutex_lock(&cl);
+	if (kfd == kgone && !waits[slot].done) { waits[slot].m.a = -5; waits[slot].fd = -1; waits[slot].done = 1; }
 	while (!waits[slot].done) pthread_cond_wait(&cc, &cl);
 	*m = waits[slot].m;
 	if (fd_out) *fd_out = waits[slot].fd; else if (waits[slot].fd >= 0) close(waits[slot].fd);
@@ -481,6 +491,9 @@ static long request(struct kmsg *m, int *fd_out) { return request_fd(m, -1, fd_o
 
 void lx_kernel_client_init(int fd, int pid) {
 	is_server = 0;
+	pthread_mutex_lock(&cl);
+	kgone = -1;
+	pthread_mutex_unlock(&cl);
 	kfd = fd;
 	lx_pid = pid;
 	pthread_t th;
