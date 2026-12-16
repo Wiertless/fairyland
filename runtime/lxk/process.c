@@ -197,11 +197,11 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	snprintf(h->exe, sizeof h->exe, "%s", r ? lx_exe_path : path);
 	lx_signal_save(h->acts);
 	if (r) {
-		// Child resumes at the svc stub's `ldp x16, x30, [sp], #LX_STUB_SP`: the stub's push is still below the guest sp.
+		// Child resumes at the svc stub's `ldp x16, x30, [sp], #push`: the stub's push is still below the guest sp.
 		struct lx_regs *cr = (struct lx_regs *)h->regs;
 		memcpy(h->regs, r, sizeof h->regs);
 		cr->x[0] = 0;
-		cr->sp = r->sp - LX_STUB_SP;
+		cr->sp = r->sp - lx_stub_push(r);
 	}
 	int hfd[LX_MAXFD];
 	struct timespec z = {0, 0};
@@ -319,7 +319,7 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	struct lx_regs *c = (struct lx_regs *)s->child;
 	memcpy(s->child, r, sizeof s->child);
 	c->x[0] = 0;
-	uint64_t *top = (uint64_t *)((newsp ? newsp : r->sp) - LX_STUB_SP);  // the stub pops guest x16/x30 first
+	uint64_t *top = (uint64_t *)((newsp ? newsp : r->sp) - lx_stub_push(r));  // the stub pops guest x16/x30 first
 	top[0] = r->x[16];
 	top[1] = r->x[30];
 	c->sp = (uint64_t)top;
@@ -338,7 +338,7 @@ static void vfork_finish(struct lx_thread *t, int pid) {
 	t->blocked = s->blocked;
 	struct lx_regs *p = (struct lx_regs *)s->regs;
 	p->x[0] = (uint64_t)pid;
-	uint64_t *top = (uint64_t *)(p->sp - LX_STUB_SP);  // the child ran on this stack: put the stub's push back
+	uint64_t *top = (uint64_t *)(p->sp - lx_stub_push(p));  // the child ran on this stack: put the stub's push back
 	top[0] = p->x[16];
 	top[1] = p->x[30];
 	p->sp = (uint64_t)top;
