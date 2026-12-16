@@ -11,6 +11,10 @@
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+
+static volatile int norest_hits;
+static void norest_handler(int s) { (void)s; norest_hits++; }
 
 static volatile sig_atomic_t got, spin_stop;
 static sigjmp_buf jb;
@@ -119,6 +123,13 @@ int main(void) {
 		CHECK((ctr >> 31 & 1) && (ctr & 15) && (ctr >> 16 & 15), "ctr_el0 %#llx", (unsigned long long)ctr);
 	}
 
+	{  // a handler installed without SA_RESTORER (as Go does) returns through the vDSO's __kernel_rt_sigreturn
+		struct { void (*h)(int); unsigned long flags; void (*r)(void); uint64_t mask; } ka = {norest_handler, 0, 0, 0};
+		if (syscall(SYS_rt_sigaction, SIGURG, &ka, 0, 8)) { printf("FAIL rt_sigaction: %d\n", errno); return 1; }
+		raise(SIGURG);
+		raise(SIGURG);
+		if (norest_hits != 2) { printf("FAIL no-restorer handler ran %d times\n", norest_hits); return 1; }
+	}
 	puts("signals ok");
 	return 0;
 }

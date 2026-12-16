@@ -319,7 +319,32 @@ static const uint32_t vdso_code[] = {
 	0xF9400210u | (LX_IOS_TSD_SLOT << 10),          // ldr x16, [x16, #LX_IOS_TSD_SLOT*8]  (lx_thread)
 	0xF9400210u | (LX_THREAD_VDSO / 8 << 10),       // ldr x16, [x16, #LX_THREAD_VDSO]
 	0xD61F0200u,                                    // br x16
+	// __kernel_rt_sigreturn (CODE + 16): the return address of a handler installed without SA_RESTORER, as Linux
+	// arm64 sets it (Go's runtime relies on it). A svc stub with the 128-byte push; rt_sigreturn never returns here.
+	0xD2801168u,                                    // mov x8, #139
+	0xA9B87BF0u,                                    // stp x16, x30, [sp, #-128]!
+	0xD53BD070u,                                    // mrs x16, tpidrro_el0
+	0xF9400210u | (LX_IOS_TSD_SLOT << 10),          // ldr x16, [x16, #LX_IOS_TSD_SLOT*8]  (lx_thread)
+	0xF940001Eu | (LX_THREAD_SYSCALL / 8 << 10) | (16 << 5),  // ldr x30, [x16, #LX_THREAD_SYSCALL]
+	0xD63F03C0u,                                    // blr x30
+	0xA8C87BF0u,                                    // ldp x16, x30, [sp], #128  (lxk_entry reads the push size here)
+	0xD65F03C0u,                                    // ret
 };
+enum { VDSO_CODE = 576, VDSO_SIGRETURN = VDSO_CODE + 16 };
+static uint64_t vdso_at;  // this process's mapping; 0 in a fork child until looked up (lx_vdso_sigreturn)
+
+// Where a handler without SA_RESTORER returns to: the vDSO's sigreturn stub, found by content in a fork child
+// (it inherits the guest's vDSO mapping but not lxk's variables).
+uint64_t lx_vdso_sigreturn(void) {
+	if (!vdso_at)
+		for (int i = 0; i < lx_nvma && !vdso_at; i++) {
+			const struct lx_vma *v = &lx_vmas[i];
+			if ((v->prot & PROT_EXEC) && v->end - v->start >= VDSO_CODE + sizeof vdso_code &&
+			    !memcmp((const void *)(v->start + VDSO_CODE), vdso_code, sizeof vdso_code))
+				vdso_at = v->start;
+		}
+	return vdso_at ? vdso_at + VDSO_SIGRETURN : 0;
+}
 static uint32_t elf_hash(const char *n) {
 	uint32_t h = 0, g;
 	for (; *n; n++) { h = (h << 4) + (uint8_t)*n; if ((g = h & 0xf0000000u)) h ^= g >> 24; h &= ~g; }
@@ -327,7 +352,7 @@ static uint32_t elf_hash(const char *n) {
 }
 static uint64_t map_vdso(void) {
 	enum { PH = 64, NDYN = 9, DYN = PH + 2 * 56, HASH = DYN + NDYN * 16, SYM = HASH + 24, STR = SYM + 2 * 24,
-	       VERSYM = 448, VERDEF = 456, CODE = 576 };
+	       VERSYM = 448, VERDEF = 456, CODE = VDSO_CODE };
 	static uint8_t img[CODE + sizeof vdso_code];
 	static const char strs[] = "\0__kernel_clock_gettime\0linux-vdso.so.1\0LINUX_2.6.39";
 	enum { S_FN = 1, S_BASE = 24, S_VER = 40 };
@@ -383,7 +408,7 @@ static uint64_t map_vdso(void) {
 	if (w < 0) return 0;
 	long a = map_code(w, wpath, sigoff, 0, sizeof img, 0, 0);
 	close(w);
-	return a > 0 ? (uint64_t)a : 0;
+	return vdso_at = a > 0 ? (uint64_t)a : 0;
 }
 
 enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_BASE = 7, AT_FLAGS = 8, AT_ENTRY = 9,

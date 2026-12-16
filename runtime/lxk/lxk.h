@@ -332,6 +332,7 @@ void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped c
 void lx_cpu_reaped(const uint64_t *us);      // wait reaped a child that used this much (its lx_cpu_total)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage);  // Linux struct rusage, 144 bytes
 int lx_vdso_clock_gettime(long id, void *ts);  // runs on the guest thread and stack, outside lxk_entry
+uint64_t lx_vdso_sigreturn(void);  // return address for handlers without SA_RESTORER (load.c)
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 struct lx_thread *lx_self(void);
 struct lx_thread *lx_find_thread(int tid);

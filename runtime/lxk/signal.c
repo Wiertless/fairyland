@@ -168,7 +168,8 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 		LOG("[lxk] tid %d: fatal signal %d (pc %#llx)", t->tid, sig, (unsigned long long)in->pc);
 		lx_exit_group(-1000 - sig);
 	}
-	if (!(a.flags & L_SA_RESTORER)) { LOG("[lxk] signal %d handler without SA_RESTORER", sig); lx_exit_group(-1000 - sig); }
+	uint64_t restorer = a.flags & L_SA_RESTORER ? a.restorer : lx_vdso_sigreturn();  // Linux arm64: the vDSO's
+	if (!restorer) { LOG("[lxk] signal %d handler without SA_RESTORER and no vDSO", sig); lx_exit_group(-1000 - sig); }
 	uint64_t sp = in->sp;
 	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
 	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
@@ -193,7 +194,7 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	out->regs[1] = (uint64_t)&f->info;
 	out->regs[2] = (uint64_t)&f->uc;
 	out->regs[29] = (uint64_t)&f->fp;
-	out->regs[30] = a.restorer;
+	out->regs[30] = restorer;
 	out->sp = (uint64_t)f;
 	out->pc = a.handler;
 	return 1;
