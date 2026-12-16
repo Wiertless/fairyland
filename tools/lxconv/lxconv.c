@@ -98,10 +98,10 @@ static void e_str_x(struct ctx *c, int rt, int rn, uint32_t off) { emit(c, 0xF90
 static void e_sub_sp(struct ctx *c, int64_t d) {  // sp += d, |d| < 4096
 	if (d) emit(c, (d < 0 ? 0xD10003FFu : 0x910003FFu) | (uint32_t)(d < 0 ? -d : d) << 10);
 }
-static void e_push2(struct ctx *c, int a, int b) { e_sub_sp(c, -c->spfix); emit(c, 0xA9800000u | (0x7eu << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); } // stp a,b,[sp,#-16]!
-static void e_pop2(struct ctx *c, int a, int b) { emit(c, 0xA8C00000u | (2u << 15) | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }  // ldp a,b,[sp],#16
-static void e_push1(struct ctx *c, int a) { e_sub_sp(c, -c->spfix); emit(c, 0xF8000C00u | (0x1f0u << 12) | 31u << 5 | (uint32_t)a); }  // str a,[sp,#-16]!
-static void e_pop1(struct ctx *c, int a) { emit(c, 0xF8400400u | (0x10u << 12) | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }   // ldr a,[sp],#16
+static void e_push2(struct ctx *c, int a, int b) { e_sub_sp(c, -c->spfix); emit(c, 0xA9800000u | ((uint32_t)(-LX_STUB_SP / 8) & 0x7f) << 15 | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); } // stp a,b,[sp,#-LX_STUB_SP]!
+static void e_pop2(struct ctx *c, int a, int b) { emit(c, 0xA8C00000u | (LX_STUB_SP / 8u) << 15 | (uint32_t)b << 10 | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }  // ldp a,b,[sp],#LX_STUB_SP
+static void e_push1(struct ctx *c, int a) { e_sub_sp(c, -c->spfix); emit(c, 0xF8000C00u | ((uint32_t)-LX_STUB_SP & 0x1ff) << 12 | 31u << 5 | (uint32_t)a); }  // str a,[sp,#-LX_STUB_SP]!
+static void e_pop1(struct ctx *c, int a) { emit(c, 0xF8400400u | (uint32_t)LX_STUB_SP << 12 | 31u << 5 | (uint32_t)a); e_sub_sp(c, c->spfix); }   // ldr a,[sp],#LX_STUB_SP
 static void e_br(struct ctx *c, int rn) { emit(c, 0xD61F0000u | (uint32_t)rn << 5); }
 static void e_blr(struct ctx *c, int rn) { emit(c, 0xD63F0000u | (uint32_t)rn << 5); }
 
@@ -282,9 +282,10 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 		if (g == CS_GRP_JUMP || g == CS_GRP_CALL || g == CS_GRP_RET || g == CS_GRP_BRANCH_RELATIVE) return 0;
 	}
 	// Generic: run I with x18 renamed to U, x18's value loaded from / stored back to lx_thread. If the base
-	// register (Rn, bits 5-9) is sp, it becomes V = the guest's sp (we pushed 32 bytes); a pre/post-index writeback
-	// to sp becomes a separate sp adjust outside the push/pop (pre-index before it, so its store can't hit our save
-	// area).
+	// register (Rn, bits 5-9) is sp, it becomes V = the guest's sp (we pushed XF bytes: T/U/V saved below the
+	// guest's red zone, lx_abi.h LX_STUB_SP); a pre/post-index writeback to sp becomes a separate sp adjust
+	// outside the push/pop (pre-index before it, so its store can't hit our save area).
+	enum { XF = LX_STUB_SP + 16 };
 	static const int cand[] = {16, 17, 15, 14, 13, 12, 11, 10, 9};
 	int sc[3], ns = 0;
 	for (size_t i = 0; i < sizeof cand / sizeof *cand && ns < 3; i++)
@@ -306,7 +307,7 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 		} else if ((wk = wb_imm(w, &imm)) == 1) pre = imm;
 		else if (wk == 2) post = imm;
 		else return 0;
-		if (pre > 4000 || pre < -4000 || post > 4095 || post < -4095) return 0;
+		if (pre > 4000 || pre < -(4095 - XF - 15) || post > 4095 || post < -4095) return 0;  // XF + fix - pre fits add imm12
 		w2 = (w & ~(31u << bsh)) | (uint32_t)v << bsh;
 		size_t k = cs_disasm(c->cs, (const uint8_t *)&w2, 4, site, 1, &in2);
 		if (k != 1) { if (k) cs_free(in2, k); return 0; }
@@ -319,15 +320,15 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 	int fix = (int)((c->spfix + pre) & 15);
 	e_sub_sp(c, pre);
 	e_sub_sp(c, -fix);
-	emit(c, 0xA9800000u | (0x7cu << 15) | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // stp t, u, [sp, #-32]!
+	emit(c, 0xA9800000u | ((uint32_t)(-XF / 8) & 0x7f) << 15 | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // stp t, u, [sp, #-XF]!
 	e_str_x(c, v, 31, 16);
 	e_locate(c, t);
 	e_ldr_x(c, u, t, LX_THREAD_X18);
-	if (spbase) e_add_imm(c, v, 31, (uint32_t)(32 + fix - pre));  // V+pre (I's own offset) == the adjusted sp
+	if (spbase) e_add_imm(c, v, 31, (uint32_t)(XF + fix - pre));  // V+pre (I's own offset) == the adjusted sp
 	emit(c, set_fields(w2, fields, u));
 	e_str_x(c, u, t, LX_THREAD_X18);  // unconditional: rewriting an unchanged value is harmless
 	e_ldr_x(c, v, 31, 16);
-	emit(c, 0xA8C00000u | (4u << 15) | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // ldp t, u, [sp], #32
+	emit(c, 0xA8C00000u | (XF / 8u) << 15 | (uint32_t)u << 10 | 31u << 5 | (uint32_t)t);  // ldp t, u, [sp], #XF
 	e_sub_sp(c, fix);
 	e_sub_sp(c, post);
 	e_b(c, ret);

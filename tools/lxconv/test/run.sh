@@ -95,6 +95,13 @@ sys.exit(fail)' || fail=1
 # real arm64 hardware (unlike qemu) faults on them
 if [ "$(uname -m)" = aarch64 ] && [ -z "$q" ]; then echo "SKIP spalign run (native arm64: needs lxk's sp fixup)"
 elif r=$($q "$h" --stomp=50 "$out/spalign.lx" 2>&1); then echo "PASS spalign run: $r" | head -1; else echo "FAIL spalign run (exit $?): $r"; fail=1; fi
+# Syscalls leave memory below the guest sp alone (stubs save at sp - LX_STUB_SP): markers + Go's clone pattern
+clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -nostdlib -static -fuse-ld=lld -Wl,-e,main \
+  -o "$out/redzone" "$root/runtime/lxk/test/guest/redzone.c"
+"$lx" -q "$out/redzone" "$out/redzone.lx"
+# No --stomp: the stomp signal's frame lands below the guest sp (as any Linux signal without sigaltstack would)
+if r=$($q "$h" "$out/redzone.lx" 2>&1) && [ "$r" = "redzone ok" ]; then echo "PASS redzone"
+else echo "FAIL redzone: $r"; fail=1; fi
 # SVE (harness only)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"

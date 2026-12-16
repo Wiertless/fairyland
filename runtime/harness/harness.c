@@ -132,10 +132,12 @@ void lx_exit_report(void) {
 	if (lx_stomp_on) { put("lxharness: x18 stomps while in guest code: "); putdec(lx_stomps); put("\n"); }
 }
 
+#define STR_(x) #x
+#define STR(x) STR_(x)
 __asm__(
 	".text\n"
 	".globl lx_syscall_entry\n"
-	// x16 = lx_thread*, x30 = stub return (its ldp), [sp] = guest x16, [sp+8] = guest x30, guest sp = sp+16
+	// x16 = lx_thread*, x30 = stub return (its ldp), [sp] = guest x16, [sp+8] = guest x30, guest sp = sp+LX_STUB_SP
 	"lx_syscall_entry:\n"
 	"  cmp x8, #139\n  b.eq 1f\n"          // rt_sigreturn
 	"  cmp x8, #220\n  b.eq 2f\n"          // clone
@@ -146,7 +148,7 @@ __asm__(
 	"  cmp x8, #94\n  b.eq 5f\n"
 	"  cmp x8, #93\n  b.eq 5f\n"
 	"  svc #0\n  ret\n"
-	"1: ldp x16, x30, [sp], #16\n  svc #0\n"  // sigreturn: frame is at the guest sp
+	"1: ldp x16, x30, [sp], #" STR(LX_STUB_SP) "\n  svc #0\n"  // sigreturn: frame is at the guest sp
 	"2: stp x9, x10, [sp, #-16]!\n"
 	"  tst x0, #0x80000\n  b.eq 3f\n"         // CLONE_SETTLS: give the child its own lx_thread
 	"  adrp x9, lx_pool_next\n  add x9, x9, :lo12:lx_pool_next\n"
@@ -158,7 +160,7 @@ __asm__(
 	"  mov x3, x9\n"                            // real TPIDR_EL0 of the child = its lx_thread
 	"3: ldp x9, x10, [sp], #16\n"
 	"  add x16, x30, #4\n"                      // resume at the stub's `b site+4` (x16 is clobbered)
-	"  ldr x30, [sp, #8]\n  add sp, sp, #16\n"
+	"  ldr x30, [sp, #8]\n  add sp, sp, #" STR(LX_STUB_SP) "\n"
 	"  svc #0\n  br x16\n"
 	"4: mov x0, #-38\n  ret\n"                  // -ENOSYS
 	"6: stp x1, x2, [sp, #-160]!\n  stp x3, x4, [sp, #16]\n  stp x5, x6, [sp, #32]\n  stp x7, x8, [sp, #48]\n"
