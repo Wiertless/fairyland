@@ -313,6 +313,10 @@ const char *lx_guest_of_host(const char *host_path);
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
+void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
+void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children (reported at exit)
+void lx_cpu_reaped(const uint64_t *us);      // wait reaped a child that used this much (its lx_cpu_total)
+void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage);  // Linux struct rusage, 144 bytes
 int lx_vdso_clock_gettime(long id, void *ts);  // runs on the guest thread and stack, outside lxk_entry
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 struct lx_thread *lx_self(void);

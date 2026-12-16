@@ -25,9 +25,61 @@ static clockid_t clock_of(long id) {
 	}
 }
 
+static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
+
+// ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
+// reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
+// In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
+static uint64_t cpu_base[2], cpu_kids[2];  // ns: user, system
+static uint64_t tv_ns(struct timeval t) { return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_usec * 1000u; }
+static void cpu_host(uint64_t *us, struct rusage *ru) {
+	getrusage(RUSAGE_SELF, ru);
+	us[0] = tv_ns(ru->ru_utime);
+	us[1] = tv_ns(ru->ru_stime);
+}
+void lx_cpu_start(void) {
+	struct rusage ru;
+	cpu_host(cpu_base, &ru);
+	cpu_kids[0] = cpu_kids[1] = 0;
+}
+void lx_cpu_self(uint64_t *us) {
+	struct rusage ru;
+	cpu_host(us, &ru);
+	us[0] = us[0] > cpu_base[0] ? us[0] - cpu_base[0] : 0;
+	us[1] = us[1] > cpu_base[1] ? us[1] - cpu_base[1] : 0;
+}
+void lx_cpu_total(uint64_t *us) {  // self + reaped children: what this process reports to its parent at exit
+	lx_cpu_self(us);
+	us[0] += __atomic_load_n(&cpu_kids[0], __ATOMIC_RELAXED);
+	us[1] += __atomic_load_n(&cpu_kids[1], __ATOMIC_RELAXED);
+}
+void lx_cpu_reaped(const uint64_t *us) {
+	__atomic_add_fetch(&cpu_kids[0], us[0], __ATOMIC_RELAXED);
+	__atomic_add_fetch(&cpu_kids[1], us[1], __ATOMIC_RELAXED);
+}
+// Linux struct rusage: two timevals of 8-byte fields, then 14 longs (maxrss in KiB)
+void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
+	const struct rusage *ru = host_rusage;
+	if (!o) return;
+	memset(o, 0, 144);
+	o[0] = us[0] / 1000000000u; o[1] = us[0] % 1000000000u / 1000;
+	o[2] = us[1] / 1000000000u; o[3] = us[1] % 1000000000u / 1000;
+	if (!ru) return;
+	o[4] = (uint64_t)ru->ru_maxrss / 1024;  // Darwin: bytes
+	o[8] = (uint64_t)ru->ru_minflt; o[9] = (uint64_t)ru->ru_majflt;
+	o[11] = (uint64_t)ru->ru_inblock; o[12] = (uint64_t)ru->ru_oublock;
+	o[17] = (uint64_t)ru->ru_nvcsw; o[18] = (uint64_t)ru->ru_nivcsw;
+}
+
 long lx_clock_gettime(long id, void *ts) {
 	clockid_t c = clock_of(id);
 	if (c == (clockid_t)-1) return -22;
+	if (id == 2) {  // CLOCK_PROCESS_CPUTIME_ID: this guest only, as times() and getrusage
+		uint64_t us[2];
+		lx_cpu_self(us);
+		ts_put((uint64_t *)ts, us[0] + us[1]);
+		return 0;
+	}
 	return clock_gettime(c, (struct timespec *)ts) ? lx_err(errno) : 0;
 }
 
@@ -111,7 +163,6 @@ static uint64_t left(int i, uint64_t n) { return tm[i].due > n ? tm[i].due - n :
 
 static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
 static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
-static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer_real(const uint64_t *nv, uint64_t *old) {
@@ -260,6 +311,33 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		clockid_t c = clock_of((long)a[0]);
 		if (c == (clockid_t)-1) return -22;
 		return a[1] && clock_getres(c, (struct timespec *)a[1]) ? lx_err(errno) : 0;
+	}
+	case 153: {  // times(struct tms *): clock ticks at 100 Hz (musl/glibc _SC_CLK_TCK)
+		if (a[0]) {
+			uint64_t us[2], *o = (uint64_t *)a[0];
+			lx_cpu_self(us);
+			o[0] = us[0] / 10000000u; o[1] = us[1] / 10000000u;
+			o[2] = cpu_kids[0] / 10000000u; o[3] = cpu_kids[1] / 10000000u;
+		}
+		return (long)(now_ns() / 10000000u);
+	}
+	case 165: {  // getrusage(who, struct rusage *): SELF 0, CHILDREN -1, THREAD 1
+		uint64_t us[2];
+		struct rusage ru;
+		long who = (long)(int)a[0];
+		if (who == 0) {
+			lx_cpu_self(us);
+			getrusage(RUSAGE_SELF, &ru);
+			lx_rusage_put((uint64_t *)a[1], us, &ru);
+		} else if (who == -1) {
+			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
+		} else if (who == 1) {  // shortcut: the thread's CPU time is all reported as user time
+			struct timespec t;
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+			us[0] = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; us[1] = 0;
+			lx_rusage_put((uint64_t *)a[1], us, NULL);
+		} else return -22;
+		return 0;
 	}
 	case 169: return gettimeofday((struct timeval *)a[0], NULL) ? lx_err(errno) : 0;
 	case 101: return nanosleep((const struct timespec *)a[0], (struct timespec *)a[1]) ? lx_err(errno) : 0;

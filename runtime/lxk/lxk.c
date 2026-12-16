@@ -22,8 +22,9 @@ static int status_wfd = -1;
 // Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
 static void report_status(void) {
 	if (status_wfd < 0) return;
-	int ws = lx_wait_status(status);
-	(void)!write(status_wfd, &ws, 4);
+	struct { int32_t ws, pad; uint64_t cpu[2]; } m = {lx_wait_status(status), 0, {0, 0}};
+	lx_cpu_total(m.cpu);
+	(void)!write(status_wfd, &m, sizeof m);
 	close(status_wfd);
 	status_wfd = -1;
 }
@@ -192,6 +193,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	lxk_cfg = cfg;
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
+	lx_cpu_start();
 	lx_fs_init();
 	lx_net_resolv_conf();
 	lx_sysfs_init(cfg->root);
@@ -239,6 +241,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lxk_cfg = cfg;
 	status_wfd = swfd;
 	status = -1;
+	lx_cpu_start();
 	lx_fs_init();
 	memset(&main_thr, 0, sizeof main_thr);
 	lx_thread_entries(&main_thr);
