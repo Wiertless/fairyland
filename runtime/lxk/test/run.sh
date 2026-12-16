@@ -34,6 +34,7 @@ t '^events ok$'            /opt/lxtest/events
 t '^inotify ok$'           /opt/lxtest/inotify
 t '^spalign ok$'           /opt/lxtest/spalign
 t '^redzone ok$'           /opt/lxtest/redzone
+t '^oldstub ok$'           /opt/lxtest/oldstub
 t '^vdso ok$'              /opt/lxtest/vdso
 # JIT mode (docs/JIT.md): off by default (anonymous PROT_EXEC -> EACCES); LXK_JIT=MiB gives the process a JIT window
 t '^jit off$'              /opt/lxtest/jit

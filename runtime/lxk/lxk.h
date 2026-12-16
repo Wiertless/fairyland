@@ -11,7 +11,7 @@
 // Guest register frame saved by lxk_entry (see lxk.c). x[16], x[30] hold the guest's values.
 struct lx_regs {
 	uint64_t x[31];
-	uint64_t sp, nzcv, pad;  // pad = svc stub return address (its `ldp x16, x30, [sp], #LX_STUB_SP`)
+	uint64_t sp, nzcv, pad;  // pad = svc stub return address (its `ldp x16, x30, [sp], #push`)
 	// followed in memory by q0-q31 (512 bytes), saved by lxk_entry
 };
 #define LX_REGS_V(r) ((uint8_t *)(r) + sizeof(struct lx_regs))
@@ -355,6 +355,9 @@ void lx_signal_thread(struct lx_thread *t, int sig);
 // siginfo for the next delivery of sig (si_code, the 8 bytes at offset 16 and at 24); call before lx_signal_*
 void lx_signal_info(int sig, int code, uint64_t a, uint64_t b);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
+// Bytes the svc stub that made syscall r pushed below the guest sp: LX_STUB_SP, or 16 for binaries converted before
+// lxconv format v6 (on-device conversion leaves converted files alone). Decoded from the stub's ldp at r->pad.
+static inline uint64_t lx_stub_push(const struct lx_regs *r) { return ((*(const uint32_t *)r->pad >> 15) & 0x7f) * 8; }
 // lxk.c asm
 void lxk_entry(void);
 // lxk code runs on the host thread's own stack below the caller's frame, not on the guest stack: a guest stack

@@ -4,7 +4,7 @@
 //  A. host signal while the thread runs guest code (fault, or the KICK signal another thread sent): the host
 //     handler builds the frame and rewrites its own ucontext so the kernel "returns" into the guest handler.
 //  B. at syscall return (lxk_syscall): the interrupted state is "just returned from the svc stub's call", i.e.
-//     pc = the stub's `ldp x16, x30` with sp LX_STUB_SP below the guest sp; lx_restore jumps into the handler.
+//     pc = the stub's `ldp x16, x30` with sp lx_stub_push below the guest sp; lx_restore jumps into the handler.
 //  C. rt_sigreturn with more signals pending: chain into the next handler instead of resuming.
 // Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
 #include "lxk.h"
@@ -208,8 +208,8 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	in.fault_address = 0;
 	memcpy(in.regs, r->x, sizeof in.regs);
 	in.regs[0] = (uint64_t)v;
-	in.sp = r->sp - LX_STUB_SP;  // stub still has the guest's x16/x30 pushed
-	in.pc = r->pad;              // the stub's `ldp x16, x30, [sp], #LX_STUB_SP`
+	in.sp = r->sp - lx_stub_push(r);  // stub still has the guest's x16/x30 pushed
+	in.pc = r->pad;                   // the stub's `ldp x16, x30, [sp], #push`
 	uint64_t fpsr, fpcr;
 	__asm__ volatile("mrs %0, fpsr\n mrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
 	in.pstate = r->nzcv;
