@@ -88,19 +88,21 @@ int lx_wait_status(int status) {
 }
 
 // ---- children and wait4 ----
-struct child { int pid, sfd, done, ws; struct child *next; };
+struct child { int pid, sfd, done, ws; uint64_t cpu[2]; struct child *next; };  // cpu: its lx_cpu_total, ns
 static struct child *children;
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 int lx_children_pending(void) { pthread_mutex_lock(&cl); int n = children != NULL; pthread_mutex_unlock(&cl); return n; }
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
-static void *watch(void *p) {  // one per child: its status pipe gets 4 bytes at exit, or EOF if it died
+static void *watch(void *p) {  // one per child: its status pipe gets {ws, pad, cpu[2]} at exit, or EOF if it died
 	struct child *c = p;
-	int ws;
-	if (read(c->sfd, &ws, 4) != 4) ws = 9;  // host process gone without a status: SIGKILL
+	struct { int32_t ws, pad; uint64_t cpu[2]; } m = {0};
+	ssize_t n = read(c->sfd, &m, sizeof m);
+	int ws = n >= 4 ? m.ws : 9;  // host process gone without a status: SIGKILL
 	close(c->sfd);
 	pthread_mutex_lock(&cl);
 	c->ws = ws;
+	if (n == sizeof m) memcpy(c->cpu, m.cpu, sizeof c->cpu);
 	c->done = 1;
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
@@ -122,11 +124,12 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 			any = 1;
 			if (!c->done) continue;
 			int r = c->pid, ws = c->ws;
+			uint64_t cpu[2] = {c->cpu[0], c->cpu[1]};
 			if (!nowait) { *pp = c->next; free(c); }
 			pthread_mutex_unlock(&cl);
-			if (!nowait) lk_exit(r);  // reaped: gone from /proc now (its connection may close later)
+			if (!nowait) { lk_exit(r); lx_cpu_reaped(cpu); }  // reaped: gone from /proc now (its connection may close later)
 			if (wstatus) *wstatus = ws;
-			if (rusage) memset(rusage, 0, 144);
+			lx_rusage_put(rusage, cpu, NULL);
 			return r;
 		}
 		if (!any) { pthread_mutex_unlock(&cl); return -10; }  // ECHILD
