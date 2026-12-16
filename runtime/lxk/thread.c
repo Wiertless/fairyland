@@ -401,6 +401,23 @@ void lx_exit_group(int status) {
 	thread_exit(t);
 }
 
+// The guest is ending on the main thread (exit_group / exit there, or after another thread's exit_group): make
+// every other thread leave before the caller tears the process down. Linux kills them at once; here a thread that
+// kept running would see its fds closed under it (Go: epoll_pwait EBADF, "netpoll failed") and the process half
+// gone (kernel connection, status already reported). Futex waiters are woken, blocking host calls get KICK (EINTR).
+// shortcut: a thread spinning in guest code without syscalls for > 0.5 s is left running into the teardown.
+void lx_threads_stop(void) {
+	atomic_store(&lx_exiting, 1);
+	for (int i = 0; i < 50 && lx_thread_others(); i++) {
+		lx_futex_kick();
+		pthread_mutex_lock(&reg);  // registered = not past thread_exit's unregister, so its host thread is alive
+		for (struct lx_thread *t = threads; t; t = t->next)
+			if (t != lx_main_thread && t->host) pthread_kill((pthread_t)t->host, SIGUSR2);
+		pthread_mutex_unlock(&reg);
+		usleep(10000);
+	}
+}
+
 // Every syscall checks this first: after exit_group from another thread, threads leave as they come in.
 void lx_check_exiting(struct lx_thread *t) {
 	if (!atomic_load(&lx_exiting)) return;
