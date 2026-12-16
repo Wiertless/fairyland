@@ -154,6 +154,10 @@ static long map_code(int w, const char *wpath, uint64_t sigoff, uint64_t addr, s
 }
 
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
+	// ENOEXEC: musl's ld.so then says "Error loading shared library X: Exec format error"
+	// shortcut: only the "failed" mark is checked here; an unconverted file whose converted copy could not be written
+	// (read-only file) still maps raw. Check the ELF itself if that shows up.
+	if (lx_conv_failed_fd(fd)) return -8;
 	char wpath[1200];
 	uint64_t sigoff;
 	int w = wrapper_fd(fd, wpath, &sigoff);
@@ -217,7 +221,8 @@ static int apply_relr(int fd, const Elf64_Phdr *r, const Elf64_Phdr *ph, int phn
 // Maps the ELF at host path `hp`. Only ET_DYN (PIE / shared objects): iOS reserves the low 4 GiB
 // (__PAGEZERO) where non-PIE executables want to live; lxconv rebases those to ET_DYN (PT_LX_RELR).
 static int map_image(const char *hp, struct image *im) {
-	lx_conv_maybe(hp);
+	int e = lx_conv_maybe(hp);
+	if (e) return e;
 	int fd = open(hp, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) return (int)lx_err(errno);
 	Elf64_Ehdr eh;

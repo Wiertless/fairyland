@@ -17,6 +17,9 @@ for c in "$here"/*.c; do
     # no aarch64 libgcc for musl's long double helpers (unused here)
     ld.lld -static --unresolved-symbols=ignore-all -o "$root/opt/lxtest/$n-static" "$@"
     gzip -9 -n -c "$root/opt/lxtest/$n" > "$root/opt/lxtest/raw-$n.gz"  # for lxk's on-device conversion
+    # 4 KiB-aligned, linked at 0x8000: lxconv cannot convert it, so lxk must refuse to run it (ENOEXEC), not run it raw
+    ld.lld -z max-page-size=4096 --image-base=0x8000 --dynamic-linker /lib/ld-musl-aarch64.so.1 -o "$work/badconv" "$@"
+    gzip -9 -n -c "$work/badconv" > "$root/opt/lxtest/raw-badconv.gz"
     continue
   fi
   clang --target=aarch64-linux-musl --sysroot="$work" -O2 -fPIE -mno-outline-atomics -c -o "$work/$n.o" "$c"

@@ -43,6 +43,11 @@ t '^nopie ok$'             /opt/lxtest/nopie-static
 t '^nopie ok$'             /bin/sh -c 'gunzip -c /opt/lxtest/raw-nopie.gz > /tmp/raw-nopie && chmod +x /tmp/raw-nopie && /tmp/raw-nopie'
 t '^script /tmp/s.sh arg$' /bin/sh -c 'printf "#!/bin/sh -e\necho script \$0 \$1\n" > /tmp/s.sh; chmod +x /tmp/s.sh; env /tmp/s.sh arg'
 t '^x18 42 svc ok$'      /bin/sh -c 'gunzip -c /opt/lxtest/raw-conv.gz > /tmp/raw-conv && chmod +x /tmp/raw-conv && /tmp/raw-conv'
+# unconvertible ELF: exec fails with ENOEXEC (twice: the second time from the cached "failed" mark), and ld.so
+# refuses it too (its PROT_EXEC mmap fails) instead of running unconverted code
+bc='gunzip -c /opt/lxtest/raw-badconv.gz > /tmp/badconv && chmod +x /tmp/badconv'
+t '^126 126 Exec format error$' /bin/sh -c "$bc; env /tmp/badconv 2>/tmp/e1; a=\$?; env /tmp/badconv 2>/dev/null; echo \$a \$? \$(grep -o 'Exec format error' /tmp/e1)"
+t '^ldso rc=1$'           /bin/sh -c "$bc; /lib/ld-musl-aarch64.so.1 /tmp/badconv 2>/dev/null; echo ldso rc=\$?"
 t '^apk-tools '           /sbin/apk --version
 t '^Example Domain$'      /bin/sh -c 'wget -q -O - http://example.com/ | grep -o "Example Domain" | head -1'
 t 'CPU implementer.: 0x61' /bin/cat /proc/cpuinfo
