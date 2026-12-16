@@ -71,6 +71,7 @@ t '^timers ok$'      /opt/lxtest/timers
 t '^cputime ok$'     /opt/lxtest/cputime
 t '^madvise ok$'     /opt/lxtest/madvise
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
+t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^procfs ok$'      /opt/lxtest/procfs

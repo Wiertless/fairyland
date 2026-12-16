@@ -32,7 +32,11 @@ struct l_sigaction { uint64_t handler, flags, restorer, mask; };
 static struct l_sigaction acts[65];
 static pthread_mutex_t act_lock = PTHREAD_MUTEX_INITIALIZER;
 _Static_assert(sizeof acts == LX_SIGACTS_SIZE, "fork image layout");
-void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts, sizeof acts); pthread_mutex_unlock(&act_lock); }
+// Thread t's actions: a vfork child running on t has its own (lxk.h struct lx_vview), the process's otherwise.
+static struct l_sigaction *acts_of(struct lx_thread *t) {
+	return t && t->vfork ? (struct l_sigaction *)((struct lx_vview *)t->vfork)->acts : acts;
+}
+void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts_of(lx_self()), sizeof acts); pthread_mutex_unlock(&act_lock); }
 // A fork child here starts ~100-200 ms after fork returned in the parent (Linux: microseconds), and with the
 // parent's dispositions. A signal the parent sends right after fork (`sleep 30 & kill $!` in interactive ash, which
 // ignores SIGTERM until its child resets it) would always find the inherited SIG_IGN and be dropped. So for a short
@@ -63,13 +67,14 @@ void lx_signal_remote(int sig) {  // a signal from another process (kernel serve
 
 void lx_signal_exec(void) {
 	pthread_mutex_lock(&act_lock);
-	held = 0;
-	fork_resumed.tv_sec = 0;
+	struct lx_thread *t = lx_self();
+	if (!t || !t->vfork) { held = 0; fork_resumed.tv_sec = 0; }  // a vfork child's exec leaves the parent's
+	struct l_sigaction *a = acts_of(t);
 	for (int i = 0; i < 65; i++)
-		if (acts[i].handler != 1) acts[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
+		if (a[i].handler != 1) a[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
 	pthread_mutex_unlock(&act_lock);
 }
-void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts, in, sizeof acts); pthread_mutex_unlock(&act_lock); }
+void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts_of(lx_self()), in, sizeof acts); pthread_mutex_unlock(&act_lock); }
 
 struct l_fpsimd { uint32_t magic, size, fpsr, fpcr; uint8_t v[512]; };
 struct l_sigcontext {
@@ -160,8 +165,8 @@ static int default_terminates(int sig) {
 static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *in, int code, uint64_t addr,
                        struct l_sigcontext *out) {
 	pthread_mutex_lock(&act_lock);
-	struct l_sigaction a = acts[sig];
-	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts[sig].handler = SIG_DFL_;
+	struct l_sigaction a = acts_of(t)[sig];
+	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts_of(t)[sig].handler = SIG_DFL_;
 	pthread_mutex_unlock(&act_lock);
 	if (a.handler == SIG_IGN_ || (a.handler == SIG_DFL_ && !default_terminates(sig))) return 0;
 	if (a.handler == SIG_DFL_) {
@@ -240,7 +245,7 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 void lx_signal_thread(struct lx_thread *t, int sig) {
 	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
 	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
-	uint64_t h = acts[sig].handler;
+	uint64_t h = acts_of(t)[sig].handler;
 	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && !default_terminates(sig)))) return;
 	if ((t->blocked & BIT(sig)) && lx_signalfd_take(sig)) return;  // shortcut: signalfd consumes it at once
 	atomic_fetch_or(&t->pending, BIT(sig));
@@ -397,7 +402,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	int sig = linux_sig(hs);
 	if (t && sig && in_guest_code(t, pc)) {
 		pthread_mutex_lock(&act_lock);
-		uint64_t h = acts[sig].handler;
+		uint64_t h = acts_of(t)[sig].handler;
 		pthread_mutex_unlock(&act_lock);
 		if (h > SIG_IGN_ && !(t->blocked & BIT(sig))) {
 			if (lxk_cfg->strace)
@@ -471,9 +476,10 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (sig < 1 || sig > 64) return -22;
 		if (a[1] && (sig == 9 || sig == 19)) return -22;
 		pthread_mutex_lock(&act_lock);
-		if (a[2]) memcpy((void *)a[2], &acts[sig], sizeof acts[sig]);
-		if (a[1]) { memcpy(&acts[sig], (const void *)a[1], sizeof acts[sig]); acts[sig].mask &= ~UNBLOCKABLE; }
-		int raise_held = (held & BIT(sig)) && acts[sig].handler != SIG_IGN_;
+		struct l_sigaction *ac = acts_of(t);
+		if (a[2]) memcpy((void *)a[2], &ac[sig], sizeof ac[sig]);
+		if (a[1]) { memcpy(&ac[sig], (const void *)a[1], sizeof ac[sig]); ac[sig].mask &= ~UNBLOCKABLE; }
+		int raise_held = !t->vfork && (held & BIT(sig)) && ac[sig].handler != SIG_IGN_;
 		if (raise_held) held &= ~BIT(sig);
 		if (!in_fork_window()) held = 0;
 		pthread_mutex_unlock(&act_lock);

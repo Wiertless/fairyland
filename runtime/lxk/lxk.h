@@ -275,7 +275,12 @@ void lk_tty_eof(int pgrp, int id);
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
 // tty: 0 a plain fd; 1..63 a tty (id + 1: 0 console, 1.. ptys); -(id + 1) a pty master; LX_DEV_DRM /dev/dri/card0
 #define LX_DEV_DRM 64
-extern struct lx_file lx_files[LX_MAXFD];
+// A vfork child runs on its parent's thread (process.c) but has its own fd table, signal actions and cwd. They
+// live in the thread's vfork save (which starts with this), so the parent's other threads keep seeing the parent's.
+struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024]; };
+struct lx_vview *lx_vview(void);  // the calling thread's vfork child view, or NULL
+struct lx_file *lx_ftab(void);    // the calling thread's fd table
+#define lx_files (lx_ftab())
 void lx_fd_init(const int stdio[3], int tty_mask);
 int lx_fd_host(int g);  // host fd, or -1
 int lx_fd_is_tty(int g);
@@ -285,8 +290,8 @@ long lx_fd_close(int g);
 long lx_fd_dup(int g, int min, int at, int cloexec);
 void lx_fd_exec(void);
 void lx_fd_fini(void);
-void lx_fd_snapshot(struct lx_file *out);  // moves the table out, leaves dups in place (vfork child)
-void lx_fd_restore(struct lx_file *in);    // replaces the table (takes ownership)
+void lx_fd_vfork_copy(struct lx_file *out);  // out: dups of the calling thread's table (a vfork child's own)
+void lx_fd_vfork_drop(struct lx_file *in);   // closes a vfork child's table
 void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it
 void lx_nice_set(int v);

@@ -185,7 +185,7 @@ long lxk_syscall(struct lx_regs *r) {
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2], (unsigned long long)r->x[3], v,
 		    h ? "" : " (unimplemented)");
 	}
-	if (!v && (nr == 49 || nr == 50)) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes
+	if (!v && (nr == 49 || nr == 50) && !t->vfork) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes (a vfork child's is its own)
 	if (v == -32 && (nr == 64 || nr == 66 || nr == 68)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
 	lx_check_exiting(t);  // the guest ended while this call blocked: leave, do not return into a torn-down process
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
