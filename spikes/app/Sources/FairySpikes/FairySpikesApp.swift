@@ -53,7 +53,12 @@ struct FairySpikesApp: App {
             }
         }
     }
-    var body: some Scene { WindowGroup { ContentView() } }
+    @Environment(\.scenePhase) private var phase
+    var body: some Scene {
+        WindowGroup { ContentView() }
+            // set again on every activation: the value set in init(), before any scene exists, doesn't stick
+            .onChange(of: phase) { _, p in if p == .active { UIApplication.shared.isIdleTimerDisabled = true } }
+    }
 }
 
 @MainActor final class AppState: ObservableObject {
