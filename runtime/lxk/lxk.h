@@ -159,7 +159,7 @@ int lx_jit_owns(uint64_t addr, uint64_t len);  // the range touches the window
 long lx_jit_mmap(uint64_t addr, uint64_t len, int prot, int fixed);  // anonymous; -> address / -errno
 long lx_jit_unmap(uint64_t addr, uint64_t len);
 long lx_jit_protect(uint64_t addr, uint64_t len, int prot);
-int lx_jit_fault(uint64_t addr, uint64_t pc);  // fault handler: 1 = handled, retry
+int lx_jit_fault(void *ucontext, uint64_t addr);  // fault handler: store into the window emulated, pc advanced
 void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);

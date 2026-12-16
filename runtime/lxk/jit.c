@@ -2,16 +2,18 @@
 // anonymous memory with PROT_EXEC (RWX included) is served from it; MAP_FIXED/munmap/mprotect work inside it.
 //
 // S11 (iPad, iPadOS 27): code runs only at addresses a debugger prepared (brk #0xf00d protocol); a prepared page
-// remapped anywhere else never runs; an RW alias made with vm_remap writes into it; protection changes on the
-// prepared mapping itself work. So each guest page has one address, the prepared one, and lxk keeps a private RW
-// alias of the whole window (for patching and zeroing). Per page:
-// - W: host rw- at the guest address, guest stores go straight in.  X: host r-x.
-// - W -> X on an exec fault (guest may execute) or mprotect(PROT_EXEC without PROT_WRITE): r--, patch svc #0 and
-//   mrs/msr tpidr_el0 through the alias (lxconv_patch_jit), r-x. x18 in JIT code is not rewritten (docs/JIT.md §3.2).
-// - X -> W on a write fault (guest may write): rw-.
-// rw- -> r-x on a prepared page and then running it is [VERIFY] (S11 5e showed rw- + a write only): lx_jit_init runs
-// that once (selftest) and leaves JIT mode off if it fails.
-// shortcut: syscalls that write into an X page (read() into RWX memory) get EFAULT; flip pages for them if a guest needs it.
+// remapped anywhere else never runs; an RW alias made with vm_remap writes into it; r-- <-> r-x on the prepared
+// mapping works (5d). JIT device run (2026-12-16): a prepared page that was made rw- does not run again after r-x.
+// So each guest page has one address, the prepared one, and is only ever r-- or r-x on the host:
+// - a page the guest may execute is r-x, otherwise r--; it is patched (svc #0, mrs/msr tpidr_el0 -> stubs, through
+//   the alias: lxconv_patch_jit) when it becomes executable. x18 in JIT code is not rewritten (docs/JIT.md §3.2).
+// - every guest store into the window faults; lx_jit_fault decodes it, builds the new words in a buffer, patches
+//   them there if the page is executable, writes them through the RW alias, invalidates the icache and steps over
+//   the store. Patching before the words land: another thread running the page never sees a raw svc.
+// Cost: one fault per store, ~3.6-5.6 us (S11 5g: protect + write fault + unprotect in a handler).
+// shortcut: one store per fault; emulate the run of stores that follows (JIT emitters write instruction after
+// instruction) in the same fault when the cost shows up (LuaJIT, docs/JIT.md phase 3).
+// shortcut: syscalls that write into the window (read() into RWX memory) get EFAULT; copy through the alias if a guest needs it.
 // shortcut: window memory is not in lx_vmas: fork children don't get it, /proc/PID/maps doesn't show it.
 // shortcut: anonymous memory mapped outside the window can't become executable (mmap RW then mprotect RX: LuaJIT,
 // V8); needs window addresses for those mappings (hint placement) before LuaJIT (docs/JIT.md phase 3).
@@ -27,11 +29,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #define PG 0x4000ull
 #define POOL (256ull << 10)               // stub pool: >= 10000 svc stubs
-enum { S_MAPPED = 8, S_X = 16 };          // st[page]: guest PROT_* | these
+enum { S_MAPPED = 8 };                    // st[page]: guest PROT_* | this
 #define ALIAS(a) ((void *)((a) + delta))
 
 int lx_jit_on;
@@ -85,7 +88,7 @@ static uint64_t window(size_t len, uint64_t *alias) {
 static sigjmp_buf tjb;
 static void t_fault(int s) { (void)s; siglongjmp(tjb, 1); }
 
-// The guest-page cycle on page p, twice: rw-, store code at p itself, r-x, run it.
+// The guest-page cycle on page p, twice: r--, store code through the alias, r-x, run it.
 static int selftest(uint64_t p) {
 	static const int sg[3] = {SIGBUS, SIGSEGV, SIGILL};
 	struct sigaction sa = {.sa_handler = t_fault}, old[3];
@@ -93,9 +96,9 @@ static int selftest(uint64_t p) {
 	volatile int ok = 0;
 	if (!sigsetjmp(tjb, 1))
 		for (int v = 7; v <= 8; v++) {
-			if (mprotect((void *)p, PG, PROT_READ | PROT_WRITE)) break;
-			((volatile uint32_t *)p)[0] = 0x52800000u | (uint32_t)v << 5;  // mov w0, #v
-			((volatile uint32_t *)p)[1] = 0xD65F03C0u;                    // ret
+			if (mprotect((void *)p, PG, PROT_READ)) break;
+			((volatile uint32_t *)ALIAS(p))[0] = 0x52800000u | (uint32_t)v << 5;  // mov w0, #v
+			((volatile uint32_t *)ALIAS(p))[1] = 0xD65F03C0u;                    // ret
 			if (mprotect((void *)p, PG, PROT_READ | PROT_EXEC)) break;
 			sys_icache_invalidate((void *)p, 8);
 			if (((int (*)(void))p)() != v) break;
@@ -118,7 +121,7 @@ int lx_jit_init(int mib) {
 	lo = x;
 	hi = x + len - POOL - PG;
 	delta = a - x;
-	if (!selftest(hi + POOL)) { LOG("[lxk] jit: rw- -> r-x in place does not run: JIT mode off"); return -1; }
+	if (!selftest(hi + POOL)) { LOG("[lxk] jit: r-- -> r-x with stores through the alias does not run: JIT mode off"); return -1; }
 	st = calloc((hi - lo) / PG, 1);
 	pool = (struct lxconv_stubpool){.rw = ALIAS(hi), .va = hi, .cap = POOL / 4, .target = LX_TARGET_IOS,
 	                                .keys = calloc(POOL / 8, sizeof *pool.keys), .nkeys = POOL / 8};
@@ -131,26 +134,24 @@ int lx_jit_init(int mib) {
 
 int lx_jit_owns(uint64_t a, uint64_t len) { return lx_jit_on && a < hi + POOL + PG && a + len > lo; }
 
-static int apply(size_t i) {  // host protection from the state; caller holds jl
-	int g = st[i] & 7;
-	int hp = st[i] & S_X ? PROT_READ | PROT_EXEC : g & PROT_WRITE ? PROT_READ | PROT_WRITE : PROT_READ;
-	return mprotect((void *)(lo + i * PG), PG, hp);
+static int apply(size_t i) {  // host protection from the guest's; caller holds jl
+	return mprotect((void *)(lo + i * PG), PG, st[i] & PROT_EXEC ? PROT_READ | PROT_EXEC : PROT_READ);
 }
 
-static int to_x(size_t i) {  // caller holds jl
-	uint64_t p = lo + i * PG;
+static int patch(uint32_t *rw, uint64_t va, size_t n) {  // caller holds jl; -1: pool full / out of range
 	size_t used = pool.used;
-	mprotect((void *)p, PG, PROT_READ);  // stores wait (fault, then jl) while the page is scanned
-	int n = lxconv_patch_jit(ALIAS(p), p, PG / 4, &pool);
+	int k = lxconv_patch_jit(rw, va, n, &pool);
 	if (pool.used > used) sys_icache_invalidate((void *)(hi + 4 * used), 4 * (pool.used - used));
-	if (n < 0) {
-		LOG("[lxk] jit: stub pool full or out of range, page %#llx stays non-executable", (unsigned long long)p);
-		apply(i);
-		return -1;
-	}
-	st[i] |= S_X;
-	if (apply(i)) { st[i] &= (uint8_t)~S_X; apply(i); return -1; }
-	sys_icache_invalidate((void *)p, PG);
+	if (k < 0) LOG("[lxk] jit: stub pool full or out of range at %#llx", (unsigned long long)va);
+	return k < 0 ? -1 : 0;
+}
+
+// Host protection for page i, patching it first if it becomes executable; caller holds jl.
+static int set_prot(size_t i) {
+	uint64_t p = lo + i * PG;
+	if ((st[i] & PROT_EXEC) && patch(ALIAS(p), p, PG / 4)) { st[i] &= (uint8_t)~PROT_EXEC; apply(i); return -1; }
+	if (apply(i)) return -1;
+	if (st[i] & PROT_EXEC) sys_icache_invalidate((void *)p, PG);
 	return 0;
 }
 
@@ -184,7 +185,7 @@ long lx_jit_mmap(uint64_t addr, uint64_t len, int prot, int fixed) {
 	for (size_t i = i0; i < i0 + n; i++) {
 		memset(ALIAS(lo + i * PG), 0, PG);  // prepared pages are not zero (0x69 per page)
 		st[i] = (uint8_t)(S_MAPPED | (prot & 7));
-		if ((prot & PROT_EXEC) && !(prot & PROT_WRITE) ? to_x(i) : apply(i)) r = -12;
+		if (set_prot(i)) r = -12;
 	}
 	pthread_mutex_unlock(&jl);
 	return r;
@@ -197,9 +198,9 @@ long lx_jit_protect(uint64_t addr, uint64_t len, int prot) {
 	pthread_mutex_lock(&jl);
 	for (size_t i = i0; i < i1; i++) if (!(st[i] & S_MAPPED)) r = -12;
 	for (size_t i = i0; i < i1 && !r; i++) {
-		st[i] = (uint8_t)((st[i] & (S_MAPPED | S_X)) | (prot & 7));
-		if (!(prot & PROT_EXEC)) st[i] &= (uint8_t)~S_X;
-		if ((prot & PROT_EXEC) && !(prot & PROT_WRITE) ? to_x(i) : apply(i)) r = -12;  // RWX keeps its W/X state
+		int was = st[i] & PROT_EXEC;
+		st[i] = (uint8_t)(S_MAPPED | (prot & 7));
+		if (was && (prot & PROT_EXEC) ? apply(i) : set_prot(i)) r = -12;  // already patched: stores patch as they land
 	}
 	pthread_mutex_unlock(&jl);
 	return r;
@@ -218,22 +219,99 @@ void lx_jit_reset(void) {
 	if (lx_jit_on) lx_jit_unmap(lo, hi - lo);
 }
 
-// SIGSEGV/SIGBUS in guest code: 1 = a W/X switch was made, retry the instruction.
-int lx_jit_fault(uint64_t addr, uint64_t pc) {
-	int inp = pc >= lo && pc < hi, ina = addr >= lo && addr < hi, r = 0, x = 0;
-	if (!lx_jit_on || !(inp || ina)) return 0;
-	size_t ip = (pc - lo) / PG, ia = (addr - lo) / PG;
-	pthread_mutex_lock(&jl);
-	if (inp && (st[ip] & S_MAPPED) && (st[ip] & PROT_EXEC) && !(st[ip] & S_X)) r = x = !to_x(ip);  // fetch from a W page
-	// a store into an X page, or a stale fault (another thread switched first): (re)apply W.
-	// shortcut: code storing into its own page would switch forever, so it gets the signal; needs store emulation
-	// through the alias ("sticky X", docs/JIT.md §3.3)
-	else if (ina && (st[ia] & S_MAPPED) && (st[ia] & PROT_WRITE) && !(inp && ip == ia)) {
-		st[ia] &= (uint8_t)~S_X;
-		r = !apply(ia);
+// A guest store: address, bytes, base register writeback.
+struct store { uint64_t addr, wb_val; int wb, rn, n; uint8_t d[64]; };
+
+static uint64_t xr(const _STRUCT_ARM_THREAD_STATE64 *ss, int n, int sp) {  // n == 31: sp or xzr
+	return n == 31 ? (sp ? ss->__sp : 0) : n == 29 ? ss->__fp : n == 30 ? ss->__lr : ss->__x[n];
+}
+
+// Decodes the store instruction w (str/strb/strh/stur/sttr/stp/stnp, GPR and SIMD, unsigned-offset, imm9 pre/post,
+// register offset; dc zva). Returns 0 for anything else (loads, atomics, exclusives, st1..st4).
+static int decode(const ucontext_t *uc, uint32_t w, struct store *o) {
+	const _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+	int v = (w >> 26) & 1, rt = w & 31, rn = (w >> 5) & 31, cls = (w >> 27) & 7, sz, post = 0, wb = 0, pair = 0, rt2 = 0;
+	int64_t off = 0;
+	memset(o, 0, sizeof *o);
+	if ((w & 0xFFFFFFE0u) == 0xD50B7420u) {  // dc zva: shortcut: 64-byte blocks (Apple cores' DCZID_EL0) [VERIFY]
+		o->addr = xr(ss, rt, 0) & ~63ull;
+		return o->n = 64;
 	}
-	pthread_mutex_unlock(&jl);
-	if (r && lxk_cfg->strace) LOG("[lxk] jit: fault %#llx pc %#llx -> %s", (unsigned long long)addr,
-	                              (unsigned long long)pc, x ? "X" : "W");
-	return r;
+	if (cls == 5 && !((w >> 25) & 1)) {  // stp/stnp: 0 no-allocate, 1 post, 2 offset, 3 pre
+		int opc = (int)(w >> 30), idx = (w >> 23) & 3;
+		if ((w >> 22) & 1 || opc == 3 || (!v && opc == 1)) return 0;  // ldp, stgp
+		sz = v ? 4 << opc : opc ? 8 : 4;
+		off = ((int64_t)((uint64_t)((w >> 15) & 0x7f) << 57) >> 57) * sz;
+		post = idx == 1; wb = idx == 1 || idx == 3; pair = 1; rt2 = (w >> 10) & 31;
+	} else if (cls == 7) {
+		int size = (int)(w >> 30), opc = (w >> 22) & 3, b = (w >> 24) & 3;
+		if (opc == 1 || opc == 3 || (opc == 2 && !(v && size == 0))) return 0;  // loads, prfm
+		sz = opc == 2 ? 16 : 1 << size;
+		if (b == 1) off = (int64_t)((w >> 10) & 0xfff) * sz;
+		else if (b == 0 && !((w >> 21) & 1)) {  // stur, post, sttr, pre
+			int k = (w >> 10) & 3;
+			off = (int64_t)((uint64_t)((w >> 12) & 0x1ff) << 55) >> 55;
+			post = k == 1; wb = k == 1 || k == 3;
+		} else if (b == 0 && ((w >> 10) & 3) == 2) {  // register offset
+			uint64_t m = xr(ss, (w >> 16) & 31, 0);
+			int opt = (w >> 13) & 7;
+			if (opt == 2) m = (uint32_t)m;
+			else if (opt == 6) m = (uint64_t)(int64_t)(int32_t)m;
+			else if (opt != 3 && opt != 7) return 0;
+			off = (int64_t)(m << ((w >> 12) & 1 ? __builtin_ctz((unsigned)sz) : 0));
+		} else return 0;
+	} else return 0;
+	uint64_t base = xr(ss, rn, 1);
+	o->addr = post ? base : base + (uint64_t)off;
+	o->wb = wb; o->rn = rn; o->wb_val = base + (uint64_t)off;
+	for (int k = 0; k <= pair; k++) {
+		int r = k ? rt2 : rt;
+		if (v) memcpy(o->d + k * sz, &uc->uc_mcontext->__ns.__v[r], (size_t)sz);
+		else { uint64_t x = xr(ss, r, 0); memcpy(o->d + k * sz, &x, (size_t)sz); }  // little endian: low bytes
+	}
+	return o->n = sz * (pair + 1);
+}
+
+// Performs store o through the alias; caller holds jl. 0 if not a store the guest may make.
+static int emulate(const struct store *o) {
+	uint64_t a = o->addr, w0 = a & ~3ull, w1 = (a + (uint64_t)o->n + 3) & ~3ull;
+	if (a < lo || a + (uint64_t)o->n > hi) return 0;
+	for (uint64_t p = a & ~(PG - 1); p < a + (uint64_t)o->n; p += PG)
+		if ((st[(p - lo) / PG] & (S_MAPPED | PROT_WRITE)) != (S_MAPPED | PROT_WRITE)) return 0;
+	uint32_t buf[18];
+	size_t nw = (w1 - w0) / 4;
+	memcpy(buf, ALIAS(w0), 4 * nw);
+	memcpy((uint8_t *)buf + (a - w0), o->d, (size_t)o->n);
+	for (size_t k = 0; k < nw; k++)  // before the words land: another thread may be running the page
+		if ((st[(w0 + 4 * k - lo) / PG] & PROT_EXEC) && patch(buf + k, w0 + 4 * k, 1)) return 0;
+	for (size_t k = 0; k < nw; k++) ((volatile uint32_t *)ALIAS(w0))[k] = buf[k];  // aligned words: no torn instruction
+	sys_icache_invalidate((void *)w0, w1 - w0);
+	return 1;
+}
+
+// SIGSEGV/SIGBUS in guest code at a window address: emulate the store. 1 = done, pc moved past it.
+int lx_jit_fault(void *ucv, uint64_t addr) {
+	if (!lx_jit_on || addr < lo || addr >= hi) return 0;
+	ucontext_t *uc = ucv;
+	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+	uint32_t w = *(const uint32_t *)ss->__pc;
+	struct store o;
+	int r = 0;
+	if (decode(uc, w, &o)) {
+		pthread_mutex_lock(&jl);
+		r = emulate(&o);
+		pthread_mutex_unlock(&jl);
+	}
+	if (!r) {
+		LOG("[lxk] jit: store not emulated: %08x at pc %#llx to %#llx", w, (unsigned long long)ss->__pc, (unsigned long long)addr);
+		return 0;
+	}
+	if (o.wb) {
+		if (o.rn == 31) ss->__sp = o.wb_val;
+		else if (o.rn == 29) ss->__fp = o.wb_val;
+		else if (o.rn == 30) ss->__lr = o.wb_val;
+		else ss->__x[o.rn] = o.wb_val;
+	}
+	ss->__pc += 4;
+	return 1;
 }

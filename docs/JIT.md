@@ -285,24 +285,26 @@ The default is 0, which keeps today's behaviour: anonymous `PROT_EXEC` gets `EAC
   - one self-test page.
 - The window is at most 128 MiB, so every page is in `b` range of the pool.
 
-**Guest view: one address per page, the prepared one.** For guest RWX memory we pick the "guest address = RX
-address" approach and switch the protection of that same mapping. S11 5d/5e showed that protection changes on
-the prepared mapping work.
-- **W** state: host rw-. The guest stores directly.
-- **X** state: host r-x.
-- An exec fault on a W page whose guest protection allows exec (`lx_jit_fault`) moves it to X. lxk then:
-  1. sets the page r--, so other threads' stores wait;
-  2. patches it through the alias with `lxconv_patch_jit`;
-  3. invalidates the icache;
-  4. sets it r-x.
-- A write fault on an X page whose guest protection allows writing moves it back to W (rw-).
-- `mprotect(PROT_EXEC)` without `PROT_WRITE` patches at once. RWX keeps the current state.
-- New mappings are zeroed through the alias (prepared pages hold 0x69 per page). Freed pages are set r--.
-
-**[VERIFY]**: whether a prepared page that went rw- and back to r-x still runs. S11 5e showed only rw- plus a
-write. `lx_jit_init` therefore runs a self-test on its last page: rw-, store code, r-x, run, twice. If that fails,
-JIT mode stays off and the reason is logged. The fallback would be store emulation through the alias with pages
-kept r-x ("sticky X"). It is not built.
+**Guest view: one address per page, the prepared one, only ever r-- or r-x.** The first version switched the
+mapping between rw- and r-x in place. On the iPad (2026-12-16, iPadOS 27) a prepared page that has been rw- never
+runs again: the self-test failed and JIT mode stayed off. S11 5d showed that r-- <-> r-x works, so lxk now emulates
+stores:
+- A page the guest may execute is r-x. Every other mapped page is r--. A page is patched (svc/tpidr through the
+  alias) when it becomes executable.
+- Every guest store into the window faults. `lx_jit_fault` decodes the store: str/strb/strh/stur/sttr/stp/stnp for
+  GPR and SIMD registers, unsigned offset, imm9 pre/post, register offset, and `dc zva`. It then:
+  1. builds the new words in a buffer;
+  2. patches them there if the page is executable, so another thread running the page never sees a raw `svc`;
+  3. writes them as aligned words through the RW alias;
+  4. invalidates the icache;
+  5. applies writeback and steps pc past the store.
+- No exec faults are involved, and no W/X state machine. Code that writes into its own page works.
+- Cost: one fault per store, about 3.6-5.6 µs (S11 5g). A 4-byte instruction costs a fault, so emitting 1 MiB
+  of code is about 1.2 s. The upgrade path (a `shortcut:` in the code) is to emulate the run of consecutive stores
+  that follows in the same fault.
+- Not emulated, so the guest gets SIGSEGV and lxk logs `store not emulated`: atomics, exclusives, `st1`..`st4`.
+- [VERIFY]: `dc zva` assumes 64-byte blocks.
+- The self-test now checks r--, a store through the alias, r-x, run, twice.
 
 **Guest requests served from the window:**
 - `mmap` of anonymous memory with `PROT_EXEC`, including RWX. The hint is used if it is free inside the window.
@@ -332,8 +334,8 @@ not rewritten (§3.2). `mrs ctr_el0` in JIT code goes through the existing SIGIL
 **Limits** (each one is a `shortcut:` in the code):
 - Anonymous memory mapped outside the window cannot become executable (mmap RW then mprotect RX). This affects
   LuaJIT and V8, so phase 3 needs hint placement in the window.
-- Syscalls that write into an X page get `EFAULT`.
-- Code that stores into its own page gets a signal (sticky X is not built).
+- Syscalls that write into the window get `EFAULT` (the host mapping is never writable).
+- One fault per store (batching not built).
 - Fork children lose the window. `/proc/PID/maps` does not show it.
 - Free pages are r--, not ---.
 - No memfd dual mapping (.NET, `qemu split-wx`).
