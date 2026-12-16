@@ -170,6 +170,7 @@ int lx_conv_maybe(const char *host_path);  // 0, or -ENOEXEC (-8) if it is an EL
 int lx_conv_failed_fd(int fd);             // the open file is marked as failed to convert
 int lx_thread_others(void);
 void lx_threads_stop(void);  // guest ending on the main thread: other threads leave first
+extern _Atomic int lx_exiting;  // the guest is ending (exit_group seen); reset by the next guest
 int lx_children_pending(void);
 void lx_kernel_client_fini(void);
 void lx_tty_recycle(void);

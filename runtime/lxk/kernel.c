@@ -445,7 +445,7 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 		pthread_mutex_unlock(&cl);
 		if (fd >= 0) close(fd);
 	}
-	if (kc == kfd) LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
+	if (kc == kfd && !atomic_load(&lx_exiting)) LOG("[lxk] pid %d: kernel connection lost (recv %zd, %s)", lx_pid, klen, strerror(kerr));
 	close(kc);
 	return NULL;
 }

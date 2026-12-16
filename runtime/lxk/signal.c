@@ -376,6 +376,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	uint64_t pc = uc->uc_mcontext->__ss.__pc;
 	static __thread struct l_sigcontext in, out;
 	if (hs == KICK) {
+		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
 		if (!in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
@@ -462,8 +463,11 @@ void lx_signal_init(void) {
 	signal(SIGPIPE, SIG_IGN);  // EPIPE comes back from the host call; lxk raises the guest's SIGPIPE itself
 }
 
+// KICK keeps lxk's handler: other host threads (kernel connection reader, child watchers, timers, a thread's
+// exit_group) may still send it to a thread of the ending guest, and Darwin's default for SIGUSR2 terminates the
+// process (a child died with signal 31 instead of its exit status). The handler ignores it once lx_exiting is set.
 void lx_signal_fini(void) {
-	for (int i = 0; i < 6; i++) sigaction(hosts[i], &old[i], NULL);
+	for (int i = 0; i < 6; i++) if (hosts[i] != KICK) sigaction(hosts[i], &old[i], NULL);
 }
 
 long sys_signal(long nr, struct lx_regs *r, int *handled) {
