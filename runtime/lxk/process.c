@@ -282,12 +282,12 @@ long lx_fork(struct lx_regs *r) {
 
 // ---- vfork: the child runs on the parent's thread and memory until execve or exit ----
 // Linux vfork without CLONE_FILES/CLONE_SIGHAND/CLONE_FS: the child gets its own copy of the fd table, signal
-// actions and cwd, so those are saved here and put back when the parent resumes.
+// actions and cwd. Only the calling thread is suspended: the parent's other threads keep running on the parent's
+// state (Go's netpoller polls its epoll fd while the child closes it at exec), so the child's copies live in this
+// save (struct lx_vview, found through t->vfork) and the process-wide ones are never touched.
 struct vsave {
+	struct lx_vview v;  // first: lx_vview() casts t->vfork
 	uint8_t regs[784], child[784];
-	struct lx_file files[LX_MAXFD];
-	uint8_t acts[LX_SIGACTS_SIZE];
-	char cwd[1024];
 	mode_t um;
 	uint64_t blocked;
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
@@ -308,9 +308,9 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	s->pid = lk_alloc_pid(0);  // caller = the parent (t->vfork not set yet)
 	if (s->pid < 0) { long e = s->pid; free(s); return e; }
 	memcpy(s->regs, r, sizeof s->regs);
-	lx_fd_snapshot(s->files);
-	lx_signal_save(s->acts);
-	snprintf(s->cwd, sizeof s->cwd, "%s", lx_fs_cwd());
+	lx_fd_vfork_copy(s->v.files);  // from the caller's view (an outer vfork child's own, if nested)
+	lx_signal_save(s->v.acts);
+	snprintf(s->v.cwd, sizeof s->v.cwd, "%s", lx_fs_cwd());
 	s->um = umask(0);
 	umask(s->um);
 	s->blocked = t->blocked;
@@ -331,9 +331,8 @@ static void vfork_finish(struct lx_thread *t, int pid) __attribute__((noreturn))
 static void vfork_finish(struct lx_thread *t, int pid) {
 	struct vsave *s = t->vfork;
 	t->vfork = s->prev;
-	lx_fd_restore(s->files);
-	lx_signal_load(s->acts);
-	lx_fs_set_cwd(s->cwd);
+	lx_fd_vfork_drop(s->v.files);
+	// shortcut: umask is the host's, process-wide: a child's umask() is seen by the parent's other threads until here
 	umask(s->um);
 	t->blocked = s->blocked;
 	struct lx_regs *p = (struct lx_regs *)s->regs;
@@ -354,7 +353,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], ch
 	if (e) return e;
 	if (stat(hp, &st)) return lx_err(errno);
 	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
-	lx_fd_exec();  // O_CLOEXEC fds do not reach the new image (the parent's table comes back from the save)
+	lx_fd_exec();  // the child's own table: O_CLOEXEC fds do not reach the new image
 	lx_signal_exec();
 	long pid = spawn_image(NULL, path, argv, envp, ((struct vsave *)t->vfork)->pid);
 	if (pid < 0) return pid;

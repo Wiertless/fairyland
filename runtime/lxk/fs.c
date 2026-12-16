@@ -18,14 +18,15 @@
 
 static char root[1024];  // realpath of cfg->root, no trailing slash
 static size_t rootlen;
-static char gcwd[1024] = "/";  // guest cwd
+static char gcwd_[1024] = "/";  // guest cwd (the process's; a vfork child has its own, lxk.h struct lx_vview)
+static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : gcwd_; }
 static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
-	strcpy(gcwd, "/");
+	strcpy(gcwd_, "/");
 	ctty = 0;
 }
 
@@ -154,13 +155,13 @@ static long chown_meta(int fd, const char *hp, int nofollow, long uid, long gid)
 
 static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
 	char base[1024];
-	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", gcwd);
+	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", cwdp());
 	else if (lx_fd_tty((int)dirfd) == LX_DEV_PROCDIR) { if (lx_proc_dirpath(lx_fd_host((int)dirfd), base, sizeof base)) return -9; }
 	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
 	return resolve(base, g, follow, host, cap);
 }
 
-const char *lx_fs_cwd(void) { return gcwd; }
+const char *lx_fs_cwd(void) { return cwdp(); }
 
 int lx_fs_set_cwd(const char *g) {
 	char hp[1200];
@@ -168,7 +169,7 @@ int lx_fs_set_cwd(const char *g) {
 	if (rc) return rc;
 	if (chdir(hp)) return (int)lx_err(errno);
 	const char *gg = lx_guest_of_host(hp);
-	snprintf(gcwd, sizeof gcwd, "%s", gg ? gg : "/");
+	snprintf(cwdp(), sizeof gcwd_, "%s", gg ? gg : "/");
 	return 0;
 }
 
@@ -403,9 +404,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 17: {  // getcwd
-		size_t n = strlen(gcwd) + 1;
+		size_t n = strlen(cwdp()) + 1;
 		if (n > A(1)) return -34;
-		memcpy((void *)A(0), gcwd, n);
+		memcpy((void *)A(0), cwdp(), n);
 		return (long)n;
 	}
 	case 49: {  // chdir
@@ -413,16 +414,16 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;
-		if (chdir(hp)) return lx_err(errno);
+		if (!lx_vview() && chdir(hp)) return lx_err(errno);  // host cwd is process-wide: not for a vfork child
 		const char *g = lx_guest_of_host(hp);
-		snprintf(gcwd, sizeof gcwd, "%s", g ? g : "/");
+		snprintf(cwdp(), sizeof gcwd_, "%s", g ? g : "/");
 		return 0;
 	}
 	case 50: {  // fchdir
 		char g[1024];
 		if (fd_guest_dir(H(0), g, sizeof g)) return -9;
-		if (fchdir(H(0))) return lx_err(errno);
-		snprintf(gcwd, sizeof gcwd, "%s", g);
+		if (!lx_vview() && fchdir(H(0))) return lx_err(errno);
+		snprintf(cwdp(), sizeof gcwd_, "%s", g);
 		return 0;
 	}
 	case 34: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc; RET(mkdir(hp, (mode_t)A(2)));

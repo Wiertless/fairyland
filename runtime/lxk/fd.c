@@ -8,15 +8,18 @@
 #include <pthread.h>
 #include <unistd.h>
 
-struct lx_file lx_files[LX_MAXFD];
+static struct lx_file files_[LX_MAXFD];  // the process's table
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+struct lx_vview *lx_vview(void) { struct lx_thread *t = lx_self(); return t ? t->vfork : NULL; }
+struct lx_file *lx_ftab(void) { struct lx_vview *v = lx_vview(); return v ? v->files : files_; }
+
 void lx_fd_init(const int stdio[3], int tty_mask) {
-	for (int i = 0; i < LX_MAXFD; i++) lx_files[i] = (struct lx_file){.host = -1};
+	for (int i = 0; i < LX_MAXFD; i++) files_[i] = (struct lx_file){.host = -1};
 	for (int i = 0; i < 3; i++) {
 		if (stdio[i] < 0) continue;
 		int h = fcntl(stdio[i], F_DUPFD_CLOEXEC, 3);
-		lx_files[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1};
+		files_[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1};
 	}
 }
 
@@ -71,27 +74,24 @@ void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory stream
 	pthread_mutex_unlock(&lock);
 }
 
-// The parent keeps its own entries (moved to out): its other threads may sit in poll/read on those host fds,
-// and Darwin does not wake a poll whose fd gets closed. The vfork child works on dups.
-void lx_fd_snapshot(struct lx_file *out) {
+// The vfork child works on dups: the parent's other threads keep using (and polling) the parent's entries.
+void lx_fd_vfork_copy(struct lx_file *out) {
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < LX_MAXFD; i++) {
-		out[i] = lx_files[i];
-		if (out[i].host >= 0)
-			lx_files[i] = (struct lx_file){.host = fcntl(out[i].host, F_DUPFD_CLOEXEC, 3),
-			                               .cloexec = out[i].cloexec, .tty = out[i].tty};
-	}
+	struct lx_file *f = lx_files;
+	for (int i = 0; i < LX_MAXFD; i++)
+		out[i] = f[i].host < 0 ? (struct lx_file){.host = -1}
+		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty};
 	pthread_mutex_unlock(&lock);
 }
 
-void lx_fd_restore(struct lx_file *in) {
+void lx_fd_vfork_drop(struct lx_file *in) {
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < LX_MAXFD; i++) { release(&lx_files[i]); lx_files[i] = in[i]; }
+	for (int i = 0; i < LX_MAXFD; i++) if (in[i].host >= 0) release(&in[i]);
 	pthread_mutex_unlock(&lock);
 }
 
 void lx_fd_fini(void) {
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < LX_MAXFD; i++) if (lx_files[i].host >= 0) release(&lx_files[i]);
+	for (int i = 0; i < LX_MAXFD; i++) if (files_[i].host >= 0) release(&files_[i]);
 	pthread_mutex_unlock(&lock);
 }
