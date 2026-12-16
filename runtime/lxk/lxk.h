@@ -145,6 +145,7 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
                const char *path);  // -> address or -errno
 long lx_vm_unmap(uint64_t addr, uint64_t len);
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
+long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on private anonymous memory
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 uint64_t lx_vm_size(void);

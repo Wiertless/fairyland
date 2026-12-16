@@ -69,6 +69,7 @@ t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^timers ok$'      /opt/lxtest/timers
 t '^cputime ok$'     /opt/lxtest/cputime
+t '^madvise ok$'     /opt/lxtest/madvise
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^procfs ok$'      /opt/lxtest/procfs

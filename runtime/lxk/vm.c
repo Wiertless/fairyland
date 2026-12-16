@@ -288,6 +288,30 @@ void lx_vm_add_dead(uint64_t s, uint64_t e) {
 	pthread_mutex_unlock(&lock);
 }
 
+// madvise(MADV_DONTNEED): a private anonymous page reads as zero afterwards (Go's heap scavenger relies on it;
+// Darwin's MADV_DONTNEED keeps the data). Fresh anonymous memory replaces it, which also gives the RAM back. A page
+// of the fork image (LX_SPARSE_IMG) is zeroed in place instead: fork would otherwise copy the image's old data in.
+long lx_vm_dontneed(uint64_t addr, uint64_t len) {
+	if (addr & (PG - 1)) return -22;
+	uint64_t end = addr + ROUND(len);
+	if (end < addr) return -22;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < lx_nvma; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		uint64_t s = v->start > addr ? v->start : addr, e = v->end < end ? v->end : end;
+		if (s >= e || v->kind != LX_VMA_ANON) continue;  // shared memory keeps its data, as on Linux
+		if (v->sparse == LX_SPARSE_ZERO) {
+			if (mmap((void *)s, e - s, v->prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED)
+				LOG("[lxk] madvise: remap %#llx+%#llx: %s", (unsigned long long)s, (unsigned long long)(e - s), strerror(errno));
+		} else if (v->sparse == LX_SPARSE_IMG && (v->prot & PROT_WRITE)) {
+			memset((void *)s, 0, e - s);
+		}
+		// shortcut: private file mappings keep their data (Linux re-reads the file); add it if a guest needs it
+	}
+	pthread_mutex_unlock(&lock);
+	return 0;
+}
+
 const struct lx_vma *lx_vm_find(uint64_t addr) {
 	for (int i = 0; i < lx_nvma; i++) if (addr >= lx_vmas[i].start && addr < lx_vmas[i].end) return &lx_vmas[i];
 	return NULL;
