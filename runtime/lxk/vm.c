@@ -279,6 +279,7 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 		if (keep_hi < lx_arena_hi) unmap_range(keep_hi, lx_arena_hi);
 	} else unmap_range(lx_arena_lo, lx_arena_hi);
 	pthread_mutex_unlock(&lock);
+	lx_jit_reset();
 }
 
 void lx_vm_add_dead(uint64_t s, uint64_t e) {

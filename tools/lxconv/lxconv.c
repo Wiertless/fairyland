@@ -1842,3 +1842,37 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 	int r = convert(in, n, opts, out, outn, stats, 1);  // -2: no hole needed or it is too small
 	return r == -2 ? convert(in, n, opts, out, outn, stats, 0) : r;
 }
+
+// ---- JIT output (lxk JIT mode, docs/JIT.md §3.2) ------------------------------------------------------------
+
+int lxconv_patch_jit(uint32_t *rw, uint64_t va, size_t n, struct lxconv_stubpool *p) {
+	if (!b_ok(va, p->va) || !b_ok(va, p->va + 4 * p->cap) || !b_ok(va + 4 * n, p->va) || !b_ok(va + 4 * n, p->va + 4 * p->cap))
+		return -1;
+	struct lxconv_opts o = {.target = p->target};
+	uint32_t buf[16];
+	struct ctx c = {.o = &o, .stub = buf, .capstub = 16};  // never grows: no allocation (called from fault handlers)
+	int k = 0;
+	for (size_t i = 0; i < n; i++) {
+		uint32_t w = rw[i];
+		int kind = w == 0xD4000001u ? 1 : (w & 0xFFFFFFE0u) == 0xD53BD040u ? 2 : (w & 0xFFFFFFE0u) == 0xD51BD040u ? 3 : 0;
+		if (!kind) continue;
+		uint64_t site = va + 4 * i, mask = p->nkeys - 1, h = ((site >> 2) * 0x9E3779B97F4A7C15ull >> 32) & mask;
+		while (p->keys[h].site && !(p->keys[h].site == site && p->keys[h].word == w)) h = (h + 1) & mask;
+		if (!p->keys[h].site) {  // a new stub; a site rewritten with the same word reuses its old one
+			if (p->used + 16 > p->cap || 2 * (p->nfilled + 1) > p->nkeys) return -1;
+			c.stub_base = p->va + 4 * p->used;
+			c.nstub = 0;
+			if (kind == 1) stub_svc(&c, site + 4);
+			else if (kind == 2) stub_mrs_tp(&c, (int)(w & 31), site + 4);
+			else stub_msr_tp(&c, (int)(w & 31), site + 4);
+			if (c.nfix) { free(c.fix); return -1; }  // not reached: the range check above
+			memcpy(p->rw + p->used, buf, 4 * c.nstub);
+			p->keys[h].site = site; p->keys[h].word = w; p->keys[h].at = (uint32_t)p->used;
+			p->used += c.nstub;
+			p->nfilled++;
+		}
+		rw[i] = enc_b(site, p->va + 4 * p->keys[h].at);
+		k++;
+	}
+	return k;
+}

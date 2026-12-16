@@ -37,4 +37,20 @@ int lxconv_convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 // change output. Converted (and wrapped) images are cached under it; a new key = reconvert.
 void lxconv_cache_key(const uint8_t *in, size_t n, const struct lxconv_opts *opts, char out[65]);
 
+// JIT mode (docs/JIT.md §3.2): stubs for guest code generated at run time live in a pool the runtime owns.
+struct lxconv_stubkey { uint64_t site; uint32_t word, at; };
+struct lxconv_stubpool {
+	uint32_t *rw;                 // writable view of the pool
+	uint64_t va;                  // where the pool executes; every patched site must be within ±128 MiB of all of it
+	size_t cap, used;             // pool size and words used
+	int target;                   // LX_TARGET_* (stub shapes as in lxconv_convert)
+	struct lxconv_stubkey *keys;  // nkeys zeroed slots (a power of 2), caller-allocated: stubs by (site, word)
+	size_t nkeys, nfilled;
+};
+// Patches svc #0 and mrs/msr tpidr_el0 (exact encodings) in the n words at va, reading and writing them through rw
+// (an alias of va), into `b stub`; stubs go to pool. A site seen before with the same word gets its old stub back.
+// x18 is not rewritten (data in JIT code makes operand matches unsafe). Allocates nothing (safe in a fault handler).
+// Returns sites patched, -1 if the pool is full or out of branch range (sites before that one are patched).
+int lxconv_patch_jit(uint32_t *rw, uint64_t va, size_t n, struct lxconv_stubpool *pool);
+
 #endif

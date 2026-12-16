@@ -13,6 +13,7 @@ spikes/app/Vendor/
 *.core
 tools/lxconv/lxconv
 tools/lxconv/*.o
+tools/lxconv/test/jitpatch
 runtime/harness/lxharness
 .claude/settings.local.json
 spikes/app/Sources/FairySpikes/Resources/

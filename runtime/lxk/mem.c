@@ -29,6 +29,10 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			return a;
 		}
 		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
+		// JIT mode: anonymous PROT_EXEC, and anything MAP_FIXED into the window, comes from the window
+		if (lx_jit_on && (fl & L_MAP_ANON) && ((prot & PROT_EXEC) || (fixed && lx_jit_owns(addr, len))))
+			return lx_jit_mmap(addr, len, prot, fixed);
+		if (fixed && lx_jit_owns(addr, len)) return -22;  // shortcut: no file mappings in the JIT window
 		if (prot & PROT_EXEC) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode
 			return lx_map_exec(fd, addr, len, off, fixed);
@@ -40,11 +44,12 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 215: {
 		// musl's __unmapself unmaps the running thread's stack, then exits: the svc stub still needs that stack.
+		if (lx_jit_owns(addr, len)) return lx_jit_unmap(addr, len);
 		struct lx_thread *t = lx_self();
 		if (t != lx_main_thread && r->sp >= addr && r->sp - addr < len) { t->unmap_addr = addr; t->unmap_len = len; return 0; }
 		return lx_vm_unmap(addr, len);
 	}
-	case 226: return lx_vm_protect(addr, len, prot);
+	case 226: return lx_jit_owns(addr, len) ? lx_jit_protect(addr, len, prot) : lx_vm_protect(addr, len, prot);
 	case 233: return 0;    // madvise: advisory
 	case 214: return -12;  // brk: ENOMEM, musl falls back to mmap
 	case 216:  // mremap: ENOMEM (callers fall back to copy). As Linux, EFAULT for a range that isn't mapped: node

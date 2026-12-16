@@ -102,6 +102,42 @@ static int prepare_root(spike_log_fn log, const char *docs, const char *lib, cha
 	return 0;
 }
 
+// Runs one guest command with its stdout/stderr captured into buf (Library/fairyland/out.txt); returns lxk_run's status.
+static int run_captured(const struct lxk_config *cfg, char *const argv[], char *const envp[], const char *lib, char *buf,
+                        size_t cap, double *dt) {
+	char out[1024];
+	snprintf(out, sizeof out, "%s/fairyland/out.txt", lib);
+	int o = open(out, O_RDWR | O_CREAT | O_TRUNC, 0644), s1 = dup(1), s2 = dup(2);
+	fflush(stdout); fflush(stderr);
+	dup2(o, 1); dup2(o, 2);
+	double t0 = now();
+	int st = lxk_run(cfg, argv, envp);
+	*dt = now() - t0;
+	dup2(s1, 1); dup2(s2, 2); close(s1); close(s2);
+	ssize_t k = pread(o, buf, cap - 1, 0);
+	close(o);
+	buf[k > 0 ? k : 0] = 0;
+	return st;
+}
+
+// JIT: lxk JIT mode (docs/JIT.md phase 2) runs /opt/lxtest/jit with a 64 MiB window. lxk logs "JIT WAITING who=lxk
+// pid=N" and waits 60 s for spikes/jit/jitbroker.py (spikes/jit/run_jit.sh attaches it).
+void spike_jit(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
+	char root[1024], cache[1024], buf[8192];
+	if (prepare_root(log, docs, lib, root, cache)) return;
+	struct lx_signer s;
+	memcpy(&s, ss, sizeof s);
+	lxproc_host_init(lib, docs);
+	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn, .jit_mib = 64};
+	// via sh: an unconverted test (pushed to Documents/lxtest) is converted when it is exec'd; exec keeps this process
+	char *envp[] = {"PATH=/usr/bin:/bin", "HOME=/root", NULL}, *argv[] = {"/bin/sh", "-c", "exec /opt/lxtest/jit", NULL};
+	double dt;
+	int st = run_captured(&cfg, argv, envp, lib, buf, sizeof buf, &dt);
+	log("JIT %s /opt/lxtest/jit (status %d, %.0f ms)", st == 0 && strstr(buf, "jit ok") ? "PASS" : "FAIL", st, dt * 1000);
+	log("   out: %.4000s", buf);
+	log("JIT done");
+}
+
 void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
 	char root[1024], cache[1024], tmp[1024];
 	(void)tmp;
@@ -154,20 +190,10 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 		{"^ok 1 2$", {"/bin/sh", "-c", "(echo ok; echo 1) | (read a; read b; echo $a $b 2)"}},
 	};
 	int pass = 0, total = (int)(sizeof T / sizeof *T);
-	char out[1024];
-	snprintf(out, sizeof out, "%s/fairyland/out.txt", lib);
 	for (int i = 0; i < total; i++) {
-		int o = open(out, O_RDWR | O_CREAT | O_TRUNC, 0644), s1 = dup(1), s2 = dup(2);
-		fflush(stdout); fflush(stderr);
-		dup2(o, 1); dup2(o, 2);
-		double t0 = now();
-		int st = lxk_run(&cfg, (char *const *)T[i].argv, envp);
-		double dt = now() - t0;
-		dup2(s1, 1); dup2(s2, 2); close(s1); close(s2);
-		char buf[8192] = "";
-		ssize_t k = pread(o, buf, sizeof buf - 1, 0);
-		close(o);
-		buf[k > 0 ? k : 0] = 0;
+		char buf[8192];
+		double dt;
+		int st = run_captured(&cfg, (char *const *)T[i].argv, envp, lib, buf, sizeof buf, &dt);
 		regex_t re;
 		regcomp(&re, T[i].want, REG_EXTENDED | REG_NEWLINE | REG_NOSUB);
 		int ok = st == 0 && !regexec(&re, buf, 0, NULL, 0);

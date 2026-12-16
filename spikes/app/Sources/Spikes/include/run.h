@@ -3,7 +3,7 @@
 #include "spikes.h"
 
 typedef void (*spike_sink_fn)(const char *line);
-enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM, SPIKE_LXCHILD, SPIKE_BENCH, SPIKE_TXM, SPIKE_S11 };
+enum spike_id { SPIKE_S1, SPIKE_S2, SPIKE_S2M, SPIKE_S3A, SPIKE_S3B, SPIKE_S3C, SPIKE_S5, SPIKE_S7, SPIKE_S6, SPIKE_S9, SPIKE_S4, SPIKE_M2, SPIKE_TERM, SPIKE_LXCHILD, SPIKE_BENCH, SPIKE_TXM, SPIKE_S11, SPIKE_JIT };
 
 void spike_log_init(const char *path, spike_sink_fn fn);
 void spike_note(const char *msg);

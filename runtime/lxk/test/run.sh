@@ -35,6 +35,9 @@ t '^inotify ok$'           /opt/lxtest/inotify
 t '^spalign ok$'           /opt/lxtest/spalign
 t '^redzone ok$'           /opt/lxtest/redzone
 t '^vdso ok$'              /opt/lxtest/vdso
+# JIT mode (docs/JIT.md): off by default (anonymous PROT_EXEC -> EACCES); LXK_JIT=MiB gives the process a JIT window
+t '^jit off$'              /opt/lxtest/jit
+export LXK_JIT=16; t '^jit ok$' /opt/lxtest/jit; unset LXK_JIT
 # GL/EGL thunks -> host ANGLE (macOS build in $LXK_ANGLE, see lxkrun.c); skipped without it
 if [ -n "${LXK_ANGLE:-}" ]; then t '^gles ok' /opt/lxtest/gles; printf '%s\n' "$got" | head -1
   t '^gbm ok' /opt/lxtest/gbm; printf '%s\n' "$got" | head -1  # GPU <-> dma-buf zero-copy (gbm + EGL dma-buf import)
