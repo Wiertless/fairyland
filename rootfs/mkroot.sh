@@ -19,7 +19,7 @@ sh "$here/../gfx/build.sh" "$work/root"  # GL/EGL thunks -> /usr/lib/fairyland (
 # FAIRY_PKGS="pkg ...": install aarch64 packages from the pinned release's repositories with an x86_64 Alpine apk
 # (docker; package scripts are skipped: they would run aarch64 code). Converted below like everything else.
 if [ -n "${FAIRY_PKGS:-}" ]; then
-  docker run --rm -v "$work/root:/mnt" "alpine:${VER%.*}" sh -c "apk --root /mnt --arch aarch64 --no-scripts \
+  docker run --rm -v "$work/root:/mnt" "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "apk --root /mnt --arch aarch64 --no-scripts \
     --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
     && chown -R $(id -u):$(id -g) /mnt"
 fi
