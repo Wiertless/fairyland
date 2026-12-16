@@ -187,6 +187,7 @@ long lxk_syscall(struct lx_regs *r) {
 	}
 	if (!v && (nr == 49 || nr == 50)) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes
 	if (v == -32 && (nr == 64 || nr == 66 || nr == 68)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
+	lx_check_exiting(t);  // the guest ended while this call blocked: leave, do not return into a torn-down process
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
 	return v;
 }
@@ -222,6 +223,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	status = -1;
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) lxk_enter(sp, entry);
+	lx_threads_stop();
 	lx_signal_fini();
 	lx_fd_fini();
 	main_thr.host = NULL;
@@ -271,6 +273,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
 		lxk_resume_q(&regs.r);
 	}
+	lx_threads_stop();  // before the fd table and the kernel connection go
 	lx_signal_fini();
 	lx_fd_fini();
 	// tell the server now (a leaked dup of our connection elsewhere would hide its close): it forgets us and a
