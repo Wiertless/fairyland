@@ -152,7 +152,8 @@ void lx_vm_add_dead(uint64_t start, uint64_t end);
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
 void lx_net_resolv_conf(void);
-void lx_conv_maybe(const char *host_path);
+int lx_conv_maybe(const char *host_path);  // 0, or -ENOEXEC (-8) if it is an ELF that cannot be converted
+int lx_conv_failed_fd(int fd);             // the open file is marked as failed to convert
 int lx_thread_others(void);
 int lx_children_pending(void);
 void lx_kernel_client_fini(void);

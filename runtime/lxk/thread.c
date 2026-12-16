@@ -75,7 +75,7 @@ static int exec_prepare(char **path, char ***av, char *hp, size_t cap) {
 		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
 		if (stat(hp, &st)) return (int)lx_err(errno);
 		if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
-		lx_conv_maybe(hp);
+		if ((e = lx_conv_maybe(hp))) return e;
 		char head[256] = {0};
 		int fd = open(hp, O_RDONLY | O_CLOEXEC);
 		if (fd < 0) return (int)lx_err(errno);
