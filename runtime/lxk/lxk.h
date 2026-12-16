@@ -11,14 +11,14 @@
 // Guest register frame saved by lxk_entry (see lxk.c). x[16], x[30] hold the guest's values.
 struct lx_regs {
 	uint64_t x[31];
-	uint64_t sp, nzcv, pad;  // pad = svc stub return address (its `ldp x16, x30, [sp], #16`)
+	uint64_t sp, nzcv, pad;  // pad = svc stub return address (its `ldp x16, x30, [sp], #LX_STUB_SP`)
 	// followed in memory by q0-q31 (512 bytes), saved by lxk_entry
 };
 #define LX_REGS_V(r) ((uint8_t *)(r) + sizeof(struct lx_regs))
 
 struct lx_thread {
 	uint64_t x18, tp, syscall, pad[5];  // ABI prefix: lx_abi.h, read by signed stubs
-	// pad[0] = kstack: top of the host stack lxk_entry runs lxk's C code on (lx_set_kstack); 0 = the guest's
+	// pad[0] = kstack: top of the host stack lxk_entry runs on (lx_set_kstack); set before any guest code
 	// pad[1] = the frame lx_restore is loading (until the next syscall): repairs a zeroed x18 (signal.c)
 	// pad[2] = lx_vdso_clock_gettime, called by the guest vDSO's trampoline (load.c; offset LX_THREAD_VDSO)
 	// pad[3] = lx_gl_tab: host GL/EGL functions for the guest thunk libraries (gl.c; lx_abi.h LX_THREAD_GL)

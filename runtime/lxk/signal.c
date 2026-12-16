@@ -4,7 +4,7 @@
 //  A. host signal while the thread runs guest code (fault, or the KICK signal another thread sent): the host
 //     handler builds the frame and rewrites its own ucontext so the kernel "returns" into the guest handler.
 //  B. at syscall return (lxk_syscall): the interrupted state is "just returned from the svc stub's call", i.e.
-//     pc = the stub's `ldp x16, x30` with sp 16 below the guest sp; lx_restore jumps into the handler.
+//     pc = the stub's `ldp x16, x30` with sp LX_STUB_SP below the guest sp; lx_restore jumps into the handler.
 //  C. rt_sigreturn with more signals pending: chain into the next handler instead of resuming.
 // Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
 #include "lxk.h"
@@ -172,10 +172,6 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	uint64_t sp = in->sp;
 	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
 	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
-	// Paths B/C run this on the guest stack itself (lxk's C frames sit just below the guest sp): the frame must
-	// go below them, or writing it overwrites the code that is writing it.
-	uint64_t here = (uint64_t)__builtin_frame_address(0);
-	if (here < sp && sp - here < (64ull << 20) && lx_vm_find(here) == lx_vm_find(sp - 1)) sp = here - 1024;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
 	fill_info(&f->info, sig);  // si_pid/si_uid (0) for kill, timer fields for SI_TIMER
 	if (code > 0) { f->info.code = code; f->info.a = addr; f->info.b = 0; }  // fault: si_addr
@@ -212,8 +208,8 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	in.fault_address = 0;
 	memcpy(in.regs, r->x, sizeof in.regs);
 	in.regs[0] = (uint64_t)v;
-	in.sp = r->sp - 16;  // stub still has the guest's x16/x30 pushed
-	in.pc = r->pad;      // the stub's `ldp x16, x30, [sp], #16`
+	in.sp = r->sp - LX_STUB_SP;  // stub still has the guest's x16/x30 pushed
+	in.pc = r->pad;              // the stub's `ldp x16, x30, [sp], #LX_STUB_SP`
 	uint64_t fpsr, fpcr;
 	__asm__ volatile("mrs %0, fpsr\n mrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
 	in.pstate = r->nzcv;

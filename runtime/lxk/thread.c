@@ -354,10 +354,11 @@ static long sys_clone(struct lx_regs *r) {
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
 	if (flags & CLONE_PARENT_SETTID) *(int32_t *)ptid = t->tid;
 	if (flags & CLONE_CHILD_SETTID) *(int32_t *)ctid = t->tid;
-	// Child: same registers, x0 = 0, sp = newsp. The stub pops guest x16/x30 from [sp] first, so push them.
+	// Child: same registers, x0 = 0, sp = newsp. The stub pops guest x16/x30 from [sp] first, so push them where
+	// the stub does (LX_STUB_SP below): Go's runtime·clone keeps m/g/fn at newsp-8..-32 across the child's svc.
 	s->regs = *r;
 	s->regs.x[0] = 0;
-	uint64_t *top = (uint64_t *)newsp - 2;
+	uint64_t *top = (uint64_t *)(newsp - LX_STUB_SP);
 	top[0] = r->x[16];
 	top[1] = r->x[30];
 	s->regs.sp = (uint64_t)top;

@@ -33,6 +33,7 @@ t '^input ok$'             /opt/lxtest/input
 t '^events ok$'            /opt/lxtest/events
 t '^inotify ok$'           /opt/lxtest/inotify
 t '^spalign ok$'           /opt/lxtest/spalign
+t '^redzone ok$'           /opt/lxtest/redzone
 t '^vdso ok$'              /opt/lxtest/vdso
 # GL/EGL thunks -> host ANGLE (macOS build in $LXK_ANGLE, see lxkrun.c); skipped without it
 if [ -n "${LXK_ANGLE:-}" ]; then t '^gles ok' /opt/lxtest/gles; printf '%s\n' "$got" | head -1

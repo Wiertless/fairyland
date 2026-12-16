@@ -49,47 +49,50 @@ int lxk_claim_slot(void) {
 // (delivered at the next syscall return), never as guest code.
 //
 // lxk_entry: called by svc stubs with x16 = lx_thread*, x30 = stub return, guest x0-x8 live, guest x16/x30 at
-// [sp]/[sp+8], guest sp = sp + 16. Saves x0-x30, sp, nzcv (struct lx_regs) and q0-q31 (C code may clobber the
-// upper halves of v8-v15 too), calls lxk_syscall, returns x0 with everything else restored from the frame.
+// [sp]/[sp+8], guest sp = sp + LX_STUB_SP. Runs entirely on the lxk stack (lx_thread.pad[0], set before any guest
+// code runs: lxk_run, lxk_fork_child, thread_main): Linux never writes below a guest's sp, and guest stacks can be
+// tiny (goroutines). Saves x0-x30, sp, nzcv (struct lx_regs) and q0-q31 (C code may clobber the upper halves of
+// v8-v15 too) there, calls lxk_syscall, returns x0 with everything else restored from the frame. The guest sp may
+// be misaligned (lxconv could not tell): it is only read through x9, never used as a base.
 // lxk_enter(sp, pc): first jump into a guest image. lxk_resume(r): resume at the stub return with registers r
 // (new threads). lx_restore(sc): load a full Linux arm64 sigcontext (x0-x30, sp, pc, nzcv, fpsimd) and jump;
 // x18 (host-only, guests use the virtual one) carries the address.
 #define FRAME "784"  // sizeof(struct lx_regs) + 512
+#define STR_(x) #x
+#define STR(x) STR_(x)
 __asm__(
 	".text\n.p2align 2\n.globl _lx_asm_begin\n_lx_asm_begin:\n"
 	".globl _lxk_entry\n_lxk_entry:\n"
-	"  sub sp, sp, #" FRAME "\n"
-	"  stp x0, x1, [sp, #0]\n  stp x2, x3, [sp, #16]\n  stp x4, x5, [sp, #32]\n  stp x6, x7, [sp, #48]\n"
-	"  stp x8, x9, [sp, #64]\n  stp x10, x11, [sp, #80]\n  stp x12, x13, [sp, #96]\n  stp x14, x15, [sp, #112]\n"
-	"  ldr x9, [sp, #" FRAME "]\n  stp x9, x17, [sp, #128]\n"            // guest x16 from the stub's push
-	"  stp x18, x19, [sp, #144]\n  stp x20, x21, [sp, #160]\n  stp x22, x23, [sp, #176]\n"
-	"  stp x24, x25, [sp, #192]\n  stp x26, x27, [sp, #208]\n  stp x28, x29, [sp, #224]\n"
-	"  ldr x9, [sp, #(" FRAME " + 8)]\n  str x9, [sp, #240]\n"          // guest x30
-	"  add x9, sp, #(" FRAME " + 16)\n  str x9, [sp, #248]\n"           // guest sp
-	"  mrs x9, nzcv\n  stp x9, x30, [sp, #256]\n"                     // nzcv, stub return
-	"  add x9, sp, #272\n"
+	"  ldr x16, [x16, #24]\n  sub x16, x16, #" FRAME "\n"            // lx_thread.pad[0]: lxk stack top
+	"  stp x0, x1, [x16, #0]\n  stp x2, x3, [x16, #16]\n  stp x4, x5, [x16, #32]\n  stp x6, x7, [x16, #48]\n"
+	"  stp x8, x9, [x16, #64]\n  stp x10, x11, [x16, #80]\n  stp x12, x13, [x16, #96]\n  stp x14, x15, [x16, #112]\n"
+	"  mov x9, sp\n  ldp x10, x11, [x9]\n"                              // guest x16, x30 from the stub's push
+	"  stp x10, x17, [x16, #128]\n"
+	"  stp x18, x19, [x16, #144]\n  stp x20, x21, [x16, #160]\n  stp x22, x23, [x16, #176]\n"
+	"  stp x24, x25, [x16, #192]\n  stp x26, x27, [x16, #208]\n  stp x28, x29, [x16, #224]\n"
+	"  add x9, x9, #" STR(LX_STUB_SP) "\n  stp x11, x9, [x16, #240]\n"   // guest x30, guest sp
+	"  mrs x9, nzcv\n  stp x9, x30, [x16, #256]\n"                     // nzcv, stub return
+	"  add x9, x16, #272\n"
 	"  stp q0, q1, [x9, #0]\n  stp q2, q3, [x9, #32]\n  stp q4, q5, [x9, #64]\n  stp q6, q7, [x9, #96]\n"
 	"  stp q8, q9, [x9, #128]\n  stp q10, q11, [x9, #160]\n  stp q12, q13, [x9, #192]\n  stp q14, q15, [x9, #224]\n"
 	"  stp q16, q17, [x9, #256]\n  stp q18, q19, [x9, #288]\n  stp q20, q21, [x9, #320]\n  stp q22, q23, [x9, #352]\n"
 	"  stp q24, q25, [x9, #384]\n  stp q26, q27, [x9, #416]\n  stp q28, q29, [x9, #448]\n  stp q30, q31, [x9, #480]\n"
-	"  mov x0, sp\n  mov x29, sp\n"
-	"  ldr x9, [x16, #24]\n  cbz x9, 1f\n"                          // lx_thread.pad[0]: lxk stack top
-	"  mov x10, sp\n  mov sp, x9\n  stp x10, x30, [sp, #-16]!\n"     // C code on the lxk stack
-	"  bl _lxk_syscall\n  ldp x10, x30, [sp], #16\n  mov sp, x10\n  b 2f\n"
-	"1:  bl _lxk_syscall\n"
-	"2:  str x0, [sp, #0]\n"
+	"  mov sp, x16\n  mov x0, sp\n  mov x29, sp\n"
+	"  bl _lxk_syscall\n"
+	"  str x0, [sp, #0]\n"
 	"  add x9, sp, #272\n"
 	"  ldp q0, q1, [x9, #0]\n  ldp q2, q3, [x9, #32]\n  ldp q4, q5, [x9, #64]\n  ldp q6, q7, [x9, #96]\n"
 	"  ldp q8, q9, [x9, #128]\n  ldp q10, q11, [x9, #160]\n  ldp q12, q13, [x9, #192]\n  ldp q14, q15, [x9, #224]\n"
 	"  ldp q16, q17, [x9, #256]\n  ldp q18, q19, [x9, #288]\n  ldp q20, q21, [x9, #320]\n  ldp q22, q23, [x9, #352]\n"
 	"  ldp q24, q25, [x9, #384]\n  ldp q26, q27, [x9, #416]\n  ldp q28, q29, [x9, #448]\n  ldp q30, q31, [x9, #480]\n"
 	"  ldp x9, x30, [sp, #256]\n  msr nzcv, x9\n"
+	"  ldr x16, [sp, #248]\n  sub x16, x16, #" STR(LX_STUB_SP) "\n"     // back to the stub's push
 	"  ldp x0, x1, [sp, #0]\n  ldp x2, x3, [sp, #16]\n  ldp x4, x5, [sp, #32]\n  ldp x6, x7, [sp, #48]\n"
 	"  ldp x8, x9, [sp, #64]\n  ldp x10, x11, [sp, #80]\n  ldp x12, x13, [sp, #96]\n  ldp x14, x15, [sp, #112]\n"
 	"  ldr x17, [sp, #136]\n"
 	"  ldp x19, x20, [sp, #152]\n  ldp x21, x22, [sp, #168]\n  ldp x23, x24, [sp, #184]\n"
 	"  ldp x25, x26, [sp, #200]\n  ldp x27, x28, [sp, #216]\n  ldr x29, [sp, #232]\n"
-	"  add sp, sp, #" FRAME "\n  ret\n"
+	"  mov sp, x16\n  ret\n"
 	".globl _lxk_enter\n_lxk_enter:\n  mov sp, x0\n  mov x16, x1\n"
 	"  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x29, #0\n  mov x30, #0\n  br x16\n"
 	".globl _lxk_resume_q\n_lxk_resume_q:\n  add x1, x0, #272\n"
