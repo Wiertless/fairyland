@@ -2,7 +2,8 @@
 // buffer's own pages as a Metal texture (lx_mtl_scanout_texture: no-copy MTLBuffer over the shared file, cached per
 // buffer, so a flip is a texture swap), blitted by the GPU into a full-window CAMetalLayer on display-link ticks.
 // Fallback when Metal cannot wrap the file: the frame is copied into an IOSurface (the old path). Hardware keyboard
-// and pointer go back as evdev events (lxk_input_event: 0 keyboard, 1 absolute pointer). The view appears with the
+// and pointer go back as evdev events (lxk_input_event: 0 keyboard, 1 absolute pointer: trackpad/mouse, 2 multitouch
+// touchscreen: fingers and Pencil, protocol B, one slot per UITouch). The view appears with the
 // first frame; its corner button switches between it and the rest of the app.
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -114,24 +115,71 @@ static int linux_key(long hid) {
 		if ((now ^ self.buttons) >> i & 1) lxk_input_event(1, 1, codes[i], (int)(now >> i & 1));
 	self.buttons = now;
 }
-static uint32_t mask_of(UIEvent *e, UITouch *t) {
-	if (t.type != UITouchTypeIndirectPointer) return 1;  // a finger: left button
+static uint32_t mask_of(UIEvent *e) {
 	UIEventButtonMask m = e.buttonMask;
 	return (m & UIEventButtonMaskPrimary ? 1 : 0) | (m & UIEventButtonMaskSecondary ? 2 : 0) | (m & 4 ? 4 : 0);
 }
+static UITouch *pointer_of(NSSet<UITouch *> *touches) {  // the trackpad / mouse touch, if any
+	for (UITouch *t in touches)
+		if (t.type == UITouchTypeIndirectPointer) return t;
+	return nil;
+}
+// Fingers: device 2, multitouch protocol B. Slots hold the UITouch (stable for its lifetime; compared, not retained).
+#define NSLOT 10  // input.c: ABS_MT_SLOT 0..9
+static void *slots[NSLOT];
+static int next_tracking, touching;
+- (void)fingers:(NSSet<UITouch *> *)touches phase:(int)ph {  // 0 began, 1 moved, 2 ended
+	CGSize s = self.bounds.size;
+	int sent = 0;
+	for (UITouch *t in touches) {
+		if (t.type == UITouchTypeIndirectPointer) continue;
+		int i = 0;
+		void *key = (__bridge void *)t;
+		if (ph == 0) while (i < NSLOT && slots[i]) i++;
+		else while (i < NSLOT && slots[i] != key) i++;
+		if (i == NSLOT) continue;  // an 11th finger, or one that began before the view existed
+		lxk_input_event(2, 3, 0x2f, i);  // ABS_MT_SLOT
+		if (ph == 2) {
+			lxk_input_event(2, 3, 0x39, -1);  // ABS_MT_TRACKING_ID: lifted
+			slots[i] = NULL;
+		} else {
+			if (ph == 0) { slots[i] = key; lxk_input_event(2, 3, 0x39, next_tracking++ & 0xffff); }
+			CGPoint p = [t locationInView:self];
+			if (s.width > 0 && s.height > 0) {
+				lxk_input_event(2, 3, 0x35, (int)(fmin(fmax(p.x / s.width, 0), 1) * 32767));   // ABS_MT_POSITION_X
+				lxk_input_event(2, 3, 0x36, (int)(fmin(fmax(p.y / s.height, 0), 1) * 32767));  // ABS_MT_POSITION_Y
+			}
+		}
+		sent = 1;
+	}
+	if (!sent) return;
+	int any = 0;
+	for (int i = 0; i < NSLOT; i++) any |= slots[i] != NULL;
+	if (any != touching) lxk_input_event(2, 1, 0x14a, any);  // BTN_TOUCH
+	touching = any;
+	lxk_input_event(2, 0, 0, 0);
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
 	[self becomeFirstResponder];
-	UITouch *t = touches.anyObject;
+	[self fingers:touches phase:0];
+	UITouch *t = pointer_of(touches);
+	if (!t) return;
 	[self pointerAt:[t locationInView:self]];
-	[self buttonsTo:mask_of(event, t) ?: 1];
+	[self buttonsTo:mask_of(event) ?: 1];
 	lxk_input_event(1, 0, 0, 0);
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-	[self pointerAt:[touches.anyObject locationInView:self]];
+	[self fingers:touches phase:1];
+	UITouch *t = pointer_of(touches);
+	if (!t) return;
+	[self pointerAt:[t locationInView:self]];
 	lxk_input_event(1, 0, 0, 0);
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-	[self pointerAt:[touches.anyObject locationInView:self]];
+	[self fingers:touches phase:2];
+	UITouch *t = pointer_of(touches);
+	if (!t) return;
+	[self pointerAt:[t locationInView:self]];
 	[self buttonsTo:0];
 	lxk_input_event(1, 0, 0, 0);
 }
@@ -172,11 +220,11 @@ static void show_view(void) {  // main thread
 	view.metal.contentsGravity = kCAGravityResizeAspect;
 	view.queue = [view.metal.device newCommandQueue];
 	view.backgroundColor = UIColor.blackColor;
-	view.multipleTouchEnabled = NO;
+	view.multipleTouchEnabled = YES;  // fingers are touchscreen slots
 	[view addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:view action:@selector(hover:)]];
 	UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:view action:@selector(scroll:)];
 	pan.allowedScrollTypesMask = UIScrollTypeMaskAll;
-	pan.allowedTouchTypes = @[];  // trackpad / mouse wheel scrolling only; fingers drag (touches*)
+	pan.allowedTouchTypes = @[];  // trackpad / mouse wheel scrolling only; fingers are touches (touches*)
 	[view addGestureRecognizer:pan];
 	[view addInteraction:[[UIPointerInteraction alloc] initWithDelegate:(id<UIPointerInteractionDelegate>)view]];
 	[win addSubview:view];

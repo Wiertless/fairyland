@@ -1,4 +1,4 @@
-// /dev/input/event0 (keyboard), event1 (pointer): evdev ioctls as libevdev/libinput use them, stat numbers and
+// /dev/input/event0 (keyboard), event1 (pointer), event2 (touchscreen): evdev ioctls as libevdev/libinput use them, stat numbers and
 // the sysfs entries libudev-zero reads. (Event delivery needs the host UI: checked on device.)
 #include <fcntl.h>
 #include <stdio.h>
@@ -24,11 +24,18 @@ struct input_event { long sec, usec; unsigned short type, code; int value; };
 #define REL_X 0
 #define REL_WHEEL 8
 #define BUS_VIRTUAL 6
+#define BTN_TOUCH 0x14a
+#define ABS_MT_SLOT 0x2f
+#define ABS_MT_POSITION_X 0x35
+#define ABS_MT_TRACKING_ID 0x39
+#define INPUT_PROP_DIRECT 1
 #define EVIOCGVERSION _IOR('E', 0x01, int)
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGNAME(len) _IOC(_IOC_READ, 'E', 0x06, len)
 #define EVIOCGBIT(ev, len) _IOC(_IOC_READ, 'E', 0x20 + (ev), len)
 #define EVIOCGABS(a) _IOR('E', 0x40 + (a), int[6])
+#define EVIOCGPROP(len) _IOC(_IOC_READ, 'E', 0x09, len)
+#define EVIOCGMTSLOTS(len) _IOC(_IOC_READ, 'E', 0x0a, len)
 #define EVIOCGRAB _IOW('E', 0x90, int)
 #define EVIOCSCLOCKID _IOW('E', 0xa0, int)
 
@@ -72,6 +79,24 @@ int main(void) {
 	if (f) fclose(f);
 	buf[n] = 0;
 	if (!strstr(buf, "DEVNAME=input/event0")) FAIL("uevent [%s]", buf);
+	// touchscreen: what libevdev/libinput read at open, and the sysfs properties libudev-zero classifies by
+	int t = open("/dev/input/event2", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (t < 0) FAIL("open touch");
+	unsigned char props[8] = {0};
+	if (ioctl(t, EVIOCGPROP(sizeof props), props) < 0 || !TEST(props, INPUT_PROP_DIRECT)) FAIL("touch props");
+	memset(abs, 0, sizeof abs); memset(keys, 0, sizeof keys);
+	if (ioctl(t, EVIOCGBIT(EV_ABS, sizeof abs), abs) < 0 || !TEST(abs, ABS_MT_SLOT) || !TEST(abs, ABS_MT_POSITION_X) ||
+	    !TEST(abs, ABS_MT_TRACKING_ID)) FAIL("touch abs");
+	if (ioctl(t, EVIOCGBIT(EV_KEY, sizeof keys), keys) < 0 || !TEST(keys, BTN_TOUCH) || TEST(keys, BTN_LEFT)) FAIL("touch keys");
+	if (ioctl(t, EVIOCGABS(ABS_MT_SLOT), ai) || ai[2] != 9) FAIL("slots %d", ai[2]);
+	struct { unsigned code; int v[10]; } mt = {ABS_MT_TRACKING_ID, {0}};
+	if (ioctl(t, EVIOCGMTSLOTS(sizeof mt), &mt) || mt.v[0] != -1 || mt.v[9] != -1) FAIL("mtslots %d", mt.v[0]);
+	mt.code = ABS_MT_SLOT;
+	if (ioctl(t, EVIOCGMTSLOTS(sizeof mt), &mt) != -1) FAIL("mtslots slot");
+	f = fopen("/sys/class/input/event2/device/properties", "r");
+	if (!f || !fgets(buf, sizeof buf, f)) FAIL("sysfs props");
+	fclose(f);
+	if (strcmp(buf, "2\n")) FAIL("sysfs props [%s]", buf);
 	printf("input ok\n");
 	return 0;
 }

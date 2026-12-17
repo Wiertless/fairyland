@@ -267,7 +267,7 @@ void lx_events_closed(int host);
 void lx_input_sysfs(void);
 int lx_input_path(const char *g);
 // Feeds an evdev event to /dev/input/eventN readers (host UI; the process that runs lxk_run). n: 0 keyboard,
-// 1 pointer. A frame ends with lxk_input_event(n, 0, 0, 0) (SYN_REPORT).
+// 1 pointer, 2 touchscreen (multitouch protocol B). A frame ends with lxk_input_event(n, 0, 0, 0) (SYN_REPORT).
 void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
