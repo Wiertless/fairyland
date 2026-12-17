@@ -145,7 +145,7 @@ void spike_jit(spike_log_fn log, const struct spike_signer *ss, const char *docs
 		                       "local f = io.open('/proc/self/status') for l in f:lines() do if l:match('^LxkJit') then print(l) end end";
 		char *la[] = {"/bin/sh", "-c", "exec /usr/bin/luajit -e \"$0\"", script, NULL};
 		st = run_captured(&cfg, la, envp, lib, buf, sizeof buf, &dt);
-		log("JIT luajit %s (status %d, %.0f ms)", st == 0 && strstr(buf, "luajit 29999997 on traces") && !strstr(buf, "traces 0") ? "PASS" : "FAIL",
+		log("JIT luajit %s (status %d, %.0f ms)", st == 0 && strstr(buf, "luajit\t29999997\ton\ttraces") && !strstr(buf, "traces\t0") ? "PASS" : "FAIL",
 		    st, dt * 1000);
 		log("   out: %.4000s", buf);
 	} else log("JIT luajit: not in the guest (apk add luajit), skipped");

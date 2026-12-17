@@ -47,8 +47,8 @@ if [ -x "$w/root/usr/bin/luajit" ]; then
 local n = 0 while require("jit.util").traceinfo(n + 1) do n = n + 1 end
 print("luajit", s, jit.status() and "on" or "off", "traces", n)
 local f = io.open("/proc/self/status") for l in f:lines() do if l:match("^LxkJit") then print(l) end end'
-  t '^luajit 29999997 off traces 0$' /usr/bin/luajit -joff -e "$lj"
-  export LXK_JIT=32; t '^luajit 29999997 on traces [1-9]' /usr/bin/luajit -e "$lj"; unset LXK_JIT
+  t '^luajit[[:space:]]+29999997[[:space:]]+off[[:space:]]+traces[[:space:]]+0$' /usr/bin/luajit -joff -e "$lj"
+  export LXK_JIT=32; t '^luajit[[:space:]]+29999997[[:space:]]+on[[:space:]]+traces[[:space:]]+[1-9]' /usr/bin/luajit -e "$lj"; unset LXK_JIT
   printf '%s\n' "$got" | grep '^LxkJit'
 else echo "SKIP luajit (not in rootfs)"; fi
 # GL/EGL thunks -> host ANGLE (macOS build in $LXK_ANGLE, see lxkrun.c); skipped without it
