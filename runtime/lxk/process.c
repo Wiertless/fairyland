@@ -29,6 +29,8 @@ struct img_hdr {
 	int16_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..LX_DEV_DRM)
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
+	int32_t neps, pad_;
+	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
 };
 struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, pad; };
 
@@ -222,14 +224,18 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	struct timespec z = {0, 0};
 	for (int i = 0; i < LX_MAXFD; i++) {
 		hfd[i] = lx_fd_host(i);
-		// epoll fds are kqueues, which XNU will not pass to another process (posix_spawn dup2 -> EBADF)
-		// shortcut: the fork child has no epoll fd at that number; fine for fork+exec, wrong for fork-and-keep-polling
-		if (hfd[i] >= 0 && kevent(hfd[i], NULL, 0, NULL, 0, &z) == 0) hfd[i] = -1;
+		// epoll fds are kqueues, which XNU will not pass to another process (posix_spawn dup2 -> EBADF): a fork
+		// child rebuilds them from h->eps (dbus-daemon --fork polls the epoll fd it made before forking)
+		if (hfd[i] >= 0 && kevent(hfd[i], NULL, 0, NULL, 0, &z) == 0) {
+			hfd[i] = -1;
+			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
+		}
 		if (hfd[i] >= 0) {
 			h->nfd = i + 1;
 			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
 		}
 	}
+	if (r) h->neps = lx_epoll_save(h->eps, 512);
 	int e = 0;
 	uint64_t off = sizeof *h + sizeof *v * (uint64_t)nv;
 	if (!r) {  // argv/envp blob: int32 argc, envc, then NUL-terminated strings
@@ -515,6 +521,7 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
 	common_restore(h, fds, nfds, t);
+	lx_epoll_restore(h->eps, h->neps, h->fdfl);
 	t->tp = h->tp;
 	t->x18 = h->x18;
 	t->ss_sp = h->ss_sp; t->ss_size = h->ss_size; t->ss_flags = h->ss_flags;

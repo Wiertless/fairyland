@@ -53,6 +53,40 @@ void lx_epoll_closed(int host) {
 	pthread_mutex_unlock(&eplock);
 }
 
+static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev);
+
+// fork: kqueues do not cross processes, so the child rebuilds each epoll set from its guest-numbered entries
+// (an entry with fd -1 only marks an epoll fd). Entries whose fd the child lacks are dropped.
+int lx_epoll_save(struct lx_epsave *out, int max) {
+	int n = 0;
+	for (int g = 0; g < LX_MAXFD && n < max; g++) {
+		if (lx_fd_tty(g) != LX_DEV_EPOLL) continue;
+		int kq = lx_fd_host(g);
+		out[n++] = (struct lx_epsave){.ep = g, .fd = -1};
+		pthread_mutex_lock(&eplock);
+		for (int i = 0; i < nregs && n < max; i++) {
+			if (regs[i].kq != kq) continue;
+			for (int f = 0; f < LX_MAXFD; f++)
+				if (lx_fd_host(f) == regs[i].fd) { out[n++] = (struct lx_epsave){.ep = g, .fd = f, .events = regs[i].events, .data = regs[i].data}; break; }
+		}
+		pthread_mutex_unlock(&eplock);
+	}
+	return n;
+}
+
+void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl) {
+	for (int i = 0; i < n; i++) {
+		if (in[i].fd < 0) {
+			int kq = kqueue();
+			if (kq >= 0) lx_fd_install(kq, 0, in[i].ep, fdfl[in[i].ep] & 1, LX_DEV_EPOLL);
+			continue;
+		}
+		int kq = lx_fd_host(in[i].ep), h = lx_fd_host(in[i].fd);
+		struct l_epoll_event ev = {in[i].events, 0, in[i].data};
+		if (kq >= 0 && h >= 0) epoll_ctl_(kq, 1, h, &ev);
+	}
+}
+
 static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev) {
 	struct stat st;
 	if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;  // EPERM: not pollable

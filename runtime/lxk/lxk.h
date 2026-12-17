@@ -259,6 +259,9 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
 #define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
 void lx_epoll_closed(int host);  // fd.c: host fd is being closed
+struct lx_epsave { int32_t ep, fd; uint32_t events; uint32_t pad; uint64_t data; };
+int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their entries, by guest fd
+void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
 long lx_timerfd_read(int host, void *buf, size_t n);
 long lx_inotify_read(int host, void *buf, size_t n);
