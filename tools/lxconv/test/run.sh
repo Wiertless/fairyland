@@ -102,6 +102,11 @@ clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -nostdl
 # No --stomp: the stomp signal's frame lands below the guest sp (as any Linux signal without sigaltstack would)
 if r=$($q "$h" "$out/redzone.lx" 2>&1) && [ "$r" = "redzone ok" ]; then echo "PASS redzone"
 else echo "FAIL redzone: $r"; fail=1; fi
+# JIT mode's interpreter (runtime/lxk/jitemu.c) against the CPU: random instructions, jitemu vs native
+clang --target=aarch64-linux-gnu -O2 -ffreestanding -fno-stack-protector -nostdlib -static -fuse-ld=lld -Wl,-e,main \
+  -o "$out/jitemu" "$root/runtime/lxk/test/jitemu.c" "$root/runtime/lxk/jitemu.c"
+if r=$($q "$out/jitemu" 2>&1) && printf '%s\n' "$r" | grep -q '^jitemu ok'; then echo "PASS $(printf '%s\n' "$r" | tail -1)"
+else echo "FAIL jitemu:"; printf '%s\n' "$r" | head -20; fail=1; fi
 # SVE (harness only)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/sve" "$here/sve.S"
 "$lx" -q "$out/sve" "$out/sve.lx"

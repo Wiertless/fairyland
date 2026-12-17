@@ -32,6 +32,9 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		// JIT mode: anonymous PROT_EXEC, and anything MAP_FIXED into the window, comes from the window
 		if (lx_jit_on && (fl & L_MAP_ANON) && ((prot & PROT_EXEC) || (fixed && lx_jit_owns(addr, len))))
 			return lx_jit_mmap(addr, len, prot, fixed);
+		// ... and private ones hinted near it, as they may become executable later (mmap RW, mprotect RX: LuaJIT)
+		long jw = lx_jit_on && (fl & L_MAP_ANON) && !fixed && !(fl & L_MAP_SHARED) && lx_jit_near(addr) ? lx_jit_mmap(addr, len, prot, 0) : -1;
+		if (jw >= 0) return jw;  // window full: an ordinary mapping
 		if (fixed && lx_jit_owns(addr, len)) return -22;  // shortcut: no file mappings in the JIT window
 		if (prot & PROT_EXEC) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode

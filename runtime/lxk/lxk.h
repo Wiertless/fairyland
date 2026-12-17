@@ -149,6 +149,7 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on 
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
+int lx_vm_prot(uint64_t addr);  // guest PROT_* of the mapping at addr, -1 if none (takes the vm lock)
 uint64_t lx_vm_size(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
@@ -161,7 +162,10 @@ int lx_jit_owns(uint64_t addr, uint64_t len);  // the range touches the window
 long lx_jit_mmap(uint64_t addr, uint64_t len, int prot, int fixed);  // anonymous; -> address / -errno
 long lx_jit_unmap(uint64_t addr, uint64_t len);
 long lx_jit_protect(uint64_t addr, uint64_t len, int prot);
+int lx_jit_near(uint64_t addr);  // an mmap hint near the window: anonymous private mappings there come from it
 int lx_jit_fault(void *ucontext, uint64_t addr);  // fault handler: store into the window emulated, pc advanced
+long lx_jit_read(long nr, struct lx_regs *r);  // read/pread64 into the window, through a bounce buffer
+void lx_jit_stats(char *buf, size_t n);
 void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);

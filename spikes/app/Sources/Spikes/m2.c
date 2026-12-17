@@ -120,7 +120,7 @@ static int run_captured(const struct lxk_config *cfg, char *const argv[], char *
 	return st;
 }
 
-// JIT: lxk JIT mode (docs/JIT.md phase 2) runs /opt/lxtest/jit with a 64 MiB window. lxk logs "JIT WAITING who=lxk
+// JIT: lxk JIT mode (docs/JIT.md phases 2, 3) runs /opt/lxtest/jit, then luajit if installed, with a 64 MiB window. lxk logs "JIT WAITING who=lxk
 // pid=N" and waits 60 s for spikes/jit/jitbroker.py (spikes/jit/run_jit.sh attaches it).
 void spike_jit(spike_log_fn log, const struct spike_signer *ss, const char *docs, const char *lib) {
 	char root[1024], cache[1024], buf[8192];
@@ -135,6 +135,20 @@ void spike_jit(spike_log_fn log, const struct spike_signer *ss, const char *docs
 	int st = run_captured(&cfg, argv, envp, lib, buf, sizeof buf, &dt);
 	log("JIT %s /opt/lxtest/jit (status %d, %.0f ms)", st == 0 && strstr(buf, "jit ok") ? "PASS" : "FAIL", st, dt * 1000);
 	log("   out: %.4000s", buf);
+	// phase 3 (docs/JIT.md §3.7): LuaJIT with its JIT, when the guest has it (`apk add luajit`); this host process keeps its window
+	char lj[1200];
+	snprintf(lj, sizeof lj, "%s/usr/bin/luajit", root);
+	if (!faccessat(AT_FDCWD, lj, F_OK, AT_SYMLINK_NOFOLLOW)) {  // may be a symlink into the guest root
+		static char script[] = "local s = 0 for i = 1, 1e7 do s = s + i % 7 end "
+		                       "local n = 0 while require('jit.util').traceinfo(n + 1) do n = n + 1 end "
+		                       "print('luajit', s, jit.status() and 'on' or 'off', 'traces', n) "
+		                       "local f = io.open('/proc/self/status') for l in f:lines() do if l:match('^LxkJit') then print(l) end end";
+		char *la[] = {"/bin/sh", "-c", "exec /usr/bin/luajit -e \"$0\"", script, NULL};
+		st = run_captured(&cfg, la, envp, lib, buf, sizeof buf, &dt);
+		log("JIT luajit %s (status %d, %.0f ms)", st == 0 && strstr(buf, "luajit\t29999997\ton\ttraces") && !strstr(buf, "traces\t0") ? "PASS" : "FAIL",
+		    st, dt * 1000);
+		log("   out: %.4000s", buf);
+	} else log("JIT luajit: not in the guest (apk add luajit), skipped");
 	log("JIT done");
 }
 

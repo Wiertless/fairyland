@@ -276,6 +276,9 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	if (addr & (PG - 1)) return -22;
 	uint64_t e = ROUND(addr + len);
 	pthread_mutex_lock(&lock);
+	// only signed code may run: PROT_EXEC on anything else is refused (macOS would run it: raw Linux svc on XNU)
+	for (int i = 0; i < lx_nvma && (prot & PROT_EXEC); i++)
+		if (lx_vmas[i].start < e && lx_vmas[i].end > addr && lx_vmas[i].kind != LX_VMA_EXEC) { pthread_mutex_unlock(&lock); return -13; }
 	if (mprotect((void *)addr, e - addr, prot)) { int er = errno; pthread_mutex_unlock(&lock); return lx_err(er); }
 	// split records at the edges, then set prot inside
 	for (int i = 0; i < lx_nvma; i++) {
@@ -343,6 +346,14 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len) {
 const struct lx_vma *lx_vm_find(uint64_t addr) {
 	for (int i = 0; i < lx_nvma; i++) if (addr >= lx_vmas[i].start && addr < lx_vmas[i].end) return &lx_vmas[i];
 	return NULL;
+}
+
+int lx_vm_prot(uint64_t addr) {
+	pthread_mutex_lock(&lock);
+	const struct lx_vma *v = lx_vm_find(addr);
+	int r = v && v->kind != LX_VMA_DEAD ? v->prot : -1;
+	pthread_mutex_unlock(&lock);
+	return r;
 }
 
 uint64_t lx_vm_size(void) {  // bytes mapped for the guest (/proc VmSize)

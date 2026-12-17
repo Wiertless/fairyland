@@ -39,6 +39,18 @@ t '^vdso ok$'              /opt/lxtest/vdso
 # JIT mode (docs/JIT.md): off by default (anonymous PROT_EXEC -> EACCES); LXK_JIT=MiB gives the process a JIT window
 t '^jit off$'              /opt/lxtest/jit
 export LXK_JIT=16; t '^jit ok$' /opt/lxtest/jit; unset LXK_JIT
+printf '%s\n' "$got" | grep '^jit bench'  # emit/memcpy cost and lxk's faults/stores (informational)
+# LuaJIT with its JIT (CI's FAIRY_PKGS): mcode mmap'd RW near libluajit, mprotect RX per trace; traces must compile
+# and give the interpreter's result. LxkJit: lxk's store emulation counters (informational)
+if [ -x "$w/root/usr/bin/luajit" ]; then
+  lj='local s = 0 for i = 1, 1e7 do s = s + i % 7 end
+local n = 0 while require("jit.util").traceinfo(n + 1) do n = n + 1 end
+print("luajit", s, jit.status() and "on" or "off", "traces", n)
+local f = io.open("/proc/self/status") for l in f:lines() do if l:match("^LxkJit") then print(l) end end'
+  t '^luajit[[:space:]]+29999997[[:space:]]+off[[:space:]]+traces[[:space:]]+0$' /usr/bin/luajit -joff -e "$lj"
+  export LXK_JIT=32; t '^luajit[[:space:]]+29999997[[:space:]]+on[[:space:]]+traces[[:space:]]+[1-9]' /usr/bin/luajit -e "$lj"; unset LXK_JIT
+  printf '%s\n' "$got" | grep '^LxkJit'
+else echo "SKIP luajit (not in rootfs)"; fi
 # GL/EGL thunks -> host ANGLE (macOS build in $LXK_ANGLE, see lxkrun.c); skipped without it
 if [ -n "${LXK_ANGLE:-}" ]; then t '^gles ok' /opt/lxtest/gles; printf '%s\n' "$got" | head -1
   t '^gbm ok' /opt/lxtest/gbm; printf '%s\n' "$got" | head -1  # GPU <-> dma-buf zero-copy (gbm + EGL dma-buf import)

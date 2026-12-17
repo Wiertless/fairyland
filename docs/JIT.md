@@ -1,8 +1,9 @@
 # Optional JIT mode: research, design, spike plan
 
-Status 2026-12-15: **S11 PASS (prepare protocol)**, see `docs/SPIKES.md`. Phase 2 (lxk JIT window) is implemented
-and tested off the device (§3.6); its device run is pending. Anything that is not in `docs/SPIKES.md` (Results
-table) is an assumption and is marked [VERIFY].
+Status 2026-12-17: **S11 PASS (prepare protocol)**, see `docs/SPIKES.md`. Phase 2 (lxk JIT window, §3.6) runs on
+the iPad (`jit ok`, 2026-12-16). Phase 3 (§3.7: window next to the guest's code, LuaJIT's mmap-RW-then-RX pattern,
+batched store emulation, read() into code memory) is implemented and tested off the device; its device run is
+pending. Anything that is not in `docs/SPIKES.md` (Results table) is an assumption and is marked [VERIFY].
 
 Goal: let guest programs that generate machine code at run time (node/V8, Firefox SpiderMonkey, LuaJIT,
 OpenJDK, .NET, QEMU TCG, FEX, llvmpipe, PCRE2 JIT, CPython 3.13+ JIT) run with their JIT on, **when the user
@@ -331,15 +332,90 @@ not rewritten (§3.2). `mrs ctr_el0` in JIT code goes through the existing SIGIL
 - The same binary run under plain `qemu-aarch64` (real Linux) prints `jit ok`, which checks the test itself.
 - iPad: spike `JIT`, run with `spikes/jit/run_jit.sh`.
 
-**Limits** (each one is a `shortcut:` in the code):
-- Anonymous memory mapped outside the window cannot become executable (mmap RW then mprotect RX). This affects
-  LuaJIT and V8, so phase 3 needs hint placement in the window.
-- Syscalls that write into the window get `EFAULT` (the host mapping is never writable).
-- One fault per store (batching not built).
+**Limits** (each one is a `shortcut:` in the code; phase 3, §3.7, lifted the first three for the common cases):
+- Anonymous memory mapped outside the window cannot become executable (mmap RW then mprotect RX). §3.7: mappings
+  hinted near the window come from it.
+- Syscalls that write into the window get `EFAULT` (the host mapping is never writable). §3.7: read/pread64 work.
+- One fault per store. §3.7: batched.
 - Fork children lose the window. `/proc/PID/maps` does not show it.
 - Free pages are r--, not ---.
 - No memfd dual mapping (.NET, `qemu split-wx`).
 - `membarrier` still returns ENOSYS.
+
+### 3.7 Implemented: phase 3 (2026-12-17): memory that becomes executable later, batched stores, read()
+Code: `runtime/lxk/jit.c`, `runtime/lxk/jitemu.c`, hooks in `mem.c`, `vm.c`, `lxk.c`, `proc.c`.
+
+**The problem.** Real JITs do not ask for executable memory at `mmap` time:
+- LuaJIT 2.1 (`lj_mcode.c`, checked against the v2.1 branch; Alpine 3.25 ships 2.1_p20251030): `mmap(hint, 64 KiB,
+  RW)` with 64 KiB-aligned random hints inside ±64 MiB of `lj_vm_exit_handler` (its branch range), drops areas out
+  of that range, then `mprotect(RX)` when a trace is committed and `mprotect(RW)` to patch or emit the next one. If
+  no hint lands in range it maps anywhere (hint 0) and moves its range there. A failed `mprotect` is fatal (exit).
+- V8 (phase 4): reserves its code range (`PROT_NONE`, up to 128 MiB on arm64, random hint) and makes pages RWX or
+  RW/RX with `mprotect`, depending on the build [VERIFY Alpine's node].
+
+S11 says a page runs only at the address where it was prepared, so memory that becomes executable later must have a
+window address from the moment it is mapped. lxk cannot tell code from data at `mmap` time. Options considered:
+- All anonymous memory in the window: data pages there are r-- with emulated stores, orders of magnitude slower,
+  and the window (≤ 128 MiB, prepared and resident) is too small for a heap. Rejected.
+- Move pages into the window at `mprotect(+X)`: impossible, the guest address is fixed (S11 5a-5c).
+- **Hint near the code** (chosen). The window is placed at the top of the guest arena; lxk maps top-down, so the
+  interpreter, the executable and its libraries land right below it. A private anonymous non-fixed `mmap` whose hint
+  is within 128 MiB of the window comes from the window (the hint itself if free there, else first fit), whatever
+  its protection. LuaJIT's hints are all within ±64 MiB of `lj_vm`, which is a few MiB below the window, so every
+  probe gets a window address inside its range. Hint-less mappings (musl malloc, thread stacks, ld.so) never do.
+  If the window is full the mapping is an ordinary one, and LuaJIT's later `mprotect(RX)` fails: the window must be
+  larger than the code the guest keeps (LuaJIT: `maxmcode`, 2 MiB by default in 2.1, so any window of 4 MiB or more).
+- V8 under this rule: its random code-range hint is almost never near the window, so node needs a placement rule
+  of its own in phase 4 (e.g. route `PROT_NONE` reservations of exactly the code-range size, or patch the hint).
+- `mprotect(PROT_EXEC)` on anything that is not signed code (`LX_VMA_EXEC`) now returns `EACCES` in every mode
+  (macOS made such memory executable and ran raw Linux code; iOS would kill the process on the first fetch). LuaJIT
+  without JIT mode therefore exits at its first trace ("JIT protection failure"): run it with `-joff` there.
+
+**Window placement.** `lx_jit_init` asks for the window at `arena_hi - len` and, if it gets it there, ends the arena
+below it (fork children reserve the smaller arena).
+- iOS: lxk maps `r-x` anonymous memory there, the debugger prepares that range (`JIT26PrepareRegion(addr, len)`,
+  `jitbroker.py` writes one byte per page as for its own allocations), lxk makes the alias and runs the self-test
+  **before** the detach. If any step fails, lxk restores the arena reservation and asks for a debugger-allocated
+  window as in phase 2 (then LuaJIT's range rarely meets it: its probes fall back to ordinary memory, see above).
+  [VERIFY on iPad: a range the app mapped itself can be prepared; S11 prepared only debugserver-allocated ones.]
+- macOS (CI): the same `r-x` mapping, no prepare.
+
+**Batched stores** (`jitemu.c`). One fault per store (~4-6 µs) made emitting 64 KiB of code cost ~80 ms. Now the
+fault handler emulates the faulting store and then keeps running the guest in a small AArch64 interpreter:
+- Integer data processing (immediate and register forms: add/sub/adc/logical/move wide/bitfield/extr/shifts/
+  csel/ccmp/mul/div/clz/rev), branches (b, bl, b.cond, cbz, tbz, br, blr, ret), loads and stores of GPRs and SIMD
+  registers (single, pair, literal; all addressing modes), `dc zva`, `dc cvau`/`ic ivau` (no-ops: window stores are
+  invalidated as they land), barriers, `mrs ctr_el0` (the same value as the SIGILL emulation), `mrs/msr nzcv`.
+- Memory: window pages by the guest's protection (stores go through the alias and are patched as before), arena
+  pages by their mapping record (`lx_vm_prot`). Instruction fetch only from guest-executable pages. Anything else
+  (host memory, the stub pool, unmapped, svc stubs' host calls, FP arithmetic, atomics, exclusives) stops the run
+  **before** the instruction; the state is at an instruction boundary and the guest goes on natively there.
+- It stops 1024 instructions after the last window store, or at 65536 instructions in all, so a guest that is done
+  writing code returns to native speed quickly. Signals that arrive meanwhile are handled when it returns.
+- Checked against the CPU: `runtime/lxk/test/jitemu.c` runs ~50,000 random instructions of every class jitemu
+  takes, once in jitemu and once natively, and compares registers, flags, SIMD registers and memory (`make -C
+  tools/lxconv test`: qemu-aarch64 on x86, native on the arm64 CI runner).
+- Counters: `/proc/self/status` of a JIT-mode process has `LxkJit: F faults, S stores, I instructions emulated`.
+
+Measured (`runtime/lxk/test/guest/jit.c` bench, CI macOS; numbers in the CI log `jit bench` line): emitting 16,384
+instructions one call each (LuaJIT style, backwards) and a 64 KiB `memcpy` into RWX memory. Without batching each
+store was a fault (16,384 and 8,192 faults); the test fails below 50 stores per fault.
+
+**read()/pread64 into the window** go to a bounce buffer (≤ 1 MiB, a short read beyond) and are copied in through the
+alias, patched when the page is executable. Permission is checked first, so no data is lost on EFAULT. Other
+syscalls that write guest memory (readv, recvmsg, ...) still get EFAULT there.
+
+**Fork** (not changed): the child is a new host process without a prepared window (preparing needs the debugger
+again, §4). Its window addresses are unmapped, so copied JIT code or data there faults. Options for later: the
+broker prepares children too (`K_JIT` at fork), or the child gets the window pages as plain r-- data and the
+guest's JIT recompiles (LuaJIT flushes on error; V8 does not).
+
+**Tests:** `runtime/lxk/test/guest/jit.c` (also checks itself on Linux under qemu) adds read() into RWX memory,
+LuaJIT's pattern (mmap RW with a hint 32 MiB above `main`, write, mprotect RX, run, RW, patch, RX, run) and the
+batching bench. `runtime/lxk/test/run.sh` runs `luajit` (CI's `FAIRY_PKGS` has it) with `-joff` and with
+`LXK_JIT=32`: the hot loop must give the interpreter's result and compile at least one trace.
+
+**iPad:** `spikes/jit/run_jit.sh` (spike JIT): `/opt/lxtest/jit` (with the bench line), then `luajit` with the same check as CI when the guest has it (`apk add luajit` once, e.g. over `spikes/app/devssh.sh`).
 
 ## 4. Processes: one debugger per process
 - Each guest process is its own extension process (S5), so each needs its own attach. With the TXM
@@ -393,8 +469,8 @@ Phases (each needs the one before it):
 2. **lxk JIT window + harness emulation** (off the device; done 2026-12-15 as §3.6, device run pending): `mem.c` accepts anonymous `PROT_EXEC` in JIT
    mode, plus the window allocator, the W/X state machine, `lxconv_patch_jit`, and `jit.c` guest tests under
    qemu with `--stomp`. Device run: the `jit.c` test in an extension with the laptop broker.
-3. **LuaJIT** (first real app: small, `mprotect` W^X, easy to compare with `-joff`). If step 5c fails:
-   **.NET** or `qemu split-wx` instead.
+3. **LuaJIT** (first real app: small, `mprotect` W^X, easy to compare with `-joff`). Done off the device
+   2026-12-17 (§3.7): window next to the code, hinted mappings from the window, batched store emulation, read().
 4. **node without `--jitless`** (RWX, threads; sticky X). Measure `npm install` and a JS benchmark against
    `--jitless`.
 5. **On-device broker** in the host app (idevice FFI + pairing file + loopback VPN), so JIT mode works

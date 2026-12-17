@@ -170,7 +170,8 @@ long lxk_syscall(struct lx_regs *r) {
 	if (lxk_cfg->strace == 1 && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
 		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
-	switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
+	if (lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
+	else switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
 	case 63: case 64: v = sys_fs(nr, r, &h); break;                                        // read, write
 	case 113: case 124: case 169: case 172: v = sys_misc(nr, r, &h); break;  // clock_gettime, sched_yield, gettimeofday, getpid
 	case 173: v = sys_process(nr, r, &h); break;                                           // getppid
