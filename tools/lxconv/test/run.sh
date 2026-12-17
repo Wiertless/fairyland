@@ -164,6 +164,10 @@ sys.exit(not (f[16] == 3 and any(struct.unpack_from("<I", f, o + 56 * i)[0] == 0
   ld.lld $st --no-rosegment -o "$out/nopie-rx" $crt $lib
   if "$lx" -q "$out/nopie-rx" "$out/nopie-rx.lx" 2>/dev/null; then echo "FAIL nopie-rx: converted"; fail=1; else echo "PASS nopie-rx refused"; fi
 else echo "WARN: no musl sysroot at $sr: ET_EXEC rebasing tests skipped"; fi
+# non-PIE Go executable (no relocations): refused with a hint, never rebased by the scan
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/gonopie" "$here/gonopie.S"
+if ! "$lx" "$out/gonopie" "$out/gonopie.lx" 2>&1 | grep -q "buildmode=pie"; then echo "FAIL gonopie: not refused"; fail=1
+elif [ -e "$out/gonopie.lx" ]; then echo "FAIL gonopie: output written"; fail=1; else echo "PASS gonopie refused"; fi
 for b in "$@"; do  # extra static binaries: run.sh /path/to/busybox.static ...
   n=$(basename "$b"); n=${n%.static}; "$lx" -q "$b" "$out/$n"
   for args in "" "--stomp"; do

@@ -1454,6 +1454,14 @@ static int rb_scan(struct ctx *c, struct rb *r, const uint8_t *in, size_t n, con
 	uint8_t *cov = calloc((size_t)r->shnum, 1);
 	int em = rb_emitted(c, r, cov);
 	if (em < 0) { free(cov); return -1; }
+	// Go data holds pointers the scan cannot tell from text or integers (string pointers into the unterminated
+	// go:string.* blob, moduledata's etext): a scanned Go executable starts and dies on an unrelocated address.
+	for (int i = 1; i < r->shnum && !em; i++)
+		if (!strcmp(rb_name(r, &r->sh[i]), ".go.buildinfo")) {
+			logf_(c, "rebase: non-PIE Go executable without relocations: build it with go build -buildmode=pie");
+			free(cov);
+			return -1;
+		}
 	const char *how = em ? "relocations" : "scan";
 	if (em && c->o->verbose) {
 		uint64_t *e = r->p; size_t ne = r->np;
