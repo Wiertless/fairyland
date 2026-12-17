@@ -17,7 +17,10 @@ export GLYCIN_DISABLE_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WL
   XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh NO_AT_BRIDGE=1 GTK_A11Y=none
 dbus-uuidgen --ensure=/etc/machine-id
 # system bus: optional (upower, NetworkManager, logind would live there); phosh copes without it [VERIFY]
-if [ -z "$NO_SYSTEM_BUS" ] && ! [ -S /run/dbus/system_bus_socket ]; then
+# /run outlives the app: a socket left by an earlier run's daemon answers nothing (Settings then aborts on its
+# NULL proxies), so ask the bus itself
+if [ -z "$NO_SYSTEM_BUS" ] && ! dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+  rm -f /run/dbus/system_bus_socket /run/dbus/dbus.pid
   mkdir -p /run/dbus && dbus-daemon --system --fork || echo "startphosh: no system bus" >&2
 fi
 exec dbus-run-session -- phoc -v -S -C /etc/phosh/phoc.ini -E "/usr/local/bin/startphosh --session" > /tmp/phosh.log 2>&1
