@@ -415,7 +415,7 @@ LuaJIT's pattern (mmap RW with a hint 32 MiB above `main`, write, mprotect RX, r
 batching bench. `runtime/lxk/test/run.sh` runs `luajit` (CI's `FAIRY_PKGS` has it) with `-joff` and with
 `LXK_JIT=32`: the hot loop must give the interpreter's result and compile at least one trace.
 
-**iPad:** `spikes/jit/run_jit.sh` as for phase 2; then the luajit run above.
+**iPad:** `spikes/jit/run_jit.sh` (spike JIT): `/opt/lxtest/jit` (with the bench line), then `luajit` with the same check as CI when the guest has it (`apk add luajit` once, e.g. over `spikes/app/devssh.sh`).
 
 ## 4. Processes: one debugger per process
 - Each guest process is its own extension process (S5), so each needs its own attach. With the TXM
