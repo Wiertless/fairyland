@@ -148,6 +148,7 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
 long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on private anonymous memory
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
+void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
 uint64_t lx_vm_size(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };

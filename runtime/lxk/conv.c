@@ -88,7 +88,9 @@ int lx_conv_maybe(const char *hp) {
 		LOG("[lxk] lxconv: %s: conversion failed, exec/mmap of it will fail with ENOEXEC", guest ? guest : hp);
 		mark(hp, "failed");
 		rc = -8;
-	} else if (!(s.svc + s.mrs_tp + s.msr_tp + s.x18) && !s.rebase_from) {
+	} else if (!(s.svc + s.mrs_tp + s.msr_tp + s.x18 + s.x18_branch + s.x18_pcrel + s.x18_renamed) && !s.rebase_from) {
+		// x18 renamed in place counts too: a library with only renamed webs (libgtk-3) ran unconverted, on the
+		// real x18 that XNU clobbers (phosh's shadow blur ran off its buffer; test/guest/sigweb.c)
 		mark(hp, "ok");  // nothing to rewrite (already converted, or clean code)
 	} else {
 		char tmp[1200];
@@ -98,8 +100,8 @@ int lx_conv_maybe(const char *hp) {
 		if (w >= 0) { fchmod(w, st.st_mode & 07777); ok = !close(w) && ok; }
 		if (ok && !rename(tmp, hp)) {
 			mark(hp, "ok");
-			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu%s)", guest ? guest : hp, s.svc,
-			    s.mrs_tp + s.msr_tp, s.x18, s.rebase_from ? ", rebased ET_EXEC" : "");
+			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu, renamed %zu%s)", guest ? guest : hp, s.svc,
+			    s.mrs_tp + s.msr_tp, s.x18 + s.x18_branch + s.x18_pcrel, s.x18_renamed, s.rebase_from ? ", rebased ET_EXEC" : "");
 		} else {
 			unlink(tmp);
 			LOG("[lxk] lxconv: %s: cannot write the converted file (%s)", guest ? guest : hp, strerror(errno));

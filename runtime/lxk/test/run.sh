@@ -70,6 +70,7 @@ t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^timers ok$'      /opt/lxtest/timers
 t '^cputime ok$'     /opt/lxtest/cputime
 t '^madvise ok$'     /opt/lxtest/madvise
+t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem

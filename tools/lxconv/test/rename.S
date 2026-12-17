@@ -100,6 +100,53 @@ _start:
 	cmp x0, #(105 + 144)
 	b.ne fail
 
+	// GTK 3.24 gtkcairoblur.c flip_buffer (Alpine libgtk-3 0xb9760): x16/x17/x30 live, x18 spilled to x19.
+	// Repeated so the stomp timer lands inside; every result is checked (phosh's shadow blur overran here).
+	adr x21, fsrc
+	mov w2, #0
+1:	and w3, w2, #0xff                // src[k] = k * 7
+	mov w4, #7
+	mul w3, w3, w4
+	strb w3, [x21, w2, uxtw]
+	add w2, w2, #1
+	cmp w2, #(40 * 37)
+	b.lt 1b
+	mov w22, #400                    // repetitions
+2:	adr x20, fdst
+	mov w2, #0
+3:	strb wzr, [x20, w2, uxtw]
+	add w2, w2, #1
+	cmp w2, #(40 * 37)
+	b.lt 3b
+	mov x0, x20
+	mov x1, x21
+	mov w2, #40                      // width
+	mov w3, #37                      // height
+	bl spill_flip
+	mov w10, #17
+	mov x1, #0x1919
+	cmp x19, x1
+	b.ne fail
+	mov w10, #18
+	mov w2, #0                       // i
+4:	mov w3, #0                       // j
+5:	mov w5, #37
+	madd w4, w2, w5, w3
+	ldrb w6, [x20, w4, uxtw]         // dst[i * height + j]
+	mov w5, #40
+	madd w7, w3, w5, w2
+	ldrb w8, [x21, w7, uxtw]         // src[j * width + i]
+	cmp w6, w8
+	b.ne fail
+	add w3, w3, #1
+	cmp w3, #37
+	b.lt 5b
+	add w2, w2, #1
+	cmp w2, #40
+	b.lt 4b
+	subs w22, w22, #1
+	b.ne 2b
+
 	mov x0, #1
 	adr x1, msg
 	mov x2, #10
@@ -393,7 +440,25 @@ xedge_src:
 	b .Lmid
 	.size xedge_src, .-xedge_src
 
+// Byte transpose in 16x16 blocks, word for word from GTK (see _start): x18 is a second loop counter while
+// x16, x17 and x30 are taken, so lxconv spills it.
+	.type spill_flip, @function
+spill_flip:
+	.inst 0x7100005f, 0x540006ed, 0x7100007f, 0x540006cd, 0x93407c49, 0xa9bf7bfd, 0xd2800010, 0x52800011
+	.inst 0x5280020e, 0x52800012, 0x910003fd, 0x6b0e005f, 0x8b10003e, 0x1a8ed04e, 0xd280000d, 0x5280000f
+	.inst 0x6b1001df, 0x5400034d, 0x110041a7, 0x8b2fc3cc, 0x6b0300ff, 0x2a1103eb, 0x1a83d0e7, 0x2a1203ea
+	.inst 0x6b0d00ff, 0x540001ad, 0xaa0c03e5, 0xaa0d03e4, 0x8b2bc008, 0xd503201f, 0xd503201f, 0xd503201f
+	.inst 0x394000a6, 0x8b0900a5, 0x38246906, 0x91000484, 0x6b0400ff, 0x54ffff6c, 0x1100054a, 0x9100058c
+	.inst 0x0b03016b, 0x6b0e015f, 0x54fffdc1, 0x910041ad, 0x0b0211ef, 0x6b0d007f, 0x54fffc4c, 0x91004210
+	.inst 0x6b10005f, 0x540000ad, 0x0b031231, 0x2a1003f2, 0x1100420e, 0x17ffffd6, 0xa8c17bfd, 0xd65f03c0
+	.inst 0xd65f03c0, 0xd2800000, 0x91004001, 0x6b01005f, 0x54ffff8d, 0x91008000, 0x6b00005f, 0x54ffff6c
+	.inst 0xd65f03c0
+	.size spill_flip, .-spill_flip
+
 	.data
 	.p2align 3
 seven:	.quad 7
 msg:	.ascii "rename ok\n"
+	.bss
+fsrc:	.skip 40 * 37
+fdst:	.skip 40 * 37

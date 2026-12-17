@@ -45,7 +45,7 @@ static int flag_on(const char *path) {
 	char c = '1';
 	if (read(fd, &c, 1) < 0) c = '1';
 	close(fd);
-	return c != '0';
+	return c >= '1' && c <= '9' ? c - '0' : c != '0';  // 2: strace logs only memory calls (see lxk.c)
 }
 
 static void copy_file(const char *src, const char *dst) {
@@ -281,7 +281,7 @@ void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	char flag[1100];
 	snprintf(flag, sizeof flag, "%s/../strace", cache);
 	cfg = (struct lxk_config){.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
-	                          .strace = access(flag, F_OK) == 0,
+	                          .strace = flag_on(flag),
 	                          .spawn = lxproc_spawn, .gl_proc = gl_proc};
 	// A plain pthread, not the GCD worker this request runs on: pthread_kill (lxk's signal kick) is refused for
 	// workqueue threads, so a guest there could not be interrupted by signals.
@@ -317,7 +317,10 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	snprintf(flag, sizeof flag, "%s/../strace", cache);
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
 	int st = flag_on(dflag);
-	if (st) close(open(flag, O_CREAT | O_WRONLY, 0644)); else unlink(flag);
+	if (st) {  // children read the same level from it
+		int fd = open(flag, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+		if (fd >= 0) { char c = (char)('0' + st); (void)!write(fd, &c, 1); close(fd); }
+	} else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
 	                         .present = spike_display_present, .gl_proc = gl_proc};

@@ -41,6 +41,30 @@ int lx_vm_init(uint64_t want, uint64_t want_size) {
 	return -1;
 }
 
+// Recent mmap/munmap/mprotect/madvise calls, for the fault report (lx_vm_history): which call made a page what it is
+static struct { char op; int prot, tid; uint64_t addr, len; long r; } hist[1024];
+static unsigned nhist;
+static void note(char op, uint64_t addr, uint64_t len, int prot, long r) {  // caller holds lock
+	struct lx_thread *t = lx_self();
+	unsigned k = nhist++ % (sizeof hist / sizeof *hist);
+	hist[k].op = op; hist[k].addr = addr; hist[k].len = len; hist[k].prot = prot; hist[k].r = r;
+	hist[k].tid = t ? t->tid : 0;
+}
+void lx_vm_history(uint64_t a) {  // logs the recorded calls that touched a's page or its neighbours
+	unsigned n = nhist < sizeof hist / sizeof *hist ? nhist : sizeof hist / sizeof *hist;
+	for (unsigned i = nhist - n; i != nhist; i++) {
+		const __typeof__(hist[0]) *h = &hist[i % (sizeof hist / sizeof *hist)];
+		uint64_t s = h->op == 'm' && h->r > 0 ? (uint64_t)h->r : h->addr;
+		if ((s > a + PG || s + h->len + PG < a) && nhist - i > 40) continue;  // and the last 40 calls
+		LOG("[lxk]   vm history #%u tid %d %c %#llx+%#llx prot %d = %#lx", i, h->tid, h->op, (unsigned long long)h->addr,
+		    (unsigned long long)h->len, h->prot, (unsigned long)h->r);
+	}
+	for (int i = 0; i < lx_nvma; i++)
+		if (lx_vmas[i].end + 4 * PG > a && lx_vmas[i].start < a + 4 * PG)
+			LOG("[lxk]   vma %#llx-%#llx kind %d prot %d", (unsigned long long)lx_vmas[i].start,
+			    (unsigned long long)lx_vmas[i].end, lx_vmas[i].kind, lx_vmas[i].prot);
+}
+
 static void vma_free(struct lx_vma *v) {
 	if (v->fd >= 0) close(v->fd);
 	free(v->path);
@@ -223,6 +247,7 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 	if (path) v.path = strdup(path);
 	int e = carve(v.start, v.end);
 	if (!e) e = insert(&v);
+	note('m', addr, len, prot, e ? e : (long)addr);
 	pthread_mutex_unlock(&lock);
 	return e ? e : (long)addr;
 }
@@ -242,6 +267,7 @@ long lx_vm_unmap(uint64_t addr, uint64_t len) {
 	if (addr < lx_arena_lo || e > lx_arena_hi) return 0;  // nothing of the guest's there
 	pthread_mutex_lock(&lock);
 	int r = unmap_range(addr, e);
+	note('u', addr, e - addr, 0, r);
 	pthread_mutex_unlock(&lock);
 	return r;
 }
@@ -266,6 +292,7 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	}
 	for (int i = 0; i < lx_nvma; i++)
 		if (lx_vmas[i].start >= addr && lx_vmas[i].end <= e) lx_vmas[i].prot = prot;
+	note('p', addr, e - addr, prot, 0);
 	pthread_mutex_unlock(&lock);
 	return 0;
 }
@@ -308,6 +335,7 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len) {
 		}
 		// shortcut: private file mappings keep their data (Linux re-reads the file); add it if a guest needs it
 	}
+	note('d', addr, end - addr, 0, 0);
 	pthread_mutex_unlock(&lock);
 	return 0;
 }

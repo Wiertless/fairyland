@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -207,6 +208,38 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	return 1;
 }
 
+// Jumps into guest context sc (all registers, nzcv, fpsimd) through Darwin's own signal return: KICK to this
+// thread, whose handler copies sc into the host ucontext. Loading the registers by hand needs a base register
+// that survives the loads, and only x18 is free then, which XNU may change at any context switch (to 0, which
+// restore_fixup repaired, but also to other values: registers from elsewhere, phosh's GTK loops ran off their
+// buffers; test/guest/sigweb.c).
+static __thread const struct l_sigcontext *resume_req;
+static __attribute__((noreturn)) void resume(struct lx_thread *t, const struct l_sigcontext *sc) {
+	t->pad[1] = 0;
+	resume_req = sc;
+	sigset_t k;
+	sigemptyset(&k);
+	sigaddset(&k, KICK);
+	pthread_sigmask(SIG_UNBLOCK, &k, NULL);
+	pthread_kill(pthread_self(), KICK);
+	LOG("[lxk] signal return: KICK to self did not arrive");
+	abort();
+}
+
+static void to_darwin_full(ucontext_t *uc, const struct l_sigcontext *sc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	struct __darwin_arm_neon_state64 *ns = &uc->uc_mcontext->__ns;
+	for (int i = 0; i < 29; i++) ss->__x[i] = sc->regs[i];
+	ss->__fp = sc->regs[29];
+	ss->__lr = sc->regs[30];
+	ss->__sp = sc->sp;
+	ss->__pc = sc->pc;
+	ss->__cpsr = (ss->__cpsr & ~0xf0000000u) | ((uint32_t)sc->pstate & 0xf0000000u);
+	memcpy(ns->__v, sc->fp.v, sizeof ns->__v);
+	ns->__fpsr = sc->fp.fpsr;
+	ns->__fpcr = sc->fp.fpcr;
+}
+
 // Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	t->in_sys = 0;
@@ -227,7 +260,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 	}
 	t->in_sys = 0;
-	if (ran) { t->pad[1] = (uint64_t)&out; lx_restore(&out); }
+	if (ran) resume(t, &out);
 }
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
@@ -240,8 +273,7 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	while ((sig = take_signal(t)))
 		if (setup_frame(t, sig, cur, 0, 0, &out)) cur = &out;
 	t->in_sys = 0;
-	t->pad[1] = (uint64_t)cur;
-	lx_restore(cur);
+	resume(t, cur);
 }
 
 void lx_signal_thread(struct lx_thread *t, int sig) {
@@ -377,6 +409,11 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	}
 	uint64_t pc = uc->uc_mcontext->__ss.__pc;
 	static __thread struct l_sigcontext in, out;
+	if (hs == KICK && resume_req) {  // resume(): this thread's own KICK, from lxk code
+		to_darwin_full(uc, resume_req);
+		resume_req = NULL;
+		return;
+	}
 	if (hs == KICK) {
 		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
 		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
@@ -385,8 +422,9 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		if (!guest_pc || !in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
-		while ((sig = take_signal(t)))
+		while ((sig = take_signal(t))) {
 			if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
+		}
 		if (ran) to_darwin(uc, &out);
 		return;
 	}
@@ -442,6 +480,14 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	                              pv->path ? pv->path : "(anon)",
 	                              (unsigned long long)(uc->uc_mcontext->__ss.__pc - pv->start + (uint64_t)pv->off));
 	else LOG("[lxk]   fault address outside every mapping");
+	{
+		const uint64_t *x = uc->uc_mcontext->__ss.__x;
+		char b[640];
+		int k = 0;
+		for (int i = 0; i < 29; i++) k += snprintf(b + k, sizeof b - (size_t)k, " x%d %#llx", i, (unsigned long long)x[i]);
+		LOG("[lxk]  %s x18slot %#llx", b, (unsigned long long)(t ? t->x18 : 0));
+	}
+	lx_vm_history((uint64_t)si->si_addr);
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
 
