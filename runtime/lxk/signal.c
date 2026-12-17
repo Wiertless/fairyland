@@ -104,8 +104,10 @@ static void fill_fpsimd(struct l_sigcontext *sc, const void *v, uint32_t fpsr, u
 	memcpy(sc->fp.v, v, 512);  // the zeroed header after it terminates the record list
 }
 
+// Also true once the guest is ending: every wait that polls this (wait4, sigsuspend...) ends with EINTR and the
+// thread leaves at lxk_syscall's lx_check_exiting.
 int lx_signal_deliverable(struct lx_thread *t) {
-	return t && (atomic_load(&t->pending) & ~t->blocked) != 0;
+	return t && ((atomic_load(&t->pending) & ~t->blocked) != 0 || atomic_load(&lx_exiting));
 }
 
 // The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to
@@ -376,7 +378,11 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	uint64_t pc = uc->uc_mcontext->__ss.__pc;
 	static __thread struct l_sigcontext in, out;
 	if (hs == KICK) {
-		if (!in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
+		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
+		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
+		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
+		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
+		if (!guest_pc || !in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
 		while ((sig = take_signal(t)))
@@ -462,8 +468,11 @@ void lx_signal_init(void) {
 	signal(SIGPIPE, SIG_IGN);  // EPIPE comes back from the host call; lxk raises the guest's SIGPIPE itself
 }
 
+// KICK keeps lxk's handler: other host threads (kernel connection reader, child watchers, timers, a thread's
+// exit_group) may still send it to a thread of the ending guest, and Darwin's default for SIGUSR2 terminates the
+// process (a child died with signal 31 instead of its exit status). The handler ignores it once lx_exiting is set.
 void lx_signal_fini(void) {
-	for (int i = 0; i < 6; i++) sigaction(hosts[i], &old[i], NULL);
+	for (int i = 0; i < 6; i++) if (hosts[i] != KICK) sigaction(hosts[i], &old[i], NULL);
 }
 
 long sys_signal(long nr, struct lx_regs *r, int *handled) {

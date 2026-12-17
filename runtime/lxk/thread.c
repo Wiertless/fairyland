@@ -23,7 +23,8 @@
 #define CLONE_CHILD_CLEARTID 0x200000
 #define CLONE_CHILD_SETTID 0x1000000
 
-atomic_int lx_exiting;  // exit_group from a non-main thread: every thread leaves at its next syscall
+_Atomic int lx_exiting;  // the guest is ending: every thread leaves at its next syscall
+_Atomic int lx_main_leaving;
 
 struct lx_thread *lx_self(void) { return pthread_getspecific(LX_IOS_TSD_SLOT); }
 
@@ -34,6 +35,7 @@ static struct lx_thread *threads;
 void lx_thread_init(struct lx_thread *t) {
 	t->tid = lx_pid;
 	atomic_store(&lx_exiting, 0);
+	atomic_store(&lx_main_leaving, 0);
 	pthread_mutex_lock(&reg);
 	threads = t;
 	t->next = NULL;
@@ -394,10 +396,15 @@ void lx_exit_group(int status) {
 	struct lx_thread *t = lx_self();
 	if (t->vfork) lx_vfork_exit(t, status);  // a vfork child's exit ends only the child
 	if (t == lx_main_thread) lxk_exit_main(status);
-	lxk_set_status(status);
-	atomic_store(&lx_exiting, 1);
-	lx_futex_kick();
-	if (lx_main_thread->host) pthread_kill((pthread_t)lx_main_thread->host, SIGUSR2);  // kick it out of blocking calls
+	if (!atomic_exchange(&lx_exiting, 1)) lxk_set_status(status);  // the first exit_group's status wins, as on Linux
+	// Kick the main thread out of blocking calls until it is leaving: one KICK is lost if it lands between the main
+	// thread's last lx_exiting check and its blocking host call (Go's os.Exit on another thread while m0 sleeps
+	// in epoll_pwait: the process never ended and its parent waited forever).
+	while (!atomic_load(&lx_main_leaving)) {
+		lx_futex_kick();
+		if (lx_main_thread->host) pthread_kill((pthread_t)lx_main_thread->host, SIGUSR2);
+		usleep(5000);
+	}
 	thread_exit(t);
 }
 

@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,12 @@ struct lx_thread *lx_main_thread = &main_thr;
 void lx_thread_init(struct lx_thread *t);
 void lx_check_exiting(struct lx_thread *t);
 void lxk_set_status(int s) { status = s; }
-void lxk_exit_main(int s) { if (s != INT_MIN) status = s; siglongjmp(done, 1); }
+// The first exit_group's status wins (as on Linux): a thread's exit_group that got in first keeps its status.
+void lxk_exit_main(int s) {
+	if (s != INT_MIN && !atomic_exchange(&lx_exiting, 1)) status = s;
+	atomic_store(&lx_main_leaving, 1);
+	siglongjmp(done, 1);
+}
 
 int lxk_claim_slot(void) {
 	pthread_key_t k, got[LX_IOS_TSD_SLOT];
