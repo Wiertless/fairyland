@@ -304,6 +304,10 @@ static long sys_futex(struct lx_regs *r) {
 	case 4:                                                                          // CMP_REQUEUE
 		if (atomic_load((_Atomic uint32_t *)a) != (uint32_t)r->x[5]) return -11;
 		return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3], shared);
+	// shortcut: priority-inheritance futexes (LOCK_PI, UNLOCK_PI, TRYLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI,
+	// LOCK_PI2) answer EOPNOTSUPP, as a kernel built without PI support: musl's pthread_mutexattr_setprotocol then
+	// reports ENOTSUP and callers fall back (libpulse asserts r == 0 || r == ENOTSUP; ENOSYS aborted phosh)
+	case 6: case 7: case 8: case 11: case 12: case 13: return -95;
 	}
 	return -38;
 }
