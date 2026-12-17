@@ -449,14 +449,14 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		uint64_t h = acts_of(t)[sig].handler;
 		pthread_mutex_unlock(&act_lock);
 		if (h > SIG_IGN_ && !(t->blocked & BIT(sig))) {
-			if (lxk_cfg->strace)
+			if (lx_strace)
 				LOG("[lxk] tid %d: signal %d to guest handler: addr %p pc %#llx insn %08x sp %#llx", t->tid, sig, si->si_addr,
 				    (unsigned long long)pc, *(const uint32_t *)pc, (unsigned long long)uc->uc_mcontext->__ss.__sp);
-			const struct lx_vma *fv = lxk_cfg->strace ? lx_vm_find((uint64_t)si->si_addr) : NULL;
+			const struct lx_vma *fv = lx_strace ? lx_vm_find((uint64_t)si->si_addr) : NULL;
 			if (fv) LOG("[lxk]   in mapping %#llx-%#llx kind %d prot %d %s+%#llx", (unsigned long long)fv->start,
 			            (unsigned long long)fv->end, fv->kind, fv->prot, fv->path ? fv->path : "(anon)",
 			            (unsigned long long)((uint64_t)si->si_addr - fv->start + (uint64_t)fv->off));
-			const struct lx_vma *pcv = lxk_cfg->strace ? lx_vm_find(pc) : NULL;
+			const struct lx_vma *pcv = lx_strace ? lx_vm_find(pc) : NULL;
 			if (pcv) LOG("[lxk]   pc in %s+%#llx, lr %#llx, x14 %#llx x12 %#llx", pcv->path ? pcv->path : "(anon)",
 			             (unsigned long long)(pc - pcv->start + (uint64_t)pcv->off), (unsigned long long)uc->uc_mcontext->__ss.__lr,
 			             (unsigned long long)uc->uc_mcontext->__ss.__x[14], (unsigned long long)uc->uc_mcontext->__ss.__x[12]);

@@ -222,6 +222,10 @@ long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
 void lk_exit(int pid);
+void lk_setcred(uint32_t euid, uint32_t egid);  // this process's effective ids, for others (SO_PEERCRED, /proc)
+long lk_getcred(int pid);                       // -> euid << 32 | egid, or -3
+void lk_regsock(uint64_t so);   // this process owns the unix socket with kernel id so (connect/accept)
+long lk_sockpid(uint64_t so);   // -> guest pid that registered so, 0 if none
 long lk_peerpid(int hpid);  // guest pid running in host process hpid, 0 if none
 void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
@@ -263,6 +267,13 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
 #define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
 void lx_epoll_closed(int host);  // fd.c: host fd is being closed
+// Linux credentials of this process (misc.c): uid/gid each real, effective, saved, fs. lxk itself keeps the app's
+// host identity; these are what the guest sees and checks (dbus's activation helper, privilege drops).
+struct lx_cred { uint32_t u[4], g[4]; };
+extern struct lx_cred lx_cred;
+extern int lx_strace;  // syscall log level (1 all, 2 memory calls); `LXK_STRACE=N cmd` in the guest sets it from execve on
+void lx_cred_exec(const char *hp);  // execve of host file hp: set-user/group-ID bits
+void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 struct lx_epsave { int32_t ep, fd; uint32_t events; uint32_t pad; uint64_t data; };
 int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their entries, by guest fd
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);

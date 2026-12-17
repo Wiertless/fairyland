@@ -421,6 +421,9 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	struct image main, interp;
 	int e = lx_path(-100, guest_path, hp, sizeof hp);
 	if (e || (e = map_image(hp, &main))) return e;
+	for (int i = 0; envp && envp[i]; i++)  // a debugging aid like strace(1): LXK_STRACE=1 or 2 traces this process
+		if (!strncmp(envp[i], "LXK_STRACE=", 11)) lx_strace = atoi(envp[i] + 11);
+	lx_cred_exec(hp);  // shortcut: applied before the interpreter maps; a failed exec past here keeps the new ids
 	uint64_t at_base = 0;
 	*entry = main.entry;
 	if (main.interp[0]) {
@@ -487,8 +490,9 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	free(ptrs);
 #define AUX(k, v) (*q++ = (k), *q++ = (uint64_t)(v))
 	AUX(AT_PHDR, at_phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main.phnum); AUX(AT_PAGESZ, PG);
-	AUX(AT_BASE, at_base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main.entry); AUX(AT_UID, 0); AUX(AT_EUID, 0);
-	AUX(AT_GID, 0); AUX(AT_EGID, 0); AUX(AT_SECURE, 0); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
+	AUX(AT_BASE, at_base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main.entry); AUX(AT_UID, lx_cred.u[0]); AUX(AT_EUID, lx_cred.u[1]);
+	AUX(AT_GID, lx_cred.g[0]); AUX(AT_EGID, lx_cred.g[1]);
+	AUX(AT_SECURE, lx_cred.u[0] != lx_cred.u[1] || lx_cred.g[0] != lx_cred.g[1]); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd);
 	uint64_t hw, hw2;
 	lx_hwcaps(&hw, &hw2);
 	AUX(AT_HWCAP, hw); AUX(AT_HWCAP2, hw2); AUX(AT_EXECFN, execfn);

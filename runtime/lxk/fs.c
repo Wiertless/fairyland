@@ -130,6 +130,12 @@ static void meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
 	st->st_uid = m.uid; st->st_gid = m.gid;
 	st->st_mode = (st->st_mode & ~07000) | (m.extra & 07000) | (S_ISDIR(st->st_mode) ? st->st_mode & 01000 : 0);
 }
+// execve: the Linux owner and set-id bits of the image (lx_cred_exec)
+void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid) {
+	struct meta m;
+	meta_get(-1, hp, 0, &m);
+	*uid = m.uid; *gid = m.gid; *setid = m.extra & 06000;
+}
 static long chmod_meta(int fd, const char *hp, mode_t mode) {
 	struct stat st;
 	if (fd >= 0 ? fstat(fd, &st) : stat(hp, &st)) return lx_err(errno);

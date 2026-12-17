@@ -22,7 +22,7 @@ static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
-       K_SETINFO, K_PROCINFO, K_PROCDBG };
+       K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -64,7 +64,8 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // ---- server ----
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
-struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4]; };
+struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
+               uint32_t euid, egid; };  // credentials others see (SO_PEERCRED, /proc/N/status)
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
@@ -94,6 +95,8 @@ static int srv_alloc(int ppid, int thread, int conn) {
 		                                   .conn = conn, .hpid = conn == -1 ? getpid() : 0, .start_ns = mono_ns()};
 		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
+			n.euid = p->euid;
+			n.egid = p->egid;
 			for (int i = 0; i < 4; i++)
 				if ((n.len[i] = p->len[i]) && (n.str[i] = malloc(p->len[i]))) memcpy(n.str[i], p->str[i], p->len[i]);
 				else n.len[i] = 0;
@@ -119,7 +122,7 @@ static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else e
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
 		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
-			if (lxk_cfg->strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
+			if (lx_strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
 			if (pid > 0 && ng < 64) gone[ng++] = procs[i].conn;
 			kfree(&procs[i]);
@@ -330,6 +333,25 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return r;
 	}
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
+	case K_REGSOCK: case K_SOCKPID: {  // unix socket kernel id <-> guest pid (lx_sock_owner): newest first, ring of 512
+		static struct { uint64_t so; int pid; } socks[512];
+		static unsigned nsocks;
+		pthread_mutex_lock(&sl);
+		long r = 0;
+		if (m->type == K_REGSOCK) { socks[nsocks % 512].so = (uint64_t)m->a; socks[nsocks % 512].pid = caller; nsocks++; }
+		else for (unsigned i = nsocks; i-- > (nsocks > 512 ? nsocks - 512 : 0) && !r;) if (socks[i % 512].so == (uint64_t)m->a) r = socks[i % 512].pid;
+		pthread_mutex_unlock(&sl);
+		return r;
+	}
+	case K_SETCRED: case K_GETCRED: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find(m->type == K_SETCRED ? caller : (int)m->a);
+		long r = p ? 0 : -3;
+		if (p && m->type == K_SETCRED) p->euid = (uint32_t)m->a, p->egid = (uint32_t)m->b;
+		else if (p) r = (long)((uint64_t)(p->euid & 0x7fffffffu) << 32 | p->egid);
+		pthread_mutex_unlock(&sl);
+		return r;
+	}
 	case K_SETINFO: {
 		if (fd_in < 0) return -22;
 		uint8_t *b = malloc(LK_INFO_MAX);
@@ -515,6 +537,11 @@ long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return r
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
 void lk_pending(int pid) { struct kmsg m = {.type = K_PENDING, .a = pid}; request(&m, NULL); }
 long lk_peerpid(int hpid) { struct kmsg m = {.type = K_PEERPID, .a = hpid}; return request(&m, NULL); }
+void lk_regsock(uint64_t so) { struct kmsg m = {.type = K_REGSOCK, .a = (int64_t)so}; request(&m, NULL); }
+long lk_sockpid(uint64_t so) { struct kmsg m = {.type = K_SOCKPID, .a = (int64_t)so}; return request(&m, NULL); }
+void lk_setcred(uint32_t euid, uint32_t egid) { struct kmsg m = {.type = K_SETCRED, .a = euid, .b = egid}; request(&m, NULL); }
+// -> euid << 32 | egid of process pid, or -3 (ESRCH)
+long lk_getcred(int pid) { struct kmsg m = {.type = K_GETCRED, .a = pid}; return request(&m, NULL); }
 void lk_exit(int pid) { struct kmsg m = {.type = K_EXIT, .a = pid}; request(&m, NULL); }
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};

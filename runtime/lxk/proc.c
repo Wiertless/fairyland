@@ -540,18 +540,22 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	char st = is_self(pid) ? 'R' : 'S';  // shortcut: no zombies (the server forgets a process when it exits)
 	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
+	// other processes: their effective ids in every column (shortcut: real/saved/fs ids are not shared)
+	long oc = is_self(pid) ? 0 : lk_getcred(pid);
+#define C(k, n) (is_self(pid) ? lx_cred.k[n] : oc < 0 ? 0u : #k[0] == 'u' ? (uint32_t)(oc >> 32) : (uint32_t)oc)
 	if (!strcmp(what, "stat"))
 		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu "
 		           "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
 		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, p.threads, start, vsz, rss);
 	else if (!strcmp(what, "status"))
 		fprintf(f, "Name:\t%s\nUmask:\t0022\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
-		           "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t%d\nGroups:\t\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
+		           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
 		           "NSsid:\t%d\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t       0 kB\nVmHWM:\t%8llu kB\n"
 		           "VmRSS:\t%8llu kB\nThreads:\t%d\nSigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n"
 		           "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
 		           "Cpus_allowed_list:\t0-%d\n",
-		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, LX_MAXFD, i->pid,
+		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, C(u, 0), C(u, 1), C(u, 2), C(u, 3),
+		        C(g, 0), C(g, 1), C(g, 2), C(g, 3), LX_MAXFD, i->pid,
 		        tid ? tid : i->pid, i->pgid, i->sid,
 		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, sysint("hw.logicalcpu", 1) - 1);
 	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
@@ -639,6 +643,11 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 	} else st->st_mode = k == P_DIR ? S_IFDIR | 0555 : S_IFLNK | 0777;
 	st->st_nlink = k == P_DIR ? 2 : 1;
 	st->st_uid = st->st_gid = 0;
+	int op = 0;  // /proc/PID and what is under it belong to the process's effective ids (ps, top: USER)
+	if (!strncmp(g, "/proc/", 6) && sscanf(g + 6, "%d", &op) == 1 && op > 0) {
+		long c = is_self(op) ? (long)((uint64_t)(lx_cred.u[1] & 0x7fffffffu) << 32 | lx_cred.g[1]) : lk_getcred(op);
+		if (c > 0) st->st_uid = (uid_t)(c >> 32), st->st_gid = (gid_t)(uint32_t)c;
+	}
 	uint64_t h = 1469598103934665603ull;  // FNV-1a of the path: stable inode numbers
 	for (const char *c = g; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
 	st->st_ino = (ino_t)h;
@@ -704,6 +713,6 @@ static long proc_open(const char *g, long fl, int *dir) {
 
 long lx_proc_open(const char *g, long fl, int *dir) {
 	long r = proc_open(g, fl, dir);
-	if (lxk_cfg->strace && r != 1) LOG("[lxk %d] /proc open %s = %ld%s", lx_getpid(), g, r, *dir ? " (dir)" : "");
+	if (lx_strace && r != 1) LOG("[lxk %d] /proc open %s = %ld%s", lx_getpid(), g, r, *dir ? " (dir)" : "");
 	return r;
 }

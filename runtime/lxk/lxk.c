@@ -167,7 +167,7 @@ long lxk_syscall(struct lx_regs *r) {
 	t->in_sys = 1;
 	lx_check_exiting(t);
 	// calls that may block: also log the entry, so a thread stuck inside one shows what it waits on
-	if (lxk_cfg->strace == 1 && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
+	if (lx_strace == 1 && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
 		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
 	if (lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
@@ -186,9 +186,9 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_misc(nr, r, &h);
 	if (!h) v = -38;
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
-	int traced = lxk_cfg->strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||
+	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||
 	                                        nr == 46 || nr == 279
-	                                  : lxk_cfg->strace;
+	                                  : lx_strace;
 	if (traced || !h) {
 		const char *n = nr >= 0 && (size_t)nr < sizeof NAMES / sizeof *NAMES && NAMES[nr] ? NAMES[nr] : "?";
 		LOG("[lxk %d/%d] %s(%ld)(%#llx, %#llx, %#llx, %#llx) = %ld%s", lx_getpid(), lx_self() ? lx_self()->tid : 0, n, nr,
@@ -205,8 +205,11 @@ long lxk_syscall(struct lx_regs *r) {
 
 void lx_fs_init(void);
 
+int lx_strace;  // lxk_config.strace, or the guest's LXK_STRACE at execve (lx_load)
+
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]) {
 	lxk_cfg = cfg;
+	lx_strace = cfg->strace;
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_cpu_start();
@@ -257,6 +260,7 @@ int lxk_child_recycle(void) {
 
 int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	lxk_cfg = cfg;
+	lx_strace = cfg->strace;
 	status_wfd = swfd;
 	status = -1;
 	lx_cpu_start();

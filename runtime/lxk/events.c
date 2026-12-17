@@ -125,7 +125,7 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 		int want = max - m < 64 ? max - m : 64;
 		int n = kevent(kq, NULL, 0, kev, want, first ? ts : &zero);
 		if (n < 0) {
-			if (lxk_cfg->strace) {
+			if (lx_strace) {
 				int er = errno;
 				struct stat st;
 				int fs = fstat(kq, &st);

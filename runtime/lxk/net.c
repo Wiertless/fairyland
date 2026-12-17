@@ -251,6 +251,26 @@ static struct opt opt_of(long level, long name) {
 	return (struct opt){0, 0, OPT_NONE};
 }
 
+// The kernel id of a unix socket (own: 0, the connected peer's: 1), from Darwin's PROC_PIDFDSOCKETINFO. On iOS
+// LOCAL_PEERPID names the app for every extension's socket, so SO_PEERCRED finds the peer process by this id:
+// each process registers the sockets it connects or accepts with the kernel server (lk_regsock).
+// struct socket_fdinfo offsets (MacOSX.sdk sys/proc_info.h; iPhoneOS.sdk has no header): size 792, psi.soi_so 160,
+// psi.soi_family 184, psi.soi_proto.pri_un.unsi_conn_so 264. [VERIFY] the opaque ids match across processes on iOS
+int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
+static uint64_t sock_id(int h, int peer) {
+	uint8_t b[792];
+	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
+	int fam;
+	uint64_t id;
+	memcpy(&fam, b + 184, 4);
+	memcpy(&id, b + (peer ? 264 : 160), 8);
+	return fam == AF_UNIX ? id : 0;
+}
+static void sock_register(int h) {
+	uint64_t id = sock_id(h, 0);
+	if (id) lk_regsock(id);
+}
+
 static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp) {
 	struct opt o = opt_of(level, name);
 	if (!lenp) return -14;
@@ -294,14 +314,23 @@ static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp)
 		*lenp = 8;
 		return 0;
 	}
-	case OPT_PEERCRED: {  // root inside the guest; pid: Darwin's LOCAL_PEERPID mapped to the guest pid running there.
+	case OPT_PEERCRED: {  // pid: Darwin's LOCAL_PEERPID mapped to the guest pid running there.
 		// Like Linux, a socketpair reports its creator (glycin's D-Bus server checks this, pid 0 failed it) [VERIFY on iOS]
 		pid_t hp = 0;
 		socklen_t pl = sizeof hp;
 		int32_t cred[3] = {0, 0, 0};
-		if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
+		uint64_t peer = sock_id(h, 1);
+		long sp = peer ? lk_sockpid(peer) : 0;
+		if (sp > 0) cred[0] = (int32_t)sp;
+		else if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
 			cred[0] = hp == getpid() ? (int32_t)lx_getpid() : (int32_t)lk_peerpid(hp);
 		if (!cred[0]) cred[0] = (int32_t)lx_getpid();  // unknown: socketpair semantics (the creator, usually us)
+		// uid, gid: the peer's effective ids now (Linux: at connect time); dbus policies (own/send by user) use them
+		if (cred[0] == (int32_t)lx_getpid()) cred[1] = (int32_t)lx_cred.u[1], cred[2] = (int32_t)lx_cred.g[1];
+		else {
+			long c = lk_getcred(cred[0]);
+			if (c >= 0) cred[1] = (int32_t)(c >> 32), cred[2] = (int32_t)(uint32_t)c;
+		}
 		uint32_t n = *lenp < 12 ? *lenp : 12;
 		memcpy(val, cred, n);
 		*lenp = 12;
@@ -543,8 +572,12 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
 		// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in
 		// the app binds/connects the same socket for it
-		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server())
-			return lk_sockop(nr == 203, h, &a.ss, a.len);
+		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
+			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
+			if (!r2 && nr == 203) sock_register(h);
+			return r2;
+		}
+		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
 		return v ? lx_err(errno) : 0;
 	}
 	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;
@@ -553,6 +586,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		socklen_t sl = sizeof ss;
 		int c = accept(h, (struct sockaddr *)&ss, &sl);
 		if (c < 0) return lx_err(errno);
+		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
 		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
 		return install(c, nr == 242 ? (long)A(3) : 0);
 	}

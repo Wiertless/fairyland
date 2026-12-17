@@ -30,6 +30,8 @@ struct img_hdr {
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
 	int32_t neps, pad_;
+	struct lx_cred cred;
+	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
 };
 struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, pad; };
@@ -208,6 +210,8 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	h->blocked = t->blocked;
 	h->tp = t->tp;
 	h->x18 = t->x18;
+	h->cred = lx_cred;
+	h->strace = lx_strace;
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
 	snprintf(h->cwd, sizeof h->cwd, "%s", lx_fs_cwd());
 	extern char lx_exe_path[];
@@ -404,6 +408,8 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	lx_pid = h->pid;
 	t->tid = h->pid;
 	t->blocked = h->blocked;
+	lx_cred = h->cred;
+	if (h->strace > lx_strace) lx_strace = h->strace;
 }
 
 // Exec image: returns 1 with regs->sp / regs->pad = initial sp / entry.

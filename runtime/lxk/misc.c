@@ -253,6 +253,56 @@ void lx_nice_set(int v) {
 	nice_set = 1;
 }
 
+
+struct lx_cred lx_cred;  // all 0: root
+
+// set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
+static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
+static long set_id(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
+	uint32_t e = lx_cred.u[1], g = lx_cred.g[1];
+	long r = set_id_(c, mode, a0, a1, a2);
+	if (e != lx_cred.u[1] || g != lx_cred.g[1]) lk_setcred(lx_cred.u[1], lx_cred.g[1]);
+	return r;
+}
+static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
+	uint32_t r = (uint32_t)a0, e = (uint32_t)a1, sv = (uint32_t)a2, none = 0xffffffffu;
+	int priv = lx_cred.u[1] == 0;
+#define HELD(x) ((x) == c[0] || (x) == c[1] || (x) == c[2])
+	if (mode == 0) {
+		if (priv) { c[0] = c[1] = c[2] = c[3] = r; return 0; }
+		if (r != c[0] && r != c[2]) return -1;
+		c[1] = c[3] = r;
+		return 0;
+	}
+	if (mode == 1) {
+		if (!priv && ((r != none && r != c[0] && r != c[1]) || (e != none && !HELD(e)))) return -1;
+		uint32_t old_r = c[0];
+		if (r != none) c[0] = r;
+		if (e != none) c[1] = e;
+		if (r != none || (e != none && e != old_r)) c[2] = c[1];
+		c[3] = c[1];
+		return 0;
+	}
+	if (!priv && ((r != none && !HELD(r)) || (e != none && !HELD(e)) || (sv != none && !HELD(sv)))) return -1;
+#undef HELD
+	if (r != none) c[0] = r;
+	if (e != none) c[1] = e;
+	if (sv != none) c[2] = sv;
+	c[3] = c[1];
+	return 0;
+}
+
+// execve: a set-user/group-ID image runs with its owner as the effective id; the saved ids follow the effective ones
+void lx_cred_exec(const char *hp) {
+	uint32_t uid, gid, setid;
+	lx_fs_owner(hp, &uid, &gid, &setid);
+	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
+	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
+	lx_cred.u[2] = lx_cred.u[1];
+	lx_cred.g[2] = lx_cred.g[1];
+	if (setid) lk_setcred(lx_cred.u[1], lx_cred.g[1]);
+}
+
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
@@ -279,8 +329,11 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
 		return -22;
 	case 172: return lx_getpid();
-	case 174: case 175: case 176: case 177: return 0;  // root inside the guest (fakefs owns real perms later)
-	case 158: return 0;        // getgroups
+	case 174: return lx_cred.u[0];  // getuid
+	case 175: return lx_cred.u[1];  // geteuid
+	case 176: return lx_cred.g[0];  // getgid
+	case 177: return lx_cred.g[1];  // getegid
+	case 158: return 0;             // getgroups: shortcut: no supplementary groups
 	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
 		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
 		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
@@ -288,11 +341,23 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) lx_nice_set((int)r->x[2]);
 		return 0;
 	}
-	// setregid, setgid, setreuid, setuid, setresuid, setresgid, setfsuid, setfsgid, setgroups
-	// shortcut: one identity (root); set*id succeeds and changes nothing, so privilege drops (sshd, su) are no-ops.
-	case 143: case 144: case 145: case 146: case 147: case 149: case 151: case 152: case 159: return 0;
+	// set*id with Linux's rules (euid 0 stands for CAP_SETUID/CAP_SETGID). Only the ids the guest sees change:
+	// file access stays the app's (shortcut: a dropped process can still open what root could).
+	case 146: return set_id(lx_cred.u, 0, r->x[0], -1, -1);       // setuid
+	case 144: return set_id(lx_cred.g, 0, r->x[0], -1, -1);       // setgid
+	case 145: return set_id(lx_cred.u, 1, r->x[0], r->x[1], -1);  // setreuid
+	case 143: return set_id(lx_cred.g, 1, r->x[0], r->x[1], -1);  // setregid
+	case 147: return set_id(lx_cred.u, 2, r->x[0], r->x[1], r->x[2]);  // setresuid
+	case 149: return set_id(lx_cred.g, 2, r->x[0], r->x[1], r->x[2]);  // setresgid
+	case 151: case 152: {  // setfsuid, setfsgid: return the old value
+		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0];
+		if (v != 0xffffffffu && (!lx_cred.u[1] || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
+		return old;
+	}
+	case 159: return lx_cred.u[1] ? -1 : 0;  // setgroups: EPERM unless root (shortcut: the list is not kept)
 	case 148: case 150: {  // getresuid, getresgid
-		for (int i = 0; i < 3; i++) if (r->x[i]) *(uint32_t *)r->x[i] = 0;
+		const uint32_t *c = nr == 148 ? lx_cred.u : lx_cred.g;
+		for (int i = 0; i < 3; i++) if (r->x[i]) *(uint32_t *)r->x[i] = c[i];
 		return 0;
 	}
 	case 154: return lk_setpgid((int)r->x[0], (int)r->x[1]);
@@ -431,7 +496,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		nfds_t n = (nfds_t)a[1];
 		if (n > 256) return -22;
 		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
-		if (lxk_cfg->strace) {
+		if (lx_strace) {
 			char d[512]; size_t o = 0;
 			for (nfds_t i = 0; i < n && o < sizeof d - 40; i++)
 				o += (size_t)snprintf(d + o, sizeof d - o, " %d->%d/%#x/ty%d", g[i].fd, hp[i].fd, g[i].events, g[i].fd >= 0 ? lx_fd_tty(g[i].fd) : 0);
@@ -441,7 +506,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		long rc = lx_sigmask_begin(sm, a[4]);
 		if (rc) return lx_sigmask_end(sm, rc);
 		int v;
-		if (lxk_cfg->strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
+		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
 			while ((v = poll(hp, n, 2000)) == 0) {
 				char d[512]; size_t o = 0;
 				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
