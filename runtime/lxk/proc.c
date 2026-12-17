@@ -554,6 +554,11 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, LX_MAXFD, i->pid,
 		        tid ? tid : i->pid, i->pgid, i->sid,
 		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, sysint("hw.logicalcpu", 1) - 1);
+	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
+		char b[128];
+		lx_jit_stats(b, sizeof b);
+		fprintf(f, "LxkJit:\t%s\n", b);
+	}
 	else if (!strcmp(what, "statm")) fprintf(f, "%llu %llu 0 0 0 %llu 0\n", vsz / pg, rss, vsz / pg);
 	else if (!strcmp(what, "comm")) fprintf(f, "%s\n", i->comm);
 	else if (!strcmp(what, "cmdline")) fwrite(p.s[2], 1, i->len[2], f);
