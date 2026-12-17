@@ -5,7 +5,7 @@
 # No gnome-session, no logind: phoc runs this script again (--session) as its startup command, which starts the
 # OSK and execs phosh. Phosh logs warnings for the missing login1 / SessionManager / system services [VERIFY].
 if [ "$1" = --session ]; then
-  # no lock screen (unlocking needs PAM + a password); the OSK on text input
+  # no lock screen on idle (the one phosh shows at start unlocks with any PIN: /etc/pam.d/phosh); the OSK on text input
   gsettings set org.gnome.desktop.screensaver lock-enabled false
   gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
   command -v squeekboard >/dev/null && { sleep 2; exec squeekboard; } &

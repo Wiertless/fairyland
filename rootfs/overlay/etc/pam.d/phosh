@@ -1,0 +1,4 @@
+# Phosh locks the screen at session start whatever lock-enabled says. The iPad's own lock guards the device,
+# so any input unlocks the guest session.
+auth     required  pam_permit.so
+account  required  pam_permit.so
