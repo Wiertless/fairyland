@@ -7,6 +7,7 @@
 // input.c (lx_input_sysfs).
 // shortcut: contents are fixed at startup; devices that come and go would need real uevents (netlink).
 #include "lxk.h"
+#include <sys/sysctl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 static char base[1100];
+static void cpu_sysfs(void);
 
 static void mkdirs(const char *g) {  // guest path, parents too
 	char p[1300];
@@ -71,7 +73,70 @@ void lx_sysfs_init(const char *root) {
 	mkdirs("/dev/shm");        // shm_open (musl: plain files here); wlroots keymaps, wl_shm pools
 	mkdirs("/dev/pts");        // pty nodes themselves are lxk's (opened by name), the directory is for scans
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
+	cpu_sysfs();
 	lx_input_sysfs();
+}
+
+// /sys/devices/system/cpu as on Apple silicon Linux (Asahi), matching /proc/cpuinfo (proc.c): efficiency cores
+// first, one cluster per core type. Read by glibc/Rust/Chromium CPU counts, lscpu, schedulers (cpu_capacity).
+// shortcut: every CPU stays online and there is no cpufreq (iOS gives no frequencies).
+static void cpu_sysfs(void) {
+	int ncpu = 1, np = 0, ne = 0;
+	size_t l = sizeof ncpu;
+	sysctlbyname("hw.logicalcpu", &ncpu, &l, NULL, 0);
+	l = sizeof np; sysctlbyname("hw.perflevel0.logicalcpu", &np, &l, NULL, 0);
+	l = sizeof ne; sysctlbyname("hw.perflevel1.logicalcpu", &ne, &l, NULL, 0);
+	if (ncpu < 1) ncpu = 1;
+	if (np + ne != ncpu) { np = ncpu; ne = 0; }
+	char g[128], v[64];
+	snprintf(v, sizeof v, ncpu > 1 ? "0-%d\n" : "0\n", ncpu - 1);
+	lx_sysfs_put("/sys/devices/system/cpu/possible", v);
+	lx_sysfs_put("/sys/devices/system/cpu/present", v);
+	lx_sysfs_put("/sys/devices/system/cpu/online", v);
+	lx_sysfs_put("/sys/devices/system/cpu/offline", "\n");
+	snprintf(v, sizeof v, "%d\n", ncpu - 1);
+	lx_sysfs_put("/sys/devices/system/cpu/kernel_max", v);
+	mkdirs("/sys/bus/cpu/devices");
+	for (int i = 0; i < ncpu; i++) {
+		int eff = i < ne;
+		snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/online", i);
+		lx_sysfs_put(g, "1\n");
+		snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+		lx_sysfs_put(g, eff ? "487\n" : "1024\n");  // Asahi M1's values
+		snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", i);
+		snprintf(v, sizeof v, "0x00000000611f%03x1\n", eff ? 0x022 : 0x023);  // implementer 0x61, variant 1, part, rev 1
+		lx_sysfs_put(g, v);
+		const char *t[][2] = {{"core_id", ""}, {"cluster_id", ""}, {"physical_package_id", "0"}};
+		for (int k = 0; k < 3; k++) {
+			snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/topology/%s", i, t[k][0]);
+			if (k == 0) snprintf(v, sizeof v, "%d\n", eff ? i : i - ne);
+			else if (k == 1) snprintf(v, sizeof v, "%d\n", eff ? 0 : 1);
+			else snprintf(v, sizeof v, "0\n");
+			lx_sysfs_put(g, v);
+		}
+		snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/topology/cluster_cpus_list", i);
+		if (eff) snprintf(v, sizeof v, ne > 1 ? "0-%d\n" : "0\n", ne - 1);
+		else snprintf(v, sizeof v, np > 1 ? "%d-%d\n" : "%d\n", ne, ncpu - 1);
+		lx_sysfs_put(g, v);
+		// sibling sets, as lists and as hex masks: one thread per core, every CPU in package 0 (lscpu counts these)
+		const char *sib[][2] = {{"thread_siblings", "core_cpus"}, {"core_siblings", "package_cpus"}};
+		for (int k = 0; k < 2; k++)
+			for (int n = 0; n < 2; n++) {
+				unsigned long long m = k ? (ncpu >= 64 ? ~0ull : (1ull << ncpu) - 1) : 1ull << i;
+				snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/topology/%s", i, sib[k][n]);
+				snprintf(v, sizeof v, "%llx\n", m);
+				lx_sysfs_put(g, v);
+				snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/topology/%s_list", i, sib[k][n]);
+				if (k) snprintf(v, sizeof v, ncpu > 1 ? "0-%d\n" : "0\n", ncpu - 1);
+				else snprintf(v, sizeof v, "%d\n", i);
+				lx_sysfs_put(g, v);
+			}
+		snprintf(g, sizeof g, "/sys/devices/system/cpu/cpu%d/topology/die_id", i);
+		lx_sysfs_put(g, "0\n");
+		snprintf(g, sizeof g, "/sys/bus/cpu/devices/cpu%d", i);
+		snprintf(v, sizeof v, "../../../devices/system/cpu/cpu%d", i);
+		lx_sysfs_link(g, v);
+	}
 }
 
 // An empty placeholder node (guest path): directory scans see it, opening it is lxk's.
