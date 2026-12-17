@@ -57,10 +57,25 @@ static int read_all(int fd, void *p, size_t n, off_t off) {
 // resident, not compressed) and, for memory mapped from this process's own fork image, not data in that file
 // either. A sparse heap or a thread stack costs what was touched, not its size.
 // [VERIFY] on iOS: mincore reports compressed anonymous pages (MINCORE_PAGED_OUT), APFS keeps holes (SEEK_DATA).
+// A run of guest memory into the fork image. Pages the host can't read (EFAULT: e.g. a shared mapping past its
+// file's end, which faults on Linux too) are left as holes, read as zero by the child, instead of failing the fork.
+static int write_run(int img, const struct lx_vma *m, uint64_t a, uint64_t n, off_t off) {
+	if (!write_all(img, (const void *)a, n, off)) return 0;
+	if (errno != EFAULT) { LOG("[lxk] fork: image write %s+%#llx: %s", m->path ? m->path : "(anon)", (unsigned long long)(a - m->start), strerror(errno)); return -1; }
+	uint64_t hp = (uint64_t)getpagesize(), bad = 0;
+	for (uint64_t o = 0; o < n; o += hp)
+		if (write_all(img, (const void *)(a + o), hp, off + (off_t)o)) {
+			if (errno != EFAULT) return -1;
+			bad++;
+		}
+	LOG("[lxk] fork: %llu unreadable page(s) in %s left as zero", (unsigned long long)bad, m->path ? m->path : "(anon)");
+	return 0;
+}
+
 static int write_mem(int img, const struct lx_vma *m, uint64_t data) {
 	uint64_t len = m->end - m->start, hp = (uint64_t)getpagesize(), np = len / hp;
 	unsigned char *need = m->sparse && !(len % hp) ? malloc(np) : NULL;
-	if (!need || mincore((void *)m->start, len, (void *)need)) { free(need); return write_all(img, (const void *)m->start, len, (off_t)data); }
+	if (!need || mincore((void *)m->start, len, (void *)need)) { free(need); return write_run(img, m, m->start, len, (off_t)data); }
 	for (uint64_t p = 0; p < np; p++) need[p] &= 0x7f;  // Darwin's MINCORE_ANONYMOUS (0x80) is set on untouched pages too
 	if (m->sparse == LX_SPARSE_IMG) {
 		off_t e = (off_t)(m->off + (int64_t)len);
@@ -77,7 +92,7 @@ static int write_mem(int img, const struct lx_vma *m, uint64_t data) {
 	int r = 0;
 	for (uint64_t i = 0, j; i < np && !r; i = j) {
 		for (j = i; j < np && !need[j] == !need[i]; j++) {}
-		if (need[i]) r = write_all(img, (const void *)(m->start + i * hp), (j - i) * hp, (off_t)(data + i * hp));
+		if (need[i]) r = write_run(img, m, m->start + i * hp, (j - i) * hp, (off_t)(data + i * hp));
 	}
 	free(need);
 	return r;
