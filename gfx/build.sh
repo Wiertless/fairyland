@@ -29,9 +29,11 @@ cc() {  # -ffixed-x18: no x18 sites for lxconv to rewrite
 cc "$o/gles.o" "$o/libGLESv2.c"
 cc "$o/egl.o" "$o/libEGL.c"
 cc "$o/gbm.o" "$here/thunk/gbm.c"
-ld.lld -shared -soname libGLESv2.so.2 -z max-page-size=16384 -o "$out/libGLESv2.so.2" "$o/gles.o" \
+# -Bsymbolic: the thunks' own name tables (eglGetProcAddress) and internal calls bind to these libraries, not to a
+# stock libGL.so.1 another library loaded first (GNOME Settings: its no-op glGetString left windows blank)
+ld.lld -shared -Bsymbolic -soname libGLESv2.so.2 -z max-page-size=16384 -o "$out/libGLESv2.so.2" "$o/gles.o" \
   -L"$sys/usr/lib" -L"$sys/lib" -lc
-ld.lld -shared -soname libEGL.so.1 -z max-page-size=16384 -o "$out/libEGL.so.1" "$o/egl.o" "$out/libGLESv2.so.2" \
+ld.lld -shared -Bsymbolic -soname libEGL.so.1 -z max-page-size=16384 -o "$out/libEGL.so.1" "$o/egl.o" "$out/libGLESv2.so.2" \
   -L"$sys/usr/lib" -L"$sys/lib" -lc
 ld.lld -shared -soname libgbm.so.1 -z max-page-size=16384 -o "$out/libgbm.so.1" "$o/gbm.o" \
   -L"$sys/usr/lib" -L"$sys/lib" -lc

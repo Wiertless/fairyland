@@ -12,12 +12,20 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <stdio.h>
+// LXEGL_DEBUG=1: why a window surface was not made or a swap did not present, on stderr
+#define DBG(...) do { static int on = -1; if (on < 0) on = getenv("LXEGL_DEBUG") != NULL; \
+	if (on) fprintf(stderr, "lxegl: " __VA_ARGS__); } while (0)
+
 #define EGL_PLATFORM_WAYLAND_KHR 0x31D8
 #define EGL_ALPHA_SIZE 0x3021
 #define EGL_DRAW 0x3059
 #define EGL_READ 0x305A
 
-// GLES (libGLESv2.so.2, ours)
+// GLES (libGLESv2.so.2, ours), called through its own table (lxgl_proc): by plain name the dynamic linker may bind
+// them to another library's GL symbols loaded first (in GNOME Settings they were no-ops: blank windows)
+void *lxgl_proc(const char *name);
+#define GL(f) (*({ static __typeof__(&f) p_; if (!p_) p_ = (__typeof__(&f))lxgl_proc(#f); p_; }))
 void glGetIntegerv(uint32_t, int32_t *);
 uint8_t glIsEnabled(uint32_t);
 void glEnable(uint32_t);
@@ -208,8 +216,8 @@ static void buf_free(struct wlsurf *s, struct wlbuf *b) {
 		void *c = lxh_eglGetCurrentContext(), *dd = lxh_eglGetCurrentSurface(EGL_DRAW), *dr = lxh_eglGetCurrentSurface(EGL_READ);
 		void *cd = lxh_eglGetCurrentDisplay();
 		if (c == b->ctx || lxh_eglMakeCurrent(s->dpy, NULL, NULL, b->ctx)) {
-			glDeleteFramebuffers(1, &b->fbo);
-			glDeleteRenderbuffers(1, &b->rb);
+			GL(glDeleteFramebuffers)(1, &b->fbo);
+			GL(glDeleteRenderbuffers)(1, &b->rb);
 			if (c != b->ctx) lxh_eglMakeCurrent(cd ? cd : s->dpy, dd, dr, c);
 		}
 	}
@@ -250,22 +258,27 @@ static int buf_fbo(struct wlsurf *s, struct wlbuf *b, void *ctx) {
 		if (!buf_alloc(s, b, w, h)) return 0;
 	}
 	int32_t rb_old;
-	glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rb_old);
-	glGenRenderbuffers(1, &b->rb);
-	glBindRenderbuffer(0x8D41 /* GL_RENDERBUFFER */, b->rb);
-	glEGLImageTargetRenderbufferStorageOES(0x8D41, b->img);
-	glBindRenderbuffer(0x8D41, (uint32_t)rb_old);
-	glGenFramebuffers(1, &b->fbo);
+	GL(glGetIntegerv)(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &rb_old);
+	GL(glGenRenderbuffers)(1, &b->rb);
+	GL(glBindRenderbuffer)(0x8D41 /* GL_RENDERBUFFER */, b->rb);
+	GL(glEGLImageTargetRenderbufferStorageOES)(0x8D41, b->img);
+	GL(glBindRenderbuffer)(0x8D41, (uint32_t)rb_old);
+	GL(glGenFramebuffers)(1, &b->fbo);
 	b->ctx = ctx;  // the draw binding is restored by the caller
-	glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, b->fbo);
-	glFramebufferRenderbuffer(0x8CA9, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x8D41, b->rb);
+	GL(glBindFramebuffer)(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, b->fbo);
+	GL(glFramebufferRenderbuffer)(0x8CA9, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x8D41, b->rb);
 	return 1;
 }
 
 static void destroy_window(struct wlsurf *s);
 static void *create_window(void *dpy, void *config, void *native) {
 	struct wl_egl_window *win = native;
-	if (!win || win->version < 3 || win->driver_private || !win->surface || !wl_load(0) || !wl_setup()) return NULL;
+	if (!win || win->version < 3 || win->driver_private || !win->surface || !wl_load(0) || !wl_setup()) {
+		DBG("no window surface (win %p version %ld private %p)\n", (void *)win, win ? (long)win->version : 0L,
+		    win ? win->driver_private : NULL);
+		return NULL;
+	}
+	DBG("window surface for wl_egl_window %p (%dx%d)\n", (void *)win, win->width, win->height);
 	struct wlsurf *s = calloc(1, sizeof *s);
 	if (!s) return NULL;
 	int32_t alpha = 0;
@@ -308,7 +321,10 @@ static void destroy_window(struct wlsurf *s) {
 // eglSwapBuffers(WithDamage): rects are x, y, w, h in GL coordinates (origin bottom left).
 static uint32_t swap_window(struct wlsurf *s, const int32_t *rects, int32_t n) {
 	void *ctx = lxh_eglGetCurrentContext();
-	if (!s->win || !ctx || lxh_eglGetCurrentSurface(EGL_DRAW) != s->pb) return 0;
+	if (!s->win || !ctx || lxh_eglGetCurrentSurface(EGL_DRAW) != s->pb) {
+		DBG("swap skipped: win %p ctx %p current %p pb %p\n", (void *)s->win, ctx, lxh_eglGetCurrentSurface(EGL_DRAW), s->pb);
+		return 0;
+	}
 	int32_t w = 0, h = 0;
 	lxh_eglQuerySurface(s->dpy, s->pb, EGL_WIDTH, &w);
 	lxh_eglQuerySurface(s->dpy, s->pb, EGL_HEIGHT, &h);
@@ -331,21 +347,21 @@ static uint32_t swap_window(struct wlsurf *s, const int32_t *rects, int32_t n) {
 		if (wl.dispatch(wl_dpy, s->queue) < 0) return 0;
 	}
 	int32_t rd, dr;
-	glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &rd);
-	glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &dr);
+	GL(glGetIntegerv)(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &rd);
+	GL(glGetIntegerv)(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &dr);
 	if (!buf_fbo(s, b, ctx)) return 0;
-	uint8_t sc = glIsEnabled(0x0C11 /* GL_SCISSOR_TEST */);
-	if (sc) glDisable(0x0C11);
-	glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
-	glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, b->fbo);
+	uint8_t sc = GL(glIsEnabled)(0x0C11 /* GL_SCISSOR_TEST */);
+	if (sc) GL(glDisable)(0x0C11);
+	GL(glBindFramebuffer)(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+	GL(glBindFramebuffer)(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, b->fbo);
 	// Wayland buffers are top row first, GL's default framebuffer bottom row first: flip.
 	// shortcut: needs an ES3 context (ANGLE gives one for ES2 requests by default: backwards-compatible contexts) and
 	// a single-sampled config (a flipping blit from a multisampled one is invalid). Upgrade: a resolve step / a quad.
-	glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, 0x4000 /* GL_COLOR_BUFFER_BIT */, 0x2600 /* GL_NEAREST */);
-	glBindFramebuffer(0x8CA8, (uint32_t)rd);
-	glBindFramebuffer(0x8CA9, (uint32_t)dr);
-	if (sc) glEnable(0x0C11);
-	glFinish();  // implicit sync: the compositor reads the buffer once it has it
+	GL(glBlitFramebuffer)(0, 0, w, h, 0, h, w, 0, 0x4000 /* GL_COLOR_BUFFER_BIT */, 0x2600 /* GL_NEAREST */);
+	GL(glBindFramebuffer)(0x8CA8, (uint32_t)rd);
+	GL(glBindFramebuffer)(0x8CA9, (uint32_t)dr);
+	if (sc) GL(glEnable)(0x0C11);
+	GL(glFinish)();  // implicit sync: the compositor reads the buffer once it has it
 
 	struct wl_egl_window *win = s->win;
 	uint32_t sv = wl.version(s->surf);
@@ -366,6 +382,7 @@ static uint32_t swap_window(struct wlsurf *s, const int32_t *rects, int32_t n) {
 	for (int32_t i = 0; i < n; i++, rects += 4)  // damage_buffer (version 4+) is in buffer coordinates, top row first
 		wl.marshal(s->surf, sv >= 4 ? 9 : 2, NULL, sv, 0, rects[0], h - rects[1] - rects[3], rects[2], rects[3]);
 	wl.marshal(s->surf, 6, NULL, sv, 0);  // commit
+	DBG("swap %dx%d, %d rects, interval %d\n", w, h, n, s->interval);
 	b->busy = 1;
 	wl.flush(wl_dpy);
 	apply_resize(s);
