@@ -1,0 +1,23 @@
+#!/bin/sh
+# Phosh (phoc compositor + phosh shell + squeekboard OSK) on lxk's DRM, like startdesktop does for labwc. docs/PHOSH.md
+# Log: /tmp/phosh.log. Renderer: pixman by default; WLR_RENDERER=gles2 startphosh composites on the GPU (ANGLE).
+# Packages: apk add phosh squeekboard libudev-zero font-dejavu gnome-console
+# No gnome-session, no logind: phoc runs this script again (--session) as its startup command, which starts the
+# OSK and execs phosh. Phosh logs warnings for the missing login1 / SessionManager / system services [VERIFY].
+if [ "$1" = --session ]; then
+  # no lock screen (unlocking needs PAM + a password); the OSK on text input
+  gsettings set org.gnome.desktop.screensaver lock-enabled false
+  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
+  command -v squeekboard >/dev/null && { sleep 2; exec squeekboard; } &
+  exec /usr/libexec/phosh
+fi
+mkdir -p /tmp/xdg && chmod 700 /tmp/xdg
+export GLYCIN_DISABLE_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput \
+  WLR_RENDERER=${WLR_RENDERER:-pixman} WLR_NO_HARDWARE_CURSORS=1 HOME=/root GDK_BACKEND=wayland \
+  XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh NO_AT_BRIDGE=1 GTK_A11Y=none
+dbus-uuidgen --ensure=/etc/machine-id
+# system bus: optional (upower, NetworkManager, logind would live there); phosh copes without it [VERIFY]
+if [ -z "$NO_SYSTEM_BUS" ] && ! [ -S /run/dbus/system_bus_socket ]; then
+  mkdir -p /run/dbus && dbus-daemon --system --fork || echo "startphosh: no system bus" >&2
+fi
+exec dbus-run-session -- phoc -v -S -C /etc/phosh/phoc.ini -E "/usr/local/bin/startphosh --session" > /tmp/phosh.log 2>&1
