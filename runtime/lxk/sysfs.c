@@ -73,6 +73,7 @@ void lx_sysfs_init(const char *root) {
 	mkdirs("/dev/shm");        // shm_open (musl: plain files here); wlroots keymaps, wl_shm pools
 	mkdirs("/dev/pts");        // pty nodes themselves are lxk's (opened by name), the directory is for scans
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
+	mkdirs("/sys/fs/cgroup");  // unified cgroup v2 mount point (mount.c)
 	cpu_sysfs();
 	lx_input_sysfs();
 }

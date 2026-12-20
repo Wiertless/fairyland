@@ -197,7 +197,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
-	else if (ty) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
 	else {  // pipe:[ino] / socket:[ino] as Linux; [VERIFY] iOS gives pipes and sockets a nonzero st_ino
@@ -251,12 +251,31 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD) return lx_timerfd_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
-	case 64: RET(write(H(0), (const void *)A(1), A(2)));
+	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
-	case 66: RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
+	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {
+			const struct iovec *iv = (const struct iovec *)A(1);
+			int cnt = (int)A(2);
+			long tot = 0;
+			char tmp[64];
+			for (int i = 0; i < cnt && (size_t)tot < sizeof tmp - 1; i++) {
+				size_t take = iv[i].iov_len;
+				if (take > sizeof tmp - 1 - (size_t)tot) take = sizeof tmp - 1 - (size_t)tot;
+				memcpy(tmp + tot, iv[i].iov_base, take);
+				tot += (long)take;
+			}
+			long rv = lx_cg_write(H(0), tmp, (size_t)tot);
+			if (rv < 0) return rv;
+			long all = 0;
+			for (int i = 0; i < cnt; i++) all += (long)iv[i].iov_len;
+			return all;
+		}
+		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
@@ -295,18 +314,24 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 43: case 44: {  // statfs(path, buf), fstatfs(fd, buf): Linux aarch64 struct statfs (120 bytes)
 		struct statfs d;
-		if (nr == 44) { if (fstatfs(H(0), &d)) return lx_err(errno); }
-		else {
+		char gbuf[1200];
+		const char *g = NULL;
+		if (nr == 44) {
+			if (fstatfs(H(0), &d)) return lx_err(errno);
+			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') g = gbuf;
+		} else {
 			char hp[PATH_MAX];
 			long e = lx_path(-100, S(0), hp, sizeof hp);
 			if (e < 0) return e;
 			if (statfs(hp, &d)) return lx_err(errno);
+			g = lx_guest_of_host(hp);
 		}
 		uint64_t *o = (uint64_t *)A(1);
 		memset(o, 0, 120);
-		o[0] = 0xef53;  // EXT4_SUPER_MAGIC: the guest sees an ordinary local disk
+		o[0] = 0xef53;  // EXT4_SUPER_MAGIC: default for the root disk
 		o[1] = d.f_bsize; o[2] = d.f_blocks; o[3] = d.f_bfree; o[4] = d.f_bavail; o[5] = d.f_files; o[6] = d.f_ffree;
 		o[8] = 255; o[9] = d.f_bsize;  // f_namelen, f_frsize (f_fsid stays 0)
+		if (g) lx_mnt_statfs(g, o);
 		return 0;
 	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
@@ -350,6 +375,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;
 		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd ? LX_DEV_PROCDIR : 0);
+		if (g) {
+			int iscg = 0;
+			long cv = lx_cg_open(hp, g, fl, &iscg);
+			if (cv != 1) return cv < 0 ? cv : lx_fd_install((int)cv, 0, -1, cx, iscg ? LX_DEV_CGROUP : 0);
+		}
 		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
 		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
 		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
@@ -360,8 +390,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (fstat(H(0), &st)) return lx_err(errno);
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
-		if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+		if (!ty || ty == LX_DEV_CGROUP) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
+		else if (!ty || ty == LX_DEV_CGROUP) {
+			char gbuf[1200];
+			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
+		}
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -374,8 +408,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (fstat(H(0), &st)) return lx_err(errno);
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
-			if (!ty) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+			if (!ty || ty == LX_DEV_CGROUP) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
+			else if (!ty || ty == LX_DEV_CGROUP) {
+				char gbuf[1200];
+				if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
+			}
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
@@ -387,6 +425,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (pv == 1) {
 				if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 				meta_apply(&st, -1, hp, (fl & 0x100) != 0);
+				if (g) lx_mnt_stat(g, &st);
 			}
 		}
 		lx_stat_out(&st, (void *)A(2));
@@ -432,9 +471,32 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		snprintf(cwdp(), sizeof gcwd_, "%s", g);
 		return 0;
 	}
-	case 34: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc; RET(mkdir(hp, (mode_t)A(2)));
-	case 35: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
-		RET((A(2) & 0x200) ? rmdir(hp) : unlink(hp));
+	case 34: {
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		if (mkdir(hp, (mode_t)A(2))) return lx_err(errno);
+		const char *g = lx_guest_of_host(hp);
+		if (g) {
+			long cv = lx_cg_mkdir(g);
+			if (cv < 0) { rmdir(hp); return cv; }
+		}
+		return 0;
+	}
+	case 35: {
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		const char *g = lx_guest_of_host(hp);
+		if (A(2) & 0x200) {
+			if (g) {
+				long cv = lx_cg_rmdir(g);
+				if (cv != 1) return cv;
+			}
+			RET(rmdir(hp));
+		}
+		if (g) {
+			long cv = lx_cg_unlink_check(g);
+			if (cv < 0) return cv;
+		}
+		RET(unlink(hp));
+	}
 	case 38: case 276:  // renameat, renameat2 (flags ignored)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		RET(rename(hp, hp2));

@@ -142,7 +142,7 @@ _Static_assert(sizeof(struct lx_regs) + 512 == 784, "FRAME");
 
 static const char *NAMES[] = {
 	[17] = "getcwd", [23] = "dup", [24] = "dup3", [25] = "fcntl", [29] = "ioctl", [34] = "mkdirat", [35] = "unlinkat",
-	[36] = "symlinkat", [37] = "linkat", [38] = "renameat", [46] = "ftruncate", [48] = "faccessat", [49] = "chdir",
+	[36] = "symlinkat", [37] = "linkat", [38] = "renameat", [39] = "umount2", [40] = "mount", [46] = "ftruncate", [48] = "faccessat", [49] = "chdir",
 	[50] = "fchdir", [52] = "fchmod", [53] = "fchmodat", [56] = "openat", [57] = "close", [59] = "pipe2",
 	[61] = "getdents64", [62] = "lseek", [63] = "read", [64] = "write", [65] = "readv", [66] = "writev",
 	[67] = "pread64", [68] = "pwrite64", [73] = "ppoll", [78] = "readlinkat", [79] = "newfstatat", [80] = "fstat",
@@ -179,6 +179,7 @@ long lxk_syscall(struct lx_regs *r) {
 	}
 	if (!h) v = sys_signal(nr, r, &h);
 	if (!h) v = sys_events(nr, r, &h);
+	if (!h) v = sys_mount(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_process(nr, r, &h);

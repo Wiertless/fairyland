@@ -22,7 +22,8 @@ static int is_server, kfd = -1;
 
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
-       K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID };
+       K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
+       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -64,7 +65,7 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // ---- server ----
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
-struct kproc { int pid, ppid, pgid, sid, conn, hpid; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
+struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
                uint32_t euid, egid; };  // credentials others see (SO_PEERCRED, /proc/N/status)
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
@@ -85,14 +86,16 @@ static void kfree(struct kproc *p) { for (int i = 0; i < 4; i++) free(p->str[i])
 
 static int srv_alloc(int ppid, int thread, int conn) {
 	pthread_mutex_lock(&sl);
-	int pid = next_pid++;
+	int pid = next_pid++, cg_id = 0;
 	if (!thread) {
 		if (nprocs == capprocs) {
 			capprocs = capprocs ? capprocs * 2 : 64;
 			procs = realloc(procs, sizeof *procs * (size_t)capprocs);
 		}
 		struct kproc *p = find(ppid), n = {.pid = pid, .ppid = ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid,
-		                                   .conn = conn, .hpid = conn == -1 ? getpid() : 0, .start_ns = mono_ns()};
+		                                   .conn = conn, .hpid = conn == -1 ? getpid() : 0, .cg_id = p ? p->cg_id : 0,
+		                                   .start_ns = mono_ns()};
+		cg_id = n.cg_id;
 		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
 			n.euid = p->euid;
@@ -104,6 +107,7 @@ static int srv_alloc(int ppid, int thread, int conn) {
 		procs[nprocs++] = n;
 	}
 	pthread_mutex_unlock(&sl);
+	if (!thread) lx_cg_proc_add(cg_id);
 	return pid;
 }
 
@@ -118,18 +122,20 @@ static void conn_release(int c) {
 }
 
 static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else every process on conn
-	int leaders[64], nl = 0, gone[64], ng = 0;
+	int leaders[64], nl = 0, gone[64], ng = 0, cgs[64], nc = 0;
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
 		if (pid > 0 ? procs[i].pid == pid : procs[i].conn == conn) {
 			if (lx_strace) LOG("[lxk] server: process %d gone (sid %d)", procs[i].pid, procs[i].sid);
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
 			if (pid > 0 && ng < 64) gone[ng++] = procs[i].conn;
+			if (nc < 64) cgs[nc++] = procs[i].cg_id;
 			kfree(&procs[i]);
 			procs[i--] = procs[--nprocs];
 		}
 	for (int i = 0; i < ng; i++) conn_release(gone[i]);
 	pthread_mutex_unlock(&sl);
+	for (int i = 0; i < nc; i++) lx_cg_proc_del(cgs[i]);
 	for (int i = 0; i < nl; i++) lx_tty_session_exit(leaders[i]);  // its controlling tty hangs up
 }
 
@@ -373,6 +379,10 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		int v = m->a ? connect(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b) : bind(fd_in, (struct sockaddr *)m->d, (socklen_t)m->b);
 		return v ? lx_err(errno) : 0;
 	}
+	case K_MOUNT: return lx_mnt_op(0, (uint64_t)m->a, (const char *)m->d, fd_out);
+	case K_UMOUNT: return lx_mnt_op(1, (uint64_t)m->a, (const char *)m->d, fd_out);
+	case K_MNTINFO: return lx_mnt_op(2, (uint64_t)m->a, NULL, fd_out);
+	case K_CG: return lx_cg_op((int)m->a, caller, (int)m->b, (char *)m->d, fd_out);
 	case K_PENDING: {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find((int)m->a);
@@ -423,6 +433,7 @@ void lx_kernel_server_init(void) {
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	pthread_mutex_unlock(&sl);
 	lx_pid = srv_alloc(1, 0, -1);
+	lx_mnt_server_init(lxk_cfg->root);
 	lx_tty_set_pgrp(lx_pid);
 }
 
@@ -610,3 +621,75 @@ void lx_kernel_client_fini(void) {
 // From the tty (server only): signal / EOF to the foreground process group.
 void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL); }
 void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF); }  // id rides in the signal field
+
+// ---- mount.c helpers (server-side procs[] access; never call back into mount.c while holding sl) ----
+int lx_kproc_cg_count(int cg_id) {
+	pthread_mutex_lock(&sl);
+	int c = 0;
+	for (int i = 0; i < nprocs; i++) if (procs[i].cg_id == cg_id) c++;
+	pthread_mutex_unlock(&sl);
+	return c;
+}
+
+int lx_kproc_get_cg(int pid) {
+	pthread_mutex_lock(&sl);
+	struct kproc *p = find(pid);
+	int r = p ? p->cg_id : -1;
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+int lx_kproc_set_cg(int pid, int cg_id) {
+	pthread_mutex_lock(&sl);
+	struct kproc *p = find(pid);
+	int old = p ? p->cg_id : -1;
+	if (p) p->cg_id = cg_id;
+	pthread_mutex_unlock(&sl);
+	return old;
+}
+
+void lx_kproc_write_cg_pids(int cg_id, FILE *f) {
+	pthread_mutex_lock(&sl);
+	for (int i = 0; i < nprocs; i++) if (procs[i].cg_id == cg_id) fprintf(f, "%d\n", procs[i].pid);
+	pthread_mutex_unlock(&sl);
+}
+
+void lx_kproc_kill_cg_pids(const int *ids, int nids, int sig) {
+	pthread_mutex_lock(&sl);
+	for (int i = 0; i < nprocs; i++)
+		for (int j = 0; j < nids; j++)
+			if (procs[i].cg_id == ids[j]) { deliver(&procs[i], K_SIGNAL, sig); break; }
+	pthread_mutex_unlock(&sl);
+}
+
+// ---- mount.c client API ----
+long lk_mount(const char *source, const char *target, const char *fstype, uint64_t flags, const char *opts) {
+	struct kmsg m = {.type = K_MOUNT, .a = (int64_t)flags};
+	size_t tl = strlen(target) + 1, fl = strlen(fstype) + 1, sl_ = strlen(source) + 1, ol = strlen(opts) + 1;
+	if (tl + fl + sl_ + ol > sizeof m.d) return -36;  // ENAMETOOLONG
+	char *p = (char *)m.d;
+	memcpy(p, target, tl); p += tl;
+	memcpy(p, fstype, fl); p += fl;
+	memcpy(p, source, sl_); p += sl_;
+	memcpy(p, opts, ol);
+	return request(&m, NULL);
+}
+
+long lk_umount(const char *target, int flags) {
+	struct kmsg m = {.type = K_UMOUNT, .a = flags};
+	if (snprintf((char *)m.d, sizeof m.d, "%s", target) >= (int)sizeof m.d) return -36;
+	return request(&m, NULL);
+}
+
+long lk_mntinfo(int mountinfo, int *fd_out) {
+	struct kmsg m = {.type = K_MNTINFO, .a = mountinfo};
+	return request(&m, fd_out);
+}
+
+long lk_cg(int op, int pid, char *path, int *fd_out) {
+	struct kmsg m = {.type = K_CG, .a = op, .b = pid};
+	if (snprintf((char *)m.d, sizeof m.d, "%s", path ? path : "") >= (int)sizeof m.d) return -36;
+	long r = request(&m, fd_out);
+	if (!r && op == LX_CG_PIDPATH && path) snprintf(path, 256, "%s", (char *)m.d);
+	return r;
+}

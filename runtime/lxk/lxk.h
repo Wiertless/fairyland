@@ -326,6 +326,36 @@ long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -
 long lx_proc_stat(const char *guest_path, int follow, struct stat *st);   // 0, -errno, 1 = not a /proc path
 long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // length, -errno, 1 = not a /proc path
 #define LX_DEV_PROCDIR 105  // lx_file.tty of an open /proc directory (a temp file of linux_dirent64 records)
+#define LX_DEV_CGROUP 106   // lx_file.tty of a cgroup v2 control file (cgroup.procs/threads/kill/subtree_control)
+// mount.c: mount(2), umount2(2), /proc/mounts + mountinfo, unified cgroup v2
+enum { LX_CG_MKDIR = 1, LX_CG_RMDIR, LX_CG_PROCS, LX_CG_ATTACH, LX_CG_KILL, LX_CG_PIDPATH };
+long sys_mount(long nr, struct lx_regs *r, int *handled);
+void lx_mnt_server_init(const char *root);
+long lx_mnt_op(int op, uint64_t a, const char *d, int *fd_out);
+long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out);
+void lx_cg_proc_add(int cg_id);
+void lx_cg_proc_del(int cg_id);
+int lx_kproc_cg_count(int cg_id);
+int lx_kproc_get_cg(int pid);
+int lx_kproc_set_cg(int pid, int cg_id);
+void lx_kproc_write_cg_pids(int cg_id, FILE *f);
+void lx_kproc_kill_cg_pids(const int *ids, int nids, int sig);
+long lk_mount(const char *source, const char *target, const char *fstype, uint64_t flags, const char *opts);
+long lk_umount(const char *target, int flags);
+long lk_mntinfo(int mountinfo, int *fd_out);
+long lk_cg(int op, int pid, char *path, int *fd_out);
+void lx_mnt_client_refresh(void);
+int lx_mnt_stat(const char *guest_path, struct stat *st);
+int lx_mnt_statfs(const char *guest_path, uint64_t *o);
+int lx_cg_is_ctl(const char *guest_path);
+long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg);
+long lx_cg_read(int hfd, void *buf, size_t n);
+long lx_cg_write(int hfd, const void *buf, size_t n);
+long lx_cg_mkdir(const char *g);
+long lx_cg_rmdir(const char *g);
+long lx_cg_unlink_check(const char *g);
+long lx_cg_proc_line(int pid, FILE *f);
+void lx_mnt_write_mounts(FILE *f, int mountinfo);
 long lx_proc_getdents(int host, uint8_t *buf, size_t cap);
 int lx_proc_dirpath(int host, char *out, size_t cap);  // guest path of a LX_DEV_PROCDIR fd
 int lx_proc_tmp(void);  // an unlinked temp file (in cfg->cache), or -errno

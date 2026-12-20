@@ -356,9 +356,10 @@ const char *lx_proc_comm(void) {
 }
 
 enum { P_NONE, P_FILE, P_DIR, P_LINK };
-static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "auxv",
-                                         "syscall", "wchan"};
-static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "filesystems", "stat"};
+static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "mountinfo",
+                                         "cgroup", "auxv", "syscall", "wchan"};
+static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
+                                         "cgroups", "filesystems", "stat"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -524,6 +525,7 @@ int lx_proc_dirpath(int h, char *out, size_t cap) {
 static const char *state_name(char c) { return c == 'R' ? "running" : "sleeping"; }
 
 static void gen_pid(FILE *f, int pid, int tid, const char *what) {
+	if (!strcmp(what, "cgroup")) { lx_cg_proc_line(pid, f); return; }
 	if (!strcmp(what, "syscall") || !strcmp(what, "wchan")) {
 		// shortcut: made at open, so a process reading its own thread's file sees that open (Linux: the read)
 		char *b = dbg_get(pid);
@@ -613,7 +615,7 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 	const char *rest;
 	int k = classify(g, &pid, &tid, &rest);
 	if (k < 0) return 1;
-	if (k == P_NONE || !exists(pid, tid)) return -2;
+	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(rest, "cgroup")))) return -2;
 	memset(st, 0, sizeof *st);
 	if (k == P_LINK && follow) {
 		if (!pid) k = P_DIR;
@@ -665,7 +667,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 	*dir = 0;
 	int k = classify(g, &pid, &tid, &p);
 	if (k < 0) return 1;
-	if (k == P_NONE || !exists(pid, tid)) return -2;
+	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(p, "cgroup")))) return -2;
 	if (k == P_LINK && !pid) { pid = lx_getpid(); p = ""; k = P_DIR; }  // self, thread-self
 	if (k == P_LINK) {  // exe, cwd, root, fd/N: the file itself
 		if (!strncmp(p, "fd/", 3)) {
@@ -686,7 +688,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	if (k == P_DIR) { *dir = 1; gen_dir(f, pid, tid, p); }
-	else if (pid && strcmp(p, "mounts")) gen_pid(f, pid, tid, p);  // PID/mounts: the top-level one, below
+	else if (pid && strcmp(p, "mounts") && strcmp(p, "mountinfo")) gen_pid(f, pid, tid, p);  // PID/mounts{,info}: top-level
 	else if (!strcmp(p, "stat")) gen_stat(f);
 	else if (!strcmp(p, "cpuinfo")) gen_cpuinfo(f);
 	else if (!strcmp(p, "meminfo")) gen_meminfo(f);
@@ -697,8 +699,13 @@ static long proc_open(const char *g, long fl, int *dir) {
 		getloadavg(l, 3);
 		fprintf(f, "%.2f %.2f %.2f 1/1 %d\n", l[0], l[1], l[2], getpid());
 	} else if (!strcmp(p, "mounts") || !strcmp(p, "self/mounts"))
-		fprintf(f, "/dev/root / ext4 rw,relatime 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n");  // not "rootfs": df hides that
-	else if (!strcmp(p, "filesystems")) fprintf(f, "nodev\tproc\n\text4\n");
+		lx_mnt_write_mounts(f, 0);
+	else if (!strcmp(p, "mountinfo") || !strcmp(p, "self/mountinfo"))
+		lx_mnt_write_mounts(f, 1);
+	else if (!strcmp(p, "cgroups"))
+		fprintf(f, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+	else if (!strcmp(p, "filesystems"))
+		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
 	else if (!strcmp(p, "sys/kernel/overflowuid") || !strcmp(p, "sys/kernel/overflowgid")) fprintf(f, "65534\n");
 	else if (!strcmp(p, "sys/kernel/osrelease")) fprintf(f, "6.6.0-fairyland\n");
 	else {
