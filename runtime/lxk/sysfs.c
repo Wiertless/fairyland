@@ -70,6 +70,21 @@ void lx_sysfs_init(const char *root) {
 	lx_sysfs_link("/sys/class/drm/card0-eDP-1", "../../devices/platform/lxkdrm/drm/card0/card0-eDP-1");
 	lx_sysfs_link("/sys/dev/char/226:0", "../../devices/platform/lxkdrm/drm/card0");
 	lx_sysfs_touch("/dev/dri/card0");
+	// udev db: elogind calls seat0 graphical when a device has the master-of-seat tag
+	lx_sysfs_put("/run/udev/data/c226:0", "I:1\nG:seat\nG:master-of-seat\nQ:seat\nQ:master-of-seat\nV:1\n");
+	lx_sysfs_touch("/run/udev/tags/master-of-seat/c226:0");
+	lx_sysfs_touch("/run/udev/tags/seat/c226:0");
+	// names for scans and access(); opening them is fs.c's
+	static const char *const nodes[] = {"null", "zero", "random", "urandom", "tty", "ptmx"};
+	for (size_t i = 0; i < sizeof nodes / sizeof *nodes; i++) {
+		char p[32];
+		snprintf(p, sizeof p, "/dev/%s", nodes[i]);
+		lx_sysfs_touch(p);
+	}
+	lx_sysfs_link("/dev/fd", "/proc/self/fd");
+	lx_sysfs_link("/dev/stdin", "/proc/self/fd/0");
+	lx_sysfs_link("/dev/stdout", "/proc/self/fd/1");
+	lx_sysfs_link("/dev/stderr", "/proc/self/fd/2");
 	mkdirs("/dev/shm");        // shm_open (musl: plain files here); wlroots keymaps, wl_shm pools
 	mkdirs("/dev/pts");        // pty nodes themselves are lxk's (opened by name), the directory is for scans
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
@@ -151,30 +166,4 @@ void lx_sysfs_touch(const char *g) {
 	mkdirs(d);
 	int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
 	if (fd >= 0) close(fd);
-}
-
-// /sys/class/power_supply/{BAT0,AC} for upower/Phosh battery icon. Called from the host UI when battery state changes.
-// status: 0 Unknown, 1 Charging, 2 Discharging, 3 Full.
-void lxk_battery_update(int capacity, int status) {
-	if (!base[0] || capacity < 0) return;
-	if (capacity > 100) capacity = 100;
-	static const char *const names[4] = {"Unknown", "Charging", "Discharging", "Full"};
-	const char *st = (status >= 0 && status < 4) ? names[status] : "Unknown";
-	int ac = (status == 1 || status == 3);
-	char v[256];
-	lx_sysfs_put("/sys/class/power_supply/BAT0/type", "Battery\n");
-	lx_sysfs_put("/sys/class/power_supply/BAT0/present", "1\n");
-	lx_sysfs_put("/sys/class/power_supply/BAT0/technology", "Li-ion\n");
-	snprintf(v, sizeof v, "%d\n", capacity);
-	lx_sysfs_put("/sys/class/power_supply/BAT0/capacity", v);
-	snprintf(v, sizeof v, "%s\n", st);
-	lx_sysfs_put("/sys/class/power_supply/BAT0/status", v);
-	snprintf(v, sizeof v,
-	         "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=1\n"
-	         "POWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_CAPACITY=%d\nPOWER_SUPPLY_TECHNOLOGY=Li-ion\n", st, capacity);
-	lx_sysfs_put("/sys/class/power_supply/BAT0/uevent", v);
-	lx_sysfs_put("/sys/class/power_supply/AC/type", "Mains\n");
-	lx_sysfs_put("/sys/class/power_supply/AC/online", ac ? "1\n" : "0\n");
-	snprintf(v, sizeof v, "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=%d\n", ac);
-	lx_sysfs_put("/sys/class/power_supply/AC/uevent", v);
 }

@@ -20,6 +20,7 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 12 | cgroup controllers, cred at EOF, WSTOPPED alone | b6aaaa4 | guest tests `cgroup`, `cghybrid`, `passcred`, `waitsel`, `creds` | |
 | 10 | Regression: smoke 65/65, M2 36/36, go build, Settings on GPU | e0390bf | devloop smoke | |
 | 11 | SA_RESTART: interrupted syscalls re-enter their svc stub | see `git log runtime/lxk/test/guest/restart.c` | guest test `restart`; ^C and window resize in ash/vi still work | |
+| 13 | Phosh kernel-interface audit: netlink route dumps, /proc/self/{maps,fdinfo,ns}, /proc/sys ids, /dev nodes, udev db, battery kept across refresh | this commit | guest tests `netlink`, `sysenv`, `sysfs`, `net`, `events`, `procfs`; `upower -d` shows the real battery level; `ip addr` lists en0 | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).

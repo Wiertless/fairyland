@@ -406,9 +406,10 @@ const char *lx_proc_comm(void) {
 
 enum { P_NONE, P_FILE, P_DIR, P_LINK };
 static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "mountinfo",
-                                         "cgroup", "auxv", "syscall", "wchan"};
+                                         "cgroup", "auxv", "syscall", "wchan", "maps", "smaps"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
-                                         "cgroups", "filesystems", "stat", "partitions", "diskstats"};
+                                         "cgroups", "filesystems", "stat", "partitions", "diskstats", "cmdline",
+                                         "swaps", "devices"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -440,10 +441,13 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 		p = end + (*end == '/');
 	}
 	*rest = p;
-	if (!*p || !strcmp(p, "fd") || !strcmp(p, "task")) return P_DIR;
+	if (!*p || !strcmp(p, "fd") || !strcmp(p, "task") || !strcmp(p, "fdinfo") || !strcmp(p, "ns")) return P_DIR;
 	if (!strcmp(p, "exe") || !strcmp(p, "cwd") || !strcmp(p, "root")) return P_LINK;
 	if (!strncmp(p, "fd/", 3) && p[3] && !p[3 + strspn(p + 3, "0123456789")]) return P_LINK;
+	if (!strncmp(p, "fdinfo/", 7) && p[7] && !p[7 + strspn(p + 7, "0123456789")]) return P_FILE;
+	if (!strncmp(p, "ns/", 3) && lx_procsys_ns(p + 3)) return P_LINK;
 	for (size_t i = 0; i < sizeof PID_FILES / sizeof *PID_FILES; i++) if (!strcmp(p, PID_FILES[i])) return P_FILE;
+	if (lx_procsys_pid(p, NULL)) return P_FILE;
 	return P_NONE;
 }
 
@@ -464,6 +468,7 @@ static long link_target(int pid, const char *rest, char *t, size_t cap) {
 		return l ? 0 : -2;
 	}
 	if (!strcmp(rest, "root")) { snprintf(t, cap, "/"); return 0; }
+	if (!strncmp(rest, "ns/", 3)) { snprintf(t, cap, "%s:[%u]", rest + 3, lx_procsys_ns(rest + 3)); return 0; }
 	struct pinfo p;
 	if (pget(pid, &p)) return -2;
 	int k = !strcmp(rest, "exe") ? 0 : 1;
@@ -527,16 +532,19 @@ static void gen_dir(FILE *f, int pid, int tid, const char *rest) {
 		free(b);
 	} else if (!*rest) {
 		for (size_t i = 0; i < sizeof PID_FILES / sizeof *PID_FILES; i++) dent(f, PID_FILES[i], 8);
+		for (size_t i = 0; lx_procsys_pidname(i); i++) dent(f, lx_procsys_pidname(i), 8);
 		dent(f, "exe", 10); dent(f, "cwd", 10); dent(f, "root", 10);
-		dent(f, "fd", 4); dent(f, "task", 4);
-	} else {  // fd, task: from the process's own account
+		dent(f, "fd", 4); dent(f, "task", 4); dent(f, "fdinfo", 4); dent(f, "ns", 4);
+	} else if (!strcmp(rest, "ns")) {
+		for (size_t i = 0; lx_procsys_nsname(i); i++) dent(f, lx_procsys_nsname(i), 10);
+	} else {  // fd, fdinfo, task: from the process's own account
 		char *b = dbg_get(pid);
-		int fd = !strcmp(rest, "fd"), id, own = 0;
+		int fd = *rest == 'f', id, own = 0;
 		for (const char *l = b; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL)
 			if (*l == (fd ? 'F' : 'T') && sscanf(l + 1, "%d", &id) == 1) {
 				own |= id == pid;
 				snprintf(nm, sizeof nm, "%d", id);
-				dent(f, nm, fd ? 10 : 4);
+				dent(f, nm, !fd ? 4 : rest[2] ? 8 : 10);
 			}
 		if (!fd && !own) {  // a vfork child (its host process's threads are not its own), or no answer
 			snprintf(nm, sizeof nm, "%d", pid);
@@ -575,6 +583,18 @@ static const char *state_name(char c) { return c == 'R' ? "running" : "sleeping"
 
 static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	if (!strcmp(what, "cgroup")) { lx_cg_proc_line(pid, f); return; }
+	if (!strcmp(what, "maps") || !strcmp(what, "smaps")) { gen_maps(f, *what == 's'); return; }
+	if (!strncmp(what, "fdinfo/", 7)) {  // flags through the guest's own F_GETFL
+		struct lx_regs q = {0};
+		int g = atoi(what + 7), hd;
+		q.x[0] = (uint64_t)g; q.x[1] = 3;
+		long fl = sys_fs(25, &q, &hd);
+		off_t pos = lseek(lx_fd_host(g), 0, SEEK_CUR);
+		fprintf(f, "pos:\t%lld\nflags:\t0%lo\nmnt_id:\t1\n", pos < 0 ? 0ll : (long long)pos,
+		        (fl < 0 ? 0 : fl) | (lx_ftab()[g].cloexec ? 02000000 : 0));
+		return;
+	}
+	if (lx_procsys_pid(what, f)) return;
 	if (!strcmp(what, "syscall") || !strcmp(what, "wchan")) {
 		// shortcut: made at open, so a process reading its own thread's file sees that open (Linux: the read)
 		char *b = dbg_get(pid);
@@ -724,6 +744,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 			int h = lx_fd_host(atoi(p + 3)), d = h < 0 ? -1 : fcntl(h, F_DUPFD_CLOEXEC, 0);
 			return h < 0 ? -2 : d < 0 ? lx_err(errno) : d;
 		}
+		if (!strncmp(p, "ns/", 3)) return lx_proc_tmp();  // only its identity matters (setns is EPERM)
 		char t[1200], hp[1200];
 		long e = link_target(pid, p, t, sizeof t);
 		if (e || (e = lx_path(-100, t, hp, sizeof hp))) return e;
@@ -731,6 +752,9 @@ static long proc_open(const char *g, long fl, int *dir) {
 		return fd < 0 ? lx_err(errno) : fd;
 	}
 	if (k == P_FILE && (fl & 040000)) return -20;  // O_DIRECTORY
+	if (k == P_FILE && !strncmp(p, "fdinfo/", 7) && is_self(pid) && lx_fd_host(atoi(p + 7)) < 0) return -2;
+	// shortcut: another process's maps and fdinfo are refused (they need its own account), as Linux does across users
+	if (k == P_FILE && pid && !is_self(pid) && (!strcmp(p, "maps") || !strcmp(p, "smaps") || !strncmp(p, "fdinfo/", 7))) return -13;
 	int fd = lx_proc_tmp();
 	if (fd < 0) return fd;
 	FILE *f = fdopen(dup(fd), "w");
@@ -741,8 +765,6 @@ static long proc_open(const char *g, long fl, int *dir) {
 	else if (!strcmp(p, "stat")) gen_stat(f);
 	else if (!strcmp(p, "cpuinfo")) gen_cpuinfo(f);
 	else if (!strcmp(p, "meminfo")) gen_meminfo(f);
-	else if (!strcmp(p, "self/maps")) gen_maps(f, 0);
-	else if (!strcmp(p, "self/smaps")) gen_maps(f, 1);
 	else if (!strcmp(p, "version")) fprintf(f, "Linux version 6.6.0-fairyland (lxk) #1 SMP\n");
 	else if (!strcmp(p, "uptime")) fprintf(f, "%ld.%02ld 0.00\n", (long)ts.tv_sec, ts.tv_nsec / 10000000);
 	else if (!strcmp(p, "loadavg")) {
@@ -758,9 +780,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 		fprintf(f, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
 	else if (!strcmp(p, "filesystems"))
 		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
-	else if (!strcmp(p, "sys/kernel/overflowuid") || !strcmp(p, "sys/kernel/overflowgid")) fprintf(f, "65534\n");
-	else if (!strcmp(p, "sys/kernel/osrelease")) fprintf(f, "6.6.0-fairyland\n");
-	else {
+	else if (!lx_procsys_top(p, f)) {
 		fclose(f);
 		close(fd);
 		return -2;

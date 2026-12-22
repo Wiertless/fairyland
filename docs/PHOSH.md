@@ -156,6 +156,48 @@ What already exists, checked in `runtime/lxk`:
 Not gaps: `/run/user/UID` (`XDG_RUNTIME_DIR=/tmp/xdg` as for labwc), seat (noop backend), udev database (libudev-zero),
 x18/svc/tpidr (lxconv handles all binaries alike).
 
+## 4b. Known gaps: kernel interfaces (audit 2026-12-22)
+Method: path strings and imported symbols of the Alpine 3.25 aarch64 binaries: phoc, phosh, squeekboard,
+phosh-mobile-settings, gnome-control-center, gnome-settings-daemon, gnome-session, gnome-console, elogind, polkit,
+upower, libudev-zero, feedbackd, iio-sensor-proxy, wireplumber, udisks2, accountsservice, colord, mutter, and the
+libraries below them (glib, gio, gudev, eudev, libinput, libdrm, polkit, dbus, gtk3/4, mount, blkid, gstreamer,
+webkitgtk). Each was checked against `runtime/lxk`. Static only: nothing here has run on the iPad. [VERIFY]
+
+Closed by this audit (guest tests `netlink`, `sysenv`, `sysfs`):
+
+| Interface | Reader | Before |
+|---|---|---|
+| `subsystem` link and `uevent` in the power_supply, backlight, thermal and net devices | UPower, gsd-power, mutter (through libudev) | missing: libudev could not tell the subsystem |
+| Host battery values | UPower, Settings | the next guest open of the directory put the 80 % default back |
+| `NETLINK_ROUTE` dumps of links, addresses, default routes (`netlink.c`) | GLib GNetworkMonitor, musl `getifaddrs`/`if_nameindex`, `ip addr` | EAFNOSUPPORT |
+| uevent sockets | libudev monitors | leaked a host fd each; a forked child's could report EOF |
+| `/proc/self/maps`, `smaps` | Rust backtraces (squeekboard), tools | ENOENT (lost in a merge) |
+| `/proc/self/fdinfo/N`, `/proc/PID/ns/*`, `uid_map`, `setgroups`, `loginuid`, `sessionid`, `oom_score_adj` | dbus, polkit, elogind, libmount | ENOENT |
+| `/proc/cmdline`, `swaps`, `devices`, `/proc/sys/kernel/{hostname,cap_last_cap,random/boot_id,...}`, `/proc/sys/fs/nr_open` | gnome-session, Settings, elogind, udisks2 | ENOENT |
+| `/dev/fd`, `/dev/std{in,out,err}`, `/dev/tty` stat, Linux device numbers for `/dev/null` and the like | shells, elogind, udisks2 | missing, or Darwin's numbers |
+| `/run/udev/data` for the input devices and card0, `master-of-seat` tag | eudev's libudev, elogind (graphical seat0) | missing |
+| `/etc/machine-id` when absent or empty | GDBus, elogind, accountsservice | only `startphosh` made it |
+
+Remaining, most important first:
+
+| Gap | Effect |
+|---|---|
+| No uevents: battery, backlight and connector changes send nothing | UPower sees a new level only when it polls; no display hotplug |
+| Backlight writes only change the sysfs file | the brightness slider does nothing on the iPad's screen; needs a host hook |
+| No rtnetlink change events, no single-object gets, no gateway | GNetworkMonitor always says online; `ip link show dev X`, `ip route get` fail |
+| Interface ioctls (`SIOCGIFINDEX`, `SIOCGIFCONF`, ...) are not implemented; `/sys/class/net` has only `lo` | musl `if_nametoindex` fails; `ifconfig` shows nothing |
+| No `/dev/snd` | no sound through ALSA; wireplumber finds no device |
+| No VTs (`/dev/tty0`, `/sys/class/tty/tty0/active`) | elogind runs seat0 without VTs; phoc keeps `LIBSEAT_BACKEND=noop` |
+| `/run` is not emptied when the app starts | stale pid files and sockets; `startphosh` cleans only dbus's |
+| `/proc/sys` cannot be listed, writes there are accepted and dropped | `sysctl -a` is empty, `sysctl -w` has no effect |
+| `/proc/PID/{maps,fdinfo}` of another process: EACCES | debuggers and `lsof` see less |
+| Hostname is fixed (`fairyland`, `sethostname` is EPERM) and Alpine has no hostnamed | Settings cannot rename the device |
+
+Absent on purpose, and the readers cope (a missing file means "no such hardware"): `/dev/rfkill`, `/dev/udmabuf`,
+`/dev/dri/renderD*`, `/sys/class/leds`, `/sys/class/dmi`, `/sys/firmware/devicetree`, `/proc/pressure`, IIO.
+`/sys/class/rtc` has no reader in this set. Audit and generic netlink sockets give EPROTONOSUPPORT, as on a kernel
+without them.
+
 ## 5. iPad steps (for the user)
 A rootfs with this branch's overlay is needed for `startphosh` and `/etc/phosh/phoc.ini`. Without it, copy both files
 in by hand. The app needs a rebuild for the touchscreen.

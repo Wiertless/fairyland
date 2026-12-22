@@ -105,7 +105,7 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		h->len = s->sun_len;
 		return 0;
 	}
-	default: return -97;  // EAFNOSUPPORT (AF_NETLINK, AF_PACKET, ...)
+	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
 	}
 }
 
@@ -562,6 +562,30 @@ static int sock_type(int dom, uint64_t t) {
 	return dom == AF_UNIX && ty == 5 ? SOCK_STREAM : ty;
 }
 
+// A unix datagram socket connected to itself: what is written to it is read back from it, by any holder of the fd.
+int lx_self_dgram(void) {
+	static _Atomic unsigned seq;
+	struct haddr a = {0};
+	struct sockaddr_un *u = (struct sockaddr_un *)&a.ss;
+	// the name only lives until connect: the process's own temp dir (an extension may not bind in the app's)
+	char path[1200];
+	const char *tmp = getenv("TMPDIR");
+	snprintf(path, sizeof path, "%s/lxev-%d-%u", tmp && *tmp ? tmp : "/tmp", getpid(), seq++);
+	size_t off = offsetof(struct sockaddr_un, sun_path), pl = strlen(path);
+	if (off + pl + 1 > sizeof a.big) return -36;
+	u->sun_family = AF_UNIX;
+	memcpy(u->sun_path, path, pl + 1);
+	u->sun_len = (unsigned char)(off + pl + 1);
+	int sk = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (sk < 0) return (int)lx_err(errno);
+	unlink(path);
+	if (bind(sk, (struct sockaddr *)u, u->sun_len) || connect(sk, (struct sockaddr *)u, u->sun_len)) {
+		int e = (int)lx_err(errno); close(sk); unlink(path); return e;
+	}
+	unlink(path);  // the connection stays; the name is not needed
+	return sk;
+}
+
 long sys_net(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	int h = -1;
@@ -569,29 +593,16 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
 	}
-	if (h >= 0 && lx_fd_tty((int)A(0)) == LX_DEV_NETLINK) switch (nr) {
-	case 200: case 208: return 0;  // bind (groups), setsockopt (SO_PASSCRED, buffer sizes)
-	case 204: {                    // getsockname: struct sockaddr_nl {family, pad, pid, groups}
-		uint8_t nl[12] = {16, 0};
-		uint32_t pid = (uint32_t)lx_getpid(), *len = (uint32_t *)A(2);
-		memcpy(nl + 4, &pid, 4);
-		memcpy((void *)A(1), nl, *len < 12 ? *len : 12);
-		*len = 12;
-		return 0;
-	}
+	int ty = h >= 0 ? lx_fd_tty((int)A(0)) : 0;
+	if (ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE) {
+		long v = lx_nl_call(nr, r, h, ty == LX_DEV_NLROUTE, handled);
+		if (*handled) return v;
+		*handled = 1;
 	}
 	switch (nr) {
 	case 198: {  // socket(domain, type, protocol)
 		int dom = A(0) == L_AF_UNIX ? AF_UNIX : A(0) == L_AF_INET ? AF_INET : A(0) == L_AF_INET6 ? AF_INET6 : -1;
-		if (A(0) == 16 && A(2) == 15) {  // AF_NETLINK, NETLINK_KOBJECT_UEVENT (udev monitors): devices are static
-			// shortcut: a datagram socket that never gets a uevent (no hotplug); its peer end is never closed
-			int sv[2];
-			if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
-			long g = lx_fd_install(sv[0], 0, -1, (A(1) & 02000000) != 0, LX_DEV_NETLINK);
-			if (g < 0) { close(sv[1]); return g; }
-			if (A(1) & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
-			return g;
-		}
+		if (A(0) == 16) return lx_nl_socket((long)A(1), (long)A(2));  // AF_NETLINK
 		if (dom < 0) return -97;
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
 		if (s < 0) return lx_err(errno);
@@ -602,25 +613,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		// takes one, poll sees POLLIN while any is queued.
 		// shortcut: values are not summed into one counter (a read returns one write's value, not the total) and
 		// EFD_SEMAPHORE is ignored; enough for wakeup use (curl, glib, libuv). Real counter if a guest needs it.
-		static _Atomic unsigned seq;
-		struct haddr a = {0};
-		struct sockaddr_un *u = (struct sockaddr_un *)&a.ss;
-		// the name only lives until connect: the process's own temp dir (an extension may not bind in the app's)
-		char path[1200];
-		const char *tmp = getenv("TMPDIR");
-		snprintf(path, sizeof path, "%s/lxev-%d-%u", tmp && *tmp ? tmp : "/tmp", getpid(), seq++);
-		size_t off = offsetof(struct sockaddr_un, sun_path), pl = strlen(path);
-		if (off + pl + 1 > sizeof a.big) return -36;
-		u->sun_family = AF_UNIX;
-		memcpy(u->sun_path, path, pl + 1);
-		u->sun_len = (unsigned char)(off + pl + 1);
-		int sk = socket(AF_UNIX, SOCK_DGRAM, 0);
-		if (sk < 0) return lx_err(errno);
-		unlink(path);
-		if (bind(sk, (struct sockaddr *)u, u->sun_len) || connect(sk, (struct sockaddr *)u, u->sun_len)) {
-			long e = lx_err(errno); close(sk); unlink(path); return e;
-		}
-		unlink(path);  // the connection stays; the name is not needed
+		int sk = lx_self_dgram();
+		if (sk < 0) return sk;
 		uint64_t v = A(0);
 		if (v && write(sk, &v, 8) != 8) { long e = lx_err(errno); close(sk); return e; }
 		return install(sk, (long)A(1));

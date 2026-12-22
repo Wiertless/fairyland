@@ -195,8 +195,8 @@ int main(void) {
 		CHECK(getsockopt(nc, SOL_SOCKET, SO_ERROR, &v, &sl) == 0 && v == ECONNREFUSED);
 	} else CHECK(r < 0 && errno == ECONNREFUSED);
 
-	// unsupported family, name lookup from /etc/hosts
-	CHECK(socket(AF_NETLINK, SOCK_RAW, 0) == -1 && errno == EAFNOSUPPORT);
+	// unsupported family (netlink: netlink.c), name lookup from /etc/hosts
+	CHECK(socket(AF_PACKET, SOCK_RAW, 0) == -1 && errno == EAFNOSUPPORT);
 	struct addrinfo *ai = NULL, hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
 	CHECK(getaddrinfo("localhost", "80", &hints, &ai) == 0 && ai && ai->ai_family == AF_INET);
 	freeaddrinfo(ai);
