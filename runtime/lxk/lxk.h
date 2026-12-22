@@ -130,6 +130,11 @@ int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, 
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
+// LXK_TIMING=1 in the guest environment (from execve on, inherited by fork): the phases of process creation and
+// execve are logged. Times are host uptime, comparable between processes. 0 while off.
+extern int lx_timing;
+static inline uint64_t lx_now(void) { return lx_timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
+static inline unsigned lx_us(uint64_t a, uint64_t b) { return (unsigned)((b - a) / 1000); }
 #define LOG(...) (lxk_cfg && lxk_cfg->log ? lxk_cfg->log(__VA_ARGS__) : (void)0)
 
 long lxk_syscall(struct lx_regs *r);  // dispatcher (lxk.c)
@@ -307,6 +312,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, ch
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
 void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
+extern uint64_t lx_t_fork, lx_t_image;  // of the image restored: when fork or execve began, when it was written
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
 extern _Atomic int lx_ppid;  // getppid: the server says when it changes (reparenting)
 // a child ended, stopped or continued (code: CLD_*): wakes wait4, raises SIGCHLD (at exit: xsig, the child's)
@@ -523,9 +529,9 @@ void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
 
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
-  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ void *held; /* its entry read but not returned */ int aio;  // events.c, 0 = never asked for
+                 int anon, pipesz, wrote, onroot; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
+  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ; onroot: fs.c fd_mnt_stat
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -641,7 +647,8 @@ long lk_umount(const char *target, int flags);
 long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
-int lx_mnt_stat(const char *guest_path, struct stat *st);
+void lx_mnt_forget(void);
+int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);
 long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg);

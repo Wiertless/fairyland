@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +26,58 @@ static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : g
 // unix socket names) keep the prefix; only getcwd strips it
 static char gjail_[1024];
 static char *jailp(void) { struct lx_vview *v = lx_vview(); return v ? v->jail : gjail_; }
+// XNU can refuse a path with any symlink in it (AT_SYMLINK_NOFOLLOW_ANY): one call then tells resolve that it has no
+// links to splice in, instead of a readlink per component. Tried once per host process; 0 if the host ignores the flag
+// (resolve would let the host follow guest symlinks against its own root). [VERIFY] iOS honours it
+static int nofollow_any = -1;
+static void nofollow_probe(void) {
+	char c[PATH_MAX], l[PATH_MAX + 32];
+	struct stat st;
+	nofollow_any = 0;
+	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
+	snprintf(l, sizeof l, "%s/.nofollow", c);
+	if (symlink(".", l) && errno != EEXIST) return;
+	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
+	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
+}
+
+// Is guest path `work` (absolute, lexical "." and "//" allowed) free of symlinks to follow? host: root + work then.
+// A component that is missing or no directory ends the lookup: nothing after it can be a link. ".." is left to the
+// walk, which resolves what is before it first.
+static int plain_path(const char *work, int follow, char *host, size_t cap) {
+	if (nofollow_any <= 0) return 0;
+	size_t n = rootlen;
+	if (rootlen >= cap) return 0;
+	memcpy(host, root, rootlen);
+	for (const char *p = work; *p;) {
+		while (*p == '/') p++;
+		size_t k = strcspn(p, "/");
+		if (!k) break;
+		if (k == 2 && p[0] == '.' && p[1] == '.') return 0;
+		if (k != 1 || p[0] != '.') {
+			if (k >= 256 || n + 1 + k >= cap || n - rootlen + 1 + k >= 1024) return 0;  // the walk reports it
+			host[n++] = '/';
+			memcpy(host + n, p, k);
+			n += k;
+		}
+		p += k;
+	}
+	if (n == rootlen) { if (n + 1 >= cap) return 0; host[n++] = '/'; }
+	host[n] = 0;
+	struct stat st;
+	if (!fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) return !follow || !S_ISLNK(st.st_mode);
+	return errno == ENOENT || errno == ENOTDIR;
+}
+
 static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
+	if (nofollow_any < 0) nofollow_probe();
+	lx_mnt_forget();
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;
@@ -85,6 +132,12 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 	const char *walked = work + strlen(g[0] == '/' ? jail : base);  // the jail and cwd before this are not walked again
 	int checked = !lx_privileged();
 	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
+	int plain = plain_path(work, follow, host, cap);
+	if (plain && !checked) {
+		const char *g = host + rootlen;
+		if (host_dev(g)) memmove(host, g, strlen(g) + 1);  // an unclean path
+		return 0;
+	}
 	int links = 0;
 	const char *p = work;
 	while (*p) {
@@ -106,7 +159,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		size_t ol = strlen(out);
 		if (ol + 1 + n >= sizeof out) return -36;
 		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
-		if (last && !follow) break;
+		if ((last && !follow) || plain) continue;  // plain: only the search permissions were left to check
 		char hp[1200], tgt[1024];
 		snprintf(hp, sizeof hp, "%s%s", root, out);
 		ssize_t k = readlink(hp, tgt, sizeof tgt - 1);
@@ -205,14 +258,17 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 		lx_files[g].dir = dir;
 	}
 	size_t used = 0;
+	static _Atomic long cookie = 1;  // d_off: opaque, and lseek on a directory only rewinds (case 62)
 	for (;;) {
-		long pos = telldir(dir);
-		struct dirent *e = readdir(dir);
+		// an entry that did not fit is kept for the next call: it stays valid until the next readdir. Not telldir
+		// and seekdir: Darwin keeps a list of every position handed out and searches it
+		struct dirent *e = lx_files[g].held ? lx_files[g].held : readdir(dir);
 		if (!e) break;
+		lx_files[g].held = NULL;
 		size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
-		if (used + rl > cap) { seekdir(dir, pos); if (!used) return -22; break; }
+		if (used + rl > cap) { lx_files[g].held = e; if (!used) return -22; break; }
 		uint8_t *d = buf + used;
-		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
+		uint64_t ino = e->d_ino; int64_t off = atomic_fetch_add(&cookie, 1); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
 		d[18] = e->d_type == DT_REG && snd_node(h, e->d_name) ? DT_CHR : e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
@@ -228,6 +284,14 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 // the /dev/pts number of a guest fd that is a pty slave, else -1
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
+
+// What the mount an open file is on makes of its stat. That there is nothing to change (on the root mount, or no
+// guest path at all: pipes, sockets) is remembered for the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
+static void fd_mnt_stat(int g, struct stat *st) {
+	if (lx_files[g].onroot) return;
+	char gbuf[1200];
+	if (!lx_fd_guest_path(g, gbuf, sizeof gbuf) && (gbuf[0] != '/' || lx_mnt_stat(gbuf, st))) lx_files[g].onroot = 1;
+}
 
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file
 static long open_check(const char *hp, long fl) {
@@ -412,7 +476,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
 	}
-	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
+	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir), lx_files[A(0)].held = NULL; RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
 		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;
@@ -531,10 +595,19 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long cv = lx_cg_open(hp, g, fl, &iscg);
 			if (cv != 1) return cv < 0 ? cv : lx_fd_install((int)cv, 0, -1, cx, iscg ? LX_DEV_CGROUP : 0);
 		}
-		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
-		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
-		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
-		return lx_fd_install(open_file(hp, fl, (mode_t)A(3)), 0, -1, cx, 0);
+		int h = open_file(hp, fl, (mode_t)A(3));
+		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c). Only an ELF costs more than
+		// the one read; converting it replaces the file, which is then opened again
+		char magic[4];
+		if (h >= 0 && !(fl & 3) && !(fl & (040000 | 010000000)) && pread(h, magic, 4, 0) == 4 && !memcmp(magic, "\177ELF", 4)) {
+			struct stat was, now;
+			lx_conv_maybe(hp);
+			if (!fstat(h, &was) && !stat(hp, &now) && (was.st_ino != now.st_ino || was.st_dev != now.st_dev)) {
+				close(h);
+				h = open_file(hp, fl & ~(long)0300 /* O_CREAT | O_EXCL */, 0);
+			}
+		}
+		return lx_fd_install(h, 0, -1, cx, 0);
 	}
 	case 80: {
 		struct stat st;
@@ -544,10 +617,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 		if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-		else if (!ty || ty == LX_DEV_CGROUP) {
-			char gbuf[1200];
-			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-		}
+		else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -563,10 +633,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 			if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-			else if (!ty || ty == LX_DEV_CGROUP) {
-				char gbuf[1200];
-				if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-			}
+			else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
