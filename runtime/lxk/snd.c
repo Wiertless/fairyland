@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1234,6 +1235,12 @@ long lx_snd_open(int which, long flags) {
 	}
 }
 
+// Sleeps until the fd says it is ready (a signal is seen within 20 ms)
+static void nap(int host, int events) {
+	struct pollfd p = {.fd = host, .events = (short)events};
+	if (poll(&p, 1, 20) > 0) usleep(1000);  // ready, yet nothing to do: not a busy loop
+}
+
 // The DMA buffers this process has mapped for read and write, by generation
 static struct map { uint64_t gen; uint8_t *p; size_t len; } maps[4];
 static pthread_mutex_t maplock = PTHREAD_MUTEX_INITIALIZER;
@@ -1264,7 +1271,7 @@ static long transfer(int host, int capture, uint8_t *buf, void *const *bufs, uin
 		if (!x.n) {
 			if (fcntl(host, F_GETFL) & O_NONBLOCK) { err = -11; break; }
 			if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) { err = -4; break; }
-			usleep(3000);
+			nap(host, capture ? POLLIN : POLLOUT);
 			continue;
 		}
 		pthread_mutex_lock(&maplock);
@@ -1541,7 +1548,7 @@ long lx_snd_rw(int host, int tty, void *buf, size_t n, int write) {
 		}
 		if (r != -11 || nonblock) return r;
 		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
-		usleep(3000);
+		nap(host, POLLIN);
 	}
 }
 
