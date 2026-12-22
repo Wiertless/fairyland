@@ -516,7 +516,8 @@ void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
+                 int anon, pipesz, wrote; uint32_t ofd; int reg; };  // ofd: the same for dups (close reports, epoll)
+  // reg: a regular file with a name, not opened read-only: inotify hears of its last close
   // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images

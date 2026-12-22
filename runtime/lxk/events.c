@@ -931,7 +931,7 @@ struct watch {
 	unsigned long pending;  // NOTE_* of the batch being worked on
 };
 static struct watch **watches;  // NWATCH slots, NULL = free
-static int ik = -1, nwatches, nchildfd, nover;
+static int ik = -1, nwatches, nchildfd, nover, wtop;  // wtop: the slots from here on are free
 static uint32_t cookie;
 
 // -> 1 if delivered
@@ -985,6 +985,7 @@ static void in_free(int wi) {  // caller holds lock
 	free(w);
 	watches[wi] = NULL;
 	nwatches--;
+	while (wtop && !watches[wtop - 1]) wtop--;
 }
 static void in_remove(int wi) { in_emit(watches[wi], IN_IGNORED, 0, NULL); in_free(wi); }
 
@@ -1113,13 +1114,13 @@ static void in_process(void) {
 		if (n < 64) break;
 	}
 	int gone = 0;
-	for (int i = 0; i < NWATCH && ik >= 0; i++) {
+	for (int i = 0; i < wtop; i++) {
 		struct watch *w = watches[i];
 		if (!w || !w->pending || !w->dir) continue;
 		if (w->pending & (NOTE_WRITE | NOTE_LINK | NOTE_DELETE)) rescan(i, &l);
 	}
 	for (int i = 0; i < l.n; i++) gone |= !l.d[i].added;
-	for (int i = 0; gone && i < NWATCH; i++) {  // something left: a directory it may have gone to, not yet looked at
+	for (int i = 0; gone && i < wtop; i++) {  // something left: a directory it may have gone to, not yet looked at
 		struct watch *w = watches[i];
 		struct stat st;
 		if (!w || !w->dir || w->pending & (NOTE_WRITE | NOTE_LINK | NOTE_DELETE) || fstat(w->fd, &st)) continue;
@@ -1127,7 +1128,7 @@ static void in_process(void) {
 	}
 	in_report(&l);
 	free(l.d);
-	for (int i = 0; i < NWATCH && ik >= 0; i++) {
+	for (int i = 0; i < wtop; i++) {
 		struct watch *w = watches[i];
 		if (!w) continue;
 		unsigned long fl = w->pending;
@@ -1163,7 +1164,7 @@ static void *in_main(void *arg) {
 static void in_closed(dev_t dev, ino_t ino) {
 	if (!nwatches) return;
 	in_process();  // what was written comes before its close
-	for (int i = 0; i < NWATCH; i++) {
+	for (int i = 0; i < wtop; i++) {
 		struct watch *w = watches[i];
 		if (!w || w->dev != dev) continue;
 		if (w->ino == ino && !w->dir) in_emit(w, IN_CLOSE_WRITE, 0, NULL);
@@ -1190,7 +1191,7 @@ static int inst_of(int id) {  // caller holds lock
 static void inotify_gc(void) {  // instances nothing holds any more; caller holds lock
 	for (int i = 0; i < NINO; i++) {
 		if (inos[i].w <= 0 || !peer_gone(inos[i].w)) continue;
-		for (int j = 0; watches && j < NWATCH; j++) if (watches[j] && watches[j]->inst == i) in_free(j);
+		for (int j = 0; j < wtop; j++) if (watches[j] && watches[j]->inst == i) in_free(j);
 		close(inos[i].w);
 		if (inos[i].over) nover--;
 		inos[i] = (struct ino_inst){0};
@@ -1241,7 +1242,7 @@ static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller hol
 	if (fstat(fd, &st)) { close(fd); return -5; }
 	for (int pass = 0; pass < 2 && free_ < 0; pass++) {
 		if (pass) inotify_gc();
-		for (int i = 0; i < NWATCH; i++) {
+		for (int i = 0; i < wtop; i++) {
 			struct watch *w = watches[i];
 			if (!w) { if (free_ < 0) free_ = i; continue; }
 			if (w->inst != in || w->dev != st.st_dev || w->ino != st.st_ino) continue;
@@ -1250,6 +1251,7 @@ static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller hol
 			w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | (mask & (0xfff | IN_ONESHOT));
 			return w->wd;
 		}
+		if (free_ < 0 && wtop < NWATCH) free_ = wtop;
 	}
 	struct watch *w = free_ < 0 ? NULL : calloc(1, sizeof *w);
 	if (!w) { close(fd); return -28; }  // ENOSPC: out of watches, as Linux at max_user_watches
@@ -1258,6 +1260,7 @@ static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller hol
 	if (in_watch_fd(fd, free_)) { long e = lx_err(errno); close(fd); free(w); return e == -24 ? -28 : e; }
 	watches[free_] = w;
 	nwatches++;
+	if (free_ >= wtop) wtop = free_ + 1;
 	if (w->dir) {
 		w->nc = scan(fd, &w->c);
 		qsort(w->c, (size_t)w->nc, sizeof *w->c, by_name_cmp);
@@ -1268,7 +1271,7 @@ static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller hol
 
 static long inotify_rm_(int id, int wd) {  // caller holds lock
 	int in = inst_of(id);
-	for (int i = 0; in >= 0 && watches && i < NWATCH; i++)
+	for (int i = 0; in >= 0 && i < wtop; i++)
 		if (watches[i] && watches[i]->inst == in && watches[i]->wd == wd) { in_remove(i); return 0; }
 	return -22;
 }

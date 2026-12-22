@@ -520,7 +520,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
 		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
 		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
-		return lx_fd_install(open_file(hp, fl, (mode_t)A(3)), 0, -1, cx, 0);
+		long fd = lx_fd_install(open_file(hp, fl, (mode_t)A(3)), 0, -1, cx, 0);
+		if (fd >= 0 && !(fl & 3)) lx_files[fd].reg = 0;
+		return fd;
 	}
 	case 80: {
 		struct stat st;
