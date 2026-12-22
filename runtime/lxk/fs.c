@@ -371,6 +371,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
+		if (g) lx_sysfs_power_refresh(g);
 		int pd = 0;
 		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;

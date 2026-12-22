@@ -92,6 +92,7 @@ t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
+t '^sysfs ok$'           /opt/lxtest/sysfs
 t '^procfs ok$'      /opt/lxtest/procfs
 t '^ *[0-9]+ ps$'    /bin/sh -c 'ps -o pid,comm'
 t '^ *[0-9]+ +[0-9]+ +ps +ps -o pid,ppid,comm,args$' /bin/sh -c 'ps -o pid,ppid,comm,args'
