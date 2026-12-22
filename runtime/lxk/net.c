@@ -3,6 +3,7 @@
 // flags, msghdr and cmsg layout (SCM_RIGHTS fds go through the guest fd table), and socket option numbers.
 #include "lxk.h"
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -183,7 +184,7 @@ static long install(int h, long lflags) {
 
 // ---- socket options ----
 
-enum { OPT_NONE, OPT_INT, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_IGNORE, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED };
+enum { OPT_NONE, OPT_INT, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_IGNORE, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED, OPT_PASSCRED };
 struct opt { int level, name, kind; };
 
 static struct opt opt_of(long level, long name) {
@@ -202,6 +203,7 @@ static struct opt opt_of(long level, long name) {
 		case 10: return (struct opt){SOL_SOCKET, SO_OOBINLINE, OPT_INT};
 		case 13: return (struct opt){SOL_SOCKET, SO_LINGER_SEC, OPT_LINGER};
 		case 15: return (struct opt){SOL_SOCKET, SO_REUSEPORT, OPT_INT};
+		case 16: return (struct opt){0, 0, OPT_PASSCRED};
 		case 17: return (struct opt){0, 0, OPT_PEERCRED};
 		case 18: return (struct opt){SOL_SOCKET, SO_RCVLOWAT, OPT_INT};
 		case 19: return (struct opt){SOL_SOCKET, SO_SNDLOWAT, OPT_INT};
@@ -210,7 +212,7 @@ static struct opt opt_of(long level, long name) {
 		case 30: return (struct opt){SOL_SOCKET, SO_ACCEPTCONN, OPT_INT};
 		case 38: return (struct opt){0, 0, OPT_PROTOCOL};
 		case 39: return (struct opt){0, 0, OPT_DOMAIN};
-		case 11: case 12: case 14: case 16: return (struct opt){0, 0, OPT_IGNORE};  // NO_CHECK PRIORITY BSDCOMPAT PASSCRED
+		case 11: case 12: case 14: return (struct opt){0, 0, OPT_IGNORE};  // NO_CHECK PRIORITY BSDCOMPAT
 		}
 		break;
 	case IPPROTO_IP:
@@ -271,6 +273,49 @@ static void sock_register(int h) {
 	if (id) lk_regsock(id);
 }
 
+// Per-socket SO_PASSCRED flag (keyed by kernel socket id). Used by recvmsg_ to attach SCM_CREDENTIALS.
+static pthread_mutex_t pcl = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t passcred_ids[64];
+static int passcred_get(int h) {
+	uint64_t id = sock_id(h, 0);
+	if (!id) return 0;
+	int found = 0;
+	pthread_mutex_lock(&pcl);
+	for (int i = 0; i < 64; i++) if (passcred_ids[i] == id) { found = 1; break; }
+	pthread_mutex_unlock(&pcl);
+	return found;
+}
+static void passcred_set(int h, int on) {
+	uint64_t id = sock_id(h, 0);
+	if (!id) return;
+	pthread_mutex_lock(&pcl);
+	int free_ = -1;
+	for (int i = 0; i < 64; i++) {
+		if (passcred_ids[i] == id) { if (!on) passcred_ids[i] = 0; pthread_mutex_unlock(&pcl); return; }
+		if (!passcred_ids[i] && free_ < 0) free_ = i;
+	}
+	if (on && free_ >= 0) passcred_ids[free_] = id;
+	pthread_mutex_unlock(&pcl);
+}
+
+static void peercred_of(int h, int32_t cred[3]) {
+	pid_t hp = 0;
+	socklen_t pl = sizeof hp;
+	cred[0] = cred[1] = cred[2] = 0;
+	uint64_t peer = sock_id(h, 1);
+	long sp = peer ? lk_sockpid(peer) : 0;
+	if (sp > 0) cred[0] = (int32_t)sp;
+	else if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
+		cred[0] = hp == getpid() ? (int32_t)lx_getpid() : (int32_t)lk_peerpid(hp);
+	if (!cred[0]) cred[0] = (int32_t)lx_getpid();  // unknown: socketpair semantics (the creator, usually us)
+	// uid, gid: the peer's effective ids now (Linux: at connect time); dbus policies (own/send by user) use them
+	if (cred[0] == (int32_t)lx_getpid()) cred[1] = (int32_t)lx_cred.u[1], cred[2] = (int32_t)lx_cred.g[1];
+	else {
+		long c = lk_getcred(cred[0]);
+		if (c >= 0) cred[1] = (int32_t)(c >> 32), cred[2] = (int32_t)(uint32_t)c;
+	}
+}
+
 static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp) {
 	struct opt o = opt_of(level, name);
 	if (!lenp) return -14;
@@ -314,23 +359,11 @@ static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp)
 		*lenp = 8;
 		return 0;
 	}
+	case OPT_PASSCRED: iv = passcred_get(h); break;
 	case OPT_PEERCRED: {  // pid: Darwin's LOCAL_PEERPID mapped to the guest pid running there.
 		// Like Linux, a socketpair reports its creator (glycin's D-Bus server checks this, pid 0 failed it) [VERIFY on iOS]
-		pid_t hp = 0;
-		socklen_t pl = sizeof hp;
-		int32_t cred[3] = {0, 0, 0};
-		uint64_t peer = sock_id(h, 1);
-		long sp = peer ? lk_sockpid(peer) : 0;
-		if (sp > 0) cred[0] = (int32_t)sp;
-		else if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
-			cred[0] = hp == getpid() ? (int32_t)lx_getpid() : (int32_t)lk_peerpid(hp);
-		if (!cred[0]) cred[0] = (int32_t)lx_getpid();  // unknown: socketpair semantics (the creator, usually us)
-		// uid, gid: the peer's effective ids now (Linux: at connect time); dbus policies (own/send by user) use them
-		if (cred[0] == (int32_t)lx_getpid()) cred[1] = (int32_t)lx_cred.u[1], cred[2] = (int32_t)lx_cred.g[1];
-		else {
-			long c = lk_getcred(cred[0]);
-			if (c >= 0) cred[1] = (int32_t)(c >> 32), cred[2] = (int32_t)(uint32_t)c;
-		}
+		int32_t cred[3];
+		peercred_of(h, cred);
 		uint32_t n = *lenp < 12 ? *lenp : 12;
 		memcpy(val, cred, n);
 		*lenp = 12;
@@ -366,6 +399,13 @@ static long setsockopt_(int h, long level, long name, const void *val, uint32_t 
 		struct linger lg;
 		memcpy(&lg, val, 8);
 		return setsockopt(h, o.level, o.name, &lg, sizeof lg) ? lx_err(errno) : 0;
+	}
+	case OPT_PASSCRED: {
+		if (len < 4) return -22;
+		int iv = 0;
+		memcpy(&iv, val, 4);
+		passcred_set(h, iv != 0);
+		return 0;
 	}
 	default: return -92;  // read-only: ERROR, DOMAIN, PROTOCOL, PEERCRED
 	}
@@ -475,6 +515,18 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				used += L_CMSG_ALIGN(lc.len);
 			}
 		}
+	}
+	if (lm->control && lm->controllen && passcred_get(h)) {
+		uint64_t need = sizeof(struct l_cmsg) + 12;
+		if (used + need <= lm->controllen) {
+			int32_t cred[3];
+			peercred_of(h, cred);
+			uint8_t *out = (uint8_t *)lm->control + used;
+			struct l_cmsg lc = {need, L_SOL_SOCKET, 2};  // SCM_CREDENTIALS
+			memcpy(out, &lc, sizeof lc);
+			memcpy(out + sizeof lc, cred, sizeof cred);
+			used += L_CMSG_ALIGN(need);
+		} else fl |= 0x8;  // MSG_CTRUNC
 	}
 	lm->controllen = used;
 	lm->flags = fl;

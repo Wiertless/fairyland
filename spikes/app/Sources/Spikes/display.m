@@ -291,6 +291,17 @@ void spike_display_present(const struct lxk_config *cfg, int fd, uint32_t w, uin
 	if (!view) dispatch_async(dispatch_get_main_queue(), ^{ show_view(); });
 }
 
+// Updates /sys/class/power_supply/{BAT0,AC} from UIDevice battery state (for upower / Phosh battery icon).
+static void battery_sync(void) {
+	UIDevice *dev = UIDevice.currentDevice;
+	float lvl = dev.batteryLevel;
+	if (lvl < 0) return;
+	int cap = (int)(lvl * 100.0f + 0.5f);
+	UIDeviceBatteryState s = dev.batteryState;
+	int st = s == UIDeviceBatteryStateCharging ? 1 : s == UIDeviceBatteryStateUnplugged ? 2 : s == UIDeviceBatteryStateFull ? 3 : 0;
+	lxk_battery_update(cap, st);
+}
+
 // The display size the guest's DRM reports: the window in pixels (landscape or portrait as it is now).
 void spike_display_init(void) {
 	__block CGSize px = CGSizeZero;
@@ -301,6 +312,14 @@ void spike_display_init(void) {
 				CGFloat s = w.screen.scale;
 				px = CGSizeMake(w.bounds.size.width * s, w.bounds.size.height * s);
 			}
+		static dispatch_once_t bat_once;
+		dispatch_once(&bat_once, ^{
+			UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+			NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+			[nc addObserverForName:UIDeviceBatteryLevelDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n){ (void)n; battery_sync(); }];
+			[nc addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n){ (void)n; battery_sync(); }];
+		});
+		battery_sync();
 	};
 	if (NSThread.isMainThread) get(); else dispatch_sync(dispatch_get_main_queue(), get);
 	if (px.width > 0) lx_drm_set_size((uint32_t)px.width & ~7u, (uint32_t)px.height & ~1u);

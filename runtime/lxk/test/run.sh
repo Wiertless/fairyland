@@ -86,6 +86,7 @@ t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
 t '^cgroup ok$'      /opt/lxtest/cgroup
+t '^waitpg ok$'      /opt/lxtest/waitpg
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem

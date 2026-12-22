@@ -75,6 +75,29 @@ int main(int argc, char **argv) {
 	close(cs);
 	CHECK(waitpid(p, &ws, 0) == p && WIFEXITED(ws) && !WEXITSTATUS(ws));
 	unlink(a.sun_path);
+	// SO_PASSCRED / SCM_CREDENTIALS on AF_UNIX recvmsg (GDBus peer-to-peer servers)
+	int sv[2];
+	CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+	int one = 1;
+	CHECK(!setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+	if (!(p = fork())) {
+		if (setresgid(1002, 1002, 1002) || setresuid(1003, 1003, 1003)) _exit(10);
+		if (send(sv[1], "z", 1, 0) != 1) _exit(11);
+		char ch;
+		(void)!read(sv[1], &ch, 1);
+		_exit(0);
+	}
+	char db = 0, cbuf[CMSG_SPACE(sizeof(struct ucred))];
+	struct iovec iov = {&db, 1};
+	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+	CHECK(recvmsg(sv[0], &msg, 0) == 1 && db == 'z');
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+	CHECK(cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS && cm->cmsg_len >= CMSG_LEN(sizeof(struct ucred)));
+	struct ucred sc = {0};
+	memcpy(&sc, CMSG_DATA(cm), sizeof sc);
+	CHECK(sc.pid == p && sc.uid == 1003 && sc.gid == 1002);
+	close(sv[0]); close(sv[1]);
+	CHECK(waitpid(p, &ws, 0) == p && WIFEXITED(ws) && !WEXITSTATUS(ws));
 	puts("creds ok");
 	return 0;
 }

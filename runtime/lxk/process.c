@@ -107,7 +107,7 @@ int lx_wait_status(int status) {
 }
 
 // ---- children and wait4 ----
-struct child { int pid, sfd, done, ws; uint64_t cpu[2]; struct child *next; };  // cpu: its lx_cpu_total, ns
+struct child { int pid, pgid, sfd, done, ws; uint64_t cpu[2]; struct child *next; };  // cpu: its lx_cpu_total, ns
 static struct child *children;
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 int lx_children_pending(void) { pthread_mutex_lock(&cl); int n = children != NULL; pthread_mutex_unlock(&cl); return n; }
@@ -134,12 +134,18 @@ static void *watch(void *p) {  // one per child: its status pipe gets {ws, pad, 
 // nowait (waitid WNOWAIT): report the child but leave it waitable
 static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int nowait) {
 	struct lx_thread *t = lx_self();
+	int want_pg = pid == 0 ? (int)lk_getpgid(lx_getpid()) : pid < -1 ? -pid : 0;
 	pthread_mutex_lock(&cl);
 	for (;;) {
 		int any = 0;
 		for (struct child **pp = &children; *pp; pp = &(*pp)->next) {
 			struct child *c = *pp;
-			if (pid > 0 && c->pid != pid) continue;  // shortcut: pid 0 / < -1 (process groups) = any child
+			if (pid > 0 && c->pid != pid) continue;
+			if (want_pg) {
+				long pg = lk_getpgid(c->pid);
+				if (pg > 0) c->pgid = (int)pg;
+				if (c->pgid != want_pg) continue;
+			}
 			any = 1;
 			if (!c->done) continue;
 			int r = c->pid, ws = c->ws;
@@ -165,7 +171,9 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 // ---- fork / exec images (parent side) ----
 static void add_child(int pid, int sfd, int done, int ws) {
 	struct child *c = calloc(1, sizeof *c);
-	c->pid = pid; c->sfd = sfd; c->done = done; c->ws = ws;
+	long pg = lk_getpgid(pid);
+	c->pid = pid; c->pgid = pg > 0 ? (int)pg : (int)lk_getpgid(lx_getpid());
+	c->sfd = sfd; c->done = done; c->ws = ws;
 	pthread_mutex_lock(&cl);
 	c->next = children;
 	children = c;
@@ -540,11 +548,12 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	switch (nr) {
 	case 260: return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2], (void *)r->x[3], 0);
-	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1 (P_PGID 2 = any, as in wait4)
+	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2
 		int idt = (int)r->x[0], opt = (int)r->x[3], ws = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
 		if (idt < 0 || idt > 2 || !(opt & 4)) return -22;  // shortcut: only WEXITED (no WSTOPPED/WCONTINUED)
-		long pid = wait4_(idt == 1 ? (int)r->x[1] : -1, &ws, opt & 1, (void *)r->x[4], (opt & 0x1000000) != 0);
+		int wp = idt == 1 ? (int)r->x[1] : idt == 2 ? ((int)r->x[1] > 0 ? -(int)r->x[1] : 0) : -1;
+		long pid = wait4_(wp, &ws, opt & 1, (void *)r->x[4], (opt & 0x1000000) != 0);
 		if (pid < 0) return pid;
 		if (si) {
 			memset(si, 0, 128);

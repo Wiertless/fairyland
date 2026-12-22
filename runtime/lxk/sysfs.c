@@ -150,3 +150,29 @@ void lx_sysfs_touch(const char *g) {
 	int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
 	if (fd >= 0) close(fd);
 }
+
+// /sys/class/power_supply/{BAT0,AC} for upower/Phosh battery icon. Called from the host UI when battery state changes.
+// status: 0 Unknown, 1 Charging, 2 Discharging, 3 Full.
+void lxk_battery_update(int capacity, int status) {
+	if (!base[0] || capacity < 0) return;
+	if (capacity > 100) capacity = 100;
+	static const char *const names[4] = {"Unknown", "Charging", "Discharging", "Full"};
+	const char *st = (status >= 0 && status < 4) ? names[status] : "Unknown";
+	int ac = (status == 1 || status == 3);
+	char v[256];
+	lx_sysfs_put("/sys/class/power_supply/BAT0/type", "Battery\n");
+	lx_sysfs_put("/sys/class/power_supply/BAT0/present", "1\n");
+	lx_sysfs_put("/sys/class/power_supply/BAT0/technology", "Li-ion\n");
+	snprintf(v, sizeof v, "%d\n", capacity);
+	lx_sysfs_put("/sys/class/power_supply/BAT0/capacity", v);
+	snprintf(v, sizeof v, "%s\n", st);
+	lx_sysfs_put("/sys/class/power_supply/BAT0/status", v);
+	snprintf(v, sizeof v,
+	         "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=1\n"
+	         "POWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_CAPACITY=%d\nPOWER_SUPPLY_TECHNOLOGY=Li-ion\n", st, capacity);
+	lx_sysfs_put("/sys/class/power_supply/BAT0/uevent", v);
+	lx_sysfs_put("/sys/class/power_supply/AC/type", "Mains\n");
+	lx_sysfs_put("/sys/class/power_supply/AC/online", ac ? "1\n" : "0\n");
+	snprintf(v, sizeof v, "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=%d\n", ac);
+	lx_sysfs_put("/sys/class/power_supply/AC/uevent", v);
+}
