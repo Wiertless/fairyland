@@ -411,7 +411,7 @@ static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "st
                                          "cgroup", "auxv", "syscall", "wchan", "maps", "smaps"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
                                          "cgroups", "filesystems", "stat", "partitions", "diskstats", "cmdline",
-                                         "swaps", "devices"};
+                                         "swaps", "devices", "net"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -436,13 +436,15 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 		if (*end && *end != '/') return P_NONE;
 		*pid = (int)v;
 		p = end + (*end == '/');
-	} else return P_FILE;  // top level: lx_proc_open knows which names exist
+	} else return strcmp(p, "net") ? P_FILE : P_DIR;  // top level: lx_proc_open knows which names exist
 	if (!strncmp(p, "task/", 5) && p[5] >= '0' && p[5] <= '9') {
 		*tid = (int)strtol(p + 5, &end, 10);
 		if (*end && *end != '/') return P_NONE;
 		p = end + (*end == '/');
 	}
 	*rest = p;
+	if (!strcmp(p, "net")) { *pid = *tid = 0; return P_DIR; }  // one network namespace: every process's is /proc/net
+	if (!strncmp(p, "net/", 4)) { *pid = *tid = 0; return P_FILE; }
 	if (!*p || !strcmp(p, "fd") || !strcmp(p, "task") || !strcmp(p, "fdinfo") || !strcmp(p, "ns")) return P_DIR;
 	if (!strcmp(p, "exe") || !strcmp(p, "cwd") || !strcmp(p, "root")) return P_LINK;
 	if (!strncmp(p, "fd/", 3) && p[3] && !p[3 + strspn(p + 3, "0123456789")]) return P_LINK;
@@ -513,15 +515,17 @@ static void dent(FILE *f, const char *name, int type) {
 static void gen_dir(FILE *f, int pid, int tid, const char *rest) {
 	char path[HDR] = {0}, nm[24], tp[24] = "";
 	if (tid) snprintf(tp, sizeof tp, "/task/%d", tid);
-	if (!pid) snprintf(path, sizeof path, "/proc");
+	if (!pid) snprintf(path, sizeof path, "/proc%s%s", *rest ? "/" : "", rest);
 	else snprintf(path, sizeof path, "/proc/%d%s%s%s", pid, tp, *rest ? "/" : "", rest);
 	fwrite(path, 1, HDR, f);
 	dent(f, ".", 4);
 	dent(f, "..", 4);
-	if (!pid) {
+	if (!pid && !strcmp(rest, "net")) {
+		dent(f, "dev", 8); dent(f, "route", 8); dent(f, "if_inet6", 8);
+	} else if (!pid) {
 		dent(f, "self", 10);
 		dent(f, "thread-self", 10);
-		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], 8);
+		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], strcmp(TOP_FILES[i], "net") ? 8 : 4);
 		char *b;
 		size_t n;
 		long c = precs(0, 0, &b, &n);
@@ -814,7 +818,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 		fprintf(f, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
 	else if (!strcmp(p, "filesystems"))
 		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
-	else if (!lx_procsys_top(p, f)) {
+	else if (!(!strncmp(p, "net/", 4) && lx_proc_net(p + 4, f)) && !lx_procsys_top(p, f)) {
 		fclose(f);
 		close(fd);
 		return -2;

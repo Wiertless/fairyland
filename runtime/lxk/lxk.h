@@ -213,7 +213,9 @@ void lx_uevent_change(const char *devpath, const char *subsystem, const char *pr
 #define LX_NETIF_MAX 32
 #define LX_IFADDR_MAX 96
 #define LX_TXQLEN 1000
-struct lx_netif { char name[16]; uint32_t idx, flags, mtu; int hw, v4, v6; uint8_t mac[6]; };  // Linux flags, ARPHRD
+struct lx_netif { char name[16]; uint32_t idx, flags, mtu; int hw, v4, v6; uint8_t mac[6];  // Linux flags, ARPHRD
+	// counters since the host's boot (shortcut: Darwin's getifaddrs has them 32-bit, they wrap at 4 GiB)
+	uint32_t rx_bytes, rx_packets, rx_errs, rx_drop, rx_mcast, tx_bytes, tx_packets, tx_errs, tx_colls; };
 struct lx_ifaddr { int ifc; uint8_t fam, plen, has_brd, addr[16], peer[16], brd[4]; };  // ifc: into f; fam 2 / 10
 struct lx_netlist { int n, na; struct lx_netif f[LX_NETIF_MAX]; struct lx_ifaddr a[LX_IFADDR_MAX]; };
 void lx_netlist(struct lx_netlist *l);
@@ -223,6 +225,7 @@ void lx_nl_changes(const struct lx_netlist *a, const struct lx_netlist *b, const
                    const struct lx_route rb[2]);  // netlink.c, server: the events of a change
 long lx_if_ioctl(int host, unsigned long req, void *arg);
 void lx_sysfs_net_init(const char *root);
+int lx_proc_net(const char *name, FILE *f);  // /proc/net/<name>: 0 if there is none (f NULL: only whether)
 // procsys.c: constant /proc files; the FILE versions return 0 if the name is not one
 void lx_procsys_init(void);
 int lx_procsys_top(const char *name, FILE *f);

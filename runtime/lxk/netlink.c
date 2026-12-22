@@ -59,6 +59,9 @@ static void put_link(struct out *o, const struct lx_netif *f, int type, int flag
 	attr(o, 13, &q, 4);
 	attr(o, 16, &oper, 1);
 	attr(o, 4, &f->mtu, 4);
+	uint64_t st[23] = {f->rx_packets, f->tx_packets, f->rx_bytes, f->tx_bytes, f->rx_errs, f->tx_errs, f->rx_drop, 0,
+	                   f->rx_mcast, f->tx_colls};
+	attr(o, 23, st, sizeof st);  // IFLA_STATS64
 	if (f->hw != 65534) {
 		attr(o, 1, f->mac, 6);
 		attr(o, 2, f->hw == 1 ? (const void *)"\xff\xff\xff\xff\xff\xff" : f->mac, 6);

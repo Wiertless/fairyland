@@ -48,7 +48,13 @@ void lx_netlist(struct lx_netlist *out) {
 		struct lx_netif f = {.idx = dl->sdl_index, .hw = 65534, .mtu = 1500};  // ARPHRD_NONE
 		int lo = !!(i->ifa_flags & IFF_LOOPBACK), usable = lo;
 		strlcpy(f.name, lo ? "lo" : i->ifa_name, sizeof f.name);
-		if (i->ifa_data) f.mtu = ((const struct if_data *)i->ifa_data)->ifi_mtu;
+		if (i->ifa_data) {
+			const struct if_data *d = i->ifa_data;
+			f.mtu = d->ifi_mtu;
+			f.rx_bytes = d->ifi_ibytes, f.rx_packets = d->ifi_ipackets, f.rx_errs = d->ifi_ierrors;
+			f.rx_drop = d->ifi_iqdrops, f.rx_mcast = d->ifi_imcasts, f.tx_bytes = d->ifi_obytes;
+			f.tx_packets = d->ifi_opackets, f.tx_errs = d->ifi_oerrors, f.tx_colls = d->ifi_collisions;
+		}
 		if (lo) f.hw = 772;
 		else if (dl->sdl_alen == 6) { f.hw = 1; memcpy(f.mac, LLADDR(dl), 6); }
 		f.flags = (i->ifa_flags & 0x5b) | (i->ifa_flags & IFF_MULTICAST ? 0x1000 : 0) |  // UP BROADCAST LOOPBACK P2P RUNNING
@@ -143,6 +149,68 @@ void lx_default_routes(const struct lx_netlist *l, struct lx_route out[2]) {
 			if (v6 ? l->f[i].v6 : l->f[i].v4) out[v6].up = 1, out[v6].oif = l->f[i].idx;
 		if (out[v6].up) gateway(l, v6, &out[v6]);
 	}
+}
+
+// ---- /proc/net ----
+static void net_dev(const struct lx_netlist *l, FILE *f) {
+	fputs("Inter-|   Receive                                                |  Transmit\n"
+	      " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls"
+	      " carrier compressed\n", f);
+	for (int i = 0; i < l->n; i++) {
+		const struct lx_netif *n = &l->f[i];
+		fprintf(f, "%6s: %7u %7u %4u %4u    0     0          0 %9u %8u %7u %4u    0    0 %5u       0          0\n",
+		        n->name, n->rx_bytes, n->rx_packets, n->rx_errs, n->rx_drop, n->rx_mcast, n->tx_bytes, n->tx_packets,
+		        n->tx_errs, n->tx_colls);
+	}
+}
+
+// One line of /proc/net/route. Addresses are the network-order words as this (little-endian) machine reads them.
+static void route_line(FILE *f, const char *name, const uint8_t *dst, const uint8_t *gw, int plen) {
+	uint32_t d = 0, g = 0, m = htonl(plen ? ~0u << (32 - plen) : 0);
+	if (dst) memcpy(&d, dst, 4);
+	if (gw) memcpy(&g, gw, 4);
+	fprintf(f, "%s\t%08X\t%08X\t%04X\t0\t0\t0\t%08X\t0\t0\t0\n", name, d & m, g, gw ? 3 : 1, m);  // RTF_UP, RTF_GATEWAY
+}
+
+// The default route and each interface's subnets (loopback's are not in Linux's main table)
+static void net_route(const struct lx_netlist *l, FILE *f) {
+	fputs("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n", f);
+	struct lx_route r[2];
+	lx_default_routes(l, r);
+	for (int i = 0; i < l->n && r[0].up; i++)
+		if (l->f[i].idx == r[0].oif) route_line(f, l->f[i].name, NULL, r[0].has_gw ? r[0].gw : NULL, 0);
+	for (int i = 0; i < l->na; i++) {
+		const struct lx_ifaddr *a = &l->a[i];
+		const struct lx_netif *n = &l->f[a->ifc];
+		if (a->fam != 2 || n->hw == 772) continue;
+		if (n->flags & 0x10) route_line(f, n->name, a->peer, NULL, 32);  // IFF_POINTOPOINT
+		else route_line(f, n->name, a->addr, NULL, a->plen);
+	}
+}
+
+static void if_inet6(const struct lx_netlist *l, FILE *f) {
+	for (int i = 0; i < l->na; i++) {
+		const struct lx_ifaddr *a = &l->a[i];
+		if (a->fam != 10) continue;
+		const struct lx_netif *n = &l->f[a->ifc];
+		int ll = a->addr[0] == 0xfe && (a->addr[1] & 0xc0) == 0x80;
+		for (int k = 0; k < 16; k++) fprintf(f, "%02x", a->addr[k]);
+		fprintf(f, " %02x %02x %02x 80 %8s\n", n->idx, a->plen, n->hw == 772 ? 0x10 : ll ? 0x20 : 0, n->name);
+	}
+}
+
+int lx_proc_net(const char *name, FILE *f) {
+	static const struct { const char *name; void (*gen)(const struct lx_netlist *, FILE *); } t[] = {
+	    {"dev", net_dev}, {"route", net_route}, {"if_inet6", if_inet6}};
+	for (int i = 0; i < 3; i++) {
+		if (strcmp(name, t[i].name)) continue;
+		if (!f) return 1;
+		struct lx_netlist l;
+		lx_netlist(&l);
+		t[i].gen(&l, f);
+		return 1;
+	}
+	return 0;
 }
 
 // ---- SIOCGIF* (Linux numbers and layouts) ----

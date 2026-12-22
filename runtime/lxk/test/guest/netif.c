@@ -2,6 +2,7 @@
 // errors for unknown interfaces and changes, and `ip route get` to loopback. LXTEST_LINUX=1 on a real kernel.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -60,6 +61,80 @@ static long sys_num(const char *name, const char *file) {
 	CHECK(f && fgets(v, sizeof v, f));
 	fclose(f);
 	return strtol(v, NULL, 0);
+}
+
+static char text[16384];
+static const char *slurp(const char *path) {
+	FILE *f = fopen(path, "r");
+	if (!f) { printf("netif: FAIL open %s\n", path); exit(1); }
+	text[fread(text, 1, sizeof text - 1, f)] = 0;
+	fclose(f);
+	return text;
+}
+
+// The line of /proc/net/dev for `name`: 16 counters
+static void dev_line(const char *path, const char *name, unsigned long long v[16]) {
+	const char *l = slurp(path);
+	CHECK(!strncmp(l, "Inter-|", 7));
+	for (l = strchr(strchr(l, '\n') + 1, '\n') + 1; *l; l = strchr(l, '\n') + 1) {
+		char n[32];
+		int at = 0;
+		CHECK(sscanf(l, " %31[^:]:%n", n, &at) == 1 && at);
+		const char *p = l + at;
+		for (int i = 0; i < 16; i++) {
+			char *end;
+			v[i] = strtoull(p, &end, 10);
+			CHECK(end != p);
+			p = end;
+		}
+		if (!strcmp(n, name)) return;
+	}
+	CHECK(!"interface in /proc/net/dev");
+}
+
+// /proc/net/{dev,route,if_inet6} and interface statistics (ifconfig, route, netstat)
+static void proc_net(int in) {
+	unsigned long long a[16], b[16];
+	dev_line("/proc/net/dev", "lo", a);
+	struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	CHECK(sendto(in, "count me", 8, 0, (struct sockaddr *)&to, sizeof to) == 8);
+	usleep(100000);
+	dev_line("/proc/self/net/dev", "lo", b);
+	CHECK(b[0] > a[0] && b[1] > a[1] && b[8] > a[8] && b[9] > a[9]);  // rx and tx, bytes and packets
+	struct if_nameindex *ni = if_nameindex();
+	CHECK(ni);
+	for (int i = 0; ni[i].if_index; i++) dev_line("/proc/net/dev", ni[i].if_name, a);
+	if_freenameindex(ni);
+
+	struct { uint8_t fam, pad; uint16_t type; int32_t idx; uint32_t flags, change; } m = {0};
+	CHECK(!get(18, &m, sizeof m, 3, "lo", 3));
+	const uint8_t *st = attr(16, 23);  // IFLA_STATS64
+	uint64_t rx_packets;
+	CHECK(st);
+	memcpy(&rx_packets, st, 8);
+	CHECK(rx_packets >= b[1]);
+
+	const char *l = slurp("/proc/net/route");
+	CHECK(!strncmp(l, "Iface\tDestination\tGateway", 25));
+	for (l = strchr(l, '\n') + 1; *l; l = strchr(l, '\n') + 1) {
+		char n[32];
+		unsigned dst, gw, fl, ref, use, metric, mask;
+		CHECK(sscanf(l, "%31s %x %x %x %u %u %u %x", n, &dst, &gw, &fl, &ref, &use, &metric, &mask) == 8);
+		CHECK(if_nametoindex(n) && (fl & 1) && !(dst & ~mask) && !(fl & 2) == !gw);
+	}
+	for (l = slurp("/proc/net/if_inet6"); *l; l = strchr(l, '\n') + 1) {
+		char addr[33], n[32];
+		unsigned idx, plen, scope, fl;
+		CHECK(sscanf(l, "%32s %x %x %x %x %31s", addr, &idx, &plen, &scope, &fl, n) == 6 && strlen(addr) == 32);
+		CHECK(if_nametoindex(n) == idx && plen <= 128);
+		if (!strcmp(addr, "00000000000000000000000000000001")) CHECK(plen == 128 && scope == 0x10);
+	}
+	DIR *d = opendir("/proc/net");
+	int dev = 0;
+	CHECK(d);
+	for (struct dirent *e; (e = readdir(d));) dev |= !strcmp(e->d_name, "dev");
+	closedir(d);
+	CHECK(dev);
 }
 
 int main(void) {
@@ -140,6 +215,7 @@ int main(void) {
 	a = inet_addr("192.0.2.1");  // may be unreachable without a network
 	int e = get(26, &rt, sizeof rt, 1, &a, 4);
 	CHECK(e == -ENETUNREACH || e == -EHOSTUNREACH || (!e && u32(attr(12, 1)) == a && u32(attr(12, 4))));
+	proc_net(in);
 	puts("netif ok");
 	return 0;
 }
