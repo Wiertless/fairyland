@@ -997,7 +997,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return p ? 0 : -3;
 	}
 	case K_STOPPED: return srv_stopped(caller, (int)m->a, (uint32_t)m->b);
-	case K_TTYCHK: return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
+	case K_TTYCHK: lx_tty_mode((int)m->a, m->d); return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
 	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
 	case K_PTY: return lx_pty_local((int)m->a, (int)m->b, fd_out);
 	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
@@ -1390,9 +1390,11 @@ long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts) {
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }
-long lk_ttycheck(int id, int op, int shielded) {
+long lk_ttycheck(int id, int op, int shielded, uint8_t mode[3]) {
 	struct kmsg m = {.type = K_TTYCHK, .a = id, .b = op | (shielded != 0) << 2};
-	return request(&m, NULL);
+	long r = request(&m, NULL);
+	if (mode && !r) memcpy(mode, m.d, 3);
+	return r;
 }
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};

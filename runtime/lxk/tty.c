@@ -4,6 +4,7 @@
 // Both ends of one socketpair. Echo is written into the guest end, so it reaches the UI in order with the guest's
 // own output. Termios/winsize/pgrp ioctls are answered here; which guest fds are the tty is tracked in fs.c.
 #include "lxk.h"
+#include <ctype.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +23,9 @@ struct ltermios { uint32_t iflag, oflag, cflag, lflag; uint8_t line, cc[19]; };
 enum { VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 6, VSTART = 8, VSTOP = 9, VSUSP = 10,
        VEOL = 11, VREPRINT = 12, VWERASE = 14, VLNEXT = 15 };
 #define ISTRIP 0x20
+#define IXON 0x400
+#define IXANY 0x800
+#define IEXTEN 0x8000
 #define INLCR 0x40
 #define IGNCR 0x80
 #define ICRNL 0x100
@@ -49,6 +53,7 @@ struct tty {
 	size_t n;
 	int pgrp, sid;  // foreground process group, session
 	uint8_t opened, hup;  // pty: a slave has been given out; the last one is closed
+	uint8_t stopped, tco, lnext;  // output held by ^S, by tcflow; the next character is taken as it is (^V)
 	char *iq;             // input the slave's socket had no room for
 	size_t iqn, iqcap;
 	char eq[512];         // pty: echo that found the output queue full
@@ -79,6 +84,7 @@ static void defaults(struct tty *T) {
 	memcpy(T->t.cc, cc, sizeof cc);
 	T->rows = 24; T->cols = 80;
 	T->n = 0;
+	T->stopped = T->tco = T->lnext = 0;
 }
 
 int lxk_tty_create(int *guest_fd) {
@@ -153,7 +159,20 @@ static void input_drop(struct tty *T) {  // TCIFLUSH: all that has not been read
 static void erase_one(struct tty *T) {
 	if (!T->n) return;
 	do T->n--; while (T->n && (T->line[T->n] & 0xc0) == 0x80);  // whole UTF-8 sequence
-	if ((T->t.lflag & ECHO) && (T->t.lflag & ECHOE)) echo(T, "\b \b", 3);
+	uint8_t c = (uint8_t)T->line[T->n];
+	int two = T->t.lflag & ECHOCTL && (c < 32 || c == 0x7f) && c != '\t';  // shown as ^X. shortcut: a tab counts as one column
+	if ((T->t.lflag & ECHO) && (T->t.lflag & ECHOE)) echo(T, "\b \b\b \b", two ? 6 : 3);
+}
+static void erase_word(struct tty *T) {  // back over what is no letter, then over letters, digits and _
+	for (int seen = 0; T->n;) {
+		size_t at = T->n;
+		do at--; while (at && (T->line[at] & 0xc0) == 0x80);
+		uint8_t c = (uint8_t)T->line[at];
+		int al = c == '_' || (c < 0x80 && isalnum(c));
+		if (seen && !al) return;
+		seen |= al;
+		erase_one(T);
+	}
 }
 
 static void tty_input(struct tty *T, const char *buf, size_t len) {
@@ -166,6 +185,13 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 		const uint32_t ifl = T->t.iflag, lfl = T->t.lflag;
 		const uint8_t *cc = T->t.cc;
 		if (ifl & ISTRIP) c &= 0x7f;
+		if (T->lnext && lfl & ICANON) {
+			T->lnext = 0;
+			if (T->n < sizeof T->line - 1) T->line[T->n++] = (char)c;
+			echo_char(T, c);
+			continue;
+		}
+		if (ifl & IXON && c && (c == cc[VSTART] || c == cc[VSTOP])) { T->stopped = c != cc[VSTART]; continue; }
 		if (c == '\r') { if (ifl & IGNCR) continue; if (ifl & ICRNL) c = '\n'; }
 		else if (c == '\n' && (ifl & INLCR)) c = '\r';
 		if (lfl & ISIG) {
@@ -173,6 +199,7 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 			if (sig && c) {
 				push(T, rb, raw); raw = 0;
 				if (!(lfl & NOFLSH)) T->n = 0;
+				if (ifl & IXON) T->stopped = 0;
 				echo_char(T, c);
 				int pg = T->pgrp;
 				pthread_mutex_unlock(&tlock);
@@ -181,6 +208,7 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 				continue;
 			}
 		}
+		if (ifl & IXON && ifl & IXANY) T->stopped = 0;
 		if (!(lfl & ICANON)) {
 			if (lfl & ECHO) { push(T, rb, raw); raw = 0; push(T, (const char *)&c, 1); echo_char(T, c); continue; }
 			rb[raw++] = (char)c;  // no echo: one write for the whole run (an ssh session pastes, editors redraw)
@@ -188,10 +216,19 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 			continue;
 		}
 		if (c == cc[VERASE] || c == 8) { erase_one(T); continue; }
-		if (c == cc[VWERASE]) {
-			while (T->n && T->line[T->n - 1] == ' ') erase_one(T);
-			while (T->n && T->line[T->n - 1] != ' ') erase_one(T);
-			continue;
+		if (c && lfl & IEXTEN) {
+			if (c == cc[VWERASE]) { erase_word(T); continue; }
+			if (c == cc[VLNEXT]) {
+				T->lnext = 1;
+				if (lfl & ECHO && lfl & ECHOCTL) echo(T, "^\b", 2);
+				continue;
+			}
+			if (c == cc[VREPRINT] && lfl & ECHO) {
+				echo_char(T, c);
+				echo(T, "\n", 1);
+				for (size_t k = 0; k < T->n; k++) echo_char(T, (uint8_t)T->line[k]);
+				continue;
+			}
 		}
 		if (c == cc[VKILL]) { while (T->n) erase_one(T); continue; }
 		if (c == cc[VEOF]) {
@@ -247,6 +284,7 @@ static void *pump(void *arg) {
 		pthread_mutex_lock(&tlock);
 		input_flush(T);
 		size_t waiting = T->iqn;
+		int held = (T->stopped || T->tco) && !T->hup;  // the program's output waits; echo does not
 		if (T->eqn && !on) on = tty_output(T, T->eq, T->eqn, o[id], sizeof o[id]), T->eqn = 0;
 		pthread_mutex_unlock(&tlock);
 		while (oo < on) {
@@ -259,8 +297,8 @@ static void *pump(void *arg) {
 		if (oo == on) on = oo = 0;
 		int listen = waiting < IQ_STOP;
 		p[0].events = (short)((listen ? POLLIN : 0) | (on ? POLLOUT : 0));
-		p[1].events = (short)((on ? 0 : POLLIN) | (waiting ? POLLOUT : 0));
-		int n = poll(p, 2, listen ? -1 : 250);
+		p[1].events = (short)((on || held ? 0 : POLLIN) | (waiting ? POLLOUT : 0));
+		int n = poll(p, 2, held ? 20 : listen ? -1 : 250);  // held: another thread may let it go (tcflow)
 		if (n < 0) { if (errno == EINTR) continue; break; }
 		if (!listen && lx_sock_shut(T->master) & 1) break;  // closed while its input waits
 		if (listen && p[0].revents) {
@@ -268,7 +306,7 @@ static void *pump(void *arg) {
 			if (!k || (k < 0 && errno != EAGAIN && errno != EINTR)) break;  // the master is closed: hang up
 			if (k > 0) tty_input(T, b[id], (size_t)k);
 		}
-		if (!on && !ended && p[1].revents & ~POLLOUT) {
+		if (!on && !held && !ended && p[1].revents & ~POLLOUT) {
 			ssize_t k = recv(T->ui_fd, b[id], sizeof b[id], MSG_DONTWAIT);
 			if (k > 0) {
 				pthread_mutex_lock(&tlock);
@@ -343,6 +381,11 @@ void lx_tty_session_exit(int sid) {
 	for (int i = 0; i < n; i++) { lk_tty_signal(pg[i], 1); lk_tty_signal(pg[i], 18); }
 }
 
+void lx_tty_mode(int id, uint8_t mode[3]) {  // server: ICANON, VMIN, VTIME
+	const struct tty *T = &ttys[okid(id) ? id : 0];
+	mode[0] = T->t.lflag & ICANON, mode[1] = T->t.cc[VMIN], mode[2] = T->t.cc[VTIME];
+}
+
 // Server side of lk_ttycheck
 long lx_tty_check_local(int id, int caller, int op, int shielded) {
 	if (!okid(id)) return 0;
@@ -404,9 +447,11 @@ long lx_tty_master_read(int id, int fd, void *buf, size_t n) {
 	int pkt = okid(id) && atomic_load(&packet[id]) && n;
 	ssize_t k = read(fd, (char *)buf + pkt, n - (size_t)pkt);
 	if (k < 0) return lx_err(errno);
+	if (!k && n > (size_t)pkt) return -5;                 // no slave is open any more
 	if (pkt && (k > 0 || n == 1)) *(char *)buf = 0, k++;  // TIOCPKT_DATA
 	return k;
 }
+void lx_tty_master_new(int id) { if (okid(id)) atomic_store(&packet[id], 0); }  // the id may have been another pty's
 
 void lx_tty_eof_local(int id) {
 	if (!okid(id)) return;
@@ -416,41 +461,64 @@ void lx_tty_eof_local(int id) {
 }
 
 // Job control (process side): may the caller read (op 0), write (1) or change (2) tty id from where it is?
-static long job_check(int id, int op) { return lk_ttycheck(id, op, lx_signal_shielded(op ? 22 : 21)); }
+static long job_check(int id, int op) { return lk_ttycheck(id, op, lx_signal_shielded(22), NULL); }
 long lx_tty_write_check(int id) { return job_check(okid(id) ? id : 0, 1); }
+
+// What a read of a slave gets. mode (lk_ttycheck): canonical, VMIN, VTIME
+static long tty_get(int fd, char *b, size_t n, const uint8_t mode[3]) {
+	while (mode[0]) {  // a line; what was typed ahead of it stays for the next read, which may be another program's
+		ssize_t k = recv(fd, b, n, MSG_PEEK);
+		if (k <= 0) return k < 0 ? lx_err(errno) : 0;
+		const char *nl = memchr(b, '\n', (size_t)k);
+		k = recv(fd, b, nl ? (size_t)(nl - b) + 1 : (size_t)k, MSG_DONTWAIT);
+		if (k >= 0 || (errno != EAGAIN && errno != EINTR)) return k < 0 ? lx_err(errno) : k;  // else another reader was faster
+	}
+	size_t got = 0, need = mode[1] < n ? mode[1] : n;
+	struct pollfd p = {.fd = fd, .events = POLLIN};
+	if (!need) {  // VMIN 0: what there is, or what comes within VTIME tenths of a second
+		int r = poll(&p, 1, mode[2] * 100);
+		if (r <= 0) return r < 0 ? lx_err(errno) : 0;
+	}
+	for (;;) {
+		ssize_t k = read(fd, b + got, n - got);
+		if (k <= 0) return got ? (long)got : k < 0 ? lx_err(errno) : 0;
+		got += (size_t)k;
+		if (got >= need || fcntl(fd, F_GETFL) & O_NONBLOCK) return (long)got;
+		if (poll(&p, 1, mode[2] ? mode[2] * 100 : -1) <= 0) return (long)got;  // VTIME: the longest pause between two bytes
+	}
+}
 
 // read() on a tty fd: ^D on an empty line ends one read with 0.
 long lx_tty_read(int id, int fd, void *buf, size_t n) {
+	uint8_t mode[3] = {0, 1, 0};
 	if (!okid(id)) id = 0;
-	long j = job_check(id, 0);
+	long j = lk_ttycheck(id, 0, lx_signal_shielded(21), mode);
 	if (j) return j;
-	if (atomic_exchange(&eof_pending[id], 0)) return 0;
+	if (atomic_exchange(&eof_pending[id], 0) || !n) return 0;
 	atomic_store(&reader[id], lx_self());
-	ssize_t k = read(fd, buf, n);
-	int e = errno;
+	long k = tty_get(fd, buf, n, mode);
 	atomic_store(&reader[id], NULL);
-	if (k < 0 && e == EINTR && atomic_exchange(&eof_pending[id], 0)) return 0;
-	return k < 0 ? lx_err(e) : k;
+	return k == -4 && atomic_exchange(&eof_pending[id], 0) ? 0 : k;
 }
 
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt) {
-	if (!okid(id)) id = 0;
-	long j = job_check(id, 0);
-	if (j) return j;
-	if (atomic_exchange(&eof_pending[id], 0)) return 0;
-	atomic_store(&reader[id], lx_self());
-	ssize_t k = readv(fd, iov, cnt);
-	int e = errno;
-	atomic_store(&reader[id], NULL);
-	if (k < 0 && e == EINTR && atomic_exchange(&eof_pending[id], 0)) return 0;
-	return k < 0 ? lx_err(e) : k;
+	char b[4096];  // more than a line has
+	size_t room = 0, at = 0;
+	for (int i = 0; i < cnt; i++) room += iov[i].iov_len;
+	long k = lx_tty_read(id, fd, b, room < sizeof b ? room : sizeof b);
+	for (int i = 0; k > 0 && at < (size_t)k; i++) {
+		size_t c = iov[i].iov_len < (size_t)k - at ? iov[i].iov_len : (size_t)k - at;
+		memcpy(iov[i].iov_base, b + at, c);
+		at += c;
+	}
+	return k;
 }
 
 // tty ioctls on tty `id` (a slave, or with master set a pty master): FIONREAD is about this process's socket;
 // the rest is the kernel server's tty state.
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
 	// TCSETS*, TCFLSH, TCSBRK, TCXONC, TIOCSPGRP from the background: SIGTTOU
-	if (!master && ((req >= 0x5402 && req <= 0x5404) || (req >= 0x5409 && req <= 0x540b) || req == 0x5410)) {
+	if (!master && ((req >= 0x5402 && req <= 0x5404) || (req >= 0x402c542b && req <= 0x402c542d) || (req >= 0x5409 && req <= 0x540b) || req == 0x5410)) {
 		long j = job_check(id, 2);
 		if (j) return j == -5 && req == 0x5410 ? -25 : j;  // TIOCSPGRP says ENOTTY for that EIO
 	}
@@ -463,11 +531,35 @@ long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
 	case 0x5420: if (!master || !okid(id)) break; atomic_store(&packet[id], *(int32_t *)arg != 0); return 0;  // TIOCPKT
 	case 0x80045430: if (!master) break; *(int32_t *)arg = id - 1; return 0;  // TIOCGPTN
 	case 0x40045431: if (!master) break; return 0;                           // TIOCSPTLCK: never locked
-	case 0x5401: case 0x5402: case 0x5403: case 0x5404: return lk_tty(id, req, arg, sizeof(struct ltermios));
-	case 0x5413: case 0x5414: return lk_tty(id, req, arg, 8);
-	case 0x540f: case 0x5410: case 0x5429: return lk_tty(id, req, arg, 4);
+	case 0x5441: {  // TIOCGPTPEER: the slave, without its name
+		if (!master) break;
+		int h = -1, fl = (int)(intptr_t)arg;
+		long e = lk_pty(1, id, &h);
+		if (e) return e;
+		if (fl & 04000) fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
+		return lx_fd_install(h, 0, -1, (fl & 02000000) != 0, id + 1);
+	}
+	case 0x5411: *(int32_t *)arg = 0; return 0;  // TIOCOUTQ: nothing is on a wire
+	case 0x540c: case 0x540d: return 0;          // TIOCEXCL, TIOCNXCL. shortcut: not enforced
+	case 0x40045436: { int32_t v = (int32_t)(intptr_t)arg; return !master ? -25 : v == 2 || v == 3 || v == 20 ? lk_tty(id, req, &v, 4) : -22; }  // TIOCSIG
+	// TCGETS2 and the sets: struct termios2, with the speeds behind
+	case 0x5401: return lk_tty(id, req, arg, sizeof(struct ltermios));
+	case 0x802c542a: {
+		long e = lk_tty(id, 0x5401, arg, sizeof(struct ltermios));
+		if (!e) ((uint32_t *)arg)[9] = ((uint32_t *)arg)[10] = 38400;
+		return e;
+	}
+	case 0x5402: case 0x5403: case 0x5404: case 0x402c542b: case 0x402c542c: case 0x402c542d: {
+		struct ltermios c = *(const struct ltermios *)arg;  // a copy: lk_tty writes back, and the guest's may be read-only
+		return lk_tty(id, req < 0x10000 ? req : req - 0x402c542b + 0x5402, &c, sizeof c);
+	}
+	case 0x5413: return lk_tty(id, req, arg, 8);
+	case 0x5414: { uint16_t w[4]; memcpy(w, arg, sizeof w); return lk_tty(id, req, w, sizeof w); }
+	case 0x540f: case 0x5429: return lk_tty(id, req, arg, 4);
+	case 0x5410: { int32_t g = *(const int32_t *)arg; return lk_tty(id, req, &g, 4); }
+	case 0x540a: { int32_t v = (int32_t)(intptr_t)arg; return v < 0 || v > 3 ? -22 : lk_tty(id, req, &v, 4); }
 	case 0x540b: { int32_t v = (int32_t)(intptr_t)arg; return v < 0 || v > 2 ? -22 : lk_tty(id, req, &v, 4); }
-	case 0x5409: case 0x540a: case 0x540e: case 0x5422: { int32_t v = 0; return lk_tty(id, req, &v, 0); }
+	case 0x5409: case 0x540e: case 0x5422: { int32_t v = 0; return lk_tty(id, req, &v, 0); }
 	}
 	return -25;  // ENOTTY
 }
@@ -480,6 +572,8 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 	case 0x5402: case 0x5403: case 0x5404:                       // TCSETS, TCSETSW, TCSETSF
 		pthread_mutex_lock(&tlock);
 		memcpy(&T->t, arg, sizeof T->t);
+		if (!(T->t.iflag & IXON)) T->stopped = 0;
+		if (!(T->t.lflag & ICANON)) T->lnext = 0;
 		if (req == 0x5404) input_drop(T);
 		pthread_mutex_unlock(&tlock);
 		return 0;
@@ -513,7 +607,9 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 		if (*(int32_t *)arg != 1) input_drop(T);
 		pthread_mutex_unlock(&tlock);
 		return 0;
-	case 0x5409: case 0x540a: return 0;                // TCSBRK, TCXONC
+	case 0x5409: return 0;  // TCSBRK: a break, or draining: there is no wire
+	case 0x540a: if (*(int32_t *)arg < 2) T->tco = *(int32_t *)arg == 0; return 0;  // TCXONC: TCOOFF, TCOON
+	case 0x40045436: if (T->pgrp > 0) lk_tty_signal(T->pgrp, *(int32_t *)arg); return 0;
 	}
 	return -25;
 }

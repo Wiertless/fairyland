@@ -27,7 +27,7 @@ struct lx_thread {
 	int tid;
 	uint64_t clear_child_tid;
 	_Atomic uint64_t pending;   // Linux signal bits (1 << (sig-1)) sent to this thread
-	uint64_t blocked;           // rt_sigprocmask
+	_Atomic uint64_t blocked;   // rt_sigprocmask. Atomic: see lx_signal_send
 	uint64_t ss_sp, ss_size;    // guest sigaltstack
 	int ss_flags;
 	int saved_mask_valid;       // rt_sigsuspend: mask to put in the next frame's uc_sigmask
@@ -330,6 +330,7 @@ long lx_tty_read(int id, int fd, void *buf, size_t n);
 struct iovec;
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt);
 long lx_tty_master_read(int id, int fd, void *buf, size_t n);
+void lx_tty_master_new(int id);
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg);
 long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
 long lx_pty_local(int op, int id, int *fd_out);
@@ -354,7 +355,9 @@ long lx_uts_write(int which, int host, const void *buf, size_t n);  // proc.c: /
 long lk_stopped(int sig, uint32_t cont_gen);  // this process is about to stop; nonzero: it must not
 // Job control on tty id: may the caller read (op 0), write (1) or change it (2)? 0, -EIO, or -EINTR after its
 // group got SIGTTIN / SIGTTOU (the call restarts). shielded: it blocks or ignores that signal.
-long lk_ttycheck(int id, int op, int shielded);
+long lk_ttycheck(int id, int op, int shielded, uint8_t mode[3]);  // mode: canonical, VMIN, VTIME (NULL: not wanted)
+void lx_tty_mode(int id, uint8_t mode[3]);
+//
 long lx_tty_check_local(int id, int caller, int op, int shielded);  // server
 long lx_kproc_tty_check(int caller, int sid, int fg, int sig, int shielded);
 long lx_kproc_tty_setpgrp(int caller, int sid, int pgrp);  // TIOCSPGRP's rules
@@ -438,6 +441,8 @@ long lx_snd_ioctl(int host, int tty, unsigned long req, void *arg);
 long lx_snd_rw(int host, int tty, void *buf, size_t n, int write);
 long lx_snd_mmap(int host, uint64_t addr, uint64_t len, int prot, uint64_t off, int fixed);
 int lx_snd_kind(int host);  // lx_file.tty of a sound fd received over a socket, 0: not one
+int lx_snd_closing(int host);  // the server's file it names
+void lx_snd_closed(int id);
 long lx_snd_server(struct lx_ipc *q, int fd_in, int *fd_out);
 long lk_snd(struct lx_ipc *q, int fd_in, int *fd_out);
 const char *lx_snd_proc_dir(const char *p);  // names in /proc/<p> ("name/": a directory), NULL: not one of ours

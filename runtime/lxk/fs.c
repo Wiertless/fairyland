@@ -506,7 +506,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
 			if (id < 0) return id;
 			dk = pty == -2 ? -(int)id - 1 : pty + 2;
-			if (pty == -2) lx_pty_new((int)id - 1);
+			if (pty == -2) lx_pty_new((int)id - 1), lx_tty_master_new((int)id);
 		}
 		if (dk) {
 			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
