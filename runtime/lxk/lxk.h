@@ -199,6 +199,7 @@ const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
 int lx_vm_prot(uint64_t addr);  // guest PROT_* of the mapping at addr, -1 if none (takes the vm lock)
 uint64_t lx_vm_size(void);
+uint64_t lx_vm_data(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
 int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
@@ -498,6 +499,7 @@ void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it
 void lx_nice_set(int v);
 void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reused host process)
+void lx_cpu_limit(void);     // misc.c: the calling process's RLIMIT_CPU is to be enforced
 void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);

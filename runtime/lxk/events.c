@@ -336,7 +336,9 @@ struct obj {
 	int id, kind, w;  // w: the server's end
 	uint64_t count;   // eventfd
 	int sema, clock;
-	uint64_t interval, due;  // timerfd: period; uptime of the first expiration not read yet, 0 = disarmed
+	uint64_t interval, due;  // timerfd: period; the first expiration not read yet on its clock, 0 = disarmed
+	int wall, cancel, cancelled;  // due is wall-clock time; TFD_TIMER_CANCEL_ON_SET, and it was set
+	int64_t offset;               // wall clock minus monotonic when armed
 	dispatch_source_t eof, timer;
 	struct obj *next;
 };
@@ -346,6 +348,13 @@ static dispatch_queue_t tq;
 
 // The clock dispatch timers run on (stops while the machine sleeps, as Linux's CLOCK_MONOTONIC does)
 static uint64_t up_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static uint64_t now_of(const struct obj *o) { return o->wall ? clock_gettime_nsec_np(CLOCK_REALTIME) : up_ns(); }
+static int64_t wall_offset(void) { return (int64_t)(clock_gettime_nsec_np(CLOCK_REALTIME) - clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)); }
+static int clock_was_set(const struct obj *o) {
+	int64_t d = wall_offset() - o->offset;
+	return o->cancel && (d > 500000000 || d < -500000000);
+}
 
 static struct obj *obj_by(int id) {
 	struct obj *o = objs;
@@ -370,7 +379,9 @@ static void obj_free(struct obj *o) {  // caller holds lock
 
 static void arm(struct obj *o, uint64_t ns) {
 	uint64_t iv = o->interval < 1000000 ? 1000000 : o->interval;  // wakeups only (the count comes from the clock)
-	dispatch_source_set_timer(o->timer, ns ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns) : DISPATCH_TIME_FOREVER,
+	if (o->cancel && ns > 1000000000) ns = 1000000000;                // look for a set clock
+	dispatch_source_set_timer(o->timer, !ns ? DISPATCH_TIME_FOREVER : o->wall ? dispatch_walltime(NULL, (int64_t)ns)
+	                                    : dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
 	                          ns && o->interval ? iv : DISPATCH_TIME_FOREVER, 0);
 }
 
@@ -378,7 +389,8 @@ static void expired(int id) {
 	pthread_mutex_lock(&lock);
 	struct obj *o = obj_by(id);
 	if (o && o->due) {
-		uint64_t now = up_ns();
+		uint64_t now = now_of(o);
+		if (clock_was_set(o)) o->cancelled = 1, o->offset = wall_offset(), signal_(o);
 		if (now >= o->due) signal_(o);
 		else arm(o, o->due - now);  // early
 	}
@@ -427,7 +439,7 @@ static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // event
 struct times { uint64_t value, interval; };  // ns
 
 static struct times times_of(const struct obj *o) {
-	uint64_t now = up_ns(), v = 0;
+	uint64_t now = now_of(o), v = 0;
 	if (o->due > now) v = o->due - now;
 	else if (o->due && o->interval) v = o->interval - (now - o->due) % o->interval;
 	return (struct times){v, o->interval};
@@ -445,7 +457,12 @@ static long obj_op(struct lx_ipc *q, int fd) {
 			o->count -= v;
 			if (!o->count) drain(fd);
 		} else {
-			uint64_t now = up_ns();
+			uint64_t now = now_of(o);
+			if (o->cancelled || (o->due && clock_was_set(o))) {
+				o->cancelled = 0, o->offset = wall_offset();
+				drain(fd);
+				return -125;  // ECANCELED
+			}
 			if (o->due && now >= o->due) {
 				v = 1 + (o->interval ? (now - o->due) / o->interval : 0);
 				o->due = o->interval ? o->due + v * o->interval : 0;
@@ -469,14 +486,20 @@ static long obj_op(struct lx_ipc *q, int fd) {
 		memcpy(q->d, &old, sizeof old);
 		if (q->op == EV_GETTIME) return 0;
 		uint64_t v = (uint64_t)q->b;
-		if (v && (q->a & 1)) {  // TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic)
-			uint64_t c = clock_gettime_nsec_np(o->clock == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+		// TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic); a wall-clock one stays one
+		o->wall = (q->a & 1) && (o->clock == 0 || o->clock == 8);
+		o->cancel = o->wall && (q->a & 2);
+		o->cancelled = 0;
+		o->offset = wall_offset();
+		if (v && (q->a & 1) && !o->wall) {
+			uint64_t c = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 			v = v > c ? v - c : 1;
 		}
 		drain(fd);  // settime resets the expiration count
 		o->interval = (uint64_t)q->c;
-		o->due = v ? up_ns() + v : 0;
-		arm(o, v);
+		uint64_t now = now_of(o);
+		o->due = !v ? 0 : o->wall ? v : now + v;
+		arm(o, !v ? 0 : !o->wall ? v : v > now ? v - now : 1);
 		return 0;
 	}
 	}

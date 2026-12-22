@@ -100,6 +100,7 @@ t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^timers ok$'      /opt/lxtest/timers
 t '^restart ok$'     /opt/lxtest/restart
 t '^cputime ok$'     /opt/lxtest/cputime
+t '^cputimers ok$'   /opt/lxtest/cputimers
 t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork

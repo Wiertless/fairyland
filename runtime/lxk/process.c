@@ -487,6 +487,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	t->sched = h->sched;
 	lx_cred = h->cred;
 	memcpy(lx_rlimits(), h->rlim, sizeof h->rlim);
+	lx_cpu_limit();
 	lx_xsig = h->xsig;
 	lx_proc_forget();
 	lx_aio_restore(h->aio, h->naio);  // after lx_pid: it watches what this process owns

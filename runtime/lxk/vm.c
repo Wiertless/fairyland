@@ -542,6 +542,14 @@ int lx_vm_prot(uint64_t addr) {
 	return r;
 }
 
+uint64_t lx_vm_data(void) {  // bytes of private writable memory (RLIMIT_DATA)
+	pthread_mutex_lock(&lock);
+	uint64_t n = 0;
+	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].kind == LX_VMA_ANON && lx_vmas[i].prot & 2) n += lx_vmas[i].end - lx_vmas[i].start;
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
 uint64_t lx_vm_size(void) {  // bytes mapped for the guest (/proc VmSize)
 	pthread_mutex_lock(&lock);
 	uint64_t n = 0;

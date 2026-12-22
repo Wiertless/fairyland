@@ -63,15 +63,14 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 50-55 | chmod, chown | owners and set-id bits kept in an attribute | everything | (other work) |
 | 76, 77 | splice, tee | splice copies; tee EINVAL | coreutils, a few servers | low |
 | 98 | futex | PI operations EOPNOTSUPP; REQUEUE of shared waiters wakes them | musl PI mutexes, PipeWire | low |
-| 102, 103 | getitimer, setitimer | ITIMER_VIRTUAL and PROF never fire | profilers (`gprof`, Go's pprof) | mid |
-| 107-111 | POSIX timers | CPU-time clocks refused; CLOCK_REALTIME ones ignore wall-clock jumps; 32 per process | runtimes, profilers | low |
+| 102, 103, 107-111 | itimers, POSIX timers | CPU-time timers are polled (1-100 ms) and signal the process, not the thread that ran; no timer on another process's CPU clock | profilers | low |
 | 118-127, 274, 275 | scheduler | policies, priorities and affinity kept and told back, the host schedules; other processes' cannot be changed | taskset, chrt, PipeWire, pulseaudio | low |
 | 129-138, 240 | signals | RLIMIT_SIGPENDING counted per process, not per user; a queued signal to another process that does not fit is dropped (Linux: EAGAIN); tgkill of another process's thread other than the first fails | runtimes | low |
 | 140, 141 | setpriority, getpriority | the caller only | renice | low |
 | 143-159 | credentials, process groups | per process; file access stays the app's | daemons | (other work) |
 | 161, 162 | sethostname, setdomainname | the guest's own names | hostname | none |
-| 163, 164, 261 | resource limits | kept per process; only NOFILE, FSIZE and SIGPENDING are enforced (not CPU, AS, DATA, STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low (AS/CPU: mid for test suites) |
-| 165 | getrusage | a thread's time all as user time | time, make | low |
+| 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS and DATA are enforced (not STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
+| 165 | getrusage | children have no ru_maxrss | time, make | low |
 | 167 | prctl | name, dumpable, no_new_privs, keepcaps, pdeathsig, subreaper, capability bounding set; others EINVAL | daemons, Chromium | mid |
 | 179 | sysinfo | uptime and memory; load and process count 0 | uptime, monitors | low |
 | 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |
