@@ -11,11 +11,12 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 2 | vforkmt waits for each SIGUSR1 handler | 97f374d | guest test `vforkmt` passes 5 runs in a row | |
 | 3 | cgroup v1 `name=elogind` mount, stacked tmpfs on /sys/fs/cgroup, /proc/PID/cgroup v1 lines | 3fad820 | guest test `cghybrid`; then `apk add elogind`, start `elogind-daemon`, `loginctl list-sessions` | |
 | 4 | Phosh gets login1 from elogind | 3fad820 | `startphosh`; no "login1" errors in the log; screenshot with `pymobiledevice3 developer dvt screenshot` | |
-| 5 | Power supply, thermal, backlight sysfs | pending merge | `cat /sys/class/power_supply/BAT0/capacity`; Settings Power page shows a battery | |
-| 6 | Virtual block device, Disk Capacity | pending merge | Settings About shows a disk capacity | |
-| 7 | Signal fixes (sigtimedwait, sigqueueinfo, sigaltstack, SIG_IGN discards pending) | pending merge | guest test `signals2` | |
-| 8 | New syscalls | pending merge | guest tests added by the syscall agent | |
-| 9 | mmap/mremap/madvise fixes | pending merge | guest tests added by the memory agent | |
+| 5 | Power supply, thermal, backlight sysfs | d62ae28 | `cat /sys/class/power_supply/BAT0/capacity`; Settings Power page shows a battery | |
+| 6 | Virtual block device vda/vda1, Disk Capacity (udisksd not run) | 3b5e12f | Settings About shows a disk capacity | |
+| 7 | Signal fixes (sigqueueinfo, sigaltstack, SIG_IGN, SA_NOCLDWAIT, timerfd overruns, ppoll 1024 fds) | 2cb1d46 | guest test `signals2` | |
+| 8 | New syscalls (extra.c: statx, copy_file_range, preadv/pwritev, rlimit, sched, xattr ENOTSUP) | 7072597 | guest test `extra` | |
+| 9 | brk, mremap, MAP_FIXED_NOREPLACE, mprotect holes, madvise, /proc/self/maps+smaps. Risk: JIT window and luajit (`sh spikes/jit/run_jit.sh`) must still work | 70017c9 | guest test `mem`; luajit JIT run |
+| 10 | Regression: smoke 65/65, M2 36/36, go build, Settings on GPU | e0390bf | devloop smoke | |
 
 Known open: `SA_RESTART` unimplemented; `cgroup.subtree_control` rejects `+controller`; `SCM_CREDENTIALS` is skipped at EOF
 (Linux attaches it); `WSTOPPED` alone returns EINVAL.
