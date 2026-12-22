@@ -204,7 +204,6 @@ int lx_thread_others(void);
 void lx_threads_stop(void);  // guest ending on the main thread: other threads leave first
 extern _Atomic int lx_exiting;  // the guest is ending (exit_group seen); reset by the next guest
 extern _Atomic int lx_main_leaving;  // the main thread is past lxk_exit_main (tearing the process down)
-int lx_children_pending(void);
 void lx_kernel_client_fini(void);
 void lx_tty_recycle(void);
 void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
@@ -214,7 +213,8 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], ch
 void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
-extern int lx_ppid;
+extern _Atomic int lx_ppid;  // getppid: the server says when it changes (reparenting)
+void lx_child_event(int pid, int code, int status);  // a child ended (code: CLD_*): wakes wait4, raises SIGCHLD
 // fs.c / signal.c state for fork
 const char *lx_fs_cwd(void);
 int lx_fs_set_cwd(const char *guest);
@@ -242,7 +242,13 @@ extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
 void lx_kernel_server_init(void);
 void lx_kernel_client_init(int fd, int pid);
-int lk_alloc_pid(int thread);
+int lk_alloc_pid(int kind);  // 0 a process (fork), 1 a thread id, 2 a vfork child
+void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
+long lk_watch(int pid, int fd);  // the server takes pid's status pipe (read end, not consumed)
+struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child
+long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
+void lk_reap(int pid);
+long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER
 long lk_setpgid(int pid, int pgid);
 long lk_getpgid(int pid);
 long lk_setsid(void);
@@ -257,7 +263,7 @@ long lk_getcred(int pid);                       // -> euid << 32 | egid, or -3
 void lk_regsock(uint64_t so);   // this process owns the unix socket with kernel id so (connect/accept)
 long lk_sockpid(uint64_t so);   // -> guest pid that registered so, 0 if none
 long lk_peerpid(int hpid);  // guest pid running in host process hpid, 0 if none
-void lk_pending(int pid);  // pid's process is starting: hold its signals until it connects
+void lk_pending(int pid, int exec);  // pid's process is starting: hold its signals until it connects
 int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(int id, unsigned long req, void *arg, size_t len);
@@ -415,7 +421,7 @@ int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384
 struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
-	int32_t pid, ppid, pgid, sid, starting, pad;
+	int32_t pid, ppid, pgid, sid, starting, state;  // state: 'Z', 'T', 0 running or sleeping
 	uint64_t start_ns, utime_ns, stime_ns, rss;  // start: CLOCK_MONOTONIC; utime..rss: 0 if the host would not say
 	char comm[16];
 	uint32_t len[4];
@@ -434,7 +440,6 @@ long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 #define LX_DEV_PIDFD 107     // lx_file.tty of a pidfd; a pidfd received over a socket is a plain fd (see lx_pidfd_pid)
 #define LX_DEV_PIDFD_NB 108  // opened with PIDFD_NONBLOCK
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
-int lx_child_exists(int pid);  // process.c: pid is a child of this process that was not reaped yet
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children (reported at exit)

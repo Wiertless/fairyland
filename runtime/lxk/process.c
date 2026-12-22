@@ -1,7 +1,8 @@
 // Processes: fork into a fresh host process (cfg->spawn: posix_spawn on macOS, an extension process on iOS),
 // wait4, exit status. fork writes an image file: lxk state + mapping records + the contents of private readable
 // memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same addresses (no eager copy), maps code from the same
-// signed wrappers, and resumes at the fork syscall's return with x0 = 0. Exit status comes back over a pipe.
+// signed wrappers, and resumes at the fork syscall's return with x0 = 0. Exit status goes over a pipe to the kernel
+// server, which keeps the process tree (kernel.c).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +20,7 @@
 #define PG 0x4000ull
 #define MAGIC 0x31676d696b786cull  // "lxkimg1"
 
-int lx_ppid = 1;
+_Atomic int lx_ppid = 1;
 
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
@@ -106,124 +107,54 @@ int lx_wait_status(int status) {
 	return status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
 }
 
-// ---- children and wait4 ----
-struct child { int pid, pgid, sfd, done, ws; uint64_t cpu[2]; struct child *next; };  // cpu: its lx_cpu_total, ns
-static struct child *children;
+// ---- wait4 (the children are the kernel server's) ----
+static _Atomic unsigned chld_gen;  // bumped by every child event
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
-int lx_child_exists(int pid) {
-	pthread_mutex_lock(&cl);
-	struct child *c = children;
-	while (c && c->pid != pid) c = c->next;
-	pthread_mutex_unlock(&cl);
-	return c != NULL;
-}
-int lx_children_pending(void) { pthread_mutex_lock(&cl); int n = children != NULL; pthread_mutex_unlock(&cl); return n; }
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
-static void *watch(void *p) {  // one per child: its status pipe gets {ws, pad, cpu[2]} at exit, or EOF if it died
-	struct child *c = p;
-	struct { int32_t ws, pad; uint64_t cpu[2]; } m = {0};
-	ssize_t n = read(c->sfd, &m, sizeof m);
-	int ws = n >= 4 ? m.ws : 9;  // host process gone without a status: SIGKILL
-	close(c->sfd);
+void lx_child_event(int pid, int code, int status) {  // from the server (in the root process: with its lock held)
+	lx_sigchld_note(pid, code, status);
 	pthread_mutex_lock(&cl);
-	c->ws = ws;
-	if (n == sizeof m) memcpy(c->cpu, m.cpu, sizeof c->cpu);
-	c->done = 1;
-	int pid = c->pid, reap = lx_signal_nocldwait();
-	if (reap) {  // SA_NOCLDWAIT / SIG_IGN: no zombie; a wait4 blocked on it sees ECHILD
-		for (struct child **pp = &children; *pp; pp = &(*pp)->next)
-			if (*pp == c) { *pp = c->next; break; }
-	}
+	atomic_fetch_add(&chld_gen, 1);  // before the signal: a waiter that sees SIGCHLD also sees this
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
-	if (reap) { uint64_t cpu[2] = {c->cpu[0], c->cpu[1]}; free(c); lk_exit(pid); lx_cpu_reaped(cpu); }
-	int sig = ws & 0x7f;  // Linux wait status: low 7 bits = terminating signal, else exit code in bits 8-15
-	lx_sigchld_note(pid, sig ? 2 : 1, sig ? sig : (ws >> 8) & 0xff);  // CLD_KILLED / CLD_EXITED
+	lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
 	lx_signal_process(17);  // SIGCHLD
-	return NULL;
-}
-
-// Refreshes children's pgids; RPCs run without holding cl.
-static void refresh_pgids(void) {
-	int pids[256], n = 0;
-	pthread_mutex_lock(&cl);
-	for (struct child *c = children; c && n < 256; c = c->next) pids[n++] = c->pid;
-	pthread_mutex_unlock(&cl);
-	long pgs[256];
-	for (int i = 0; i < n; i++) pgs[i] = lk_getpgid(pids[i]);
-	pthread_mutex_lock(&cl);
-	for (struct child *c = children; c; c = c->next)
-		for (int i = 0; i < n; i++) if (pids[i] == c->pid && pgs[i] > 0) c->pgid = (int)pgs[i];
-	pthread_mutex_unlock(&cl);
+	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
+	if (code <= 2 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
 }
 
 // options: Linux's; exited children only count with WEXITED (4). Stops and continues are never reported.
-// nowait (waitid WNOWAIT): report the child but leave it waitable
-static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int nowait) {
+static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 	struct lx_thread *t = lx_self();
-	int want_pg = pid < -1 ? -pid : 0;
-	if (pid == 0) {
-		long g = lk_getpgid(lx_getpid());
-		if (g > 0) want_pg = (int)g;  // RPC failed: wait for any child rather than none
-	}
 	for (;;) {
-		if (want_pg) refresh_pgids();
-		pthread_mutex_lock(&cl);
-		int any = 0;
-		for (struct child **pp = &children; *pp; pp = &(*pp)->next) {
-			struct child *c = *pp;
-			if (pid > 0 && c->pid != pid) continue;
-			if (want_pg && c->pgid != want_pg) continue;
-			if (c->done && !(options & 4)) continue;  // a zombie is no child to wait for without WEXITED
-			any = 1;
-			if (!c->done) continue;
-			int r = c->pid, ws = c->ws;
-			uint64_t cpu[2] = {c->cpu[0], c->cpu[1]};
-			if (!nowait) { *pp = c->next; free(c); }
-			pthread_mutex_unlock(&cl);
-			if (!nowait) { lk_exit(r); lx_cpu_reaped(cpu); }  // reaped: gone from /proc now (its connection may close later)
-			if (wstatus) *wstatus = ws;
-			lx_rusage_put(rusage, cpu, NULL);
-			return r;
+		unsigned gen = atomic_load(&chld_gen);
+		struct lk_wstat w;
+		long r = lk_wait(pid, options, lx_signal_nocldwait(), &w);
+		if (r > 0) {
+			if (!(options & 0x1000000)) lx_cpu_reaped(w.cpu);  // WNOWAIT
+			if (wstatus) *wstatus = w.ws;
+			lx_rusage_put(rusage, w.cpu, NULL);
 		}
-		if (!any) { pthread_mutex_unlock(&cl); return -10; }  // ECHILD
-		if (options & 1) {  // WNOHANG
-			pthread_mutex_unlock(&cl);
-			// The kernel server forgets a child (its pidfd becomes readable) just before its status reaches us:
-			// a WNOHANG wait after that must find it, so wait out the gap.
-			if (pid <= 0 || lk_getpgid(pid) != -3) return 0;
+		if (r || (options & 1)) return r;  // or WNOHANG
+		// sleep until a child event; the second is only a backstop
+		for (int i = 0; i < 50 && atomic_load(&chld_gen) == gen; i++) {
+			if (lx_signal_deliverable(t)) {
+				if (atomic_load(&chld_gen) != gen) break;  // it was this child's SIGCHLD: report the child
+				return -4;  // EINTR
+			}
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_nsec += 20 * 1000000;
+			if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
 			pthread_mutex_lock(&cl);
+			if (atomic_load(&chld_gen) == gen) pthread_cond_timedwait(&cc, &cl, &ts);
+			pthread_mutex_unlock(&cl);
 		}
-		struct timespec ts;
-		clock_gettime(CLOCK_REALTIME, &ts);
-		ts.tv_nsec += 20 * 1000000;
-		if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-		pthread_cond_timedwait(&cc, &cl, &ts);
-		pthread_mutex_unlock(&cl);
-		if (!(options & 1) && lx_signal_deliverable(t)) return -4;  // EINTR
 	}
 }
 
 // ---- fork / exec images (parent side) ----
-static void add_child(int pid, int sfd, int done, int ws) {
-	struct child *c = calloc(1, sizeof *c);
-	long pg = lk_getpgid(pid);
-	c->pid = pid; c->pgid = pg > 0 ? (int)pg : (int)lk_getpgid(lx_getpid());
-	c->sfd = sfd; c->done = done; c->ws = ws;
-	pthread_mutex_lock(&cl);
-	c->next = children;
-	children = c;
-	pthread_mutex_unlock(&cl);
-	if (done) { lx_signal_process(17); return; }
-	pthread_t th;
-	pthread_attr_t at;
-	pthread_attr_init(&at);
-	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	pthread_create(&th, &at, watch, c);
-	pthread_attr_destroy(&at);
-}
-
 // Writes an image to a new unlinked file and starts a process from it. r: fork (memory + registers); else exec of
 // path/argv/envp. Uses the current fd table, cwd, signal actions, mask. Returns the child's pid or -errno.
 static long spawn_image(struct lx_regs *r, const char *path, char *const argv[], char *const envp[], int gpid) {
@@ -331,15 +262,15 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	if (pipe(sp)) { int er = errno; close(img); return lx_err(er); }
 	fcntl(sp[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sp[1], F_SETFD, FD_CLOEXEC);
-	lk_pending(gpid);
+	lk_pending(gpid, !r);
 	int kfd = lk_newconn();
 	int hp = kfd < 0 ? -24 : cfg->spawn(cfg, img, hfd, nfd, sp[1], kfd);
 	if (kfd >= 0) close(kfd);
 	close(sp[1]);
 	close(img);
-	if (hp < 0) { close(sp[0]); return hp; }
-	add_child(gpid, sp[0], 0, 0);
-	return gpid;
+	if (hp >= 0) lk_watch(gpid, sp[0]);
+	close(sp[0]);
+	return hp < 0 ? hp : gpid;
 }
 
 long lx_fork(struct lx_regs *r) {
@@ -375,7 +306,7 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	t->vfork_done = NULL;
 	struct vsave *s = malloc(sizeof *s);
 	if (!s) return -12;
-	s->pid = lk_alloc_pid(0);  // caller = the parent (t->vfork not set yet)
+	s->pid = lk_alloc_pid(2);  // caller = the parent (t->vfork not set yet)
 	if (s->pid < 0) { long e = s->pid; free(s); return e; }
 	memcpy(s->regs, r, sizeof s->regs);
 	lx_fd_vfork_copy(s->v.files);  // from the caller's view (an outer vfork child's own, if nested)
@@ -397,14 +328,16 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	lxk_resume_q(c);
 }
 
-static void vfork_finish(struct lx_thread *t, int pid) __attribute__((noreturn));
-static void vfork_finish(struct lx_thread *t, int pid) {
+// died: the child ended without exec, with Linux wait status ws
+static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) __attribute__((noreturn));
+static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	struct vsave *s = t->vfork;
 	t->vfork = s->prev;
 	lx_fd_vfork_drop(s->v.files);
 	// shortcut: umask is the host's, process-wide: a child's umask() is seen by the parent's other threads until here
 	umask(s->um);
 	t->blocked = s->blocked;
+	if (died) lk_die(pid, ws);  // now: SIGCHLD must meet the parent's signal actions, not the child's
 	struct lx_regs *p = (struct lx_regs *)s->regs;
 	p->x[0] = (uint64_t)pid;
 	uint64_t *top = (uint64_t *)(p->sp - lx_stub_push(p));  // the child ran on this stack: put the stub's push back
@@ -427,14 +360,11 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], ch
 	lx_signal_exec();
 	long pid = spawn_image(NULL, path, argv, envp, ((struct vsave *)t->vfork)->pid);
 	if (pid < 0) return pid;
-	vfork_finish(t, (int)pid);
+	vfork_finish(t, (int)pid, 0, 0);
 }
 
 void lx_vfork_exit(struct lx_thread *t, int status) {
-	int pid = ((struct vsave *)t->vfork)->pid;
-	lk_exit(pid);
-	add_child(pid, -1, 1, lx_wait_status(status));
-	vfork_finish(t, pid);
+	vfork_finish(t, ((struct vsave *)t->vfork)->pid, 1, lx_wait_status(status));
 }
 
 // ---- fork / exec images (child side) ----
@@ -586,7 +516,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 260:  // WNOHANG WUNTRACED WCONTINUED __WNOTHREAD __WALL __WCLONE
 		if ((uint32_t)r->x[2] & ~0xe000000bu) return -22;
-		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3], 0);
+		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3]);
 	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2, P_PIDFD 3
 		int idt = (int)r->x[0], id = (int)r->x[1], opt = (int)r->x[3], ws = 0, nb = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
@@ -598,7 +528,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 			idt = 1;
 		} else if (idt == 1 ? id <= 0 : idt == 2 && id < 0) return -22;
 		int wp = idt == 1 ? id : idt == 2 ? (id > 0 ? -id : 0) : -1;
-		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4], (opt & 0x1000000) != 0);
+		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4]);
 		if (pid < 0) return pid;
 		if (nb && !pid) return -11;  // EAGAIN: PIDFD_NONBLOCK
 		if (si) {

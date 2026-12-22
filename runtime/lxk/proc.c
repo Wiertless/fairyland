@@ -579,7 +579,7 @@ int lx_proc_dirpath(int h, char *out, size_t cap) {
 }
 
 // ---- files ----
-static const char *state_name(char c) { return c == 'R' ? "running" : "sleeping"; }
+static const char *state_name(char c) { return c == 'R' ? "running" : c == 'Z' ? "zombie" : c == 'T' ? "stopped" : "sleeping"; }
 
 static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	if (!strcmp(what, "cgroup")) { lx_cg_proc_line(pid, f); return; }
@@ -608,7 +608,7 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	struct pinfo p;
 	if (pget(pid, &p)) return;
 	struct lk_pinfo *i = &p.i;
-	char st = is_self(pid) ? 'R' : 'S';  // shortcut: no zombies (the server forgets a process when it exits)
+	char st = i->state ? (char)i->state : is_self(pid) ? 'R' : 'S';
 	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
 	// other processes: their effective ids in every column (shortcut: real/saved/fs ids are not shared)
@@ -684,7 +684,7 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 	const char *rest;
 	int k = classify(g, &pid, &tid, &rest);
 	if (k < 0) return 1;
-	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(rest, "cgroup")))) return -2;
+	if (k == P_NONE || !exists(pid, tid)) return -2;
 	memset(st, 0, sizeof *st);
 	if (k == P_LINK && follow) {
 		if (!pid) k = P_DIR;
@@ -736,7 +736,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 	*dir = 0;
 	int k = classify(g, &pid, &tid, &p);
 	if (k < 0) return 1;
-	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(p, "cgroup")))) return -2;
+	if (k == P_NONE || !exists(pid, tid)) return -2;
 	if (k == P_LINK && !pid) { pid = lx_getpid(); p = ""; k = P_DIR; }  // self, thread-self
 	if (k == P_LINK) {  // exe, cwd, root, fd/N: the file itself
 		if (!strncmp(p, "fd/", 3)) {

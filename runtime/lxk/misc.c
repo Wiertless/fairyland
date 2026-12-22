@@ -324,7 +324,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		// PR_SET_NAME names the calling thread; only the main thread's name is the process's (/proc/PID/comm)
 		// shortcut: other threads' names are dropped, PR_GET_NAME returns the process's name in every thread
 		if (a[0] == 15) { if (lx_self() == lx_main_thread) lx_proc_set_comm((const char *)a[1]); return 0; }
-		if (a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
+		if (a[0] == 4 || a[0] == 38) return 0;  // DUMPABLE, NO_NEW_PRIVS
+		if (a[0] == 1) return a[1] > 64 ? -22 : lk_prctl(1, (int)a[1]);  // PR_SET_PDEATHSIG
+		if (a[0] == 36) return lk_prctl(36, a[1] != 0);                  // PR_SET_CHILD_SUBREAPER
+		if (a[0] == 2 || a[0] == 37) {  // the gets: into *arg2
+			long v = lk_prctl((int)a[0], 0);
+			if (v >= 0) *(int32_t *)a[1] = (int32_t)v;
+			return v < 0 ? v : 0;
+		}
 		if (a[0] == 16) { snprintf((char *)a[1], 16, "%s", lx_proc_comm()); return 0; }  // PR_GET_NAME
 		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
 		return -22;

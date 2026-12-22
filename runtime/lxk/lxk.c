@@ -248,12 +248,12 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	return status;
 }
 
-// After lxk_fork_child returned: can this host process take another guest process? Not while guest threads or
-// unreaped children (their watchers would signal the next guest) are left. If yes, drops what is left of this
+// After lxk_fork_child returned: can this host process take another guest process? Not while guest threads are
+// left. If yes, drops what is left of this
 // guest (kernel connection, arena contents) and returns 0.
 int lxk_child_recycle(void) {
 	for (int i = 0; i < 20 && lx_thread_others(); i++) usleep(10000);  // threads leaving after exit_group
-	if (lx_thread_others() || lx_children_pending()) return -1;
+	if (lx_thread_others()) return -1;
 	lx_kernel_client_fini();
 	lx_tty_recycle();
 	lx_signal_recycle();
@@ -286,7 +286,10 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_signal_init();
 	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
-	if (mode == 1) lx_proc_push();  // exec image: lx_load could not tell the server yet
+	if (mode == 1) {  // exec image: lx_load could not tell the server yet
+		lx_proc_push();
+		lk_setcred(lx_cred.u[1], lx_cred.g[1]);  // a set-id image
+	}
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
@@ -295,11 +298,8 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_threads_stop();  // before the fd table and the kernel connection go
 	lx_signal_fini();
 	lx_fd_fini();
-	// tell the server now (a leaked dup of our connection elsewhere would hide its close): it forgets us and a
-	// session leader's controlling pty hangs up
-	lk_exit(lx_pid);
 	main_thr.host = NULL;
-	report_status();
+	report_status();  // the server takes it from here (zombie, orphans, a session leader's pty hangs up)
 	return status;
 }
 

@@ -48,12 +48,6 @@ static long pidfd_open_(int pid, long flags) {
 	if ((flags & ~04000L) || pid <= 0) return -22;  // PIDFD_NONBLOCK
 	int h = -1;
 	long e = lk_pidfd(pid, &h);
-	if (e == -3 && lx_child_exists(pid)) {  // a zombie: readable at once
-		int sv[2];
-		if ((e = lx_pidfd_pair(pid, sv))) return e;
-		close(sv[1]);
-		h = sv[0];
-	}
 	if (e) return e;
 	return lx_fd_install(h, 0, -1, 1, flags ? LX_DEV_PIDFD_NB : LX_DEV_PIDFD);
 }

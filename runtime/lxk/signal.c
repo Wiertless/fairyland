@@ -696,7 +696,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 130: case 131: {  // tkill(tid, sig), tgkill(tgid, tid, sig)
 		int tid = (int)(nr == 130 ? a[0] : a[1]), sig = (int)(nr == 130 ? a[1] : a[2]);
-		if (sig < 0 || sig > 64) return -22;
+		if (sig < 0 || sig > 64 || tid <= 0 || (nr == 131 && (int)a[0] <= 0)) return -22;
 		struct lx_thread *d = lx_find_thread(tid);
 		if (!d) return -3;
 		if (sig) { lx_signal_info(sig, -6 /* SI_TKILL */, (uint64_t)lx_getpid(), 0); lx_signal_thread(d, sig); }
