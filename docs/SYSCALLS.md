@@ -55,7 +55,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 25 | fcntl | record and OFD locks do not see each other; F_SETLEASE and F_NOTIFY are EINVAL; F_ADD_SEALS sees only the caller's mappings; F_SETPIPE_SZ is told, not set, and stops at 64 KiB | databases, Samba (leases), Wayland | low |
 | 26-28 | inotify | no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE; IN_CLOSE_WRITE at each process's last close of an inherited file; the queue holds what 512 KiB do, not 16384 events; 8192 watches, 4096 watched files (beyond: modifications show at their close) | file managers, GLib, editors | low |
 | 29 | ioctl | the tty, socket, fd and DRM/evdev ones; others ENOTTY | various | low |
-| 63-66, 73, 22 | terminals | a pty that was hung up (last slave closed) cannot be opened again; closing the master signals the foreground group at once, not when the session leader ends; VMIN/VTIME are ignored (a read waits for one byte); no ^S/^Q, ^V, ^R; separate opens of a slave share O_NONBLOCK | editors, serial tools | mid |
+| 63-66, 73, 22 | terminals | a pty that was hung up (last slave closed) cannot be opened again; closing the master signals the foreground group at once, not when the session leader ends; ^S holds ptys, not the app's own terminal; a typed NUL (^@) is dropped where lines are read, as it stands for ^D; separate opens of a slave share O_NONBLOCK | editors, serial tools | low |
 | 33 | mknodat | FIFOs and files; device nodes EPERM | apk scripts | low |
 | 40 | mount | the kinds in `mount.c`; no real filesystems | init scripts, elogind | mid |
 | 47 | fallocate | punching a hole writes zeros; other modes EOPNOTSUPP | databases, qemu-img | low |
