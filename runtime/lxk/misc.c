@@ -607,7 +607,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;
 	}
-	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq
 	}
 	*handled = 0;

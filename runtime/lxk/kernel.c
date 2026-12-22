@@ -117,7 +117,7 @@ static void reap(struct kproc *p) {  // forget it (moves the last record into it
 }
 
 // kind: 0 a process (fork), 1 a thread id only, 2 a vfork child
-static int srv_alloc(int ppid, int kind, int conn) {
+static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 	pthread_mutex_lock(&sl);
 	int pid = next_pid++, cg_id = 0;
 	if (kind != 1) {
@@ -127,7 +127,7 @@ static int srv_alloc(int ppid, int kind, int conn) {
 		}
 		// ppid 1: the root process, a session of its own (nothing forks from pid 1)
 		struct kproc *p = ppid == 1 ? NULL : find(ppid),
-		             n = {.pid = pid, .ppid = ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid, .conn = conn,
+		             n = {.pid = pid, .ppid = sibling && p ? p->ppid : ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid, .conn = conn,
 		                  .hpid = conn == -1 ? getpid() : 0, .cg_id = p ? p->cg_id : 0, .start_ns = mono_ns(),
 		                  .vfork = kind == 2, .xsig = 17};
 		cg_id = n.cg_id;
@@ -681,7 +681,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	*fd_out = -1;
 	int caller = (int)m->c;
 	switch (m->type) {
-	case K_ALLOC: return srv_alloc(caller, (int)m->a, conn);
+	case K_ALLOC: return srv_alloc(caller, (int)m->a, conn, (int)m->b);
 	case K_HELLO: {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find((int)m->a);
@@ -906,7 +906,7 @@ void lx_kernel_server_init(void) {
 	}
 	pthread_mutex_unlock(&sl);
 	lx_ppid = 1;
-	lx_pid = srv_alloc(1, 0, -1);
+	lx_pid = srv_alloc(1, 0, -1, 0);
 	lx_mnt_server_init(lxk_cfg->root);
 	lx_tty_set_pgrp(lx_pid);
 }
@@ -1029,7 +1029,7 @@ void lx_kernel_client_init(int fd, int pid) {
 }
 
 // ---- API (local in the server, a round trip elsewhere) ----
-int lk_alloc_pid(int kind) { struct kmsg m = {.type = K_ALLOC, .a = kind}; return (int)request(&m, NULL); }
+int lk_alloc_pid(int kind, int sibling) { struct kmsg m = {.type = K_ALLOC, .a = kind, .b = sibling}; return (int)request(&m, NULL); }
 long lk_setpgid(int pid, int pgid) { struct kmsg m = {.type = K_SETPGID, .a = pid, .b = pgid}; return request(&m, NULL); }
 long lk_getpgid(int pid) { struct kmsg m = {.type = K_GETPGID, .a = pid}; return request(&m, NULL); }
 long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NULL); }

@@ -259,8 +259,12 @@ extern _Atomic int lx_main_leaving;  // the main thread is past lxk_exit_main (t
 void lx_kernel_client_fini(void);
 void lx_tty_recycle(void);
 void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
-long lx_fork(struct lx_regs *r, uint64_t flags, uint64_t ptid, uint64_t ctid);  // fork-type clone
-long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid);  // returns 0 in the child (does not return)
+// What clone or clone3 asked for. stack: the child's sp (0: the parent's). pidfd, ptid: guest addresses.
+struct lx_clone { uint64_t flags, stack, ptid, ctid, tls, pidfd; int xsig; };
+long lx_fork(struct lx_regs *r, const struct lx_clone *c);   // fork-type clone
+long lx_vfork(struct lx_regs *r, const struct lx_clone *c);  // returns 0 in the child (does not return)
+int lx_getppid(void);
+void lx_signal_clear_handlers(void *acts);  // handled signals back to SIG_DFL in a table of LX_SIGACTS_SIZE
 long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, char *const argv[],
                    char *const envp[]);  // -errno
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
@@ -299,7 +303,7 @@ extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
 void lx_kernel_server_init(void);
 void lx_kernel_client_init(int fd, int pid);
-int lk_alloc_pid(int kind);  // 0 a process (fork), 1 a thread id, 2 a vfork child
+int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
 void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
 long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe (read end, not consumed)
 struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child

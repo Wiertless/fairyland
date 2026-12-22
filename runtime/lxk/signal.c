@@ -156,13 +156,17 @@ void lx_signal_remote(int sig) {  // a signal from another process (kernel serve
 	if (!hold) lx_signal_process(sig);
 }
 
+void lx_signal_clear_handlers(void *p) {
+	struct l_sigaction *a = p;
+	for (int i = 0; i < 65; i++)
+		if (a[i].handler != SIG_IGN_) a[i] = (struct l_sigaction){0};
+}
+
 void lx_signal_exec(void) {
 	pthread_mutex_lock(&act_lock);
 	struct lx_thread *t = lx_self();
 	if (!t || !t->vfork) { held = 0; fork_resumed.tv_sec = 0; }  // a vfork child's exec leaves the parent's
-	struct l_sigaction *a = acts_of(t);
-	for (int i = 0; i < 65; i++)
-		if (a[i].handler != 1) a[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
+	lx_signal_clear_handlers(acts_of(t));  // SIG_IGN stays, handlers go
 	pthread_mutex_unlock(&act_lock);
 }
 void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts_of(lx_self()), in, sizeof acts); pthread_mutex_unlock(&act_lock); }

@@ -169,7 +169,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 // path/argv/envp. Uses the current fd table (exec: without O_CLOEXEC fds), cwd, signal actions, mask. flags, ctid:
 // fork's clone. Returns the child's pid or -errno.
 static long spawn_image(struct lx_regs *r, const char *path, const char *execfn, char *const argv[], char *const envp[],
-                        int gpid, uint64_t flags, uint64_t ctid) {
+                        int gpid, const struct lx_clone *c) {
 	const struct lxk_config *cfg = lxk_cfg;
 	if (!cfg->spawn) return -38;
 	struct lx_thread *t = lx_self();
@@ -188,7 +188,9 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	h->exec = !r;
 	h->arena_lo = lx_arena_lo;
 	h->arena_hi = lx_arena_hi;
-	h->ppid = r ? lx_getpid() : lx_pid;  // exec from a vfork child: its parent is this process
+	uint64_t flags = c ? c->flags : 0;
+	// exec from a vfork child keeps its parent; CLONE_PARENT: the new process is this one's sibling
+	h->ppid = r && !(flags & 0x8000) ? lx_getpid() : lx_getppid();
 	h->pid = gpid;
 	h->nvma = nv;
 	mode_t um = umask(0);
@@ -202,9 +204,9 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	memcpy(h->rlim, lx_rlimits(), sizeof h->rlim);
 	h->strace = lx_strace;
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
-	h->xsig = r ? (int32_t)(flags & 0xff) : 17;
-	if (flags & 0x1000000) h->settid = ctid;    // CLONE_CHILD_SETTID
-	if (flags & 0x200000) h->cleartid = ctid;   // CLONE_CHILD_CLEARTID
+	h->xsig = !r ? 17 : flags & 0x8000 ? lx_xsig : c->xsig;  // CLONE_PARENT: the caller's own exit signal
+	if (flags & 0x1000000) h->settid = c->ctid;    // CLONE_CHILD_SETTID
+	if (flags & 0x200000) h->cleartid = c->ctid;   // CLONE_CHILD_CLEARTID
 	if (r && t != lx_main_thread && !t->vfork) memcpy(h->comm, t->comm, sizeof h->comm);
 	snprintf(h->execfn, sizeof h->execfn, "%s", execfn ? execfn : "");
 	snprintf(h->cwd, sizeof h->cwd, "%s", lx_fs_cwd());
@@ -212,12 +214,19 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	extern char lx_exe_path[];
 	snprintf(h->exe, sizeof h->exe, "%s", r ? lx_exe_path : path);
 	lx_signal_save(h->acts);
+	if (flags & 0x100000000ull) lx_signal_clear_handlers(h->acts);  // CLONE_CLEAR_SIGHAND
 	if (r) {
 		// Child resumes at the svc stub's `ldp x16, x30, [sp], #push`: the stub's push is still below the guest sp.
 		struct lx_regs *cr = (struct lx_regs *)h->regs;
 		memcpy(h->regs, r, sizeof h->regs);
 		cr->x[0] = 0;
 		cr->sp = r->sp - lx_stub_push(r);
+		if (c->stack) {  // the stub pops the guest's x16, x30 first: put them on the new stack (before the copy)
+			uint64_t *top = (uint64_t *)(c->stack - lx_stub_push(r));
+			top[0] = r->x[16];
+			top[1] = r->x[30];
+			cr->sp = (uint64_t)top;
+		}
 	}
 	int hfd[LX_MAXFD];
 	struct timespec z = {0, 0};
@@ -316,13 +325,34 @@ toomany:
 	return -12;
 }
 
-long lx_fork(struct lx_regs *r, uint64_t flags, uint64_t ptid, uint64_t ctid) {
-	int pid = lk_alloc_pid(0);
+// The pidfd of a process being made (CLONE_PIDFD), installed for the parent only. -> 0 / -errno
+static long give_pidfd(int pid, uint64_t at) {
+	int h = -1;
+	long e = lk_pidfd(pid, &h);
+	if (e) return e;
+	long g = lx_fd_install(h, 0, -1, 1, LX_DEV_PIDFD);
+	if (g < 0) return g;
+	*(int32_t *)at = (int32_t)g;
+	return 0;
+}
+
+long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
+	uint64_t flags = c->flags;
+	if (flags & 0x1000 && !lx_fd_room(1)) return -24;  // CLONE_PIDFD
+	int pid = lk_alloc_pid(0, (flags & 0x8000) != 0), ph = -1;
 	if (pid < 0) return pid;
-	if (lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
-	long e = spawn_image(r, NULL, NULL, NULL, NULL, pid, flags, ctid);
-	if (e < 0) { LOG("[lxk] fork failed: %ld", e); lk_exit(pid); }
-	else if (flags & 0x100000) *(int32_t *)ptid = pid;  // CLONE_PARENT_SETTID: after the copy, the parent's only
+	long e = 0;
+	if (flags & 0x1000) e = lk_pidfd(pid, &ph);  // before the child runs; installed after the copy: the parent's only
+	if (!e && lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
+	if (!e) e = spawn_image(r, NULL, NULL, NULL, NULL, pid, c);
+	if (e < 0) {
+		LOG("[lxk] fork failed: %ld", e);
+		if (ph >= 0) close(ph);
+		lk_exit(pid);
+		return e;
+	}
+	if (ph >= 0) *(int32_t *)c->pidfd = (int32_t)lx_fd_install(ph, 0, -1, 1, LX_DEV_PIDFD);
+	if (flags & 0x100000) *(int32_t *)c->ptid = pid;  // CLONE_PARENT_SETTID: after the copy, the parent's only
 	return e;
 }
 
@@ -338,6 +368,7 @@ struct vsave {
 	uint64_t blocked;
 	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
+	int ppid;  // its getppid: the caller, or the caller's parent (CLONE_PARENT)
 	struct vsave *prev;
 };
 
@@ -346,17 +377,26 @@ int lx_getpid(void) {
 	return t && t->vfork ? ((struct vsave *)t->vfork)->pid : lx_pid;
 }
 
-long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid) {
+int lx_getppid(void) {
 	struct lx_thread *t = lx_self();
+	return t && t->vfork ? ((struct vsave *)t->vfork)->ppid : lx_ppid;
+}
+
+long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
+	struct lx_thread *t = lx_self();
+	uint64_t newsp = cl->stack, flags = cl->flags;
+	if (flags & 0x1000 && !lx_fd_room(1)) return -24;  // CLONE_PIDFD
 	free(t->vfork_done);
 	t->vfork_done = NULL;
 	struct vsave *s = malloc(sizeof *s);
 	if (!s) return -12;
-	s->pid = lk_alloc_pid(2);  // caller = the parent (t->vfork not set yet)
+	s->pid = lk_alloc_pid(2, (flags & 0x8000) != 0);  // caller = the parent (t->vfork not set yet)
 	if (s->pid < 0) { long e = s->pid; free(s); return e; }
 	memcpy(s->regs, r, sizeof s->regs);
 	lx_fd_vfork_copy(s->v.files);  // from the caller's view (an outer vfork child's own, if nested)
 	lx_signal_save(s->v.acts);
+	if (flags & 0x100000000ull) lx_signal_clear_handlers(s->v.acts);  // CLONE_CLEAR_SIGHAND
+	s->ppid = flags & 0x8000 ? lx_getppid() : lx_getpid();
 	snprintf(s->v.cwd, sizeof s->v.cwd, "%s", lx_fs_cwd());
 	snprintf(s->v.jail, sizeof s->v.jail, "%s", lx_fs_jail());
 	memcpy(s->v.rl, lx_rlimits(), sizeof s->v.rl);
@@ -364,7 +404,12 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid) {
 	umask(s->um);
 	s->blocked = t->blocked;
 	s->cred = lx_cred;  // shortcut: process-wide, the parent's other threads see the child's ids until it execs
-	if (ptid) *(int32_t *)ptid = s->pid;
+	// after the child's table was copied: the pidfd is the parent's only
+	if (flags & 0x1000) {
+		long e = give_pidfd(s->pid, cl->pidfd);
+		if (e) { lx_fd_vfork_drop(s->v.files); lk_exit(s->pid); free(s); return e; }
+	}
+	if (flags & 0x100000) *(int32_t *)cl->ptid = s->pid;
 	s->prev = t->vfork;
 	t->vfork = s;
 	struct lx_regs *c = (struct lx_regs *)s->child;
@@ -405,7 +450,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, ch
 	uint8_t acts[LX_SIGACTS_SIZE];
 	lx_signal_save(acts);
 	lx_signal_exec();
-	long pid = spawn_image(NULL, path, execfn, argv, envp, ((struct vsave *)t->vfork)->pid, 0, 0);
+	long pid = spawn_image(NULL, path, execfn, argv, envp, ((struct vsave *)t->vfork)->pid, NULL);
 	if (pid < 0) { lx_signal_load(acts); return pid; }
 	vfork_finish(t, (int)pid, 0, 0);
 }
@@ -614,10 +659,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 		}
 		return 0;
 	}
-	case 173: {  // getppid: a vfork child's parent is the process (or outer vfork child) that called vfork
-		struct vsave *s = lx_self()->vfork;
-		return !s ? lx_ppid : s->prev ? s->prev->pid : lx_pid;
-	}
+	case 173: return lx_getppid();
 	}
 	*handled = 0;
 	return 0;
