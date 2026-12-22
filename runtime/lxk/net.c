@@ -96,15 +96,20 @@ static int abstract_name(const char *path, char *name, size_t cap) {
 	return (int)n;
 }
 
-// Removes the file of a name nobody holds: a datagram connect tells (ECONNREFUSED) whatever the socket's type.
-static void abstract_reap(const struct haddr *h) {
-	const char *p = (const char *)h->big + offsetof(struct sockaddr_un, sun_path);
+// Host connect of a unix socket -> 0 / -errno. An extension's sandbox denies unix sockets in the app's container (the
+// guest root): the kernel server in the app connects the same socket for it.
+static long unix_connect(int h, const struct haddr *a) {
+	if (!connect(h, (const struct sockaddr *)&a->ss, a->len)) return 0;
+	return (errno == EPERM || errno == EACCES) && !lk_is_server() ? lk_sockop(1, h, &a->ss, a->len) : lx_err(errno);
+}
+
+// Is the socket file one that no socket holds any more? A datagram connect tells (ECONNREFUSED) whatever its type.
+static int unix_dead(const struct haddr *a) {
 	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
-	if (s < 0) return;
-	int v = connect(s, (const struct sockaddr *)&h->ss, h->len);
-	if (v && (errno == EPERM || errno == EACCES) && !lk_is_server()) v = (int)lk_sockop(1, s, &h->ss, h->len), errno = v == -111 ? ECONNREFUSED : 0;
-	if (v && errno == ECONNREFUSED) unlink(p);
+	if (s < 0) return 0;
+	long e = unix_connect(s, a);
 	close(s);
+	return e == -111;
 }
 
 static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
@@ -160,7 +165,7 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		memcpy(h->big + off, host, hl + 1);
 		s->sun_len = (unsigned char)(off + hl + 1);
 		h->len = s->sun_len;
-		if (abs_ && for_bind) abstract_reap(h);
+		if (abs_ && for_bind && unix_dead(h)) unlink((const char *)h->big + off);  // a name nobody holds any more
 		return 0;
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
@@ -1308,13 +1313,23 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (nr == 200 && A(2) == 2 && A(1) && *(const uint16_t *)A(1) == L_AF_UNIX) return bind_auto(h);
 		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
 		if (e < 0) return e;
+		if (nr == 203 && a.ss.ss_family == AF_UNIX) {
+			long v = unix_connect(h, &a);
+			// Linux waits for room in a full backlog, Darwin refuses as if nobody listened. shortcut: a socket that is
+			// bound and does not listen (yet) looks the same, that one is refused after 2 s
+			for (useconds_t us = 500, all = 0; v == -111 && all < 2000000 && !(fcntl(h, F_GETFL) & O_NONBLOCK) && !unix_dead(&a); all += us) {
+				if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+				if (us < 10000) us *= 2;
+				usleep(us);
+				v = unix_connect(h, &a);
+			}
+			if (!v) sock_register(h);
+			return v;
+		}
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
-		// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in
-		// the app binds/connects the same socket for it
-		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
-			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
-			if (!r2 && nr == 203) sock_register(h);
-			if (!r2 && nr == 200) {  // and with its own umask: the caller's, which decides who may connect
+		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {  // as unix_connect
+			long r2 = lk_sockop(0, h, &a.ss, a.len);
+			if (!r2) {  // and with its own umask: the caller's, which decides who may connect
 				mode_t um = umask(0);
 				umask(um);
 				chmod((const char *)a.big + offsetof(struct sockaddr_un, sun_path), 0777 & ~um);
@@ -1338,7 +1353,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			interrupted = err == EINTR ? h + 1 : 0;
 			errno = err;
 		}
-		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
 		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
 		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
@@ -1350,7 +1364,10 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		}
 		return v ? lx_err(errno) : 0;
 	}
-	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;
+	case 201: {  // listen: Linux lets one more than the backlog wait; Darwin just as many, and its maximum for 0
+		int n = (int)A(1);
+		return listen(h, n >= 0 && n < SOMAXCONN ? n + 1 : n) ? lx_err(errno) : 0;
+	}
 	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
 		union hsa ss;
 		socklen_t sl = sizeof ss;
