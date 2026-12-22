@@ -10,5 +10,8 @@
 	<!-- Trackpad/mouse clicks arrive as indirect-pointer touches with button masks (Linux display input). -->
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<!-- lxk's sound card: asked only when a Linux program records. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Linux programs running in this app use the microphone when you ask them to record.</string>
 </dict>
 </plist>
