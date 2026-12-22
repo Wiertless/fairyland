@@ -479,7 +479,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
 		// Root semantics from stat, not access(): access(X_OK) is EPERM inside the iOS sandbox.
 		struct stat st;
-		if (stat(hp, &st)) return lx_err(errno);
+		const char *g = lx_guest_of_host(hp);
+		long pv = g ? lx_proc_stat(g, 1, &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
+		if (pv < 0) return pv;
+		if (pv == 1 && stat(hp, &st)) return lx_err(errno);
 		if ((A(2) & 1) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return -13;
 		return 0;
 	}

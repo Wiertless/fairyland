@@ -754,8 +754,19 @@ static long proc_open(const char *g, long fl, int *dir) {
 	if (k == P_LINK) {  // exe, cwd, root, fd/N: the file itself
 		if (!strncmp(p, "fd/", 3)) {
 			if (!is_self(pid)) return -13;
-			int h = lx_fd_host(atoi(p + 3)), d = h < 0 ? -1 : fcntl(h, F_DUPFD_CLOEXEC, 0);
-			return h < 0 ? -2 : d < 0 ? lx_err(errno) : d;
+			int h = lx_fd_host(atoi(p + 3));
+			if (h < 0) return -2;
+			// a regular file is opened anew, as Linux does (own offset, O_TRUNC applies): `cat /dev/fd/3` reads all of
+			// it, a script run by fd starts at its first line. Pipes, sockets, deleted files: a dup.
+			struct stat a, b;
+			char path[1024];
+			if (!fstat(h, &a) && S_ISREG(a.st_mode) && !fcntl(h, F_GETPATH, path) && !stat(path, &b) && a.st_dev == b.st_dev &&
+			    a.st_ino == b.st_ino && lx_guest_of_host(path)) {
+				int f = open(path, lx_open_flags(fl & ~0100L));
+				return f < 0 ? lx_err(errno) : f;
+			}
+			int d = fcntl(h, F_DUPFD_CLOEXEC, 0);
+			return d < 0 ? lx_err(errno) : d;
 		}
 		if (!strncmp(p, "ns/", 3)) return lx_proc_tmp();  // only its identity matters (setns is EPERM)
 		char t[1200], hp[1200];
