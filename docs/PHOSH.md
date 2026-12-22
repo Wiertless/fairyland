@@ -171,6 +171,7 @@ Closed by this audit (guest tests `netlink`, `sysenv`, `sysfs`):
 | Host battery values | UPower, Settings | the next guest open of the directory put the 80 % default back |
 | `NETLINK_ROUTE` dumps of links, addresses, default routes (`netlink.c`) | GLib GNetworkMonitor, musl `getifaddrs`/`if_nameindex`, `ip addr` | EAFNOSUPPORT |
 | uevent sockets | libudev monitors | leaked a host fd each; a forked child's could report EOF |
+| `change` uevents for BAT0 (level, status), AC (online) and the backlight, on groups 1 and 4 (raw; libudev-zero's monitor uses 4) and 2 (libudev header) (guest test `uevent`) | UPower, gsd-power | nothing was ever sent: a new level showed only at the next poll |
 | `/proc/self/maps`, `smaps` | Rust backtraces (squeekboard), tools | ENOENT (lost in a merge) |
 | `/proc/self/fdinfo/N`, `/proc/PID/ns/*`, `uid_map`, `setgroups`, `loginuid`, `sessionid`, `oom_score_adj` | dbus, polkit, elogind, libmount | ENOENT |
 | `/proc/cmdline`, `swaps`, `devices`, `/proc/sys/kernel/{hostname,cap_last_cap,random/boot_id,...}`, `/proc/sys/fs/nr_open` | gnome-session, Settings, elogind, udisks2 | ENOENT |
@@ -184,7 +185,8 @@ Remaining, most important first:
 
 | Gap | Effect |
 |---|---|
-| No uevents: battery, backlight and connector changes send nothing | UPower sees a new level only when it polls; no display hotplug |
+| Uevents only for battery, mains and backlight | no display hotplug |
+| eudev's and systemd's libudev join group 2 only if `/run/udev/control` exists (no udevd runs here) | their `udev` monitors stay silent; with libudev-zero, as installed, events arrive |
 | No rtnetlink change events, no single-object gets, no gateway | GNetworkMonitor always says online; `ip link show dev X`, `ip route get` fail |
 | Interface ioctls (`SIOCGIFINDEX`, `SIOCGIFCONF`, ...) are not implemented; `/sys/class/net` has only `lo` | musl `if_nametoindex` fails; `ifconfig` shows nothing |
 | No `/dev/snd` | no sound through ALSA; wireplumber finds no device |

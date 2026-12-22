@@ -2,10 +2,12 @@
 // real files and symlinks under <root>/sys (devices/... plus class symlinks, as on Linux), so getdents, stat and
 // readlink need no special casing. Values come from lx_power_hook (weak: the app overrides it with real iOS data,
 // e.g. UIDevice batteryLevel/batteryState); defaults are plausible static values. Rewritten via lx_sysfs_put on init and when a
-// guest opens a path under /sys/class/power_supply or /sys/class/thermal (levels change).
+// guest opens a path under /sys/class/power_supply or /sys/class/thermal (levels change). Changes of the battery,
+// mains and backlight are sent to uevent sockets (netlink.c), after the files are written.
 #include "lxk.h"
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +46,19 @@ static void device(const char *dir, const char *cls, const char *root_up, const 
 	lx_sysfs_link(p, t);
 }
 
+#define BAT "/devices/platform/fairyland-battery/power_supply/BAT0"
+#define AC "/devices/platform/fairyland-ac/power_supply/AC"
+static void power_init(void);
+
+// The host's update and the guests' refreshes come on different threads.
 void lx_sysfs_power_init(void) {
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&lock);
+	power_init();
+	pthread_mutex_unlock(&lock);
+}
+
+static void power_init(void) {
 	up = 1;
 	struct lx_power p = cur;
 	lx_power_hook(&p);
@@ -77,9 +91,11 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/platform/fairyland-battery/power_supply/BAT0/manufacturer", "Apple\n");
 	put("/sys/devices/platform/fairyland-battery/power_supply/BAT0/serial_number", "0\n");
 	put("/sys/devices/platform/fairyland-battery/power_supply/BAT0/scope", "System\n");
-	put("/sys/devices/platform/fairyland-battery/power_supply/BAT0/uevent",
+	char bat[256], ac[128];
+	snprintf(bat, sizeof bat,
 	    "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_PRESENT=1\n"
 	    "POWER_SUPPLY_TECHNOLOGY=Li-ion\nPOWER_SUPPLY_CAPACITY=%d\n", st, p.capacity);
+	lx_sysfs_put("/sys" BAT "/uevent", bat);
 	lnk("../../devices/platform/fairyland-battery/power_supply/BAT0", "/sys/class/power_supply/BAT0");
 	device("/sys/devices/platform/fairyland-battery/power_supply/BAT0", "power_supply", "../../../../../", NULL);
 
@@ -87,8 +103,8 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/platform/fairyland-ac/power_supply/AC/type", "Mains\n");
 	put("/sys/devices/platform/fairyland-ac/power_supply/AC/online", "%d\n", p.ac_online);
 	put("/sys/devices/platform/fairyland-ac/power_supply/AC/scope", "System\n");
-	put("/sys/devices/platform/fairyland-ac/power_supply/AC/uevent",
-	    "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=%d\n", p.ac_online);
+	snprintf(ac, sizeof ac, "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=%d\n", p.ac_online);
+	lx_sysfs_put("/sys" AC "/uevent", ac);
 	lnk("../../devices/platform/fairyland-ac/power_supply/AC", "/sys/class/power_supply/AC");
 	device("/sys/devices/platform/fairyland-ac/power_supply/AC", "power_supply", "../../../../../", NULL);
 
@@ -113,6 +129,13 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/virtual/net/lo/carrier", "1\n");
 	lnk("../../devices/virtual/net/lo", "/sys/class/net/lo");
 	device("/sys/devices/virtual/net/lo", "net", "../../../../", "INTERFACE=lo\nIFINDEX=1\n");
+
+	// events: only what differs from the last write (none for the first)
+	static int cap = -1, online;
+	static const char *status;
+	if (cap >= 0 && (cap != p.capacity || strcmp(status, st))) lx_uevent_change(BAT, "power_supply", bat);
+	if (cap >= 0 && online != p.ac_online) lx_uevent_change(AC, "power_supply", ac);
+	cap = p.capacity, status = st, online = p.ac_online;
 }
 
 // ---- backlight (Apple panels: raw type, 0..255) ----
@@ -134,6 +157,10 @@ static void bl_store(void) {  // brightness = cur, in place
 	close(fd);
 }
 
+static void bl_event(const char *source) {  // SOURCE: as the kernel's backlight class says who changed it
+	lx_uevent_change("/devices/platform/fairyland-backlight/backlight/apple-panel", "backlight", source);
+}
+
 static void bl_written(void) {
 	char v[16] = "", *end;
 	int fd = open(bl_path, O_RDONLY | O_CLOEXEC);
@@ -147,6 +174,7 @@ static void bl_written(void) {
 	cur.brightness = (int)l;
 	put(BL "/actual_brightness", "%d\n", cur.brightness);
 	lx_brightness_hook(cur.brightness);
+	bl_event("SOURCE=sysfs\n");
 }
 
 void lx_backlight_init(const char *root) {
@@ -182,6 +210,7 @@ void lxk_brightness_update(int level) {
 		cur.brightness = level;
 		put(BL "/actual_brightness", "%d\n", level);
 		bl_store();
+		bl_event("SOURCE=hotkey\n");
 	});
 }
 
