@@ -44,8 +44,10 @@ static void release(struct lx_file *f) {  // caller holds lock
 	if (f->host >= 0 && !f->tty && !lx_vview() && !ofd_elsewhere(f)) lx_inotify_closed(f->host);
 	if (f->dir) closedir(f->dir);  // owns a dup of host
 	int pts = f->host >= 0 && f->tty > 1 && f->tty < LX_DEV_DRM ? f->tty : 0;
+	int snd = f->host >= 0 && LX_IS_SND(f->tty) ? lx_snd_closing(f->host) : 0;
 	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f); close(f->host); }
 	*f = (struct lx_file){.host = -1};
+	if (snd) lx_snd_closed(snd);
 	if (!pts) return;
 	struct lx_file *t = lx_files;
 	for (int i = 0; i < LX_MAXFD; i++) if (t[i].host >= 0 && t[i].tty == pts) return;

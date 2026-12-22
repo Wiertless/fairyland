@@ -46,7 +46,7 @@ enum { FMT_S16 = 2, FMT_S32 = 10, FMT_FLOAT = 14 };
                  0x10000 /* BLOCK_TRANSFER */ | 0x80000 /* PAUSE */)
 
 // Requests to the server (struct lx_ipc; id: the file's)
-enum { SND_OPEN, SND_AVAIL, SND_PROC, SND_HW_PARAMS, SND_HW_FREE, SND_SW_PARAMS, SND_STATUS, SND_DELAY, SND_HWSYNC,
+enum { SND_OPEN, SND_CLOSED, SND_AVAIL, SND_PROC, SND_HW_PARAMS, SND_HW_FREE, SND_SW_PARAMS, SND_STATUS, SND_DELAY, SND_HWSYNC,
        SND_SYNC_PTR, SND_TTSTAMP, SND_PREPARE, SND_RESET, SND_START, SND_DROP, SND_DRAIN, SND_PAUSE, SND_XRUN, SND_REWIND,
        SND_FORWARD, SND_RESERVE, SND_COMMIT, SND_BUFFER, SND_LAYOUT, SND_ELEM_READ, SND_ELEM_WRITE, SND_SUBSCRIBE,
        SND_EVENTS, SND_TREAD, SND_TSELECT, SND_TINFO, SND_TPARAMS, SND_TSTART, SND_TCONTINUE, SND_TSTOP, SND_TSTATUS,
@@ -1146,6 +1146,11 @@ long lx_snd_server(struct lx_ipc *q, int fd_in, int *fd_out) {
 	long r = -19;
 	if (q->op == SND_OPEN) r = srv_open((int)q->a, (int)q->b, fd_out);
 	else if (q->op == SND_AVAIL) r = !pcms[q->a & 1].refs;  // subdevices free
+	else if (q->op == SND_CLOSED) {
+		struct file *f = file_of(q->id);
+		if (f && lx_sock_shut(f->w) & 1) release(f);
+		r = 0;
+	}
 	else if (q->op == SND_PROC) {
 		int d = fd_in < 0 ? -1 : fcntl(fd_in, F_DUPFD_CLOEXEC, 3);
 		FILE *o = d < 0 ? NULL : fdopen(d, "w");
@@ -1203,6 +1208,11 @@ int lx_snd_kind(int host) {  // lx_file.tty of an fd received over a socket
 	if (getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < LX_SND_MAGIC || tv.tv_usec > LX_SND_MAGIC + 3) return 0;
 	return LX_DEV_SND + ((int)tv.tv_usec - LX_SND_MAGIC);
 }
+
+// An fd is being closed (fd.c). The server sees the end of its file by itself, a little later (eof_main); a guest that
+// opens the device again at once must find it free, as on Linux
+int lx_snd_closing(int host) { return id_of(host); }
+void lx_snd_closed(int id) { struct lx_ipc q = {.op = SND_CLOSED, .id = id}; if (id) lk_snd(&q, -1, NULL); }
 
 static long ask(int op, int host, int64_t a, int64_t b, void *io, size_t len) {
 	struct lx_ipc q = {.op = op, .id = host < 0 ? 0 : id_of(host), .a = a, .b = b};
