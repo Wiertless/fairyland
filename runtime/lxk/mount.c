@@ -859,6 +859,7 @@ int lx_mnt_stat(const char *g, struct stat *st) {
 	if (!g) return 0;
 	struct mnt m;
 	if (!find_mnt_for(g, &m)) return 0;
+	if (!m.dev_minor && m.magic != LX_CGROUP2_MAGIC && m.magic != LX_CGROUP_MAGIC) return 1;
 	if (m.dev_minor && !S_ISCHR(st->st_mode) && !S_ISBLK(st->st_mode))
 		st->st_dev = makedev(0, m.dev_minor);
 	if ((m.magic == LX_CGROUP2_MAGIC || m.magic == LX_CGROUP_MAGIC) && S_ISREG(st->st_mode)) {

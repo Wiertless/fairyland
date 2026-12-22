@@ -274,6 +274,14 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
+// What the mount an open file is on makes of its stat. That it is the root's (nothing to change) is remembered for
+// the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
+static void fd_mnt_stat(int g, struct stat *st) {
+	if (lx_files[g].onroot) return;
+	char gbuf[1200];
+	if (!lx_fd_guest_path(g, gbuf, sizeof gbuf) && gbuf[0] == '/' && lx_mnt_stat(gbuf, st)) lx_files[g].onroot = 1;
+}
+
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file
 static long open_check(const char *hp, long fl) {
 	int creat = (fl & 0100) != 0, nofollow = (fl & 0100000) != 0;
@@ -574,10 +582,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
 		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-		else if (!ty || ty == LX_DEV_CGROUP) {
-			char gbuf[1200];
-			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-		}
+		else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -592,10 +597,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
 			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-			else if (!ty || ty == LX_DEV_CGROUP) {
-				char gbuf[1200];
-				if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-			}
+			else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
