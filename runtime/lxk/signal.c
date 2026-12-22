@@ -595,7 +595,10 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		pthread_mutex_unlock(&ql);
 		if (!e) {
 			lx_signalfd_wake(sig);
-			if (to != self && to->host) pthread_kill((pthread_t)to->host, KICK);
+			// One that blocks it has nothing to hear, and its calls go on undisturbed. If it unblocks it just now (ppoll's
+			// mask, sigprocmask) it looks at `pending` after writing `blocked`, and here it is the other way round: one
+			// of the two sees the other's
+			if (to != self && to->host && (!(to->blocked & BIT(sig)) || to->pt)) pthread_kill((pthread_t)to->host, KICK);
 			if (!t || to != self) lx_futex_kick();
 		}
 	}
