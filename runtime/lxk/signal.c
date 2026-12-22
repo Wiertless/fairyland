@@ -13,6 +13,7 @@
 // never stopped: lxk's own threads (kernel connection, server) must keep running.
 #include "lxk.h"
 #include <errno.h>
+#include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -90,14 +91,30 @@ static _Atomic uint32_t cont_gen;  // the server's SIGCONT count, as of the last
 static __thread unsigned stops;    // stops this thread went through (its interrupted syscall restarts)
 void lx_signal_cont_gen(uint32_t gen) { atomic_store(&cont_gen, gen); }
 
+// Parked threads sleep on this word; it changes whenever something park() waits for may have. An address wait, not a
+// condition variable: park() also runs in the KICK handler.
+static _Atomic uint32_t park_word;
+void lx_park_wake(void) {  // after the change
+	atomic_fetch_add(&park_word, 1);
+	if (__builtin_available(macOS 14.4, iOS 17.4, *))
+		os_sync_wake_by_address_all((void *)&park_word, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+}
+
 // Waits out a stop. SIGKILL and the guest ending get the thread out.
 static void park(struct lx_thread *t) {
 	stops++;
-	// shortcut: polls; a stopped process wakes 100 times a second per thread
-	while (atomic_load(&stop_sig) && !atomic_load(&lx_exiting) && !(atomic_load(&t->pending) & BIT(9))) {
+	int e = errno;
+	for (;;) {
+		uint32_t w = atomic_load(&park_word);  // before the checks: a change after them ends the wait at once
+		if (!atomic_load(&stop_sig) || atomic_load(&lx_exiting) || atomic_load(&t->pending) & BIT(9)) break;
+		if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+			if (os_sync_wait_on_address((void *)&park_word, w, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE) >= 0 || errno == EINTR) continue;
+		}
+		// shortcut: polls where the host has no address wait (before iOS 17.4 / macOS 14.4)
 		struct timespec ts = {0, 10000000};
 		nanosleep(&ts, NULL);
 	}
+	errno = e;
 }
 
 // The default action of a stop signal. The server has the last word: not in an orphaned process group (except
@@ -108,6 +125,7 @@ static void stop(struct lx_thread *t, int sig) {
 	if (!atomic_compare_exchange_strong(&stop_sig, &running, sig)) { park(t); return; }  // another thread's stop
 	if (lk_stopped(sig, gen)) {
 		atomic_store(&stop_sig, 0);
+		lx_park_wake();  // threads that joined this stop
 		stops++;
 		return;
 	}
@@ -423,7 +441,10 @@ void lx_signal_thread(struct lx_thread *t, int sig) {
 	if (sig == 18) lx_threads_discard(STOPS);
 	else if (STOPS & BIT(sig)) lx_threads_discard(BIT(18));
 	post(t, sig);
-	if (sig == 18) atomic_store(&stop_sig, 0);  // after post: a parked thread wakes to find SIGCONT pending
+	if (sig == 18) {
+		atomic_store(&stop_sig, 0);  // after post: a parked thread wakes to find SIGCONT pending
+		lx_park_wake();
+	}
 }
 
 // Process-directed signal (tty ^C, SIGWINCH): the first thread that does not block it, else the main thread.

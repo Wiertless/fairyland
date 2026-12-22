@@ -204,6 +204,89 @@ static void test_stop(void) {
 	close(ready[0]); close(ready[1]); close(cmd[0]); close(cmd[1]);
 }
 
+// Many stops and continues of a process whose threads run guest code, block in a read and sleep: no wakeup is lost,
+// a stopped process uses no CPU, and another thread's execve or exit_group right after a continue gets through.
+static void *sleeper(void *p) {
+	(void)p;
+	for (;;) msleep(2);
+	return NULL;
+}
+static void *spinner(void *p) {
+	for (;;) atomic_fetch_add(&((struct shared *)p)->tick[0], 1);
+	return NULL;
+}
+static void *reader_thread(void *p) {
+	char b;
+	(void)!read((int)(long)p, &b, 1);
+	return NULL;
+}
+static void *ender(void *p) {
+	char b;
+	while (read((int)(long)p, &b, 1) != 1) {}
+	if (b == 'x') execl("/proc/self/exe", "jobctl", "exit", (char *)NULL);
+	_exit(9);
+}
+
+static long cpu_ticks(pid_t p) {
+	char path[64], b[1024];
+	snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+	int fd = open(path, O_RDONLY);
+	ssize_t n = fd < 0 ? -1 : read(fd, b, sizeof b - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	b[n] = 0;
+	unsigned long u = 0, s = 0;
+	char *q = strrchr(b, ')');
+	return q && sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &u, &s) == 2 ? (long)(u + s) : -1;
+}
+
+static void test_stop_stress(void) {
+	struct shared *s = mmap(NULL, sizeof *s, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	CHECK(s != MAP_FAILED);
+	for (int end = 0; end < 2; end++) {
+		int ready[2], block[2], how[2];
+		CHECK(!pipe(ready) && !pipe(block) && !pipe(how));
+		pid_t c = job();
+		if (!c) {
+			pthread_t th[4];
+			CHECK(!pthread_create(&th[0], NULL, spinner, s) && !pthread_create(&th[1], NULL, sleeper, NULL));
+			CHECK(!pthread_create(&th[2], NULL, reader_thread, (void *)(long)block[0]));
+			CHECK(!pthread_create(&th[3], NULL, ender, (void *)(long)how[0]));
+			put(ready[1], 0);
+			for (;;) pause();
+		}
+		get(ready[0]);
+		for (int i = 0; i < 100; i++) {
+			CHECK(!kill(c, SIGSTOP));
+			if (i % 3) must_stop(c, SIGSTOP);  // else: continued at once, maybe before every thread parked
+			CHECK(!kill(c, SIGCONT));
+			if (i % 10 == 0) {
+				unsigned long t0 = atomic_load(&s->tick[0]);
+				WAIT_FOR(atomic_load(&s->tick[0]) != t0);
+			}
+		}
+		CHECK(!kill(c, SIGSTOP));
+		int ws = 0;
+		while (waitpid(c, &ws, WNOHANG | WCONTINUED) == c) {}
+		WAIT_FOR(state(c) == 'T');
+		msleep(100);
+		unsigned long t0 = atomic_load(&s->tick[0]);
+		long cpu = cpu_ticks(c);
+		msleep(500);
+		CHECK(atomic_load(&s->tick[0]) == t0);
+		CHECK(cpu_ticks(c) - cpu <= 2);
+		// the thread that ends the process runs again only after the continue
+		CHECK(write(how[1], end ? "q" : "x", 1) == 1);
+		msleep(50);
+		CHECK(state(c) == 'T');
+		CHECK(!kill(c, SIGCONT));
+		while ((ws = 0, waitt(c, &ws, 0) == c) && !WIFEXITED(ws) && !WIFSIGNALED(ws)) {}
+		CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == (end ? 9 : 7));
+		close(ready[0]); close(ready[1]); close(block[0]); close(block[1]); close(how[0]); close(how[1]);
+	}
+	munmap(s, sizeof *s);
+}
+
 // A session on a new pty: the leader is the shell, its children the jobs.
 static int master;
 static struct termios tio;
@@ -389,11 +472,13 @@ static void test_orphan(void) {
 	close(out[0]); close(out[1]);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+	if (argc > 1 && !strcmp(argv[1], "exit")) return 7;
 	alarm(60);
 	report = fcntl(1, F_DUPFD_CLOEXEC, 100);
 	CHECK(report >= 0);
 	test_stop();
+	test_stop_stress();
 	test_orphan();
 	test_tty();
 	puts("jobctl ok");

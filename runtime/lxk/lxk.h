@@ -527,6 +527,7 @@ int lx_signal_nocldstop(void);
 int lx_signal_shielded(int sig);
 void lx_threads_discard(uint64_t sigs);
 void lx_threads_kick(void);
+void lx_park_wake(void);  // after a change that may end a stop (SIGCONT, SIGKILL, lx_exiting)
 // Temporary sigmask of ppoll / pselect6 / epoll_pwait: begin returns 0 to go on waiting, else the result
 // (-EINTR: a signal it unblocks is pending); end(mask, result of the wait) returns the syscall result.
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size);

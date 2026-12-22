@@ -171,7 +171,8 @@ static long futex_wake(uint64_t a, long n, uint64_t a2, long n2, int shared) {
 	return woke + moved;
 }
 
-void lx_futex_kick(void) {
+void lx_futex_kick(void) {  // whatever it is for (a signal, exit_group, execve) ends a stop's wait too
+	lx_park_wake();
 	pthread_mutex_lock(&fx);
 	for (struct waiter *w = waiters; w; w = w->next) {
 		pthread_cond_signal(&w->cv);
