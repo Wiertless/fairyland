@@ -3,7 +3,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
 tar=${1:?usage: run.sh ROOT.tar}
-w=$(mktemp -d); mkdir "$w/root"; tar -xf "$tar" -C "$w/root"
+w=$(mktemp -d); mkdir "$w/root"; "$run" --untar "$tar" "$w/root" || exit 1  # the app's importer: owners, set-id
 fail=0
 # limited CMD...: CMD with stdout in $got, stderr in $w/err; after 60 s its whole process group is killed (macOS has
 # no timeout(1)) and rc is 124. Output goes to a file: with $(...) a leftover guest process would hold the pipe open.
@@ -100,6 +100,9 @@ t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
+t '^perms ok$'       /opt/lxtest/perms
+# owners and set-id bits of the image survive the import
+t '^0 42 640 0 0 1777$' /bin/sh -c 'echo $(stat -c "%u %g %a" /etc/shadow /tmp)'
 t '^chroot ok$'      /opt/lxtest/chroot
 t '^fasync ok$'      /opt/lxtest/fasync
 t '^keepcaps ok$'    /opt/lxtest/keepcaps

@@ -343,7 +343,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (d) memset(d, 0, hd[0] == 0x19980330 ? 12 : 24);  // v1: one {eff, perm, inh}; v2/v3: two
 		return 0;
 	}
-	case 91: return -1;  // capset: EPERM
+	case 91: {  // capset(hdr, data): giving up is always allowed (setpriv applies its empty sets), none can be gained
+		const uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
+		if (!hd || !d) return -14;
+		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) return -22;
+		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
+		return 0;
+	}
 	case 167:                  // prctl: process name; a full capability bounding set
 		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
 			char name[16] = {0};

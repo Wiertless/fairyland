@@ -73,6 +73,11 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		return !strncmp(name, "security.", 9) || !strncmp(name, "trusted.", 8) ? -61 : -95;
 	}
 	if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return op == GET ? -61 : -1;  // as Linux: files and dirs only
+	if (!lx_privileged()) {
+		lx_meta_apply(&st, t.fd, t.path, how == 1);
+		long e = lx_may(&st, op == GET ? 4 : 2);
+		if (e) return e;
+	}
 	char hn[128];
 	// shortcut: Darwin's names end at 127 bytes, Linux's at 255
 	if (snprintf(hn, sizeof hn, PRE "%s", name) >= (int)sizeof hn) return -34;

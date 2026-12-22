@@ -1,8 +1,10 @@
 // macOS arm64 test driver: lxkrun [-s] ROOT CACHE GUEST_PATH [ARGS...]. Ad-hoc signs wrappers (no dev cert).
+// lxkrun --untar TAR DIR imports a rootfs as the app does (untar.c: owners and set-id bits).
 // fork: the guest's child is this binary again (posix_spawn), as `lxkrun --fork-child ROOT CACHE NFDS STRACE`
 // with the image on fd 3, the status pipe on fd 4, the kernel connection on 5, stderr on 2, guest fd i on 10+i.
 #include "lxk.h"
 #include "macho.h"
+#include "untar.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -158,6 +160,12 @@ int main(int argc, char **argv) {
 	if (_NSGetExecutablePath(self, &sl)) return 2;
 	static struct lx_signer adhoc_;
 	adhoc_.ident = "fairyland.lx";
+	if (argc == 4 && !strcmp(argv[1], "--untar")) {
+		char err[256];
+		int fd = open(argv[2], O_RDONLY), n = fd < 0 ? -1 : lx_untar(fd, argv[3], err, sizeof err);
+		if (n < 0) fprintf(stderr, "lxkrun: %s: %s\n", argv[2], fd < 0 ? strerror(errno) : err);
+		return n < 0;
+	}
 	if (argc == 6 && !strcmp(argv[1], "--fork-child")) {
 		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[5]), .log = logf_,
 		                         .signer = &adhoc_, .spawn = spawn_child, .gl_proc = angle_init()};

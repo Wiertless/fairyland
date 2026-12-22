@@ -408,7 +408,6 @@ struct lx_cred { uint32_t u[4], g[4]; int32_t ngroups; uint32_t groups[LX_NGROUP
 extern struct lx_cred lx_cred;
 extern int lx_strace;  // syscall log level (1 all, 2 memory calls); `LXK_STRACE=N cmd` in the guest sets it from execve on
 void lx_cred_exec(const char *hp);  // execve of host file hp: set-user/group-ID bits
-void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 struct lx_epsave { int32_t ep, fd; uint32_t events; uint32_t pad; uint64_t data; };
 int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their entries, by guest fd
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
@@ -435,7 +434,7 @@ void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz; };  // anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+                 int anon, pipesz, wrote; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -492,6 +491,33 @@ void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reu
 void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
+// perm.c: ownership and permissions. Host paths are resolved ones; "may" functions -> 0 or -errno
+struct stat;
+struct timespec;
+struct lx_newown { uint32_t uid, gid; int sgid; };
+int lx_privileged(void);             // fsuid 0: no checks
+void lx_perm_real_ids(int on);       // access(): check with the real ids
+void lx_perm_off(int on);            // lxk's own path lookups
+void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow);  // host stat -> the guest's
+void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
+long lx_may(const struct stat *st, int want);  // rwx bits; st as the guest sees it
+long lx_may_path(const char *hp, int want);    // a missing file passes
+long lx_may_search(const char *hp);           // a directory on the way
+long lx_may_create(const char *hp);
+long lx_may_delete(const char *hp);
+long lx_may_rename(const char *from, const char *to, int exchange);
+long lx_may_link(const char *hp);
+long lx_may_utime(const struct stat *st, const struct timespec *tp);
+long lx_chmod(int fd, const char *hp, mode_t mode);  // fd >= 0, else hp
+long lx_chown(int fd, const char *hp, int nofollow, uint32_t uid, uint32_t gid);
+void lx_drop_setid(int fd, const char *hp);
+void lx_perm_write(long nr, const uint64_t *a);
+int lx_new_owner(const char *hp, struct lx_newown *n);
+void lx_pty_new(int n);              // /dev/pts/n: opened, its owner is the caller
+void lx_pty_stat(int n, struct stat *st);
+long lx_pty_chown(int n, uint32_t uid, uint32_t gid);
+long lx_pty_chmod(int n, mode_t mode);
+void lx_new_record(int fd, const char *hp, long mode, const struct lx_newown *n);
 // proc.c
 long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -errno, or 1 = not a /proc path.
                                                                        // *dir: 1 the fd is a /proc directory, 2 a LX_DEV_COMM

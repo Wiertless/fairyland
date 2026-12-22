@@ -262,13 +262,14 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 45: {  // truncate
 		char hp[1200];
 		long rc = lx_path(-100, (const char *)A(0), hp, sizeof hp);
-		if (rc) return rc;
+		if (rc || (rc = lx_may_path(hp, 2))) return rc;
 		struct stat st;
 		if ((int64_t)A(1) >= 0 && lx_rlim_cur(1) != ~0ull && !stat(hp, &st) && S_ISREG(st.st_mode) &&
 		    A(1) > lx_rlim_cur(1) && (off_t)A(1) > st.st_size) {
 			lx_signal_thread(lx_self(), 25);
 			return -27;
 		}
+		if (!lx_privileged()) lx_drop_setid(-1, hp);
 		return truncate(hp, (off_t)A(1)) ? lx_err(errno) : 0;
 	}
 	case 84: return H(0) < 0 ? -9 : 0;  // sync_file_range

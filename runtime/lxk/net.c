@@ -97,6 +97,8 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 			memcpy(gp, p, n);
 			gp[n] = 0;
 			long e = lx_path(-100, gp, host, sizeof host);
+			// binding makes a file, connecting and sending need write permission on it
+			if (!e) e = for_bind ? lx_may_create(host) : lx_may_path(host, 2);
 			if (e < 0) return e;
 		}
 		size_t hl = strlen(host), off = offsetof(struct sockaddr_un, sun_path);
@@ -108,6 +110,13 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
 	}
+}
+
+// A bound socket's file is its maker's (abstract names are no files: nothing looks at theirs)
+static void own_socket(const struct haddr *a) {
+	const char *p = (const char *)a->big + offsetof(struct sockaddr_un, sun_path);
+	struct lx_newown own;
+	if (lx_guest_of_host(p) && lx_new_owner(p, &own)) lx_new_record(-1, p, -1, &own);
 }
 
 // Host sockaddr -> guest buffer; *glen in: capacity, out: full Linux length (truncating like Linux).
@@ -686,9 +695,16 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
 			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
 			if (!r2 && nr == 203) sock_register(h);
+			if (!r2 && nr == 200) {  // and with its own umask: the caller's, which decides who may connect
+				mode_t um = umask(0);
+				umask(um);
+				chmod((const char *)a.big + offsetof(struct sockaddr_un, sun_path), 0777 & ~um);
+				own_socket(&a);
+			}
 			return r2;
 		}
 		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
+		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
 		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
 		    (v ? errno == EINVAL || errno == EISCONN : fcntl(h, F_GETFL) & O_NONBLOCK)) {
