@@ -76,7 +76,11 @@ static int next_mnt_id = 1;
 static struct cgrp cgrps[MAX_CGROUPS];
 static int next_cg_id = 1;
 static char srv_root[1024];
-static char cg_root[256];  // guest path of active cgroup2 mount, "" if none
+// Cgroup hierarchy roots (guest mount points). [0] is the unified v2 mount; [1..] are cgroup v1 "name=X" mounts
+// (elogind's name=elogind) emulated as extra views of the SAME tree: files are mirrored into every root.
+// shortcut: v1 views have no release_agent callbacks (files exist, nothing runs); populated is only in v2 cgroup.events.
+#define MAX_ROOTS 4
+static struct { char path[256], name[64]; } croots[MAX_ROOTS];
 
 // Client-side mount cache (refreshed from <cache>/.mounts when mtime changes, or via K_MNTINFO).
 static pthread_mutex_t cl_ml = PTHREAD_MUTEX_INITIALIZER;
@@ -164,7 +168,8 @@ static int add_mnt_locked(const char *target, const char *fstype, const char *so
 	int slot = -1;
 	for (int i = 0; i < MAX_MOUNTS; i++) {
 		if (!srv_mnts[i].used) { if (slot < 0) slot = i; continue; }
-		if (!strcmp(srv_mnts[i].target, target)) return -16;  // EBUSY
+		// Same target stacks (tmpfs over the cgroup2 mount, as OpenRC/elogind do for hybrid cgroups); "/" cannot.
+		if (!strcmp(srv_mnts[i].target, target) && !strcmp(target, "/")) return -16;  // EBUSY
 	}
 	if (slot < 0) return -28;  // ENOSPC
 	struct mnt *m = &srv_mnts[slot];
@@ -198,9 +203,13 @@ static void write_mounts_from(FILE *f, const struct mnt *arr, int n, int mountin
 }
 
 // ---- cgroup v2 backing helpers (caller holds ml) ----
-static void host_cg_path(const char *rel, char *out, size_t cap) {
-	if (!strcmp(rel, "/")) snprintf(out, cap, "%s%s", srv_root, cg_root);
-	else snprintf(out, cap, "%s%s%s", srv_root, cg_root, rel);
+static int root_used(int r) { return croots[r].path[0] != 0; }
+static int root_v1(int r) { return r > 0; }
+static int cg_any_root(void) { for (int r = 0; r < MAX_ROOTS; r++) if (root_used(r)) return 1; return 0; }
+
+static void host_cg_path_r(int r, const char *rel, char *out, size_t cap) {
+	if (!strcmp(rel, "/")) snprintf(out, cap, "%s%s", srv_root, croots[r].path);
+	else snprintf(out, cap, "%s%s%s", srv_root, croots[r].path, rel);
 }
 
 static void cg_mkdirs_host(const char *p) {
@@ -222,32 +231,52 @@ static void cg_write_inplace(const char *dir, const char *name, const char *text
 	close(fd);
 }
 
-static void cg_create_files(const char *rel, int populated) {
+static void cg_create_files_r(int r, const char *rel, int populated) {
 	char hp[1300], ev[64];
-	host_cg_path(rel, hp, sizeof hp);
+	host_cg_path_r(r, rel, hp, sizeof hp);
 	cg_mkdirs_host(hp);
+	cg_write_inplace(hp, "cgroup.procs", "");
+	if (root_v1(r)) {  // cgroup v1 file set
+		cg_write_inplace(hp, "tasks", "");
+		cg_write_inplace(hp, "notify_on_release", "0\n");
+		cg_write_inplace(hp, "cgroup.clone_children", "0\n");
+		if (!strcmp(rel, "/")) cg_write_inplace(hp, "release_agent", "");
+		return;
+	}
 	snprintf(ev, sizeof ev, "populated %d\nfrozen 0\n", populated ? 1 : 0);
 	cg_write_inplace(hp, "cgroup.events", ev);
-	cg_write_inplace(hp, "cgroup.procs", "");
 	cg_write_inplace(hp, "cgroup.threads", "");
 	cg_write_inplace(hp, "cgroup.controllers", "");
 	cg_write_inplace(hp, "cgroup.subtree_control", "");
 	cg_write_inplace(hp, "cgroup.type", "domain\n");
+	cg_write_inplace(hp, "cgroup.max.depth", "max\n");
+	cg_write_inplace(hp, "cgroup.max.descendants", "max\n");
+	cg_write_inplace(hp, "cgroup.stat", "nr_descendants 0\nnr_dying_descendants 0\n");
 	cg_write_inplace(hp, "cgroup.kill", "");
 }
 
+static void cg_create_files(const char *rel, int populated) {
+	for (int r = 0; r < MAX_ROOTS; r++) if (root_used(r)) cg_create_files_r(r, rel, populated);
+}
+
+static void cg_remove_files_r(int r, const char *rel);
 static void cg_remove_files(const char *rel) {
+	for (int r = 0; r < MAX_ROOTS; r++) if (root_used(r)) cg_remove_files_r(r, rel);
+}
+
+static void cg_remove_files_r(int r, const char *rel) {
 	static const char *const files[] = {
 		"cgroup.events", "cgroup.procs", "cgroup.threads", "cgroup.controllers",
-		"cgroup.subtree_control", "cgroup.type", "cgroup.kill"
+		"cgroup.subtree_control", "cgroup.type", "cgroup.kill", "cgroup.max.depth", "cgroup.max.descendants",
+		"cgroup.stat", "tasks", "notify_on_release", "cgroup.clone_children", "release_agent"
 	};
 	char hp[1300], p[1400];
-	host_cg_path(rel, hp, sizeof hp);
+	host_cg_path_r(r, rel, hp, sizeof hp);
 	for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
 		snprintf(p, sizeof p, "%s/%s", hp, files[i]);
 		unlink(p);
 	}
-	rmdir(hp);
+	if (strcmp(rel, "/")) rmdir(hp);  // the mount point itself is a guest directory; the guest rmdirs it
 }
 
 static struct cgrp *cg_by_id_locked(int id) {
@@ -277,9 +306,12 @@ static void cg_update_events_locked(int id) {
 		if (pop != c->populated) {
 			c->populated = pop;
 			char hp[1300], ev[64];
-			host_cg_path(c->path, hp, sizeof hp);
 			snprintf(ev, sizeof ev, "populated %d\nfrozen 0\n", pop);
-			cg_write_inplace(hp, "cgroup.events", ev);
+			for (int r = 0; r < MAX_ROOTS; r++) {
+				if (!root_used(r) || root_v1(r)) continue;
+				host_cg_path_r(r, c->path, hp, sizeof hp);
+				cg_write_inplace(hp, "cgroup.events", ev);
+			}
 		}
 		if (id == 0) break;
 		id = c->parent;
@@ -333,29 +365,41 @@ static void cg_remove_tree(const char *hp) {
 	closedir(d);
 }
 
-static void cg_init_root_locked(const char *mount_target, int clean) {
-	memset(cgrps, 0, sizeof cgrps);
-	next_cg_id = 1;
-	snprintf(cg_root, sizeof cg_root, "%s", mount_target);
+// Attach hierarchy root `r` (mount point `target`) to the one cgroup tree, creating the tree if no root exists yet.
+static void cg_init_root_locked(int r, const char *target, const char *name, int clean) {
+	if (!cg_any_root()) {
+		memset(cgrps, 0, sizeof cgrps);
+		next_cg_id = 1;
+		cgrps[0].used = 1;
+		cgrps[0].id = 0;
+		cgrps[0].parent = -1;
+		strcpy(cgrps[0].path, "/");
+		// Count any live processes already in the server (they all start in cg_id 0).
+		int total = lx_kproc_cg_count(0);
+		cgrps[0].nprocs = total;
+		cgrps[0].populated = total > 0 ? 1 : 0;
+	}
+	snprintf(croots[r].path, sizeof croots[r].path, "%s", target);
+	snprintf(croots[r].name, sizeof croots[r].name, "%s", name ? name : "");
 	if (clean) {
 		char hp[1300];
-		host_cg_path("/", hp, sizeof hp);
+		host_cg_path_r(r, "/", hp, sizeof hp);
 		cg_remove_tree(hp);
 	}
-	cgrps[0].used = 1;
-	cgrps[0].id = 0;
-	cgrps[0].parent = -1;
-	strcpy(cgrps[0].path, "/");
-	// Count any live processes already in the server (they all start in cg_id 0).
-	int total = lx_kproc_cg_count(0);
-	cgrps[0].nprocs = total;
-	cgrps[0].populated = total > 0 ? 1 : 0;
-	cg_create_files("/", cgrps[0].populated);
+	// Mirror every existing cgroup (parents first: shorter paths sort before their children).
+	for (size_t len = 1; len < 256; len++)
+		for (int i = 0; i < MAX_CGROUPS; i++)
+			if (cgrps[i].used && strlen(cgrps[i].path) == len) cg_create_files_r(r, cgrps[i].path, cgrps[i].populated);
 }
 
 static void cg_rel_from_guest(const char *g, char *rel, size_t cap, char *base, size_t bcap) {
-	size_t rl = strlen(cg_root);
-	if (!cg_root[0] || strncmp(g, cg_root, rl) || (g[rl] && g[rl] != '/')) {
+	size_t rl = 0;
+	int found = 0;
+	for (int r = 0; r < MAX_ROOTS; r++) {
+		size_t l = strlen(croots[r].path);
+		if (l && !strncmp(g, croots[r].path, l) && (!g[l] || g[l] == '/') && l >= rl) { rl = l; found = 1; }
+	}
+	if (!found) {
 		rel[0] = 0;
 		if (base) base[0] = 0;
 		return;
@@ -380,7 +424,7 @@ void lx_mnt_server_init(const char *root) {
 	while (rl > 1 && srv_root[rl - 1] == '/') srv_root[--rl] = 0;
 	memset(srv_mnts, 0, sizeof srv_mnts);
 	next_mnt_id = 1;
-	cg_root[0] = 0;
+	memset(croots, 0, sizeof croots);
 	// Built-in mounts (order matches parent-child hierarchy).
 	add_mnt_locked("/", "ext4", "/dev/root", LX_MS_RELATIME, NULL, 1, 1);
 	srv_mnts[0].dev_minor = 0;  // keep host st_dev for root
@@ -390,7 +434,7 @@ void lx_mnt_server_init(const char *root) {
 	add_mnt_locked("/dev/shm", "tmpfs", "tmpfs", LX_MS_NOSUID | LX_MS_NODEV, NULL, 7, 1);
 	add_mnt_locked("/dev/pts", "devpts", "devpts", LX_MS_NOSUID | LX_MS_NOEXEC, NULL, 8, 1);
 	add_mnt_locked("/sys/fs/cgroup", "cgroup2", "cgroup2", LX_MS_NOSUID | LX_MS_NODEV | LX_MS_NOEXEC, "nsdelegate", 9, 1);
-	cg_init_root_locked("/sys/fs/cgroup", 1);
+	cg_init_root_locked(0, "/sys/fs/cgroup", "", 1);
 	mnt_publish_locked();
 	pthread_mutex_unlock(&ml);
 }
@@ -433,16 +477,33 @@ long lx_mnt_op(int op, uint64_t a, const char *d, int *fd_out) {
 		for (int i = 0; i < MAX_MOUNTS; i++) {
 			if (!srv_mnts[i].used || strcmp(srv_mnts[i].target, tgt)) continue;
 			if (srv_mnts[i].builtin && !strcmp(tgt, "/")) { r = -16; break; }
-			// Refuse if another mount sits underneath it.
 			int busy = 0;
+			// Only the topmost mount on a target can be unmounted (mounts stack like on Linux).
 			for (int j = 0; j < MAX_MOUNTS; j++)
-				if (j != i && srv_mnts[j].used && path_under(srv_mnts[j].target, tgt)) { busy = 1; break; }
+				if (srv_mnts[j].used && !strcmp(srv_mnts[j].target, tgt) && srv_mnts[j].id > srv_mnts[i].id) { busy = 2; break; }
+			if (busy) continue;
+			// Refuse if another mount sits underneath it.
+			for (int j = 0; j < MAX_MOUNTS; j++)
+				if (j != i && srv_mnts[j].used && path_under(srv_mnts[j].target, tgt) &&
+				    !(!strcmp(srv_mnts[j].target, tgt) && srv_mnts[j].id < srv_mnts[i].id)) { busy = 1; break; }
 			if (busy) { r = -16; break; }
-			if (!strcmp(tgt, cg_root)) {
-				for (int j = 0; j < MAX_CGROUPS; j++)
-					if (cgrps[j].used && cgrps[j].id != 0) { busy = 1; break; }
-				if (busy) { r = -16; break; }
-				cg_root[0] = 0;
+			if (srv_mnts[i].magic == LX_CGROUP2_MAGIC || srv_mnts[i].magic == LX_CGROUP_MAGIC) {
+				int ri = -1, nroots = 0;
+				for (int k = 0; k < MAX_ROOTS; k++) {
+					if (root_used(k)) nroots++;
+					if (root_used(k) && !strcmp(croots[k].path, tgt)) ri = k;
+				}
+				if (ri >= 0) {
+					if (nroots == 1)
+						for (int j = 0; j < MAX_CGROUPS; j++)
+							if (cgrps[j].used && cgrps[j].id != 0) { busy = 1; break; }
+					if (busy) { r = -16; break; }
+					for (size_t len = 256; len > 0; len--)  // children before parents
+						for (int j = 0; j < MAX_CGROUPS; j++)
+							if (cgrps[j].used && strlen(cgrps[j].path) == len) cg_remove_files_r(ri, cgrps[j].path);
+					croots[ri].path[0] = 0;
+					if (nroots == 1) cgrps[0].used = 0;
+				}
 			}
 			srv_mnts[i].used = 0;
 			mnt_publish_locked();
@@ -483,16 +544,31 @@ long lx_mnt_op(int op, uint64_t a, const char *d, int *fd_out) {
 	if (stat(hp, &st)) return lx_err(errno);
 	if (!S_ISDIR(st.st_mode)) return -20;  // ENOTDIR
 	if (strcmp(fstype, "tmpfs") && strcmp(fstype, "cgroup2") && strcmp(fstype, "proc") &&
-	    strcmp(fstype, "sysfs") && strcmp(fstype, "devtmpfs") && strcmp(fstype, "devpts"))
+	    strcmp(fstype, "sysfs") && strcmp(fstype, "devtmpfs") && strcmp(fstype, "devpts") && strcmp(fstype, "cgroup"))
 		return -19;  // ENODEV
 	pthread_mutex_lock(&ml);
-	if (!strcmp(fstype, "cgroup2") && cg_root[0]) {
-		pthread_mutex_unlock(&ml);
-		return -16;  // EBUSY: unified cgroup2 hierarchy already mounted
+	int ri = -1;
+	const char *vname = NULL;
+	if (!strcmp(fstype, "cgroup2")) {
+		if (root_used(0)) { pthread_mutex_unlock(&ml); return -16; }  // EBUSY: unified hierarchy already mounted
+		ri = 0;
+	} else if (!strcmp(fstype, "cgroup")) {
+		// v1 hierarchy: only named ("none,name=X") ones; there are no controllers to bind.
+		vname = strstr(opts, "name=");
+		if (!vname) { pthread_mutex_unlock(&ml); return -22; }
+		vname += 5;
+		for (int k = 1; k < MAX_ROOTS && ri < 0; k++) if (!root_used(k)) ri = k;
+		if (ri < 0) { pthread_mutex_unlock(&ml); return -28; }
 	}
 	int slot = add_mnt_locked(tgt, fstype, source, a, opts, 0, 0);
 	if (slot >= 0) {
-		if (!strcmp(fstype, "cgroup2")) cg_init_root_locked(tgt, 0);
+		if (ri >= 0) {
+			char nm[64];
+			snprintf(nm, sizeof nm, "%.63s", vname ? vname : "");
+			char *cm = strchr(nm, ',');
+			if (cm) *cm = 0;
+			cg_init_root_locked(ri, tgt, nm, 0);
+		}
 		mnt_publish_locked();
 	}
 	pthread_mutex_unlock(&ml);
@@ -501,12 +577,16 @@ long lx_mnt_op(int op, uint64_t a, const char *d, int *fd_out) {
 
 long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 	if (op == LX_CG_PIDPATH) {
-		if (pid == 1) { snprintf(d, 256, "/"); return 0; }
-		int cid = lx_kproc_get_cg(pid ? pid : caller);
+		// Reply: the whole /proc/PID/cgroup text (v1 name=X lines first, as Linux lists them, then "0::").
+		int cid = pid == 1 ? 0 : lx_kproc_get_cg(pid ? pid : caller);
 		if (cid < 0) return -3;  // ESRCH
 		pthread_mutex_lock(&ml);
 		struct cgrp *c = cg_by_id_locked(cid);
-		snprintf(d, 256, "%s", c ? c->path : "/");
+		const char *path = c ? c->path : "/";
+		int n = 0;
+		for (int k = MAX_ROOTS - 1; k > 0; k--)
+			if (root_used(k) && n < 200) n += snprintf(d + n, 256 - (size_t)n, "%d:name=%s:%s\n", k, croots[k].name, path);
+		snprintf(d + n, 256 - (size_t)n, "0::%s\n", path);
 		pthread_mutex_unlock(&ml);
 		return 0;
 	}
@@ -629,7 +709,7 @@ static int find_mnt_for(const char *guest_path, struct mnt *out) {
 	for (int i = 0; i < cli_n; i++) {
 		if (!cli_mnts[i].used || !path_under(norm, cli_mnts[i].target)) continue;
 		size_t l = strlen(cli_mnts[i].target);
-		if (l >= best) { best = l; found = i; }
+		if (l > best || (l == best && found >= 0 && cli_mnts[i].id > cli_mnts[found].id)) { best = l; found = i; }
 	}
 	if (found >= 0 && out) *out = cli_mnts[found];
 	pthread_mutex_unlock(&cl_ml);
@@ -638,7 +718,7 @@ static int find_mnt_for(const char *guest_path, struct mnt *out) {
 
 static int is_cg_path(const char *g, struct mnt *mout, const char **sub_out) {
 	struct mnt m;
-	if (!find_mnt_for(g, &m) || m.magic != LX_CGROUP2_MAGIC) return 0;
+	if (!find_mnt_for(g, &m) || (m.magic != LX_CGROUP2_MAGIC && m.magic != LX_CGROUP_MAGIC)) return 0;
 	if (mout) *mout = m;
 	if (sub_out) {
 		size_t l = strlen(m.target);
@@ -654,7 +734,7 @@ static int cg_ctl_kind(const char *g) {
 	if (!is_cg_path(g, NULL, &sub) || !*sub) return 0;
 	const char *b = strrchr(sub, '/');
 	b = b ? b + 1 : sub;
-	if (!strcmp(b, "cgroup.procs") || !strcmp(b, "cgroup.threads")) return 1;
+	if (!strcmp(b, "cgroup.procs") || !strcmp(b, "cgroup.threads") || !strcmp(b, "tasks")) return 1;
 	if (!strcmp(b, "cgroup.kill")) return 2;
 	if (!strcmp(b, "cgroup.subtree_control")) return 3;
 	return 0;
@@ -665,7 +745,7 @@ static int cg_ro_file(const char *g) {
 	if (!is_cg_path(g, NULL, &sub) || !*sub) return 0;
 	const char *b = strrchr(sub, '/');
 	b = b ? b + 1 : sub;
-	return !strcmp(b, "cgroup.events") || !strcmp(b, "cgroup.controllers");
+	return !strcmp(b, "cgroup.events") || !strcmp(b, "cgroup.controllers") || !strcmp(b, "cgroup.stat");
 }
 
 int lx_cg_is_ctl(const char *g) { return cg_ctl_kind(g) != 0; }
@@ -676,7 +756,7 @@ int lx_mnt_stat(const char *g, struct stat *st) {
 	if (!find_mnt_for(g, &m)) return 0;
 	if (m.dev_minor && !S_ISCHR(st->st_mode) && !S_ISBLK(st->st_mode))
 		st->st_dev = makedev(0, m.dev_minor);
-	if (m.magic == LX_CGROUP2_MAGIC && S_ISREG(st->st_mode)) {
+	if ((m.magic == LX_CGROUP2_MAGIC || m.magic == LX_CGROUP_MAGIC) && S_ISREG(st->st_mode)) {
 		st->st_size = 0;  // virtual cgroupfs files report size 0 on Linux
 		if (cg_ro_file(g)) st->st_mode = (st->st_mode & ~0222) | 0444;
 		else if (cg_ctl_kind(g) == 2) st->st_mode = (st->st_mode & ~0777) | 0200;  // cgroup.kill
@@ -784,10 +864,10 @@ long lx_cg_unlink_check(const char *g) {
 }
 
 long lx_cg_proc_line(int pid, FILE *f) {
-	char path[256] = "/";
+	char path[256] = "0::/\n";
 	long r = lk_cg(LX_CG_PIDPATH, pid, path, NULL);
 	if (r < 0) return r;
-	fprintf(f, "0::%s\n", path);
+	fputs(path, f);
 	return 0;
 }
 
