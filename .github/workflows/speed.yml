@@ -39,9 +39,6 @@ jobs:
       - run: sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"
       - run: make -C runtime/lxk test/lxkrun
       - run: sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
-      - name: how to hand memory to a child (experiment)
-        if: always()
-        run: clang -O2 -o imgexp runtime/lxk/test/imgexp.c && ./imgexp && ./imgexp
       - name: benchmarks, native macOS
         if: always()
         run: |

@@ -17,8 +17,10 @@ for b in base new; do
   mkdir "$w/$b"; "$bin" --untar "$tar" "$w/$b" || exit 1
   limited "$bin" "$w/$b" "$w/$b.cache" /bin/sh -c '/opt/lxtest/bench cmd'  # sign the wrappers, make the files
 done
-for rep in 1 2 3 4 5; do
-  for b in base new; do
+for rep in 1 2 3 4 5 6; do
+  # who goes first alternates: the second of a pair was seen to be slower
+  if [ $((rep % 2)) = 1 ]; then order="base new"; else order="new base"; fi
+  for b in $order; do
     eval "bin=\$$b"
     limited "$bin" "$w/$b" "$w/$b.cache" /opt/lxtest/bench sys fs ipc cmd proc
     grep '^bench ' "$w/out" | sed "s/^/$b /" | tee -a "$w/all"

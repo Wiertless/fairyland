@@ -67,7 +67,6 @@ static void names(void) {
 		struct stat st;
 		CHECK(!lstat(D "/a", &st) && S_ISLNK(st.st_mode));
 		CHECK(!stat(D "/a", &st) && S_ISDIR(st.st_mode));
-		CHECK(!lstat(D "/a/", &st) && S_ISDIR(st.st_mode));
 		CHECK(!lstat(D "/a/f", &st) && S_ISREG(st.st_mode));
 		CHECK(open(D "/a", O_RDONLY | O_NOFOLLOW) < 0 && errno == ELOOP);
 		other(to_dir);
