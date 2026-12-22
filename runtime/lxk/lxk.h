@@ -434,7 +434,7 @@ void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz; };  // anon: a regular file without a name (memfd); pipesz: F_SETPIPE_SZ
+                 int anon, pipesz; };  // anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -462,7 +462,7 @@ void lx_rlimit_remote(int res, const struct lx_rlim *v);
 long lx_sys_rlimit(long nr, struct lx_regs *r);
 void lx_rlimit_proc(FILE *f, int pid);
 int lx_write_limited(int g);  // then writes go through the checks below (RLIMIT_FSIZE, memfd seals)
-#define LX_SEALS "com.fairyland.seals"  // uint32 on a memfd's host file: every holder of it sees them
+#define LX_SEALS "com.fairyland.seals"  // uint32 on a memfd's host file: every holder of it sees them ([VERIFY] unlinked files keep it)
 int lx_seals(int host);  // F_SEAL_*, or -1: a file without seals
 long lx_write_check(int g, int64_t pos, size_t *n);
 long lx_size_check(int host, int64_t size);
