@@ -20,6 +20,21 @@ int main(void) {
 	if (strcmp(b, "Mains\n")) { puts("FAIL ac"); return 1; }
 	rd("/sys/class/thermal/thermal_zone0/temp", b, sizeof b);
 	rd("/sys/class/backlight/apple-panel/max_brightness", b, sizeof b);
+	// a write to brightness reaches the host side, which confirms it in actual_brightness; opening it again keeps it
+	const char *lv[] = {"200", "77"};
+	for (int k = 0; k < 2; k++) {
+		FILE *f = fopen("/sys/class/backlight/apple-panel/brightness", "w");
+		if (!f || fputs(lv[k], f) < 0 || fclose(f)) { puts("FAIL brightness write"); return 1; }
+		int i = 0;
+		for (; i < 100; i++) {
+			rd("/sys/class/backlight/apple-panel/actual_brightness", b, sizeof b);
+			if (atoi(b) == atoi(lv[k])) break;
+			usleep(20000);
+		}
+		if (i == 100) { printf("FAIL actual_brightness %s", b); return 1; }
+		rd("/sys/class/backlight/apple-panel/brightness", b, sizeof b);
+		if (atoi(b) != atoi(lv[k])) { printf("FAIL brightness %s", b); return 1; }
+	}
 	rd("/sys/class/net/lo/operstate", b, sizeof b);
 	// libudev takes a device's subsystem from this link, and wants a uevent file
 	const char *const cls[][2] = {{"power_supply", "BAT0"}, {"power_supply", "AC"}, {"backlight", "apple-panel"},

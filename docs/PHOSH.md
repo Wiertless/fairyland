@@ -177,18 +177,18 @@ Closed by this audit (guest tests `netlink`, `sysenv`, `sysfs`):
 | `/dev/fd`, `/dev/std{in,out,err}`, `/dev/tty` stat, Linux device numbers for `/dev/null` and the like | shells, elogind, udisks2 | missing, or Darwin's numbers |
 | `/run/udev/data` for the input devices and card0, `master-of-seat` tag | eudev's libudev, elogind (graphical seat0) | missing |
 | `/etc/machine-id` when absent or empty | GDBus, elogind, accountsservice | only `startphosh` made it |
+| Backlight writes: `brightness` is writable and sets the iPad's screen (`lx_brightness_hook`); host changes show in the file | gsd-power, elogind `SetBrightness` | EACCES (file was 0444), and each open put 128 back |
+| `/run` emptied at start (files; directories stay) | every daemon with a pid file or socket | stale ones survived app restarts |
 
 Remaining, most important first:
 
 | Gap | Effect |
 |---|---|
 | No uevents: battery, backlight and connector changes send nothing | UPower sees a new level only when it polls; no display hotplug |
-| Backlight writes only change the sysfs file | the brightness slider does nothing on the iPad's screen; needs a host hook |
 | No rtnetlink change events, no single-object gets, no gateway | GNetworkMonitor always says online; `ip link show dev X`, `ip route get` fail |
 | Interface ioctls (`SIOCGIFINDEX`, `SIOCGIFCONF`, ...) are not implemented; `/sys/class/net` has only `lo` | musl `if_nametoindex` fails; `ifconfig` shows nothing |
 | No `/dev/snd` | no sound through ALSA; wireplumber finds no device |
 | No VTs (`/dev/tty0`, `/sys/class/tty/tty0/active`) | elogind runs seat0 without VTs; phoc keeps `LIBSEAT_BACKEND=noop` |
-| `/run` is not emptied when the app starts | stale pid files and sockets; `startphosh` cleans only dbus's |
 | `/proc/sys` cannot be listed, writes there are accepted and dropped | `sysctl -a` is empty, `sysctl -w` has no effect |
 | `/proc/PID/{maps,fdinfo}` of another process: EACCES | debuggers and `lsof` see less |
 | Hostname is fixed (`fairyland`, `sethostname` is EPERM) and Alpine has no hostnamed | Settings cannot rename the device |

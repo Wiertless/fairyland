@@ -100,6 +100,9 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^sysfs ok$'           /opt/lxtest/sysfs
+# /run is emptied at start (files; directories stay)
+t '^made$'               /bin/sh -c 'mkdir -p /run/stale && echo 1 > /run/stale/x.pid && ln -sf /etc/passwd /run/stale/l && echo made'
+t '^clean$'              /bin/sh -c '[ -d /run/stale ] && [ ! -e /run/stale/x.pid ] && [ ! -L /run/stale/l ] && [ -s /etc/passwd ] && [ -e /run/udev/data/c226:0 ] && echo clean'
 t '^netlink ok$'      /opt/lxtest/netlink
 t '^sysenv ok$'       /opt/lxtest/sysenv
 t '^devfd ok$'        /bin/sh -c 'echo devfd ok > /dev/stdout'

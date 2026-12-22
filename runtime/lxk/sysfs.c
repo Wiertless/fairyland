@@ -10,6 +10,7 @@
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -49,8 +50,19 @@ void lx_sysfs_link(const char *g, const char *target) {
 	if (symlink(target, p)) LOG("[lxk] sysfs %s: %s", g, strerror(errno));
 }
 
+// /run is a tmpfs on Linux: pid files and sockets of an earlier run must not survive (daemons take them for live
+// ones). shortcut: directories stay, as there is no OpenRC here to make /run/dbus and the like again.
+static int run_rm(const char *p, const struct stat *st, int type, struct FTW *f) {
+	(void)st;
+	if (f->level && type != FTW_D && type != FTW_DP && type != FTW_DNR && unlink(p)) LOG("[lxk] /run: %s: %s", p, strerror(errno));
+	return 0;
+}
+
 void lx_sysfs_init(const char *root) {
 	snprintf(base, sizeof base, "%s", root);
+	char run[1300];
+	snprintf(run, sizeof run, "%s/run", root);
+	nftw(run, run_rm, 16, FTW_PHYS);
 	lx_sysfs_put("/sys/devices/platform/lxkdrm/uevent",
 	    "DRIVER=lxkdrm\nOF_NAME=gpu\nOF_FULLNAME=/gpu\nOF_COMPATIBLE_0=fairyland,lxkdrm\nOF_COMPATIBLE_N=1\n"
 	    "MODALIAS=of:NgpuT(null)Cfairyland,lxkdrm\n");
@@ -93,6 +105,7 @@ void lx_sysfs_init(const char *root) {
 	lx_blk_init(root);
 	lx_input_sysfs();
 	lx_sysfs_power_init();
+	lx_backlight_init(root);
 }
 
 // /sys/devices/system/cpu as on Apple silicon Linux (Asahi), matching /proc/cpuinfo (proc.c): efficiency cores

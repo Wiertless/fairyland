@@ -302,6 +302,20 @@ static void battery_sync(void) {
 	lxk_battery_update(cap, st);
 }
 
+// Screen brightness <-> /sys/class/backlight/apple-panel (0..255). [VERIFY on iPad]
+static UIScreen *screen_(void) {
+	for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
+		if ([sc isKindOfClass:UIWindowScene.class]) return ((UIWindowScene *)sc).screen;
+	return nil;
+}
+void lx_brightness_hook(int level) {
+	dispatch_async(dispatch_get_main_queue(), ^{ screen_().brightness = level / 255.0; });
+}
+static void brightness_sync(void) {
+	UIScreen *s = screen_();
+	if (s) lxk_brightness_update((int)(s.brightness * 255.0 + 0.5));
+}
+
 // The display size the guest's DRM reports: the window in pixels (landscape or portrait as it is now).
 void spike_display_init(void) {
 	__block CGSize px = CGSizeZero;
@@ -318,8 +332,10 @@ void spike_display_init(void) {
 			NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
 			[nc addObserverForName:UIDeviceBatteryLevelDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n){ (void)n; battery_sync(); }];
 			[nc addObserverForName:UIDeviceBatteryStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n){ (void)n; battery_sync(); }];
+			[nc addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){ (void)n; brightness_sync(); }];
 		});
 		battery_sync();
+		brightness_sync();
 	};
 	if (NSThread.isMainThread) get(); else dispatch_sync(dispatch_get_main_queue(), get);
 	if (px.width > 0) lx_drm_set_size((uint32_t)px.width & ~7u, (uint32_t)px.height & ~1u);

@@ -4,9 +4,13 @@
 // e.g. UIDevice batteryLevel/batteryState); defaults are plausible static values. Rewritten via lx_sysfs_put on init and when a
 // guest opens a path under /sys/class/power_supply or /sys/class/thermal (levels change).
 #include "lxk.h"
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Fill *p. Return 0 if real data was supplied. Defaults: 80%, discharging, 25.0 C, brightness 50%.
 __attribute__((weak)) int lx_power_hook(struct lx_power *p) { (void)p; return -1; }
@@ -98,15 +102,6 @@ void lx_sysfs_power_init(void) {
 	lnk("../../devices/virtual/thermal/thermal_zone0", "/sys/class/thermal/thermal_zone0");
 	device("/sys/devices/virtual/thermal/thermal_zone0", "thermal", "../../../../", "");
 
-	// backlight (Apple panels: raw type, 0..255)
-	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/type", "raw\n");
-	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/max_brightness", "255\n");
-	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/brightness", "%d\n", p.brightness);
-	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/actual_brightness", "%d\n", p.brightness);
-	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/bl_power", "0\n");
-	lnk("../../devices/platform/fairyland-backlight/backlight/apple-panel", "/sys/class/backlight/apple-panel");
-	device("/sys/devices/platform/fairyland-backlight/backlight/apple-panel", "backlight", "../../../../../", "");
-
 	// shortcut: net has loopback only, the host's interfaces show through netlink (netlink.c), upgrade if a tool lists here
 	put("/sys/devices/virtual/net/lo/address", "00:00:00:00:00:00\n");
 	put("/sys/devices/virtual/net/lo/addr_len", "6\n");
@@ -120,9 +115,80 @@ void lx_sysfs_power_init(void) {
 	device("/sys/devices/virtual/net/lo", "net", "../../../../", "INTERFACE=lo\nIFINDEX=1\n");
 }
 
+// ---- backlight (Apple panels: raw type, 0..255) ----
+// `brightness` is one file for the whole run (never replaced, so the watch and open fds stay valid). A guest write to
+// it, from any process, wakes the watch here in the root process, which hands the level to the host's screen.
+// shortcut: a bad value is put back instead of failing the write with EINVAL.
+#define BL "/sys/devices/platform/fairyland-backlight/backlight/apple-panel"
+__attribute__((weak)) void lx_brightness_hook(int level) { (void)level; }  // the app sets the screen's brightness
+
+static char bl_path[1300];
+static dispatch_source_t bl_src;
+static dispatch_queue_t blq;  // everything below runs here
+
+static void bl_store(void) {  // brightness = cur, in place
+	char v[16];
+	int n = snprintf(v, sizeof v, "%d\n", cur.brightness), fd = open(bl_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	(void)!write(fd, v, (size_t)n);
+	close(fd);
+}
+
+static void bl_written(void) {
+	char v[16] = "", *end;
+	int fd = open(bl_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;
+	ssize_t n = read(fd, v, sizeof v - 1);
+	close(fd);
+	if (n <= 0) return;  // between a writer's O_TRUNC and its write
+	long l = strtol(v, &end, 10);
+	if (end == v || l < 0 || l > 255) { bl_store(); return; }
+	if (l == cur.brightness) return;  // our own write, or no change
+	cur.brightness = (int)l;
+	put(BL "/actual_brightness", "%d\n", cur.brightness);
+	lx_brightness_hook(cur.brightness);
+}
+
+void lx_backlight_init(const char *root) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ blq = dispatch_queue_create("lxk.backlight", DISPATCH_QUEUE_SERIAL); });
+	dispatch_sync(blq, ^{
+		if (bl_src) { dispatch_source_cancel(bl_src); dispatch_release(bl_src); bl_src = NULL; }  // an earlier run's
+		put(BL "/type", "raw\n");
+		put(BL "/max_brightness", "255\n");
+		put(BL "/actual_brightness", "%d\n", cur.brightness);
+		put(BL "/bl_power", "0\n");
+		lnk("../../devices/platform/fairyland-backlight/backlight/apple-panel", "/sys/class/backlight/apple-panel");
+		device(BL, "backlight", "../../../../../", "");
+		snprintf(bl_path, sizeof bl_path, "%s" BL "/brightness", root);
+		unlink(bl_path);  // an earlier app version left it read-only
+		bl_store();
+		int fd = open(bl_path, O_EVTONLY | O_CLOEXEC);
+		if (fd < 0) return;
+		bl_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, DISPATCH_VNODE_WRITE | DISPATCH_VNODE_EXTEND, blq);
+		dispatch_source_set_event_handler(bl_src, ^{ bl_written(); });
+		dispatch_source_set_cancel_handler(bl_src, ^{ close(fd); });
+		dispatch_resume(bl_src);
+	});
+}
+
+// The host's brightness changed (Control Center, auto-brightness; maybe before the guest starts). One step of
+// difference is the host's rounding of a level the guest just set.
+void lxk_brightness_update(int level) {
+	if (level < 0 || level > 255) return;
+	if (!blq) { cur.brightness = level; return; }
+	dispatch_async(blq, ^{
+		if (abs(level - cur.brightness) <= 1) return;
+		cur.brightness = level;
+		put(BL "/actual_brightness", "%d\n", level);
+		bl_store();
+	});
+}
+
 // Called from the openat path: refresh before the guest reads dynamic values.
 void lx_sysfs_power_refresh(const char *g) {
 	if (up && (!strncmp(g, "/sys/class/power_supply", 23) || !strncmp(g, "/sys/class/thermal", 18) ||
-	    !strncmp(g, "/sys/devices/platform/fairyland-", 32) || !strncmp(g, "/sys/devices/virtual/thermal", 28)))
+	    !strncmp(g, "/sys/devices/platform/fairyland-battery", 39) ||
+	    !strncmp(g, "/sys/devices/platform/fairyland-ac", 34) || !strncmp(g, "/sys/devices/virtual/thermal", 28)))
 		lx_sysfs_power_init();
 }

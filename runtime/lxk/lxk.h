@@ -280,6 +280,9 @@ void lx_sysfs_power_init(void);
 void lx_sysfs_power_refresh(const char *guest_path);
 // Feeds host battery state into /sys/class/power_supply/{BAT0,AC} (status: 0 Unknown, 1 Charging, 2 Discharging, 3 Full).
 void lxk_battery_update(int capacity, int status);
+void lx_backlight_init(const char *root);
+void lx_brightness_hook(int level);     // weak default; the app sets the screen's brightness (0..255) from guest writes
+void lxk_brightness_update(int level);  // the host's brightness changed
 // input.c
 #define LX_DEV_INPUT 65  // lx_file.tty of /dev/input/eventN: LX_DEV_INPUT + N
 long lx_input_local(int n, int *fd_out);  // K_INPUT, server side
