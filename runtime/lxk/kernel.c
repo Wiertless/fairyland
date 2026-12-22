@@ -23,7 +23,7 @@ static int is_server, kfd = -1;
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
-       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG };
+       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -66,7 +66,8 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
 struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
-               uint32_t euid, egid; };  // credentials others see (SO_PEERCRED, /proc/N/status)
+               uint32_t euid, egid;  // credentials others see (SO_PEERCRED, /proc/N/status)
+               int pidfd[2]; };  // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none)
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
@@ -82,7 +83,10 @@ static uint64_t mono_ns(void) {
 	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-static void kfree(struct kproc *p) { for (int i = 0; i < 4; i++) free(p->str[i]); }
+static void kfree(struct kproc *p) {
+	for (int i = 0; i < 4; i++) free(p->str[i]);
+	if (p->pidfd[1]) { close(p->pidfd[1]); close(p->pidfd[0]); }  // every pidfd of it becomes readable
+}
 
 static int srv_alloc(int ppid, int thread, int conn) {
 	pthread_mutex_lock(&sl);
@@ -338,6 +342,14 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		pthread_mutex_unlock(&sl);
 		return r;
 	}
+	case K_PIDFD: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find((int)m->a);
+		long r = !p ? -3 : p->pidfd[1] ? 0 : lx_pidfd_pair(p->pid, p->pidfd);
+		if (!r && (*fd_out = fcntl(p->pidfd[0], F_DUPFD_CLOEXEC, 3)) < 0) r = lx_err(errno);
+		pthread_mutex_unlock(&sl);
+		return r;
+	}
 	case K_EXIT: srv_remove_if((int)m->a, 0); return 0;
 	case K_REGSOCK: case K_SOCKPID: {  // unix socket kernel id <-> guest pid (lx_sock_owner): newest first, ring of 512
 		static struct { uint64_t so; int pid; } socks[512];
@@ -546,6 +558,7 @@ long lk_getpgid(int pid) { struct kmsg m = {.type = K_GETPGID, .a = pid}; return
 long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NULL); }
 long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return request(&m, NULL); }
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
+long lk_pidfd(int pid, int *fd_out) { struct kmsg m = {.type = K_PIDFD, .a = pid}; return request(&m, fd_out); }
 void lk_pending(int pid) { struct kmsg m = {.type = K_PENDING, .a = pid}; request(&m, NULL); }
 long lk_peerpid(int hpid) { struct kmsg m = {.type = K_PEERPID, .a = hpid}; return request(&m, NULL); }
 void lk_regsock(uint64_t so) { struct kmsg m = {.type = K_REGSOCK, .a = (int64_t)so}; request(&m, NULL); }

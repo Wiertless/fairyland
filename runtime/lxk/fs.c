@@ -197,7 +197,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
-	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty >= LX_DEV_PIDFD ? "pidfd" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
 	else {  // pipe:[ino] / socket:[ino] as Linux; [VERIFY] iOS gives pipes and sockets a nonzero st_ino

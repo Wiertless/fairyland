@@ -186,6 +186,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_net(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
 	if (!h) v = sys_extra(nr, r, &h);
+	if (!h) v = sys_extra2(nr, r, &h);
 	if (!h) v = -38;
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
 	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||
@@ -199,7 +200,7 @@ long lxk_syscall(struct lx_regs *r) {
 		    h ? "" : " (unimplemented)");
 	}
 	if (!v && (nr == 49 || nr == 50) && !t->vfork) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes (a vfork child's is its own)
-	if (v == -32 && (nr == 64 || nr == 66 || nr == 68)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
+	if (v == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 75 || nr == 76)) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
 	lx_check_exiting(t);  // the guest ended while this call blocked: leave, do not return into a torn-down process
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
 	return v;

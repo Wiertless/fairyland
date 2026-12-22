@@ -110,6 +110,13 @@ int lx_wait_status(int status) {
 struct child { int pid, pgid, sfd, done, ws; uint64_t cpu[2]; struct child *next; };  // cpu: its lx_cpu_total, ns
 static struct child *children;
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
+int lx_child_exists(int pid) {
+	pthread_mutex_lock(&cl);
+	struct child *c = children;
+	while (c && c->pid != pid) c = c->next;
+	pthread_mutex_unlock(&cl);
+	return c != NULL;
+}
 int lx_children_pending(void) { pthread_mutex_lock(&cl); int n = children != NULL; pthread_mutex_unlock(&cl); return n; }
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
@@ -181,14 +188,20 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 			return r;
 		}
 		if (!any) { pthread_mutex_unlock(&cl); return -10; }  // ECHILD
-		if (options & 1) { pthread_mutex_unlock(&cl); return 0; }  // WNOHANG
+		if (options & 1) {  // WNOHANG
+			pthread_mutex_unlock(&cl);
+			// The kernel server forgets a child (its pidfd becomes readable) just before its status reaches us:
+			// a WNOHANG wait after that must find it, so wait out the gap.
+			if (pid <= 0 || lk_getpgid(pid) != -3) return 0;
+			pthread_mutex_lock(&cl);
+		}
 		struct timespec ts;
 		clock_gettime(CLOCK_REALTIME, &ts);
 		ts.tv_nsec += 20 * 1000000;
 		if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
 		pthread_cond_timedwait(&cc, &cl, &ts);
 		pthread_mutex_unlock(&cl);
-		if (lx_signal_deliverable(t)) return -4;  // EINTR
+		if (!(options & 1) && lx_signal_deliverable(t)) return -4;  // EINTR
 	}
 }
 
@@ -574,15 +587,20 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 	case 260:  // WNOHANG WUNTRACED WCONTINUED __WNOTHREAD __WALL __WCLONE
 		if ((uint32_t)r->x[2] & ~0xe000000bu) return -22;
 		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3], 0);
-	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2
-		int idt = (int)r->x[0], opt = (int)r->x[3], ws = 0;
+	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2, P_PIDFD 3
+		int idt = (int)r->x[0], id = (int)r->x[1], opt = (int)r->x[3], ws = 0, nb = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
 		if ((uint32_t)opt & ~0xe100000fu || !(opt & (2 | 4 | 8))) return -22;  // needs WSTOPPED, WEXITED or WCONTINUED
-		if (idt < 0 || idt > 2) return -22;
-		if (idt == 1 ? (int)r->x[1] <= 0 : idt == 2 && (int)r->x[1] < 0) return -22;
-		int wp = idt == 1 ? (int)r->x[1] : idt == 2 ? ((int)r->x[1] > 0 ? -(int)r->x[1] : 0) : -1;
-		long pid = wait4_(wp, &ws, opt, (void *)r->x[4], (opt & 0x1000000) != 0);
+		if (idt < 0 || idt > 3) return -22;
+		if (idt == 3) {
+			nb = lx_fd_tty(id) == LX_DEV_PIDFD_NB && !(opt & 1);
+			if ((id = lx_pidfd_pid(id)) < 0) return id;
+			idt = 1;
+		} else if (idt == 1 ? id <= 0 : idt == 2 && id < 0) return -22;
+		int wp = idt == 1 ? id : idt == 2 ? (id > 0 ? -id : 0) : -1;
+		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4], (opt & 0x1000000) != 0);
 		if (pid < 0) return pid;
+		if (nb && !pid) return -11;  // EAGAIN: PIDFD_NONBLOCK
 		if (si) {
 			memset(si, 0, 128);
 			if (pid > 0) {
