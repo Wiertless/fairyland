@@ -1,8 +1,8 @@
 // AF_NETLINK sockets: NETLINK_KOBJECT_UEVENT (udev monitors; devices are static, so no event ever comes) and
 // NETLINK_ROUTE dumps of links, addresses and the default routes (interfaces: netif.c), and gets of one link or of
 // the route to a destination: musl's getifaddrs and if_nameindex, GLib's GNetworkMonitor, iproute2. Either is a
-// datagram socket connected to itself
-// (lx_self_dgram): a request's reply is queued at send time, poll/epoll work, and fork and dup need nothing extra.
+// datagram socket connected to itself (lx_self_dgram): a request's reply is queued at send time, poll/epoll work,
+// and fork and dup need nothing extra.
 // shortcut: no change notifications (RTMGRP_*) and nothing can be configured;
 // events need a host path monitor when a guest must follow Wi-Fi going away.
 #include "lxk.h"
