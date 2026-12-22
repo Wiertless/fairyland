@@ -93,7 +93,8 @@ struct lxk_config {
 	int jit_mib;
 	// Sound (kernel server only; snd.c). start: open the host's stream (token & 1: 0 playback, 1 capture) with this
 	// format, then call lxk_audio_io(token, ...) from the host's own thread as it takes or gives frames. stop: no
-	// call with that token may come after it returns. Both are called from one thread, never during the other. No
+	// call with that token may come after it returns. Both are called from one thread, never during the other; cfg is
+	// a copy made when a guest opened the device. No
 	// hook, a start that fails (nonzero) or a host that stops calling: the stream runs on the clock instead.
 	int (*audio_start)(const struct lxk_config *cfg, int token, uint32_t rate, uint32_t channels, int format);
 	void (*audio_stop)(const struct lxk_config *cfg, int token);

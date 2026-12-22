@@ -372,6 +372,8 @@ static int64_t vol[4] = {100, 100, 100, 100}, sw[4] = {1, 1, 1, 1};  // playback
 static struct host { int token, format, channels; uint32_t rate; uint64_t seen_ns, idle_ns; } hosts[2];
 static int next_token = 2;
 static dispatch_queue_t hq;
+// The host's hooks, copied at an open: lxk_cfg may be gone (lxk_run returned) while a stream still winds down
+static struct lxk_config host_cfg;
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static struct l_ts stamp(const struct pcm *p) {  // the clock the guest asked for (TTSTAMP), as the guest reads it
@@ -405,6 +407,7 @@ static void set_readable(struct file *f, int on, int fd) {  // fd: the guest's e
 }
 // Darwin's send() blocks on a blocking socket whatever MSG_DONTWAIT says (XNU sosend looks at SS_NBIO only), and
 // the guest's end may be blocking: one send of exactly the buffer's size into an empty socket never waits.
+// [VERIFY] on macOS and iOS: that send fits whole, and leaves the socket unwritable until the server reads it
 #define FILL 4096
 static void set_writable(struct file *f, int on, int fd) {
 	if (on) {
@@ -598,8 +601,9 @@ void lxk_audio_io(int token, void *buf, uint32_t frames, uint32_t latency) {
 // Opens or closes the host's stream to match the guest's. On hq only, and never under sl while calling the host
 // (its stop may wait for the thread that is in lxk_audio_io).
 static void host_sync(int s) {
-	if (!lxk_cfg || !lxk_cfg->audio_start) return;
 	pthread_mutex_lock(&sl);
+	const struct lxk_config cfg = host_cfg;
+	if (!cfg.audio_start) { pthread_mutex_unlock(&sl); return; }
 	struct host *h = &hosts[s];
 	struct pcm *p = &pcms[s];
 	int want = running(p), same = h->format == p->format && h->channels == p->channels && h->rate == p->rate;
@@ -615,7 +619,7 @@ static void host_sync(int s) {
 		int old = h->token;
 		h->token = 0;
 		pthread_mutex_unlock(&sl);
-		if (lxk_cfg->audio_stop) lxk_cfg->audio_stop(lxk_cfg, old);
+		if (cfg.audio_stop) cfg.audio_stop(&cfg, old);
 		pthread_mutex_lock(&sl);
 		want = running(p);
 	}
@@ -629,7 +633,7 @@ static void host_sync(int s) {
 	uint32_t rate = p->rate, ch = (uint32_t)p->channels;
 	int fmt = p->format == FMT_S16 ? LXK_AUDIO_S16 : p->format == FMT_S32 ? LXK_AUDIO_S32 : LXK_AUDIO_FLOAT;
 	pthread_mutex_unlock(&sl);
-	int r = lxk_cfg->audio_start(lxk_cfg, token, rate, ch, fmt);
+	int r = cfg.audio_start(&cfg, token, rate, ch, fmt);
 	if (r) LOG("[lxk] sound: the host cannot %s %u Hz, %u channels: %d (running on the clock)", s ? "record" : "play", rate, ch, r);
 }
 static void host_kick(int s) { if (hq) dispatch_async(hq, ^{ host_sync(s); }); }
@@ -649,7 +653,7 @@ static void *clock_main(void *arg) {
 		for (int s = 0; s < 2; s++) {
 			const struct pcm *p = &pcms[s];
 			if (!running(p)) { last[s] = 0; continue; }
-			int hosted = lxk_cfg && lxk_cfg->audio_start && now - hosts[s].seen_ns < 200000000u;
+			int hosted = host_cfg.audio_start && now - hosts[s].seen_ns < 200000000u;
 			if (!hosted && last[s]) {
 				uint64_t dt = now - last[s] < 100000000u ? now - last[s] : 100000000u;  // a frozen app does not jump
 				uint64_t t = dt * p->rate + rem[s];
@@ -689,6 +693,7 @@ static void release(struct file *f) {  // caller holds sl
 }
 
 // A guest end with no copy left: EV_EOF on the server's (edge triggered: what a playback fd was filled with is no news)
+// [VERIFY] on macOS and iOS: a unix stream pair reports the peer's last close this way
 static void *eof_main(void *arg) {
 	(void)arg;
 	for (;;) {
@@ -718,6 +723,7 @@ static void init_once(void) {  // caller holds sl
 // which: LX_SND_*; O_APPEND shares an open substream (dmix's and dsnoop's other clients)
 static long srv_open(int which, int flags, int *fd_out) {
 	init_once();
+	if (lxk_cfg) host_cfg = *lxk_cfg;
 	int pcm = which == LX_SND_PLAYBACK || which == LX_SND_CAPTURE, append = (flags & 02000) != 0;
 	if (pcm && append && !pcms[which].refs) return -77;  // EBADFD: dmix then opens as the first
 	if (pcm && !append && pcms[which].refs) return -11;
