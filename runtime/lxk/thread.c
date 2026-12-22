@@ -69,6 +69,17 @@ struct lx_thread *lx_find_thread(int tid) {
 	return t;
 }
 
+// The host thread of guest thread tid, as a port: that thread may end at any time, and its struct with it. 0: it is
+// still starting, -1: there is none
+long lx_thread_port(int tid) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && t->tid != tid) t = t->next;
+	long p = !t ? -1 : t->host ? (long)pthread_mach_thread_np((pthread_t)t->host) : 0;
+	pthread_mutex_unlock(&reg);
+	return p;
+}
+
 int lx_thread_count(void) {
 	pthread_mutex_lock(&reg);
 	int n = 0;

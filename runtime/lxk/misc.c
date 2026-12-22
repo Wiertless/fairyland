@@ -136,10 +136,10 @@ void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
 
 // ---- CPU clocks: a process's or thread's own, and another's (clock_getcpuclockid, pthread_getcpuclockid) ----
 // Linux clock ids: 2, 3 the caller's process and thread; negative: ~pid << 3, | 4 a thread, | 0 PROF 1 VIRT 2 SCHED.
-static int thread_cpu(const struct lx_thread *t, uint64_t us[2]) {
+static int thread_cpu(mach_port_t thread, uint64_t us[2]) {
 	thread_basic_info_data_t i;
 	mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
-	if (thread_info(pthread_mach_thread_np((pthread_t)t->host), THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return -22;
+	if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return -22;
 	us[0] = (uint64_t)i.user_time.seconds * 1000000000u + (uint64_t)i.user_time.microseconds * 1000u;
 	us[1] = (uint64_t)i.system_time.seconds * 1000000000u + (uint64_t)i.system_time.microseconds * 1000u;
 	return 0;
@@ -158,8 +158,8 @@ static long cpu_clock(long id, uint64_t *ns) {
 		type = (int)id & 3;
 		if (type == 3) return -22;
 		if (id & 4) {  // a thread of this process
-			struct lx_thread *t = pid ? lx_find_thread(pid) : lx_self();
-			if (!t || (t->host && thread_cpu(t, us))) return -22;  // (one whose host thread is starting has used none)
+			long p = lx_thread_port(pid ? pid : lx_self()->tid);
+			if (p < 0 || (p && thread_cpu((mach_port_t)p, us))) return -22;  // (one whose host thread is starting has used none)
 		} else if (!pid || pid == lx_getpid()) lx_cpu_self(us);
 		else {
 			// [VERIFY] iOS may refuse another extension's numbers (proc_pidinfo): the clock stands still then
@@ -698,7 +698,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else if (who == -1) {
 			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
 		} else if (who == 1) {
-			if (thread_cpu(lx_self(), us)) return -22;
+			if (thread_cpu(pthread_mach_thread_np(pthread_self()), us)) return -22;
 			lx_rusage_put((uint64_t *)a[1], us, NULL);
 		} else return -22;
 		return 0;

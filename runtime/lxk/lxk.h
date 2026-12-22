@@ -705,6 +705,7 @@ uint64_t lx_vdso_sigreturn(void);  // return address for handlers without SA_RES
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 struct lx_thread *lx_self(void);
 struct lx_thread *lx_find_thread(int tid);
+long lx_thread_port(int tid);
 void lx_futex_kick(void);                 // wake every futex waiter (they recheck signals)
 void lx_exit_group(int status) __attribute__((noreturn));  // status: exit code, or -1000-signal
 extern struct lx_thread *lx_main_thread;
