@@ -16,7 +16,8 @@ PasswordAuthentication no
 Subsystem sftp internal-sftp
 LogLevel DEBUG2
 M
-is sshd-start ok sh -c '/usr/sbin/sshd -f sshd_config -E sshd.log || { cat sshd.log; exit 1; }; i=0; until [ -s pid ]; do i=$((i+1)); [ $i -lt 100 ] || { cat sshd.log; exit 1; }; sleep 0.1; done; echo ok'
+# full paths: sshd changes to / and starts sshd-session with these arguments
+is sshd-start ok sh -c '/usr/sbin/sshd -f $PWD/sshd_config -E $PWD/sshd.log || { cat sshd.log; exit 1; }; i=0; until [ -s pid ]; do i=$((i+1)); [ $i -lt 100 ] || { cat sshd.log; exit 1; }; sleep 0.1; done; echo ok'
 O="-i $D/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=$D/known -o ConnectTimeout=20 -o BatchMode=yes -o LogLevel=ERROR"
 s() { ssh $O -p $PORT root@127.0.0.1 "$@"; }
 is exec '42 root' s 'echo $((6*7)) $(id -un)'
