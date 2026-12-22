@@ -1,14 +1,18 @@
 #!/bin/sh
 # Real packages on lxk (macOS arm64): runs test/apps/*.sh in a converted Alpine rootfs holding test/apps/packages.
-# Usage: sh test/apps.sh ROOT.tar [NAME...]   or, on a real Alpine (as root, throwaway container: installs packages,
-# writes /etc and /usr/share):  sh test/apps.sh --native [NAME...]  -- the same guest scripts, to check expectations.
+# Usage: sh test/apps.sh ROOT.tar [--set 2] [NAME...]   or, on a real Alpine (as root, throwaway container: installs
+# packages, writes /etc and /usr/share):  sh test/apps.sh --native [--set 2] [NAME...]  -- the same guest scripts, to
+# check expectations. Set 2 is test/apps2 (more packages, more time), with set 1's helpers.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
-arg=${1:?usage: apps.sh ROOT.tar|--native [NAME...]}; shift
+arg=${1:?usage: apps.sh ROOT.tar|--native [--set 2] [NAME...]}; shift
+set=; budget=1140  # seconds: 19 minutes
+if [ "${1:-}" = --set ]; then [ "$2" = 1 ] || { set=$2; budget=1500; }; shift 2; fi
+src=$here/apps$set
 only=$*
 if [ "$arg" = --native ]; then
-  apk add -q $(cat "$here/apps/packages") || exit 1
-  w=$(mktemp -d); apps=$here/apps
+  apk add -q $(cat "$src/packages") || exit 1
+  w=$(mktemp -d); chmod 755 "$w"; apps=$w/apps
 else
   # a short path (unix socket paths) on a case-sensitive volume, as on iOS (perl and terminfo have names that
   # differ only in case)
@@ -17,9 +21,10 @@ else
      mkdir "$w/mnt" && hdiutil attach -quiet -nobrowse -mountpoint "$w/mnt" "$w/disk.sparseimage"; then root=$w/mnt/root
   else echo "apps: no case-sensitive volume, using $w"; fi
   mkdir "$root"; "$run" --untar "$arg" "$root" || exit 1  # the app's importer: owners, set-id
-  mkdir -p "$root/opt" && cp -R "$here/apps" "$root/opt/apps"
+  apps=$root/opt/apps
   cache=$w/cache
 fi
+mkdir -p "$apps" && cp "$here/apps/lib.sh" "$apps/" && cp -R "$src/." "$apps/"
 fail=0; npass=0; nfail=0; failed=; start=$(date +%s)
 # limited SECONDS CMD...: as in run.sh: output to $w/out, stderr to $w/err, the process group killed after SECONDS
 limited() {
@@ -32,8 +37,8 @@ limited() {
 t() {
   name=$1; lim=$2; script=$3; shift 3
   [ -z "$only" ] || case " $only " in *" $name "*) ;; *) return ;; esac
-  # the whole suite stays under 20 minutes whatever hangs
-  left=$((1140 - ($(date +%s) - start)))
+  # the whole suite stays within its budget whatever hangs
+  left=$((budget - ($(date +%s) - start)))
   if [ $left -lt 10 ]; then echo "FAIL $name (not run: suite out of time)"; nfail=$((nfail+1)); failed="$failed $name"; fail=1; return; fi
   [ $lim -lt $left ] || lim=$left
   t0=$(date +%s)
@@ -54,8 +59,8 @@ t() {
     echo "FAIL $name (rc $rc)"; nfail=$((nfail+1)); failed="$failed $name"; fail=1
     # CI keeps these: everything the test wrote, then what it asks lxk for (trace.sh)
     if [ -n "${GITHUB_WORKSPACE:-}" ] && [ "$arg" != --native ]; then
-      l=$GITHUB_WORKSPACE/apps-logs; mkdir -p "$l"; cp "$w/out" "$l/$name.out"; cp "$w/err" "$l/$name.err"
-      if grep -q "^$name)" "$here/apps/trace.sh"; then
+      l=$GITHUB_WORKSPACE/apps$set-logs; mkdir -p "$l"; cp "$w/out" "$l/$name.out"; cp "$w/err" "$l/$name.err"
+      if grep -qsE "^($name|\*)\)" "$src/trace.sh"; then
         cp "$w/err" "$w/err1"; limited 40 "$run" "$root" "$cache" /bin/sh /opt/apps/trace.sh $name; pkill -9 -f lxkrun 2>/dev/null
         cp "$w/out" "$l/$name.trace.out"; head -c 30000000 "$w/err" > "$l/$name.trace.err"; mv "$w/err1" "$w/err"
       fi
@@ -65,6 +70,7 @@ t() {
   grep '(unimplemented)' "$w/err" | sed -E 's/^\[lxk [0-9/]+\] ([^(]*\([0-9]+\)).* = (-?[0-9]+).*/unimplemented \1/' | sort | uniq -c | sort -rn | head -10
   grep -E 'conversion failed|fatal signal|signal [0-9]+ to guest handler: addr|not available|mapping failed' "$w/err" | sort | uniq -c | head -5 | cut -c1-300
 }
+if [ -z "$set" ]; then
 t bash     90 bash.sh
 t tools    120 tools.sh
 t archive  150 archive.sh
@@ -89,6 +95,47 @@ t dbus     120 dbus.sh
 t svc      90 svc.sh
 t users    180 users.sh
 t apk      240 apk.sh  # last: upgrades busybox in the shared rootfs
+else
+t vim        150 vim.sh
+t editors    180 editors.sh
+t termapps   150 termapps.sh
+t shells     150 shells.sh
+t go         420 go.sh
+t rust       300 rust.sh
+t lang       90 lang.sh
+t phpfpm     90 phpfpm.sh
+# HotSpot generates its interpreter at run time: only JIT mode (a window of executable memory) can hold it
+export LXK_JIT=64; t java 300 java.sh; unset LXK_JIT
+t lisp       150 lisp.sh
+t autoconf   360 autoconf.sh
+t build      200 build.sh
+t abuild     150 abuild.sh
+t gitx       120 gitx.sh
+t mariadb    240 mariadb.sh
+t memcached  90 memcached.sh
+t httpd      150 httpd.sh
+t haproxy    90 haproxy.sh
+t dns        60 dns.sh
+t ftp        90 ftp.sh
+t samba      150 samba.sh
+t cups       180 cups.sh
+t avahi      90 avahi.sh
+t chrony     90 chrony.sh
+t logs       150 logs.sh  # waits for crond's next minute
+t supervisor 90 supervisor.sh
+t watch      90 watch.sh
+t mq         90 mq.sh
+t media      240 media.sh
+t office     400 office.sh
+t crypto     150 crypto.sh
+t backup     200 backup.sh
+t sqlitex    120 sqlitex.sh
+t apkup      180 apkup.sh
+t login      150 login.sh
+t polkit     120 polkit.sh
+t elogind    90 elogind.sh
+t containers 180 containers.sh
+fi
 echo "apps: $npass passed, $nfail failed in $(($(date +%s) - start))s${failed:+:$failed}"
 [ "$arg" = --native ] || { hdiutil detach -quiet -force "$w/mnt" 2>/dev/null; }
 rm -rf "$w"
