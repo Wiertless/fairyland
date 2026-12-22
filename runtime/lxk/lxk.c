@@ -185,6 +185,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_process(nr, r, &h);
 	if (!h) v = sys_net(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
+	if (!h) v = sys_extra(nr, r, &h);
 	if (!h) v = -38;
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
 	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||

@@ -432,7 +432,6 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		lx_stat_out(&st, (void *)A(2));
 		return 0;
 	}
-	case 291: return -38;  // statx: musl falls back to fstatat
 	case 61: return getdents64((int)A(0), (uint8_t *)A(1), A(2));
 	case 78: {  // readlinkat
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
@@ -498,8 +497,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(unlink(hp));
 	}
-	case 38: case 276:  // renameat, renameat2 (flags ignored)
+	case 38: case 276:  // renameat, renameat2 (Linux NOREPLACE 1 / EXCHANGE 2 -> Darwin RENAME_EXCL / RENAME_SWAP)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
+		if (nr == 276 && A(4)) {
+			if ((A(4) & ~3ull) || A(4) == 3) return -22;
+			RET(renamex_np(hp, hp2, A(4) == 1 ? RENAME_EXCL : RENAME_SWAP));
+		}
 		RET(rename(hp, hp2));
 	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; RET(symlink(S(0), hp));
 	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;

@@ -393,6 +393,7 @@ void lx_meminfo(uint64_t *total, uint64_t *avail);
 const char *lx_guest_of_host(const char *host_path);
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
+long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children (reported at exit)
