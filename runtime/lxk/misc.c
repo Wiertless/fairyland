@@ -277,13 +277,16 @@ static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer(int which, const uint64_t *nv, uint64_t *old) {
 	if (which < 0 || which > 2) return -22;
-	if (nv && (nv[1] >= 1000000 || nv[3] >= 1000000)) return -22;
+	uint64_t n[4] = {0}, o[4];  // the guest's memory is not touched with the lock held
+	if (nv) memcpy(n, nv, sizeof n);
+	if (n[1] >= 1000000 || n[3] >= 1000000) return -22;
 	pthread_mutex_lock(&itl);
 	// VIRT: this process's user time (the clock id of pid 0, type VIRT)
 	tm[which].clk = which == T_REAL ? CLK_MONO : which == T_VIRT ? (long)(int)((~0u << 3) | 1) : 2;
-	if (old) { tv_put(old, tm[which].every); tv_put(old + 2, left(which)); }
-	if (nv) arm(which, tv_get(nv + 2) ? timer_now(tm[which].clk) + tv_get(nv + 2) : 0, tv_get(nv));
+	tv_put(o, tm[which].every); tv_put(o + 2, left(which));
+	if (nv) arm(which, tv_get(n + 2) ? timer_now(tm[which].clk) + tv_get(n + 2) : 0, tv_get(n));
 	pthread_mutex_unlock(&itl);
+	if (old) memcpy(old, o, sizeof o);
 	return 0;
 }
 
@@ -323,17 +326,17 @@ static long posix_timer(long nr, const uint64_t *a) {
 	if (a[0] >= NTIMERS - T_POSIX) return -22;
 	int i = (int)a[0] + T_POSIX;
 	long r = 0;
+	uint64_t nv[4] = {0}, o[4] = {0}, *out = nr == 108 ? (uint64_t *)a[1] : nr == 110 ? (uint64_t *)a[3] : NULL;
+	if (nr == 110) memcpy(nv, (const uint64_t *)a[2], sizeof nv);
 	pthread_mutex_lock(&itl);
 	if (!tm[i].used) r = -22;
-	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
+	else if (nr == 108) { ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
 	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
-		const uint64_t *nv = (const uint64_t *)a[2];
-		uint64_t *o = (uint64_t *)a[3];
 		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
 		else {
-			if (o) { ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
+			ts_put(o, tm[i].every); ts_put(o + 2, left(i));
 			uint64_t v = nv[2] * 1000000000u + nv[3];
 			if (tm[i].clk == CLK_MONO || tm[i].clk == CLK_WALL) tm[i].clk = tm[i].rt && (a[1] & 1) ? CLK_WALL : CLK_MONO;
 			if (v && !(a[1] & 1)) v += timer_now(tm[i].clk);  // TIMER_ABSTIME is on the timer's own clock already
@@ -341,6 +344,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 		}
 	}
 	pthread_mutex_unlock(&itl);
+	if (!r && out) memcpy(out, o, sizeof o);
 	return r;
 }
 

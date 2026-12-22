@@ -32,7 +32,9 @@ struct lx_thread {
 	int ss_flags;
 	int saved_mask_valid;       // rt_sigsuspend: mask to put in the next frame's uc_sigmask
 	uint64_t saved_mask;
-	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return
+	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return. 1: doing what the
+	                            // call asks for (a bad guest address then is its EFAULT, signal.c); 2: past that
+	void *held;                 // pthread_mutex_t held while touching guest memory: released if that faults
 	void *host;                 // pthread_t
 	struct lx_thread *next;     // registry (thread.c)
 	struct lx_pt *pt;           // traced (ptrace.c), NULL: not
@@ -741,5 +743,7 @@ void lxk_enter(uint64_t sp, uint64_t pc) __attribute__((noreturn));
 void lxk_resume(const struct lx_regs *r) __attribute__((noreturn));
 void lxk_resume_q(const struct lx_regs *r) __attribute__((noreturn));  // also q0-q31 from LX_REGS_V(r)
 void lx_restore(const void *linux_sigcontext) __attribute__((noreturn));
+#define LX_FRAME 784  // what lxk_entry puts on the lxk stack: struct lx_regs and q0-q31
+void lxk_efault(void);  // where a syscall that touched a bad guest address goes on (sp: its frame)
 extern char lx_asm_begin[], lx_asm_end[], lx_restore_x18[], lx_restore_x18_end[];
 #endif

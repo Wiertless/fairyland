@@ -377,7 +377,9 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 		ssize_t k = 0;
 		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting)) usleep(1000);
 		if (!t || k < (ssize_t)all) e = -12;
+		lx_self()->held = lk;
 		for (size_t i = 0, at = sizeof hd; !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
+		lx_self()->held = NULL;
 		free(t);
 	} else {
 		e = seq_rest(h, v, cnt, 0);

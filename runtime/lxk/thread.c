@@ -153,6 +153,7 @@ static long os_wake(uint64_t a, long n) {
 }
 
 static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt) {
+	(void)atomic_load_explicit((_Atomic uint32_t *)a, memory_order_relaxed);  // EFAULT before the lock is held
 	pthread_mutex_lock(&fx);
 	if (atomic_load((_Atomic uint32_t *)a) != val) { pthread_mutex_unlock(&fx); return -11; }  // EAGAIN
 	struct lx_thread *self = lx_self();
@@ -238,6 +239,7 @@ static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl
 static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl) {
 	if (!os_sync_ok()) return futex_wait_poll(a, val, dl);
 	struct lx_thread *self = lx_self();
+	(void)atomic_load_explicit((_Atomic uint32_t *)a, memory_order_relaxed);
 	pthread_mutex_lock(&fx);
 	if (atomic_load((_Atomic uint32_t *)a) != val) { pthread_mutex_unlock(&fx); return -11; }  // EAGAIN
 	struct waiter w = {.addr = (uint64_t)a, .os = 1, .next = waiters};
@@ -463,6 +465,7 @@ static long sys_clone3(struct lx_regs *r) {  // clone3(struct clone_args *, size
 // Ends a thread other than the main one: off the guest stack, then thread_main finishes.
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
+	t->in_sys = 2;
 	lx_robust_release(t);
 	if (t->pt && !atomic_load(&lx_exiting)) lx_pt_thread_gone(t, atomic_load(&last_exit));  // (else the process's end tells)
 	free(t->pt);
@@ -540,7 +543,7 @@ void lx_check_exiting(struct lx_thread *t) {
 // not get to lx_check_exiting by itself. Runs on the thread's lxk stack.
 void lx_thread_leave(void) {
 	struct lx_thread *t = lx_self();
-	t->in_sys = 1;
+	t->in_sys = 2;
 	lx_check_exiting(t);
 	abort();
 }

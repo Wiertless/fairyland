@@ -35,6 +35,7 @@ void lxk_set_status(int s) { status = s; }
 // The first exit_group's status wins (as on Linux): a thread's exit_group that got in first keeps its status. The
 // main thread's own exit also wins over another thread's execve still waiting for it (LX_EXECING).
 void lxk_exit_main(int s) {
+	if (lx_self()) lx_self()->in_sys = 2;
 	if (s != INT_MIN && atomic_exchange(&lx_exiting, 1) != 1) status = s;
 	atomic_store(&lx_main_leaving, 1);
 	siglongjmp(done, 1);
@@ -86,7 +87,7 @@ __asm__(
 	"  stp q24, q25, [x9, #384]\n  stp q26, q27, [x9, #416]\n  stp q28, q29, [x9, #448]\n  stp q30, q31, [x9, #480]\n"
 	"  mov sp, x16\n  mov x0, sp\n  mov x29, sp\n"
 	"  bl _lxk_syscall\n"
-	"  str x0, [sp, #0]\n"
+	"1:\n  str x0, [sp, #0]\n"
 	"  add x9, sp, #272\n"
 	"  ldp q0, q1, [x9, #0]\n  ldp q2, q3, [x9, #32]\n  ldp q4, q5, [x9, #64]\n  ldp q6, q7, [x9, #96]\n"
 	"  ldp q8, q9, [x9, #128]\n  ldp q10, q11, [x9, #160]\n  ldp q12, q13, [x9, #192]\n  ldp q14, q15, [x9, #224]\n"
@@ -101,6 +102,7 @@ __asm__(
 	"  ldp x19, x20, [sp, #152]\n  ldp x21, x22, [sp, #168]\n  ldp x23, x24, [sp, #184]\n"
 	"  ldp x25, x26, [sp, #200]\n  ldp x27, x28, [sp, #216]\n  ldr x29, [sp, #232]\n"
 	"  mov sp, x16\n  ret\n"
+	".globl _lxk_efault\n_lxk_efault:\n  mov x0, sp\n  mov x29, sp\n  bl _lxk_efault_return\n  b 1b\n"
 	".globl _lxk_enter\n_lxk_enter:\n  mov sp, x0\n  mov x16, x1\n"
 	"  mov x0, #0\n  mov x1, #0\n  mov x2, #0\n  mov x3, #0\n  mov x29, #0\n  mov x30, #0\n  br x16\n"
 	".globl _lxk_resume_q\n_lxk_resume_q:\n  add x1, x0, #272\n"
@@ -138,7 +140,7 @@ __asm__(
 	"  ldr x18, [x18, #264]\n  br x18\n"
 	".globl _lx_restore_x18_end\n_lx_restore_x18_end:\n"
 	".globl _lx_asm_end\n_lx_asm_end:\n");
-_Static_assert(sizeof(struct lx_regs) + 512 == 784, "FRAME");
+_Static_assert(sizeof(struct lx_regs) + 512 == LX_FRAME && LX_FRAME == 784, "FRAME");
 
 static const char *NAMES[] = {
 	[17] = "getcwd", [23] = "dup", [24] = "dup3", [25] = "fcntl", [29] = "ioctl", [34] = "mkdirat", [35] = "unlinkat",
@@ -154,6 +156,8 @@ static const char *NAMES[] = {
 	[220] = "clone", [221] = "execve", [222] = "mmap", [226] = "mprotect", [233] = "madvise", [260] = "wait4",
 	[261] = "prlimit64", [278] = "getrandom", [291] = "statx",
 };
+
+static long finish(struct lx_thread *t, struct lx_regs *r, long nr, long v, int h);
 
 long lxk_syscall(struct lx_regs *r) {
 	long nr = (long)r->x[8], v;
@@ -191,6 +195,21 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_extra(nr, r, &h);
 	if (!h) v = sys_extra2(nr, r, &h);
 	if (!h) v = -38;
+	return finish(t, r, nr, v, h);
+}
+
+// signal.c: the call read or wrote guest memory that is not there
+long lxk_efault_return(struct lx_regs *r) {
+	struct lx_thread *t = lx_self();
+	if (t->held) pthread_mutex_unlock(t->held);
+	t->held = NULL;
+	lx_perm_real_ids(0), lx_perm_off(0);
+	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }  // epoll_pwait, ppoll
+	return finish(t, r, (long)r->x[8], -14, 1);
+}
+
+static long finish(struct lx_thread *t, struct lx_regs *r, long nr, long v, int h) {
+	t->in_sys = 2;
 	if (v == -11 && (nr == 64 || nr == 66 || nr == 206 || nr == 211)) lx_aio_full((int)r->x[0]);  // O_ASYNC: POLL_OUT
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
 	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||

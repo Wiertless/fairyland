@@ -147,6 +147,7 @@ static void drop(char *file, char *execfn, char **av, char **ev) { free(file); f
 
 // Main thread, lx_exiting == LX_EXECING: ends the others, then the new image.
 void lx_exec_take(struct lx_thread *t) {
+	t->in_sys = 2;
 	atomic_store(&lx_main_leaving, 1);
 	if (lx_threads_join(1000)) {
 		LOG("[lxk] execve %s: a thread did not end", req.file);

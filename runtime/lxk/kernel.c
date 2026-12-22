@@ -1359,7 +1359,6 @@ long lk_setinfo(int what, const void *data, size_t len) {
 int lk_newconn(void) { struct kmsg m = {.type = K_NEWCONN}; int fd; request(&m, &fd); return fd; }
 
 long lk_tty(int id, unsigned long req, void *arg, size_t len) {
-	if (is_server) return lx_tty_ioctl_local(id, req, arg, lx_getpid());
 	struct kmsg m = {.type = K_TTY, .a = (int64_t)req, .b = id};
 	if (len > sizeof m.d) return -22;
 	memcpy(m.d, arg, len);

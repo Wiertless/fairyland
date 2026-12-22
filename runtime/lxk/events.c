@@ -236,6 +236,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 		if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
 	}
 	struct kevent kev[64];
+	struct lx_thread *self = lx_self();
 	int m = 0;
 	for (int block = 1;;) {  // after the first batch, poll for the rest without blocking
 		int want = max - m < 64 ? max - m : 64;
@@ -253,6 +254,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			return lx_err(errno);
 		}
 		pthread_mutex_lock(&eplock);
+		self->held = &eplock;  // out is the guest's
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident, eof = (kev[i].flags & EV_EOF) != 0;
 			struct reg *g = find_reg(ep, fd);
@@ -282,6 +284,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 				}
 			}
 		}
+		self->held = NULL;
 		pthread_mutex_unlock(&eplock);
 		if (m == max) break;
 		if (n < want) {
@@ -759,14 +762,15 @@ static struct sigfd *sigfd_of(int host) {  // caller holds lock
 }
 
 static long signalfd_(int g, const uint64_t *mask, int flags) {
+	uint64_t m = *mask;
 	if (g >= 0) {  // update the mask of an existing one
 		pthread_mutex_lock(&lock);
 		struct sigfd *s = sigfd_of(lx_fd_host(g));
-		if (s) s->mask = *mask, watch(s);
+		if (s) s->mask = m, watch(s);
 		pthread_mutex_unlock(&lock);
 		return s ? g : -22;
 	}
-	long h = sigfd_new(*mask);
+	long h = sigfd_new(m);
 	if (h < 0) return h;
 	if (flags & 04000) fcntl((int)h, F_SETFL, O_NONBLOCK);
 	return lx_fd_install((int)h, 0, -1, (flags & 02000000) != 0, LX_DEV_SIGNALFD);
