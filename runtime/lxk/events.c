@@ -124,6 +124,48 @@ static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev) {
 	return rc;
 }
 
+// Which directions of socket h are over: 1 reading (the peer shut or closed), 2 writing
+int lx_sock_shut(int h) {
+	int kq = kqueue(), r = 0;
+	if (kq < 0) return 0;
+	struct kevent ch[2], out[2];
+	EV_SET(&ch[0], h, EVFILT_READ, EV_ADD, 0, 0, NULL);
+	EV_SET(&ch[1], h, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+	static const struct timespec zero;
+	int n = kevent(kq, ch, 2, out, 2, &zero);
+	for (int i = 0; i < n; i++) if (out[i].flags & EV_EOF) r |= out[i].filter == EVFILT_READ ? 1 : 2;
+	close(kq);
+	return r;
+}
+
+// Darwin's poll says HUP when either direction is over, Linux only when both are (a half-closed connection reads
+// the end, POLLRDHUP, and still writes). Also drops the news of a unix datagram peer's end, which Linux has not.
+short lx_poll_fix(int h, short events, short re) {
+	if (!(re & (POLLIN | POLLHUP | POLLERR))) return re;
+	int n = 0, ty = 0;
+	socklen_t tl = sizeof ty;
+	if (!(re & POLLHUP)) {
+		if (ioctl(h, FIONREAD, &n) || n || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_DGRAM) return re;
+		int err = 0;
+		tl = sizeof err;
+		struct sockaddr_storage ss;
+		socklen_t sl = sizeof ss;
+		if (getsockname(h, (struct sockaddr *)&ss, &sl) || ss.ss_family != AF_UNIX) return re;
+		if (getsockopt(h, SOL_SOCKET, SO_ERROR, &err, &tl) || err != ECONNRESET) return re;
+		lx_dgram_reset(h);
+		return (short)(re & ~(POLLIN | POLLERR));
+	}
+	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM) return re;  // pipes and ttys: as they are
+	int shut = lx_sock_shut(h);
+	if (shut != 3) re = (short)(re & ~POLLHUP);
+	if (shut & 1) re |= (short)(events & (POLLIN | 0x2000 /* POLLRDHUP */));
+	if (!(shut & 2) && (events & POLLOUT)) {
+		struct pollfd p = {.fd = h, .events = POLLOUT};
+		if (poll(&p, 1, 0) > 0) re |= (short)(p.revents & POLLOUT);  // Darwin's HUP had taken it
+	}
+	return re;
+}
+
 // One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
 static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
@@ -153,12 +195,12 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 			int sock = eof && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
 			uint32_t e;
 			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
-			// OUT|ERR; a socket whose peer closed is IN|RDHUP|HUP (shortcut: also after a mere shutdown(SHUT_WR),
-			// where Linux gives no HUP: kqueue's EV_EOF does not tell the two apart).
+			// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
+			uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
 			if (kev[i].filter == EVFILT_READ)
 				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
-				    (eof ? EPOLLHUP | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
-			else e = EPOLLOUT | (eof ? (sock ? EPOLLHUP : EPOLLERR) : 0);
+				    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
+			else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
 			e &= g->events | EPOLLHUP | EPOLLERR;  // HUP and ERR are always reported
 			if (!e) continue;
 			int j = 0;

@@ -222,6 +222,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled);
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
 int lx_seq_next(int host);
 int lx_dgram_reset(int host);
+int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing
+short lx_poll_fix(int host, short events, short revents);  // events.c: poll() results as Linux gives them
 void lx_net_resolv_conf(void);
 int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
 // netlink.c

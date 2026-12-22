@@ -74,7 +74,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 165 | getrusage | a thread's time all as user time | time, make | low |
 | 167 | prctl | name, dumpable, no_new_privs, keepcaps, pdeathsig, subreaper, capability bounding set; others EINVAL | daemons, Chromium | mid |
 | 179 | sysinfo | uptime and memory; load and process count 0 | uptime, monitors | low |
-| 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); only SCM_RIGHTS and SCM_CREDENTIALS control messages; datagram SCM_CREDENTIALS name the connected peer; some options accepted without effect | Chromium IPC, D-Bus, ping | mid (IP_PKTINFO) |
+| 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |
 | 214 | brk | never grows; allocators use mmap | musl mallocng | none |
 | 222-233, 284 | memory | no anonymous PROT_EXEC (JIT mode aside); mlock and most madvise are no-ops; mincore says all resident | JITs, databases | (design) |
 | 220, 435 | clone, clone3 | threads, fork, vfork; no CLONE_VM without CLONE_THREAD or CLONE_VFORK; CLONE_INTO_CGROUP and newer flags EINVAL | libc | low |

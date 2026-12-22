@@ -600,7 +600,11 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		put_left(a[2], dl, !v);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
-		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
+		for (nfds_t i = 0; i < n; i++) {
+			short re = hp[i].fd >= 0 && hp[i].revents ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
+			if (!re && hp[i].revents) v--;
+			g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : re;
+		}
 		return v;
 	}
 	case 283: case 293: return -38;  // membarrier, rseq

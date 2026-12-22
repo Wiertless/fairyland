@@ -1,8 +1,10 @@
 // Sockets: Linux socket syscalls on host (Darwin) sockets. Translated: address families and sockaddr layout
 // (Linux has no sa_len; AF_INET6 is 10 vs 30; unix paths live under the guest root), SOCK_* type flags, MSG_*
 // flags, msghdr and cmsg layout (SCM_RIGHTS fds go through the guest fd table), and socket option numbers.
+#define __APPLE_USE_RFC_3542  // IPV6_RECVPKTINFO and friends
 #include "lxk.h"
 #include <errno.h>
+#include <net/if.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -31,6 +33,9 @@
 #define L_MSG_CMSG_CLOEXEC 0x40000000
 
 #define A(i) (r->x[i])
+
+static void kept_forget(int h);
+static int cut_off(int h);
 
 // ---- sockaddr ----
 
@@ -235,6 +240,7 @@ static int is_icmp(int h) {
 }
 
 static long install(int h, long lflags, int kind) {
+	kept_forget(h);
 	if (lflags & L_SOCK_NONBLOCK) fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
 	int one = 1;
 	setsockopt(h, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // lxk raises the guest's SIGPIPE itself
@@ -437,73 +443,281 @@ static long dgram_send(int h, const struct msghdr *m, long lflags) {
 }
 
 // ---- socket options ----
+// Real where Darwin has the thing; kept (set succeeds and is told back, nothing changes) where it only tunes; else
+// ENOPROTOOPT, as a kernel without the feature. Darwin answers booleans with the option's bit, Linux with 1.
 
-enum { OPT_NONE, OPT_INT, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_IGNORE, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED, OPT_PASSCRED };
-struct opt { int level, name, kind; };
+enum { OPT_NONE, OPT_INT, OPT_BOOL, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_KEPT, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED,
+       OPT_PASSCRED };
+struct opt { int level, name, kind, def; };
 
 static struct opt opt_of(long level, long name) {
+#define O(l, n, k) return (struct opt){l, n, k, 0}
+#define KEPT(d) return (struct opt){0, 0, OPT_KEPT, d}
 	switch (level) {
 	case L_SOL_SOCKET:
 		switch (name) {
-		case 1: return (struct opt){SOL_SOCKET, SO_DEBUG, OPT_INT};
-		case 2: return (struct opt){SOL_SOCKET, SO_REUSEADDR, OPT_INT};
-		case 3: return (struct opt){SOL_SOCKET, SO_TYPE, OPT_INT};
-		case 4: return (struct opt){SOL_SOCKET, SO_ERROR, OPT_ERROR};
-		case 5: return (struct opt){SOL_SOCKET, SO_DONTROUTE, OPT_INT};
-		case 6: return (struct opt){SOL_SOCKET, SO_BROADCAST, OPT_INT};
-		case 7: case 32: return (struct opt){SOL_SOCKET, SO_SNDBUF, OPT_INT};
-		case 8: case 33: return (struct opt){SOL_SOCKET, SO_RCVBUF, OPT_INT};
-		case 9: return (struct opt){SOL_SOCKET, SO_KEEPALIVE, OPT_INT};
-		case 10: return (struct opt){SOL_SOCKET, SO_OOBINLINE, OPT_INT};
-		case 13: return (struct opt){SOL_SOCKET, SO_LINGER_SEC, OPT_LINGER};
-		case 15: return (struct opt){SOL_SOCKET, SO_REUSEPORT, OPT_INT};
-		case 16: return (struct opt){0, 0, OPT_PASSCRED};
-		case 17: return (struct opt){0, 0, OPT_PEERCRED};
-		case 18: return (struct opt){SOL_SOCKET, SO_RCVLOWAT, OPT_INT};
-				case 20: return (struct opt){SOL_SOCKET, SO_RCVTIMEO, OPT_TV};
-		case 21: return (struct opt){SOL_SOCKET, SO_SNDTIMEO, OPT_TV};
-		case 30: return (struct opt){SOL_SOCKET, SO_ACCEPTCONN, OPT_INT};
-		case 38: return (struct opt){0, 0, OPT_PROTOCOL};
-		case 39: return (struct opt){0, 0, OPT_DOMAIN};
-		case 11: case 12: case 14: return (struct opt){0, 0, OPT_IGNORE};  // NO_CHECK PRIORITY BSDCOMPAT
+		case 1: O(SOL_SOCKET, SO_DEBUG, OPT_BOOL);
+		case 2: O(SOL_SOCKET, SO_REUSEADDR, OPT_BOOL);
+		case 3: O(SOL_SOCKET, SO_TYPE, OPT_INT);
+		case 4: O(SOL_SOCKET, SO_ERROR, OPT_ERROR);
+		case 5: O(SOL_SOCKET, SO_DONTROUTE, OPT_BOOL);
+		case 6: O(SOL_SOCKET, SO_BROADCAST, OPT_BOOL);
+		case 7: case 32: O(SOL_SOCKET, SO_SNDBUF, OPT_INT);
+		case 8: case 33: O(SOL_SOCKET, SO_RCVBUF, OPT_INT);
+		case 9: O(SOL_SOCKET, SO_KEEPALIVE, OPT_BOOL);
+		case 10: O(SOL_SOCKET, SO_OOBINLINE, OPT_BOOL);
+		case 13: O(SOL_SOCKET, SO_LINGER_SEC, OPT_LINGER);
+		case 15: O(SOL_SOCKET, SO_REUSEPORT, OPT_BOOL);
+		case 16: O(0, 0, OPT_PASSCRED);
+		case 17: O(0, 0, OPT_PEERCRED);
+		case 18: O(SOL_SOCKET, SO_RCVLOWAT, OPT_INT);
+		case 20: O(SOL_SOCKET, SO_RCVTIMEO, OPT_TV);
+		case 21: O(SOL_SOCKET, SO_SNDTIMEO, OPT_TV);
+		case 30: O(SOL_SOCKET, SO_ACCEPTCONN, OPT_BOOL);
+		case 38: O(0, 0, OPT_PROTOCOL);
+		case 39: O(0, 0, OPT_DOMAIN);
+		case 49: KEPT(-1);  // INCOMING_CPU: unknown
+		case 11: case 12: case 14: case 36: case 40: KEPT(0);  // NO_CHECK PRIORITY BSDCOMPAT MARK RXQ_OVFL
 		}
 		break;
 	case IPPROTO_IP:
 		switch (name) {
-		case 1: return (struct opt){IPPROTO_IP, IP_TOS, OPT_INT};
-		case 2: return (struct opt){IPPROTO_IP, IP_TTL, OPT_INT};
-		case 3: return (struct opt){IPPROTO_IP, IP_HDRINCL, OPT_INT};
-		// shortcut: accepted, no effect (IP-level control messages aren't translated); ping asks, then lives without
-		case 7: case 12: return (struct opt){0, 0, OPT_IGNORE};  // IP_RETOPTS, IP_RECVTTL
-		case 33: return (struct opt){IPPROTO_IP, IP_MULTICAST_TTL, OPT_INT};
-		case 34: return (struct opt){IPPROTO_IP, IP_MULTICAST_LOOP, OPT_INT};
-		case 10: case 11: return (struct opt){0, 0, OPT_IGNORE};  // MTU_DISCOVER, RECVERR
+		case 1: O(IPPROTO_IP, IP_TOS, OPT_INT);
+		case 2: O(IPPROTO_IP, IP_TTL, OPT_INT);
+		case 3: O(IPPROTO_IP, IP_HDRINCL, OPT_BOOL);
+		case 8: O(IPPROTO_IP, IP_PKTINFO, OPT_BOOL);
+		case 12: O(IPPROTO_IP, IP_RECVTTL, OPT_BOOL);
+		case 13: O(IPPROTO_IP, IP_RECVTOS, OPT_BOOL);
+		case 33: O(IPPROTO_IP, IP_MULTICAST_TTL, OPT_INT);
+		case 34: O(IPPROTO_IP, IP_MULTICAST_LOOP, OPT_BOOL);
+		case 49: KEPT(1);  // MULTICAST_ALL
+		// shortcut: RECVERR keeps no error queue (MSG_ERRQUEUE finds it empty); errors come as SO_ERROR
+		case 6: case 7: case 11: case 15: KEPT(0);  // RECVOPTS RETOPTS RECVERR FREEBIND
 		}
 		break;
 	case IPPROTO_IPV6:
 		switch (name) {
-		case 26: return (struct opt){IPPROTO_IPV6, IPV6_V6ONLY, OPT_INT};
-		case 16: return (struct opt){IPPROTO_IPV6, IPV6_UNICAST_HOPS, OPT_INT};
-		case 18: return (struct opt){IPPROTO_IPV6, IPV6_MULTICAST_HOPS, OPT_INT};
-		case 19: return (struct opt){IPPROTO_IPV6, IPV6_MULTICAST_LOOP, OPT_INT};
-		case 67: return (struct opt){IPPROTO_IPV6, IPV6_TCLASS, OPT_INT};
-		case 23: case 25: return (struct opt){0, 0, OPT_IGNORE};  // MTU_DISCOVER, RECVERR
+		case 26: O(IPPROTO_IPV6, IPV6_V6ONLY, OPT_BOOL);
+		case 16: O(IPPROTO_IPV6, IPV6_UNICAST_HOPS, OPT_INT);
+		case 17: O(IPPROTO_IPV6, IPV6_MULTICAST_IF, OPT_INT);
+		case 18: O(IPPROTO_IPV6, IPV6_MULTICAST_HOPS, OPT_INT);
+		case 19: O(IPPROTO_IPV6, IPV6_MULTICAST_LOOP, OPT_BOOL);
+		case 49: O(IPPROTO_IPV6, IPV6_RECVPKTINFO, OPT_BOOL);
+		case 51: O(IPPROTO_IPV6, IPV6_RECVHOPLIMIT, OPT_BOOL);
+		case 66: O(IPPROTO_IPV6, IPV6_RECVTCLASS, OPT_BOOL);
+		case 67: O(IPPROTO_IPV6, IPV6_TCLASS, OPT_INT);
+		case 25: case 29: KEPT(0);  // RECVERR MULTICAST_ALL
 		}
 		break;
 	case IPPROTO_TCP:
 		switch (name) {
-		case 1: return (struct opt){IPPROTO_TCP, TCP_NODELAY, OPT_INT};
-		case 2: return (struct opt){IPPROTO_TCP, TCP_MAXSEG, OPT_INT};
-		case 3: return (struct opt){IPPROTO_TCP, TCP_NOPUSH, OPT_INT};  // TCP_CORK
-		case 4: return (struct opt){IPPROTO_TCP, TCP_KEEPALIVE, OPT_INT};  // TCP_KEEPIDLE
-		case 5: return (struct opt){IPPROTO_TCP, TCP_KEEPINTVL, OPT_INT};
-		case 6: return (struct opt){IPPROTO_TCP, TCP_KEEPCNT, OPT_INT};
-		case 25: return (struct opt){IPPROTO_TCP, TCP_NOTSENT_LOWAT, OPT_INT};
-		case 9: case 12: case 13: case 18: return (struct opt){0, 0, OPT_IGNORE};  // DEFER_ACCEPT QUICKACK CONGESTION USER_TIMEOUT
+		case 1: O(IPPROTO_TCP, TCP_NODELAY, OPT_BOOL);
+		case 2: O(IPPROTO_TCP, TCP_MAXSEG, OPT_INT);
+		case 3: O(IPPROTO_TCP, TCP_NOPUSH, OPT_BOOL);  // TCP_CORK
+		case 4: O(IPPROTO_TCP, TCP_KEEPALIVE, OPT_INT);  // TCP_KEEPIDLE
+		case 5: O(IPPROTO_TCP, TCP_KEEPINTVL, OPT_INT);
+		case 6: O(IPPROTO_TCP, TCP_KEEPCNT, OPT_INT);
+		case 25: O(IPPROTO_TCP, TCP_NOTSENT_LOWAT, OPT_INT);
+		case 12: KEPT(1);  // QUICKACK
+		case 7: case 8: case 9: case 10: KEPT(0);  // SYNCNT LINGER2 DEFER_ACCEPT WINDOW_CLAMP
 		}
 		break;
 	}
-	return (struct opt){0, 0, OPT_NONE};
+	return (struct opt){0, 0, OPT_NONE, 0};
+#undef O
+#undef KEPT
+}
+
+// shortcut: kept options are this process's (a fork child or a received socket reads the default)
+static struct { int h, level, name, val; } kept[64];
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static void keep(int h, int level, int name, int val) {
+	static unsigned next;
+	pthread_mutex_lock(&kept_lock);
+	int i = 0;
+	while (i < 64 && !(kept[i].h == h + 1 && kept[i].level == level && kept[i].name == name)) i++;
+	if (i == 64) i = (int)(next++ % 64);
+	kept[i].h = h + 1, kept[i].level = level, kept[i].name = name, kept[i].val = val;
+	pthread_mutex_unlock(&kept_lock);
+}
+static int kept_of(int h, int level, int name, int def) {
+	pthread_mutex_lock(&kept_lock);
+	for (int i = 0; i < 64; i++) if (kept[i].h == h + 1 && kept[i].level == level && kept[i].name == name) def = kept[i].val;
+	pthread_mutex_unlock(&kept_lock);
+	return def;
+}
+static void kept_forget(int h) {  // a new socket got this host fd
+	pthread_mutex_lock(&kept_lock);
+	for (int i = 0; i < 64; i++) if (kept[i].h == h + 1) kept[i].h = 0;
+	pthread_mutex_unlock(&kept_lock);
+}
+
+static int put_opt(void *val, uint32_t *lenp, const void *v, uint32_t n) {
+	memcpy(val, v, *lenp < n ? *lenp : n);
+	*lenp = *lenp < n ? *lenp : n;
+	return 0;
+}
+static int is_v6(int h) {
+	struct sockaddr_storage ss;
+	socklen_t sl = sizeof ss;
+	return !getsockname(h, (struct sockaddr *)&ss, &sl) && ss.ss_family == AF_INET6;
+}
+
+// struct tcp_info (its first 104 bytes) from Darwin's tcp_connection_info
+static long tcp_info_(int h, void *val, uint32_t *lenp) {
+	struct tcp_connection_info ci;
+	socklen_t l = sizeof ci;
+	if (getsockopt(h, IPPROTO_TCP, TCP_CONNECTION_INFO, &ci, &l)) return lx_err(errno);
+	static const uint8_t state[] = {7, 10, 2, 3, 1, 8, 4, 11, 9, 5, 6};  // TCPS_* -> TCP_*
+	struct { uint8_t state, ca, retrans_, probes, backoff, options, wscale, flags; uint32_t v[24]; } t = {0};
+	t.state = ci.tcpi_state < sizeof state ? state[ci.tcpi_state] : 0;
+	t.wscale = (uint8_t)((ci.tcpi_snd_wscale & 15) | ci.tcpi_rcv_wscale << 4);
+	t.v[0] = ci.tcpi_rto * 1000;              // rto, us
+	t.v[2] = t.v[3] = ci.tcpi_maxseg;         // snd_mss, rcv_mss
+	t.v[13] = 1500;                           // pmtu
+	t.v[15] = ci.tcpi_srtt * 1000;            // rtt, us
+	t.v[16] = ci.tcpi_rttvar * 1000;
+	t.v[17] = ci.tcpi_snd_ssthresh;
+	t.v[18] = ci.tcpi_maxseg ? ci.tcpi_snd_cwnd / ci.tcpi_maxseg : 0;  // segments
+	t.v[19] = ci.tcpi_maxseg;                 // advmss
+	t.v[20] = 3;                              // reordering
+	t.v[22] = ci.tcpi_rcv_wnd;                // rcv_space
+	t.v[23] = (uint32_t)ci.tcpi_txretransmitpackets;
+	_Static_assert(sizeof t == 104, "tcp_info");
+	return put_opt(val, lenp, &t, sizeof t);
+}
+
+// Linux's struct group_req / group_source_req and ip_mreqn, to Darwin's
+static long multicast(int h, long level, long name, const uint8_t *v, uint32_t len) {
+	if (level == IPPROTO_IPV6 && (name == 20 || name == 21)) {  // struct ipv6_mreq: the same
+		if (len < 20) return -22;
+		return setsockopt(h, IPPROTO_IPV6, name == 20 ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, v, 20) ? lx_err(errno) : 0;
+	}
+	if (name == 42 || name == 45) {  // MCAST_JOIN_GROUP, LEAVE: {u32 interface, pad, sockaddr_storage}
+		struct group_req g = {0};
+		struct haddr a;
+		if (len < 8 + 128) return -22;
+		memcpy(&g.gr_interface, v, 4);
+		long e = sa_in(v + 8, 128, &a, 0);
+		if (e) return e;
+		memcpy(&g.gr_group, &a.ss, a.len);
+		return setsockopt(h, (int)level, name == 42 ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &g, sizeof g) ? lx_err(errno) : 0;
+	}
+	if (name == 46 || name == 47) {  // ..._SOURCE_GROUP: the source after the group
+		struct group_source_req g = {0};
+		struct haddr a, src;
+		if (len < 8 + 256) return -22;
+		memcpy(&g.gsr_interface, v, 4);
+		long e = sa_in(v + 8, 128, &a, 0);
+		if (!e) e = sa_in(v + 136, 128, &src, 0);
+		if (e) return e;
+		memcpy(&g.gsr_group, &a.ss, a.len);
+		memcpy(&g.gsr_source, &src.ss, src.len);
+		return setsockopt(h, (int)level, name == 46 ? MCAST_JOIN_SOURCE_GROUP : MCAST_LEAVE_SOURCE_GROUP, &g, sizeof g) ? lx_err(errno) : 0;
+	}
+	if (level != IPPROTO_IP) return -92;
+	uint32_t w[3] = {0};
+	if (len < 4) return -22;
+	memcpy(w, v, len < 12 ? len : 12);
+	if (name == 32) {  // IP_MULTICAST_IF: in_addr, ip_mreq or ip_mreqn
+		if (len >= 12 && w[2]) return setsockopt(h, IPPROTO_IP, IP_MULTICAST_IFINDEX, &w[2], 4) ? lx_err(errno) : 0;
+		struct in_addr ia = {w[len >= 8]};
+		return setsockopt(h, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia) ? lx_err(errno) : 0;
+	}
+	if (len < 8) return -22;
+	if (name == 39 || name == 40) {  // ADD/DROP_SOURCE_MEMBERSHIP: {group, interface, source}; Darwin swaps the last two
+		struct ip_mreq_source m = {.imr_multiaddr = {w[0]}, .imr_interface = {w[1]}, .imr_sourceaddr = {w[2]}};
+		if (len < 12) return -22;
+		return setsockopt(h, IPPROTO_IP, name == 39 ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP, &m, sizeof m) ? lx_err(errno) : 0;
+	}
+	if (len >= 12 && w[2]) {  // by interface index
+		struct group_req g = {.gr_interface = w[2]};
+		struct sockaddr_in *s = (struct sockaddr_in *)&g.gr_group;
+		s->sin_len = sizeof *s, s->sin_family = AF_INET, s->sin_addr.s_addr = w[0];
+		return setsockopt(h, IPPROTO_IP, name == 35 ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP, &g, sizeof g) ? lx_err(errno) : 0;
+	}
+	return setsockopt(h, IPPROTO_IP, name == 35 ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, w, 8) ? lx_err(errno) : 0;
+}
+
+static int is_multicast_opt(long level, long name) {
+	if (level == IPPROTO_IPV6) return name == 20 || name == 21 || (name >= 42 && name <= 47);
+	return level == IPPROTO_IP && (name == 32 || name == 35 || name == 36 || name == 39 || name == 40 || name == 42 ||
+	                               name == 45 || name == 46 || name == 47);
+}
+
+// Options that are not one Darwin option with the same value. -> 1: handled, *r is the result
+static int opt_special(int set, int h, long level, long name, void *val, uint32_t *lenp, long *r) {
+	uint32_t len = *lenp;
+	int iv = 0;
+	socklen_t il = sizeof iv;
+	if (set) memcpy(&iv, val, len < 4 ? len : 4);
+	*r = 0;
+#define GET_INT(x) do { int x_ = (x); *r = put_opt(val, lenp, &x_, 4); } while (0)
+	if (level == L_SOL_SOCKET && (name == 29 || name == 35)) {  // SO_TIMESTAMP, SO_TIMESTAMPNS
+		// the host's monotonic timestamp, dropped on receive, marks a socket that wants nanoseconds
+		int ts = 0, mono = 0;
+		if (set) {
+			ts = iv != 0, mono = ts && name == 35;
+			if (setsockopt(h, SOL_SOCKET, SO_TIMESTAMP, &ts, sizeof ts) || setsockopt(h, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, &mono, sizeof mono))
+				*r = lx_err(errno);
+		} else {
+			socklen_t ml = sizeof mono;
+			if (getsockopt(h, SOL_SOCKET, SO_TIMESTAMP, &ts, &il) || getsockopt(h, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, &mono, &ml)) *r = lx_err(errno);
+			else GET_INT(ts && (name == 35) == !!mono);
+		}
+		return 1;
+	}
+	if (level == L_SOL_SOCKET && (name == 25 || name == 62)) {  // SO_BINDTODEVICE, SO_BINDTOIFINDEX
+		int v6 = is_v6(h), lv = v6 ? IPPROTO_IPV6 : IPPROTO_IP, on = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+		unsigned idx = 0;
+		il = sizeof idx;
+		getsockopt(h, lv, on, &idx, &il);
+		char n[IF_NAMESIZE] = {0};
+		if (!set) {
+			if (name == 62) GET_INT((int)idx);
+			else if (!idx || !if_indextoname(idx, n)) *lenp = 0;
+			else if (len < IF_NAMESIZE) *r = -22;
+			else *r = put_opt(val, lenp, n, (uint32_t)strlen(n) + 1);
+			return 1;
+		}
+		if (idx && !lx_privileged()) { *r = -1; return 1; }
+		if (name == 62) idx = (unsigned)iv;
+		else {
+			memcpy(n, val, len < IF_NAMESIZE - 1 ? len : IF_NAMESIZE - 1);
+			idx = *n ? if_nametoindex(n) : 0;
+			if (*n && !idx) { *r = -19; return 1; }
+		}
+		if (setsockopt(h, lv, on, &idx, sizeof idx)) *r = lx_err(errno);
+		if (v6) setsockopt(h, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof idx);  // its mapped IPv4 too, if it takes it
+		return 1;
+	}
+	if ((level == IPPROTO_IP && name == 10) || (level == IPPROTO_IPV6 && name == 23)) {  // MTU_DISCOVER
+		if (set) {
+			int df = iv == 2 || iv == 3;  // DO, PROBE
+			if (iv < 0 || iv > 5) *r = -22;
+			else if (setsockopt(h, (int)level, level == IPPROTO_IP ? IP_DONTFRAG : IPV6_DONTFRAG, &df, sizeof df)) *r = lx_err(errno);
+			else keep(h, (int)level, (int)name, iv);
+		} else GET_INT(kept_of(h, (int)level, (int)name, 1));
+		return 1;
+	}
+	if (level == IPPROTO_TCP && name == 18) {  // TCP_USER_TIMEOUT, ms. Darwin's is in seconds
+		if (set) {
+			int s = iv / 1000 + (iv % 1000 != 0);
+			if (iv < 0) *r = -22;
+			else if (setsockopt(h, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &s, sizeof s) && !cut_off(h)) *r = lx_err(errno);
+			else keep(h, IPPROTO_TCP, 18, iv);
+		} else GET_INT(kept_of(h, IPPROTO_TCP, 18, 0));
+		return 1;
+	}
+	if (level == IPPROTO_TCP && name == 13) {  // TCP_CONGESTION: there is the host's, under Linux's usual name
+		if (!set) *r = put_opt(val, lenp, "cubic\0\0\0\0\0\0\0\0\0\0\0", 16);
+		else if (!((len >= 5 && !strncmp(val, "cubic", len)) || (len >= 4 && !strncmp(val, "reno", len)))) *r = -2;
+		return 1;
+	}
+	if (level == IPPROTO_TCP && name == 11 && !set) { *r = tcp_info_(h, val, lenp); return 1; }
+	if (set && is_multicast_opt(level, name)) { *r = multicast(h, level, name, val, len); return 1; }
+	return 0;
+#undef GET_INT
 }
 
 // The kernel id of a unix socket (own: 0, the connected peer's: 1), from Darwin's PROC_PIDFDSOCKETINFO. On iOS
@@ -584,6 +798,7 @@ static void peercred_of(int h, int32_t cred[3]) {
 
 static long getsockopt_(int h, int kind, long level, long name, void *val, uint32_t *lenp) {
 	struct opt o = opt_of(level, name);
+	long sr;
 	if (!lenp) return -14;
 	if (level == L_SOL_SOCKET && ((name == 3 && kind == LX_DEV_SEQPACKET) || name == 19)) {  // SO_TYPE; SNDLOWAT is 1
 		int iv1 = name == 3 ? 5 : 1;
@@ -593,10 +808,14 @@ static long getsockopt_(int h, int kind, long level, long name, void *val, uint3
 	}
 	int iv = 0;
 	socklen_t l = sizeof iv;
+	if (opt_special(0, h, level, name, val, lenp, &sr)) return sr;
 	switch (o.kind) {
 	case OPT_NONE: return -92;
-	case OPT_IGNORE: iv = 0; break;
-	case OPT_INT: if (getsockopt(h, o.level, o.name, &iv, &l)) return lx_err(errno); break;
+	case OPT_KEPT: iv = kept_of(h, (int)level, (int)name, o.def); break;
+	case OPT_INT: case OPT_BOOL:
+		if (getsockopt(h, o.level, o.name, &iv, &l)) return lx_err(errno);
+		if (o.kind == OPT_BOOL) iv = iv != 0;
+		break;
 	case OPT_ERROR:
 		if (getsockopt(h, SOL_SOCKET, SO_ERROR, &iv, &l)) return lx_err(errno);
 		iv = iv ? (int)-lx_err(iv) : 0;
@@ -669,10 +888,21 @@ static long sso(int h, int level, int name, const void *v, socklen_t n) {
 
 static long setsockopt_(int h, int kind, long level, long name, const void *val, uint32_t len) {
 	struct opt o = opt_of(level, name);
+	long sr;
+	uint32_t sl = len;
+	if (!val && len) return -14;
+	if (opt_special(1, h, level, name, (void *)val, &sl, &sr)) return sr;
 	switch (o.kind) {
 	case OPT_NONE: return -92;
-	case OPT_IGNORE: return 0;
-	case OPT_INT: {
+	case OPT_KEPT: {
+		int iv = 0;
+		if (len < 4) return -22;
+		memcpy(&iv, val, 4);
+		if (level == L_SOL_SOCKET && name == 36 && lx_cred.u[1]) return -1;  // SO_MARK: CAP_NET_ADMIN
+		keep(h, (int)level, (int)name, iv);
+		return 0;
+	}
+	case OPT_INT: case OPT_BOOL: {
 		if (len < 4 && !(level == IPPROTO_IP && len == 1)) return -22;
 		int iv = 0;
 		memcpy(&iv, val, len < 4 ? len : 4);
@@ -755,7 +985,26 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 				if (lx_cred.u[1] && (cred[0] != (uint32_t)lx_getpid() || !own_u || !own_g)) return -1;
 				have_cred = 1;
 			}
-			// shortcut: other control messages are dropped
+			// IP_PKTINFO, IP_TOS; IPV6_PKTINFO, HOPLIMIT, TCLASS. shortcut: others (IP_TTL: no Darwin one) are dropped
+			int hl = -1, ht = 0;
+			if (lc.level == IPPROTO_IP && lc.type == 8) hl = IPPROTO_IP, ht = IP_PKTINFO;
+			if (lc.level == IPPROTO_IP && lc.type == 1) hl = IPPROTO_IP, ht = IP_TOS;
+			if (lc.level == IPPROTO_IPV6 && lc.type == 50) hl = IPPROTO_IPV6, ht = IPV6_PKTINFO;
+			if (lc.level == IPPROTO_IPV6 && lc.type == 52) hl = IPPROTO_IPV6, ht = IPV6_HOPLIMIT;
+			if (lc.level == IPPROTO_IPV6 && lc.type == 67) hl = IPPROTO_IPV6, ht = IPV6_TCLASS;
+			if (hl >= 0 && dl <= 64) {
+				int iv = dl ? data[0] : 0;  // IP_TOS may come as one byte; Darwin wants an int
+				const void *src = data;
+				size_t n = dl;
+				if (ht == IP_TOS && hl == IPPROTO_IP && dl < 4) src = &iv, n = 4;
+				if (cl + CMSG_SPACE(n) > sizeof cbuf) return -105;
+				struct cmsghdr *c = (struct cmsghdr *)(cbuf + cl);
+				c->cmsg_len = (socklen_t)CMSG_LEN(n);
+				c->cmsg_level = hl;
+				c->cmsg_type = ht;
+				memcpy(CMSG_DATA(c), src, n);
+				cl += (socklen_t)CMSG_SPACE(n);
+			}
 			off += L_CMSG_ALIGN(lc.len);
 		}
 	}
@@ -769,6 +1018,42 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	return pipe_check(r, lflags);
 }
 
+// Appends host control message c, translated, to the guest's buffer -> bytes used
+static uint64_t put_cmsg(struct l_msghdr *lm, uint64_t used, uint64_t cap, const struct cmsghdr *c, int *fl,
+                         const void *all, socklen_t all_len) {
+	uint8_t d[64];
+	size_t n = c->cmsg_len - CMSG_LEN(0);
+	int level = 0, type = 0;
+	if (n > 32) return used;
+	memcpy(d, CMSG_DATA(c), n);
+	if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) level = IPPROTO_IP, type = 8;
+	else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVTTL) {  // one byte; Linux: IP_TTL, an int
+		int v = d[0];
+		level = IPPROTO_IP, type = 2;
+		memcpy(d, &v, n = 4);
+	} else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVTOS) level = IPPROTO_IP, type = 1, n = 1;
+	else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) level = IPPROTO_IPV6, type = 50;
+	else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) level = IPPROTO_IPV6, type = 52;
+	else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_TCLASS) level = IPPROTO_IPV6, type = 67;
+	else if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMP) {
+		struct timeval tv;
+		memcpy(&tv, d, sizeof tv);
+		int64_t out[2] = {tv.tv_sec, tv.tv_usec};
+		level = L_SOL_SOCKET, type = 29;
+		struct msghdr m = {.msg_control = (void *)all, .msg_controllen = all_len};
+		for (struct cmsghdr *o = CMSG_FIRSTHDR(&m); o; o = CMSG_NXTHDR(&m, o))  // wants nanoseconds (opt_special)
+			if (o->cmsg_level == SOL_SOCKET && o->cmsg_type == SCM_TIMESTAMP_MONOTONIC) type = 35, out[1] *= 1000;
+		memcpy(d, out, n = 16);
+	} else return used;
+	if (cap < used + sizeof(struct l_cmsg)) { *fl |= 0x8; return used; }
+	if (cap < used + sizeof(struct l_cmsg) + n) *fl |= 0x8, n = cap - used - sizeof(struct l_cmsg);
+	struct l_cmsg lc = {sizeof lc + n, level, type};
+	memcpy((uint8_t *)lm->control + used, &lc, sizeof lc);
+	memcpy((uint8_t *)lm->control + used + sizeof lc, d, n);
+	used += L_CMSG_ALIGN(lc.len);
+	return used < cap ? used : cap;
+}
+
 static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 	union hsa ss;
 	struct msghdr m = {0};
@@ -776,9 +1061,10 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 	m.msg_iov = lm->iov;
 	m.msg_iovlen = (int)lm->iovlen;
 	uint8_t cbuf[1024];
+	if (lflags & 0x2000) return -11;  // MSG_ERRQUEUE: there is no error queue, so it is empty
 	if (lm->control && lm->controllen) {
-		m.msg_control = cbuf;
-		m.msg_controllen = (socklen_t)(lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf);
+		m.msg_control = cbuf;  // all of it: host messages are cut to the guest's room below
+		m.msg_controllen = sizeof cbuf;
 	}
 	ssize_t v;
 	uint32_t from[3] = {0};
@@ -842,7 +1128,10 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 	}
 	if (m.msg_control && m.msg_controllen) {
 		for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-			if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+			if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+				used = put_cmsg(lm, used, cap, c, &fl, m.msg_control, m.msg_controllen);
+				continue;
+			}
 			size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / 4;
 			int32_t *hfds = (int32_t *)CMSG_DATA(c);
 			uint64_t need = sizeof(struct l_cmsg) + nfd * 4;
