@@ -589,6 +589,7 @@ long lx_may_create(const char *hp);
 long lx_may_delete(const char *hp);
 long lx_may_rename(const char *from, const char *to, int exchange);
 long lx_may_link(const char *hp);
+long lx_may_change(int fd, const char *hp);  // -EROFS on a read-only mount (fd >= 0, else hp)
 long lx_may_utime(const struct stat *st, const struct timespec *tp);
 long lx_chmod(int fd, const char *hp, mode_t mode);  // fd >= 0, else hp
 long lx_chown(int fd, const char *hp, int nofollow, uint32_t uid, uint32_t gid);
@@ -632,6 +633,9 @@ long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
 int lx_mnt_stat(const char *guest_path, struct stat *st);
+extern _Atomic int lx_ro_mounts;  // how many mounts are read-only: known in every process (K_ROMNT), so that none costs nothing
+int lx_mnt_readonly(const char *guest_path);
+void lx_kproc_ro_mounts(int n);  // server: tells every process
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);
 long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg);

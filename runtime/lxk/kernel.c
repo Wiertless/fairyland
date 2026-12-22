@@ -29,7 +29,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
        K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND,
-       K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
+       K_CHLD, K_PPID, K_ROMNT };  // the last three, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -444,7 +444,7 @@ static int report_exit(struct kproc *p) {
 	int sig = p->ws & 0x7f;
 	// a process elsewhere reaps by itself when it ignores SIGCHLD (lx_child_event); the server's own cannot ask then
 	int drop = par->conn == -1 && p->xsig == 17 && lx_signal_nocldwait();
-	notify(par, p, sig ? 2 : 1, sig ? sig : (p->ws >> 8) & 0xff);  // CLD_KILLED / CLD_EXITED
+	notify(par, p, sig ? p->ws & 0x80 ? 3 : 2 : 1, sig ? sig : (p->ws >> 8) & 0xff);  // CLD_DUMPED, KILLED, EXITED
 	if (drop) reap(p);
 	return drop;
 }
@@ -895,6 +895,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 			free(q);
 		}
 		pthread_mutex_unlock(&sl);
+		m->b = atomic_load(&lx_ro_mounts);
 		return p ? 0 : -3;
 	}
 	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
@@ -1158,6 +1159,7 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 		if (m.type == K_PTOFF) { lx_pt_off((int)m.a); continue; }
 		if (m.type == K_PTINTR) { lx_pt_interrupt((int)m.a); continue; }
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c, m.d[0]); continue; }
+		if (m.type == K_ROMNT) { atomic_store(&lx_ro_mounts, (int)m.a); continue; }
 		if (m.type == K_PPID) {
 			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
 			continue;
@@ -1235,7 +1237,7 @@ void lx_kernel_client_init(int fd, int pid) {
 	pthread_create(&th, &at, reader, (void *)(intptr_t)fd);
 	pthread_attr_destroy(&at);
 	struct kmsg m = {.type = K_HELLO, .a = pid, .b = getpid()};
-	request(&m, NULL);
+	if (request(&m, NULL) >= 0) atomic_store(&lx_ro_mounts, (int)m.b);
 }
 
 // ---- API (local in the server, a round trip elsewhere) ----
@@ -1428,6 +1430,14 @@ int lx_kproc_cg_count(int cg_id) {
 	for (int i = 0; i < nprocs; i++) if (procs[i].cg_id == cg_id && !procs[i].zombie) c++;
 	pthread_mutex_unlock(&sl);
 	return c;
+}
+
+void lx_kproc_ro_mounts(int n) {
+	struct kmsg m = {.type = K_ROMNT, .a = n};
+	pthread_mutex_lock(&sl);
+	atomic_store(&lx_ro_mounts, n);
+	for (int i = 0; i < nprocs; i++) if (procs[i].conn >= 0) ksend(procs[i].conn, &m, -1);
+	pthread_mutex_unlock(&sl);
 }
 
 int lx_kproc_get_cg(int pid) {

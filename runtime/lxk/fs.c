@@ -247,12 +247,18 @@ int lx_fd_is_path(int h) { int f = fcntl(h, F_GETFL); return f >= 0 && f & O_EVT
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
+#define L_O_PATH 010000000
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file
 static long open_check(const char *hp, long fl) {
 	int creat = (fl & 0100) != 0, nofollow = (fl & 0100000) != 0;
 	int want = ((fl & 3) == 0 ? 4 : (fl & 3) == 1 ? 2 : 6) | (fl & 01000 ? 2 : 0);
 	struct stat st;
-	if (lx_privileged() || (fl & 010000000)) return 0;  // O_PATH: no access to the file
+	if (fl & L_O_PATH) return 0;  // no access to the file
+	if (((fl & 3) || fl & 01100) && lx_may_change(-1, hp)) {  // a read-only mount: no writing, no new files
+		int have = !(nofollow ? lstat(hp, &st) : stat(hp, &st));
+		if (have ? S_ISREG(st.st_mode) && !(creat && fl & 0200) && ((fl & 3) || fl & 01000) : creat) return -30;
+	}
+	if (lx_privileged()) return 0;
 	if (nofollow ? lstat(hp, &st) : stat(hp, &st)) return errno == ENOENT && creat ? lx_may_create(hp) : 0;
 	// O_EXCL, a symlink (ELOOP), writing to a directory (EISDIR): the host's errors come first
 	if ((creat && (fl & 0200)) || S_ISLNK(st.st_mode) || (S_ISDIR(st.st_mode) ? want & 2 : fl & 040000)) return 0;
@@ -260,7 +266,6 @@ static long open_check(const char *hp, long fl) {
 	return lx_may(&st, want);
 }
 
-#define L_O_PATH 010000000
 static int open_file(const char *hp, long fl, mode_t mode) {  // -> host fd, or -1 with errno
 	int hf = lx_open_flags(fl), fd;
 	struct lx_newown own;
@@ -279,7 +284,8 @@ static int open_file(const char *hp, long fl, mode_t mode) {  // -> host fd, or 
 // A new directory, FIFO, regular file or symlink: permissions before, owner after. make() -> 0 or -1 with errno.
 static long make_node(const char *hp, long mode, int isdir, int (*make)(const char *, mode_t, const char *),
                       const char *arg) {
-	long e = lx_may_create(hp);
+	struct stat st;
+	long e = lx_may_change(-1, hp) && lstat(hp, &st) ? -30 : lx_may_create(hp);  // (one that is there: EEXIST)
 	if (e) return e;
 	struct lx_newown own;
 	int need = lx_new_owner(hp, &own) || (mode >= 0 && ((mode & 07000) || (mode & (isdir ? 0700 : 0600)) != (isdir ? 0700 : 0600)));
@@ -640,6 +646,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (!e && g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));
 		}
 		if (!e && want) e = lx_may(&st, want);
+		if (!e && want & 2 && *name && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) e = lx_may_change(-1, hp);
 		lx_perm_real_ids(0);
 		return e;
 	}
@@ -712,8 +719,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (dots(S(1))) return A(2) ? dots(S(1)) == 1 ? -22 : -39 : -21;  // rmdir: EINVAL, ENOTEMPTY; unlink: EISDIR
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
-		long e = lx_may_delete(hp);
-		if (e) return e;
+		long e = lx_may_change(-1, hp);
+		if (e || (e = lx_may_delete(hp))) return e;
 		if (A(2) & 0x200) {
 			if (g) {
 				long cv = lx_cg_rmdir(g);
@@ -739,8 +746,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		{
 			struct stat st;  // only a directory can be "name/"
 			if (S(3)[strlen(S(3)) - 1] == '/' && !lstat(hp, &st) && !S_ISDIR(st.st_mode)) return -20;
-			long e = lx_may_rename(hp, hp2, nr == 276 && A(4) == 2);
-			if (e) return e;
+			long e = lx_may_change(-1, hp);
+			if (e || (e = lx_may_change(-1, hp2)) || (e = lx_may_rename(hp, hp2, nr == 276 && A(4) == 2))) return e;
 		}
 		if (nr == 276 && A(4)) {
 			RET(renamex_np(hp, hp2, A(4) == 1 ? RENAME_EXCL : RENAME_SWAP));
@@ -749,7 +756,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 36: if (!*S(0)) return -2; if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
 	case 37: if (A(4) & ~0x400ull) return -22;  // AT_SYMLINK_FOLLOW. shortcut: no AT_EMPTY_PATH
 		if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
-		{ long e = lx_may_link(hp); if (e || (e = lx_may_create(hp2))) return e; }
+		{ long e = lx_may_change(-1, hp2); if (e || (e = lx_may_link(hp)) || (e = lx_may_create(hp2))) return e; }
 		RET(linkat(AT_FDCWD, hp, AT_FDCWD, hp2, 0));  // link() would have the host follow a symlink
 	case 53:
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
@@ -800,6 +807,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		struct stat st;
 		if (!A(1) || ((A(3) & 0x1000) && !*S(1))) {  // AT_EMPTY_PATH
 			if (lx_fd_tty((int)A(0))) return 0;
+			long ro = lx_may_change(H(0), NULL);
+			if (ro) return ro;
 			if (!lx_privileged() && !fstat(H(0), &st)) {
 				lx_meta_apply(&st, H(0), NULL, 0);
 				long e = lx_may_utime(&st, tp);
@@ -809,6 +818,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		if (pty_path(S(1)) != -1) return 0;
 		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		if (lx_may_change(-1, hp) && !lstat(hp, &st)) return -30;
 		if (!lx_privileged() && !((A(3) & 0x100) ? lstat(hp, &st) : stat(hp, &st))) {
 			lx_meta_apply(&st, -1, hp, (A(3) & 0x100) != 0);
 			long e = lx_may_utime(&st, tp);

@@ -114,8 +114,14 @@ static int write_mem(int img, const struct lx_vma *m, uint64_t data) {
 	return r;
 }
 
+// Killed by a signal that dumps core, with a RLIMIT_CORE that allows one: 0x80. shortcut: said, but no file is written
+static int core_bit(int sig) {
+	const uint64_t dumps = 1ull << 3 | 1ull << 4 | 1ull << 5 | 1ull << 6 | 1ull << 7 | 1ull << 8 | 1ull << 11 | 1ull << 24 | 1ull << 25 | 1ull << 31;
+	return sig < 32 && dumps >> sig & 1 && lx_rlim_cur(4) ? 0x80 : 0;
+}
+
 int lx_wait_status(int status) {
-	return status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
+	return status <= -1000 ? ((-1000 - status) & 0x7f) | core_bit((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
 }
 
 // ---- wait4 (the children are the kernel server's) ----
@@ -129,12 +135,12 @@ void lx_child_event(int pid, int code, int status, int xsig) {  // from the serv
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
 	int sig = code >= 4 ? 17 : xsig;  // stops (a tracee's too) and continues are always SIGCHLD
-	if (sig >= 1 && sig <= 64 && (code <= 2 || !lx_signal_nocldstop())) {
+	if (sig >= 1 && sig <= 64 && (code <= 3 || !lx_signal_nocldstop())) {
 		struct lk_sinfo si = {.code = code, .a = (uint32_t)pid, .b = (uint32_t)status};  // si_pid, si_status
 		lx_signal_send(NULL, sig, &si);
 	}
 	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
-	if (code <= 2 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
+	if (code <= 3 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
 }
 
 // options: Linux's; exited children only count with WEXITED (4), stops with WUNTRACED (2), continues with
@@ -698,13 +704,13 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 		if (si) {
 			memset(si, 0, 128);
 			if (pid > 0) {
-				// CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED
-				int code = ws == 0xffff ? 6 : (ws & 0xff) == 0x7f ? 5 : ws & 0x7f ? 2 : 1;
+				// CLD_CONTINUED, CLD_STOPPED, CLD_DUMPED, CLD_KILLED, CLD_EXITED
+				int code = ws == 0xffff ? 6 : (ws & 0xff) == 0x7f ? 5 : ws & 0x7f ? ws & 0x80 ? 3 : 2 : 1;
 				*(int32_t *)si = 17;                          // si_signo SIGCHLD
 				*(int32_t *)(si + 8) = code;                  // si_code
 				*(int32_t *)(si + 16) = (int32_t)pid;         // si_pid
 				*(uint32_t *)(si + 20) = uid;                 // si_uid
-				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
+				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 || code == 3 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
 			}
 		}
 		return 0;
