@@ -90,7 +90,7 @@ short lx_poll_fix(int h, short events, short re) {
 // the file: when the registered fd closes and a dup stays open, it moves to a private copy of the descriptor.
 // shortcut: other processes holding the file (fork) do not keep it.
 // Own lock: fd.c calls lx_epoll_closed with its lock held.
-static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan; uint64_t data; } *regs;
+static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan, ptm; uint64_t data; } *regs;  // ptm: a pty's master
 static int nregs, capregs;
 static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
 #define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
@@ -213,7 +213,7 @@ static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev)
 	else {
 		uint8_t flt = (uint8_t)((RD(want) ? 1 : 0) | (want & EPOLLOUT ? 2 : 0));
 		if (!flt) flt = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY ? 2 : 1;
-		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, ev->data};
+		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, lx_fd_tty(fdg) < 0, ev->data};
 		if ((rc = filters(&nr_, 1))) { if (g) *g = regs[--nregs]; }
 		else if (g) *g = nr_;
 		else regs[nregs++] = nr_;
@@ -278,8 +278,9 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			uint32_t e;
 			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
 			// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
-			uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
-			if (kev[i].filter == EVFILT_READ)
+			uint32_t hup = sock && !g->ptm && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
+			if (g->ptm && eof) e = (kev[i].filter == EVFILT_READ && kev[i].data > 0 ? EPOLLIN : 0) | EPOLLHUP;  // no slave is open
+			else if (kev[i].filter == EVFILT_READ)
 				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
 				    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
 			else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);

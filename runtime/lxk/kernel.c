@@ -31,6 +31,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
        K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND,
        K_REPLYSOCK, K_GOTSOCK, K_HOLD, K_UNHOLD,  // sockets on their way, below
+       K_PTYGONE,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -108,7 +109,7 @@ static long hold_sock(int fd, uint64_t so) {
 	}
 	holds[nholds++] = (struct sockhold){so, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), d};
 	pthread_mutex_unlock(&hl);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HOLD_NS + 100000000), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ unhold_sock(0); });
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HOLD_NS + 100000000), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ unhold_sock(0); lx_tty_slaves_check(); });
 	return 0;
 }
 
@@ -547,6 +548,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 		}
 	pthread_mutex_unlock(&sl);
 	if (leader) lx_tty_session_exit(pid);  // its controlling tty hangs up
+	lx_tty_slaves_check();
 }
 
 static void srv_forget(int pid) {  // a process that never ran (failed fork): no status, no zombie
@@ -1122,6 +1124,7 @@ static void *serve(void *arg) {
 			continue;
 		}
 		if (m.type == K_UNHOLD) { unhold_sock((uint64_t)m.a); continue; }
+		if (m.type == K_PTYGONE) { lx_tty_slaves_check(); continue; }
 		int fd;
 		// shortcut: a connect here blocks this connection's requests until it completes (unix: immediate or
 		// ECONNREFUSED/EAGAIN, so short)
@@ -1432,6 +1435,11 @@ long lk_tty(int id, unsigned long req, void *arg, size_t len) {
 	return r;
 }
 
+void lk_pty_gone(void) {
+	struct kmsg m = {.type = K_PTYGONE};
+	if (is_server) lx_tty_slaves_check();
+	else if (kfd >= 0) ksend(kfd, &m, -1);
+}
 long lk_pty(int op, int id, int *fd_out) { struct kmsg m = {.type = K_PTY, .a = op, .b = id}; return request(&m, fd_out); }
 
 long lk_drm_present(int fd, const uint32_t geo[5]) {

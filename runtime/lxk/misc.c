@@ -814,7 +814,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
 		for (nfds_t i = 0; i < n; i++) {
-			short re = hp[i].fd >= 0 && hp[i].revents ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
+			int fix = hp[i].fd >= 0 && hp[i].revents && lx_fd_tty(g[i].fd) >= 0;  // a pty's master: HUP as it is
+			short re = fix ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
 			if (!re && hp[i].revents) v--;
 			g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : re;
 		}

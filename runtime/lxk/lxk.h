@@ -380,6 +380,8 @@ void lk_pending(int pid, int exec);  // pid's process is starting: hold its sign
 int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(int id, unsigned long req, void *arg, size_t len);
+void lx_tty_slaves_check(void);  // tty.c, server: a slave may have been the last one
+void lk_pty_gone(void);          // this process closed its last fd of some slave
 long lk_pty(int op, int id, int *fd_out);
 long lk_drm_size(void);         // the display mode the server's host reported: w << 16 | h
 long lx_drm_size_local(void);   // K_DRMSIZE, server side
