@@ -169,6 +169,7 @@ void lx_exec_take(struct lx_thread *t) {
 	t->ss_sp = t->ss_size = 0;
 	t->ss_flags = 0;
 	t->unmap_len = 0;
+	t->pad[1] = 0;
 	t->in_sys = 0;
 	lxk_enter(sp, entry);
 }
