@@ -83,6 +83,7 @@ t '^ok 1 2$'         /bin/sh -c '(echo ok; echo 1) | (read a; read b; echo $a $b
 t '^killed=143$'     /bin/sh -c 'sleep 30 & kill $!; wait $!; echo killed=$?'
 t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^timers ok$'      /opt/lxtest/timers
+t '^restart ok$'     /opt/lxtest/restart
 t '^cputime ok$'     /opt/lxtest/cputime
 t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb

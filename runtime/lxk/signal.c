@@ -6,6 +6,8 @@
 //  B. at syscall return (lxk_syscall): the interrupted state is "just returned from the svc stub's call", i.e.
 //     pc = the stub's `ldp x16, x30` with sp lx_stub_push below the guest sp; lx_restore jumps into the handler.
 //  C. rt_sigreturn with more signals pending: chain into the next handler instead of resuming.
+//     A call that ended in EINTR and may restart (SA_RESTART, restart_pc) gets pc = the start of the svc stub and its
+//     original x0 instead, as Linux backs pc up to the svc: resuming that state makes the syscall again.
 // Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
 #include "lxk.h"
 #include <errno.h>
@@ -14,6 +16,8 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +28,7 @@
 #define L_SA_SIGINFO 0x4
 #define L_SA_ONSTACK 0x08000000
 #define L_SA_RESTORER 0x04000000
+#define L_SA_RESTART 0x10000000
 #define L_SA_NODEFER 0x40000000
 #define L_SA_RESETHAND 0x80000000u
 #define SIG_DFL_ 0
@@ -247,27 +252,80 @@ static void to_darwin_full(ucontext_t *uc, const struct l_sigcontext *sc) {
 	ns->__fpcr = sc->fp.fpcr;
 }
 
+static int sock_timeout(uint64_t gfd, int opt) {
+	struct timeval tv = {0};
+	socklen_t n = sizeof tv;
+	int h = lx_fd_host((int)gfd);
+	return h >= 0 && !getsockopt(h, SOL_SOCKET, opt, &tv, &n) && (tv.tv_sec || tv.tv_usec);
+}
+
+// Where to resume to make the syscall in t->sc again after EINTR, or 0 if Linux fails it with EINTR even with
+// SA_RESTART (signal(7): sleeps, poll/select/epoll, sigsuspend, sockets with a timeout, futex waits with a timeout).
+// shortcut: connect is not restarted (EINTR; Linux restarts it): Darwin answers a second connect with EALREADY.
+// Upgrade to waiting for writability if a guest gives up on that EINTR.
+static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r) {
+	const uint64_t *a = &t->sc[1];
+	switch (t->sc[0]) {
+	case 32: case 56: case 67: case 68: case 69: case 70: case 95: case 260: break;  // flock, openat (fifo), p*v, wait
+	case 25: if (a[1] != 7 && a[1] != 38) return 0; break;                          // fcntl: F_SETLKW, F_OFD_SETLKW
+	case 71: if (!a[2]) return 0; break;  // sendfile: without an offset, input already read may be gone
+	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || a[3]) return 0; break;  // futex WAIT, WAIT_BITSET
+	case 63: case 65: case 202: case 242: case 207: case 212:  // read, readv, accept, accept4, recvfrom, recvmsg
+		if (sock_timeout(a[0], SO_RCVTIMEO)) return 0;
+		break;
+	case 64: case 66: case 206: case 211:  // write, writev, sendto, sendmsg
+		if (sock_timeout(a[0], SO_SNDTIMEO)) return 0;
+		break;
+	default: return 0;
+	}
+	// Every lxconv format's iOS svc stub is stp x16, x30, [sp, #-push]!; mrs; ldr; ldr; blr x30; then r->pad (lx_abi.h)
+	const uint32_t *w = (const uint32_t *)r->pad;
+	uint32_t stp = 0xA9807BF0u | ((uint32_t)-(int32_t)(lx_stub_push(r) / 8) & 0x7f) << 15;
+	return w[-1] == 0xD63F03C0u && w[-5] == stp ? r->pad - 20 : 0;
+}
+
+// The guest state after syscall r returned v, or, with `again` (restart_pc), before it is made again.
+static void syscall_state(struct lx_thread *t, const struct lx_regs *r, long v, uint64_t again, struct l_sigcontext *in) {
+	memcpy(in->regs, r->x, sizeof in->regs);
+	if (again) {
+		memcpy(in->regs, &t->sc[1], 6 * sizeof *in->regs);
+		in->sp = r->sp;
+		in->pc = again;
+	} else {
+		in->regs[0] = (uint64_t)v;
+		in->sp = r->sp - lx_stub_push(r);  // stub still has the guest's x16/x30 pushed
+		in->pc = r->pad;                   // the stub's `ldp x16, x30, [sp], #push`
+	}
+}
+
 // Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	t->in_sys = 0;
-	if (!lx_signal_deliverable(t)) return;
+	uint64_t again = v == -4 ? restart_pc(t, r) : 0;
+	if (!again && !lx_signal_deliverable(t)) return;
 	t->in_sys = 1;
 	static __thread struct l_sigcontext in, out;
 	in.fault_address = 0;
-	memcpy(in.regs, r->x, sizeof in.regs);
-	in.regs[0] = (uint64_t)v;
-	in.sp = r->sp - lx_stub_push(r);  // stub still has the guest's x16/x30 pushed
-	in.pc = r->pad;                   // the stub's `ldp x16, x30, [sp], #push`
 	uint64_t fpsr, fpcr;
 	__asm__ volatile("mrs %0, fpsr\n mrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
 	in.pstate = r->nzcv;
 	fill_fpsimd(&in, LX_REGS_V(r), (uint32_t)fpsr, (uint32_t)fpcr);
 	int sig, ran = 0;
 	while ((sig = take_signal(t))) {
+		if (!ran) {  // the first handler's SA_RESTART decides, as on Linux
+			pthread_mutex_lock(&act_lock);
+			uint64_t fl = acts_of(t)[sig].flags;
+			pthread_mutex_unlock(&act_lock);
+			syscall_state(t, r, v, fl & L_SA_RESTART ? again : 0, &in);
+		}
 		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 	}
 	t->in_sys = 0;
 	if (ran) resume(t, &out);
+	if (again) {  // no handler ran (signal ignored meanwhile, or a late KICK for one already handled): no EINTR on Linux
+		syscall_state(t, r, v, again, &in);
+		resume(t, &in);
+	}
 	// rt_sigsuspend woken by a signal that needed no frame (ignored meanwhile): the old mask comes back now
 	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }
 }
@@ -516,7 +574,8 @@ void lx_signal_init(void) {
 	static __thread uint8_t altstk[64 << 10];
 	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
 	sigaltstack(&as, NULL);
-	// No SA_RESTART: KICK must interrupt blocking host calls (EINTR) so the guest sees its signal.
+	// No host SA_RESTART: KICK must interrupt blocking host calls (EINTR) so the guest sees its signal; the guest's
+	// SA_RESTART is restart_pc's.
 	struct sigaction sa = {.sa_sigaction = on_host_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
 	sigemptyset(&sa.sa_mask);
 	for (int i = 0; i < 6; i++) sigaction(hosts[i], &sa, &old[i]);

@@ -30,6 +30,8 @@
 //            ldp x16, x30, [sp], #LX_STUB_SP; b <site+4>
 // The runtime entry is called with x16 = lx_thread*, x30 = address of the stub's ldp, guest x0-x8 intact,
 // guest x16/x30 at [sp]/[sp+8], guest sp = sp+LX_STUB_SP. It returns x0 and preserves everything else.
+// lxk restarts a syscall (SA_RESTART) by resuming at the stub's stp, 20 bytes before that ldp, with the guest's
+// registers from before the call (signal.c restart_pc): keep the target-ios stub five instructions up to the ldp.
 // Where lxconv knows the guest's sp is k = sp % 16 != 0 (Darwin faults sp-based accesses then), the stub (any
 // stub) opens with `sub sp, sp, #k` and has `add sp, sp, #k` right after its pop: the entry then sees guest sp - k
 // as "guest sp", and resuming at the ldp with sp = that - LX_STUB_SP stays correct. [lxconv format v3]

@@ -17,6 +17,7 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 8 | New syscalls (extra.c: statx, copy_file_range, preadv/pwritev, rlimit, sched, xattr ENOTSUP) | 7072597 | guest test `extra` | |
 | 9 | brk, mremap, MAP_FIXED_NOREPLACE, mprotect holes, madvise, /proc/self/maps+smaps. Risk: JIT window and luajit (`sh spikes/jit/run_jit.sh`) must still work | 70017c9 | guest test `mem`; luajit JIT run |
 | 10 | Regression: smoke 65/65, M2 36/36, go build, Settings on GPU | e0390bf | devloop smoke | |
+| 11 | SA_RESTART: interrupted syscalls re-enter their svc stub | see `git log runtime/lxk/test/guest/restart.c` | guest test `restart`; ^C and window resize in ash/vi still work | |
 
-Known open: `SA_RESTART` unimplemented; `cgroup.subtree_control` rejects `+controller`; `SCM_CREDENTIALS` is skipped at EOF
+Known open: `connect` is not restarted after a signal (EINTR); `cgroup.subtree_control` rejects `+controller`; `SCM_CREDENTIALS` is skipped at EOF
 (Linux attaches it); `WSTOPPED` alone returns EINVAL.
