@@ -340,10 +340,37 @@ static int make_file(const char *hp, mode_t mode, const char *arg) {
 	return fd < 0 ? -1 : 0;
 }
 
+// Linux moves at most 0x7ffff000 bytes a call and says how many; Darwin refuses more than INT_MAX (EINVAL)
+#define MAXRW 0x7ffff000ull
+static int too_large(long nr, const struct lx_regs *r) {
+	if (nr != 65 && nr != 66) return A(2) > MAXRW;
+	const struct iovec *v = (const struct iovec *)A(1);
+	uint64_t all = 0;
+	for (int i = 0; i < (int)A(2) && i < 1024 && all <= MAXRW; i++) all += v[i].iov_len < MAXRW + 1 ? v[i].iov_len : MAXRW + 1;
+	return all > MAXRW;
+}
+static __attribute__((noinline)) long large_rw(long nr, struct lx_regs *r, int *handled) {
+	struct lx_regs q = *r;  // the guest's registers stay as they are
+	struct iovec v[1024];
+	if (nr == 65 || nr == 66) {
+		const struct iovec *in = (const struct iovec *)A(1);
+		uint64_t left = MAXRW;
+		int n = 0;
+		for (; n < (int)A(2) && n < 1024 && left; n++) {
+			v[n] = in[n];
+			if (v[n].iov_len > left) v[n].iov_len = left;
+			left -= v[n].iov_len;
+		}
+		q.x[1] = (uint64_t)v, q.x[2] = (uint64_t)n;
+	} else q.x[2] = MAXRW;
+	return sys_fs(nr, &q, handled);
+}
+
 long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	char hp[1200], hp2[1200];
 	int rc;
 	*handled = 1;
+	if (nr >= 63 && nr <= 68 && too_large(nr, r)) return large_rw(nr, r, handled);
 	if (nr >= 63 && nr <= 66 && lx_fd_tty((int)A(0)) == LX_DEV_SEQPACKET) return lx_sock_rw(nr, r, H(0), LX_DEV_SEQPACKET);
 	switch (nr) {
 	case 63: if (LX_IS_SND(lx_fd_tty((int)A(0)))) return lx_snd_rw(H(0), lx_fd_tty((int)A(0)), (void *)A(1), A(2), 0);
@@ -476,7 +503,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
 	}
-	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir), lx_files[A(0)].held = NULL; RET(lseek(h, (off_t)A(1), (int)A(2))); }
+	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir), lx_files[A(0)].held = NULL;
+		int wh = (int)A(2);  // Linux: SEEK_DATA 3, SEEK_HOLE 4; Darwin has them the other way round (cp of a sparse file copied the holes)
+		if (wh < 0 || wh > 4) return h < 0 ? -9 : -22;
+		RET(lseek(h, (off_t)A(1), wh == 3 ? SEEK_DATA : wh == 4 ? SEEK_HOLE : wh)); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
 		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;
@@ -757,7 +787,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long cv = lx_cg_unlink_check(g);
 			if (cv < 0) return cv;
 		}
-		RET(unlink(hp));
+		if (!unlink(hp)) return 0;
+		int e2 = errno;
+		struct stat st;  // Darwin says EPERM of a directory; musl's remove() goes by Linux's EISDIR
+		return lx_err(e2 == EPERM && !lstat(hp, &st) && S_ISDIR(st.st_mode) ? EISDIR : e2);
 	}
 	case 38: case 276:  // renameat, renameat2 (Linux NOREPLACE 1 / EXCHANGE 2 -> Darwin RENAME_EXCL / RENAME_SWAP)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
@@ -768,9 +801,25 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(rename(hp, hp2));
 	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
-	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
-		{ long e = lx_may_link(hp); if (e || (e = lx_may_create(hp2))) return e; }
-		RET(link(hp, hp2));
+	case 37: {  // linkat(olddir, old, newdir, new, flags): AT_SYMLINK_FOLLOW 0x400, AT_EMPTY_PATH 0x1000
+		if (A(4) & ~0x1400ull) return -22;
+		if (A(4) & 0x1000 && !*S(1)) {
+			if (H(0) < 0) return -9;
+			if (fcntl(H(0), F_GETPATH, hp)) return lx_err(errno);
+		} else if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp))) return rc;
+		if ((rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
+		long e = lx_may_link(hp);
+		if (e || (e = lx_may_create(hp2))) return e;
+		// not link(): that follows a symlink, and by the host's root
+		if (!linkat(AT_FDCWD, hp, AT_FDCWD, hp2, 0)) return 0;
+		int e2 = errno;
+		struct stat st;
+		char to[1024];
+		ssize_t k = (e2 == EPERM || e2 == ENOTSUP) && !lstat(hp, &st) && S_ISLNK(st.st_mode) ? readlink(hp, to, sizeof to - 1) : -1;
+		if (k < 0) return lx_err(e2);
+		to[k] = 0;  // a file system without hard links to symlinks: another one like it
+		RET(symlink(to, hp2));
+	}
 	case 53:
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;  // ptmx

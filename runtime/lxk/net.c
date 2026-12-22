@@ -968,7 +968,13 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		memcpy(&iv, val, len < 4 ? len : 4);
 		// below the seqpacket mark the host would lower it (and the socket stop being one)
 		if (kind == LX_DEV_SEQPACKET && o.level == SOL_SOCKET && o.name == SO_SNDBUF && iv < SEQ_LOWAT * 2) iv = SEQ_LOWAT * 2;
-		return sso(h, o.level, o.name, &iv, sizeof iv);
+		long e = sso(h, o.level, o.name, &iv, sizeof iv);
+		int ty = 0;
+		socklen_t tl = sizeof ty;
+		// Linux: enough for two UDP sockets on one port (mDNS responders). Darwin wants the other option for that
+		if (!e && o.level == SOL_SOCKET && o.name == SO_REUSEADDR && !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM)
+			setsockopt(h, SOL_SOCKET, SO_REUSEPORT, &iv, sizeof iv);
+		return e;
 	}
 	case OPT_TV: {
 		if (len < 16) return -22;
@@ -1285,6 +1291,10 @@ static int unix_setup(int s, int dom, uint64_t t) {
 	if (dom != AF_UNIX) return 0;
 	if ((t & 0xf) == 5) { seq_setup(s); return LX_DEV_SEQPACKET; }
 	if ((t & 0xf) == 2) big_bufs(s, 212992);  // Darwin's default stops datagrams at 2 KiB
+	else {  // Linux's default, not Darwin's 8 KiB: a writer would wait for its reader where Linux takes it all
+		int snd = 212992;
+		setsockopt(s, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);  // (what limits a unix stream; a listener's goes to its connections)
+	}
 	return 0;
 }
 
@@ -1424,6 +1434,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_fd_room(1)) return -24;  // the connection stays queued
 		int c = accept(h, (struct sockaddr *)&ss, &sl);
 		if (c < 0) return lx_err(errno);
+		if (fcntl(c, F_GETFL) & O_NONBLOCK) fcntl(c, F_SETFL, 0);  // Darwin hands the listener's on, Linux does not
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
 		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
 		if (ty == LX_DEV_SEQPACKET) seq_setup(c);

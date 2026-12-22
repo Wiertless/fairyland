@@ -40,6 +40,7 @@ t '^signals2 ok$'          /opt/lxtest/signals2
 t '^sigrace ok$'           /opt/lxtest/sigrace
 t '^extra ok$'           /opt/lxtest/extra
 t '^extra2 ok$'          /opt/lxtest/extra2
+t '^darwin ok$'          /opt/lxtest/darwin
 t '^net ok$'               /opt/lxtest/net
 t '^seqpacket ok$'         /opt/lxtest/seqpacket
 t '^dontwait ok$'          /opt/lxtest/dontwait
