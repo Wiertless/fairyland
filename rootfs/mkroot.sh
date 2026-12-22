@@ -20,9 +20,10 @@ sh "$here/../gfx/build.sh" "$work/root"  # GL/EGL thunks -> /usr/lib/fairyland (
 # (docker; package scripts are skipped: they would run aarch64 code). FAIRY_SCRIPTS=1: with an aarch64 Alpine instead,
 # running the scripts (users, groups, applet links); needs an aarch64 host. Converted below like everything else.
 if [ -n "${FAIRY_PKGS:-}" ]; then
-  apk_opts="--arch aarch64 --no-scripts"; platform=
-  [ "${FAIRY_SCRIPTS:-}" = 1 ] && { apk_opts=; platform="--platform linux/arm64 --privileged"; }  # apk runs scripts in a mount namespace
-  docker run --rm $platform -v "$work/root:/mnt" "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "apk --root /mnt $apk_opts \
+  apk_opts="--arch aarch64 --no-scripts"; platform=; pre=
+  # apk runs scripts in a mount namespace and without root's right to write other users' files
+  [ "${FAIRY_SCRIPTS:-}" = 1 ] && { apk_opts=; platform="--platform linux/arm64 --privileged"; pre="chown -R 0:0 /mnt &&"; }
+  docker run --rm $platform -v "$work/root:/mnt" "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "$pre apk --root /mnt $apk_opts \
     --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
     && find /mnt/dev -type f -delete && chown -R $(id -u):$(id -g) /mnt"
 fi
