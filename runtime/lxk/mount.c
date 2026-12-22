@@ -148,9 +148,9 @@ static void norm_guest(const char *in, char *out, size_t cap) {
 // <cache>/.mntgen, mapped by every process and counted up at each publish: whether the table changed is read from
 // memory, not asked of the host at every stat. NULL: it could not be mapped (then the file's mtime is looked at)
 static _Atomic uint64_t *mnt_gen;
+static _Atomic int mnt_gen_tried;
 static void mnt_gen_map(void) {
-	static _Atomic int tried;
-	if (mnt_gen || !lxk_cfg || !lxk_cfg->cache || atomic_exchange(&tried, 1)) return;
+	if (mnt_gen || !lxk_cfg || !lxk_cfg->cache || atomic_exchange(&mnt_gen_tried, 1)) return;
 	char p[1200];
 	snprintf(p, sizeof p, "%s/.mntgen", lxk_cfg->cache);
 	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -748,6 +748,14 @@ long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 }
 
 // ---- client mount cache ----
+// A new guest in this host process, before it has threads: the cache directory may have been made again since
+void lx_mnt_forget(void) {
+	if (mnt_gen) munmap((void *)mnt_gen, 8);
+	mnt_gen = NULL;
+	mnt_gen_tried = 0;
+	cli_n = 0;
+}
+
 static void cli_refresh_locked(void) {
 	static uint64_t seen;
 	mnt_gen_map();

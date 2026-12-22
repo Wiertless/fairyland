@@ -77,6 +77,7 @@ void lx_fs_init(void) {
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	if (nofollow_any < 0) nofollow_probe();
+	lx_mnt_forget();
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;

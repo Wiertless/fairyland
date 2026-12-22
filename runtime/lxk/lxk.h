@@ -556,6 +556,7 @@ long lk_umount(const char *target, int flags);
 long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
+void lx_mnt_forget(void);
 int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);
