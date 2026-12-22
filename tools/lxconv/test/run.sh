@@ -50,6 +50,11 @@ done
 for args in "" "--stomp=50"; do
   if r=$($q "$h" $args "$out/rename.lx" 2>&1); then echo "PASS rename $args: $r" | head -1; else echo "FAIL rename $args (exit $?): $r"; fail=1; fi
 done
+# a constant table inside .text of a stripped binary (no $d): no word of it may be rewritten, real code still is
+clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/table" "$here/table.S"
+llvm-strip -o "$out/table.stripped" "$out/table"
+"$lx" -q "$out/table.stripped" "$out/table.lx"
+if r=$($q "$h" --stomp=50 "$out/table.lx" 2>&1); then echo "PASS table: $r"; else echo "FAIL table (exit $?): $r"; fail=1; fi
 # sp alignment: stubs at sites where sp % 16 is known non-zero realign sp around their pushes (Darwin faults
 # sp-based accesses otherwise; qemu doesn't, so check the emitted words, then run for the results)
 clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -o "$out/spalign" "$here/spalign.S"
