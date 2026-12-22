@@ -1,7 +1,9 @@
 // Sockets: Linux socket syscalls on host (Darwin) sockets. Translated: address families and sockaddr layout
 // (Linux has no sa_len; AF_INET6 is 10 vs 30; unix paths live under the guest root), SOCK_* type flags, MSG_*
 // flags, msghdr and cmsg layout (SCM_RIGHTS fds go through the guest fd table), and socket option numbers.
-#define __APPLE_USE_RFC_3542  // IPV6_RECVPKTINFO and friends
+#ifndef __APPLE_USE_RFC_3542  // IPV6_RECVPKTINFO and friends (the app's Package.swift sets it)
+#define __APPLE_USE_RFC_3542
+#endif
 #include "lxk.h"
 #include <errno.h>
 #include <net/if.h>

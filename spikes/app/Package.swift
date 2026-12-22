@@ -23,7 +23,8 @@ let package = Package(
                 cSettings: [.define("CAPSTONE_HAS_ARM64"), .define("CAPSTONE_USE_SYS_DYN_MEM"),
                             .unsafeFlags(["-O2", "-w"])]),
         .target(name: "Spikes", dependencies: ["libEGL", "libGLESv2", "Capstone"],
-                cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
+                // RFC_3542 (IPV6_PKTINFO in net.c): a #define in the source does not reach the SDK's clang modules
+                cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-D__APPLE_USE_RFC_3542", "-I\(here)/Vendor/angle-include",
                                             "-I\(here)/../../tools/lxconv", "-I\(here)/../../tools/lxconv/darwin", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk", "-O2"])],
                 linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
                                  .linkedFramework("IOSurface"), .linkedFramework("UIKit"), .linkedFramework("AVFAudio"),
