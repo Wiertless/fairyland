@@ -179,14 +179,17 @@ Closed by this audit (guest tests `netlink`, `sysenv`, `sysfs`):
 | `/etc/machine-id` when absent or empty | GDBus, elogind, accountsservice | only `startphosh` made it |
 | Backlight writes: `brightness` is writable and sets the iPad's screen (`lx_brightness_hook`); host changes show in the file | gsd-power, elogind `SetBrightness` | EACCES (file was 0444), and each open put 128 back |
 | `/run` emptied at start (files; directories stay) | every daemon with a pid file or socket | stale ones survived app restarts |
+| Interface ioctls (`SIOCGIF*`; `SIOCSIF*` give EPERM), one enumeration with netlink and sysfs (`netif.c`; guest test `netif`) | musl `if_nametoindex`/`if_indextoname`, `ifconfig` | ENOTTY |
+| rtnetlink gets of one link and of the route to a destination | `ip link show dev X`, `ip route get` | EOPNOTSUPP |
+| `/sys/class/net` for the host's interfaces (as at start) | libudev, tools | `lo` only |
 
 Remaining, most important first:
 
 | Gap | Effect |
 |---|---|
 | No uevents: battery, backlight and connector changes send nothing | UPower sees a new level only when it polls; no display hotplug |
-| No rtnetlink change events, no single-object gets, no gateway | GNetworkMonitor always says online; `ip link show dev X`, `ip route get` fail |
-| Interface ioctls (`SIOCGIFINDEX`, `SIOCGIFCONF`, ...) are not implemented; `/sys/class/net` has only `lo` | musl `if_nametoindex` fails; `ifconfig` shows nothing |
+| No rtnetlink change events, no gateway | GNetworkMonitor always says online; `ip route` shows no `via` |
+| `/sys/class/net` is written at start only; no `/proc/net/dev`, no interface statistics | an interface that comes up later is missing there; busybox `ifconfig` warns and lists only IPv4 interfaces |
 | No `/dev/snd` | no sound through ALSA; wireplumber finds no device |
 | No VTs (`/dev/tty0`, `/sys/class/tty/tty0/active`) | elogind runs seat0 without VTs; phoc keeps `LIBSEAT_BACKEND=noop` |
 | `/proc/sys` cannot be listed, writes there are accepted and dropped | `sysctl -a` is empty, `sysctl -w` has no effect |

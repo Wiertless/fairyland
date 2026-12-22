@@ -1,4 +1,4 @@
-// Emulated /sys/class/{power_supply,thermal,backlight,net} for UPower / GNOME Settings / Phosh. The tree is written as
+// Emulated /sys/class/{power_supply,thermal,backlight} for UPower / GNOME Settings / Phosh. The tree is written as
 // real files and symlinks under <root>/sys (devices/... plus class symlinks, as on Linux), so getdents, stat and
 // readlink need no special casing. Values come from lx_power_hook (weak: the app overrides it with real iOS data,
 // e.g. UIDevice batteryLevel/batteryState); defaults are plausible static values. Rewritten via lx_sysfs_put on init and when a
@@ -101,18 +101,6 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/virtual/thermal/thermal_zone0/trip_point_0_type", "critical\n");
 	lnk("../../devices/virtual/thermal/thermal_zone0", "/sys/class/thermal/thermal_zone0");
 	device("/sys/devices/virtual/thermal/thermal_zone0", "thermal", "../../../../", "");
-
-	// shortcut: net has loopback only, the host's interfaces show through netlink (netlink.c), upgrade if a tool lists here
-	put("/sys/devices/virtual/net/lo/address", "00:00:00:00:00:00\n");
-	put("/sys/devices/virtual/net/lo/addr_len", "6\n");
-	put("/sys/devices/virtual/net/lo/mtu", "65536\n");
-	put("/sys/devices/virtual/net/lo/type", "772\n");
-	put("/sys/devices/virtual/net/lo/flags", "0x9\n");
-	put("/sys/devices/virtual/net/lo/ifindex", "1\n");
-	put("/sys/devices/virtual/net/lo/operstate", "unknown\n");
-	put("/sys/devices/virtual/net/lo/carrier", "1\n");
-	lnk("../../devices/virtual/net/lo", "/sys/class/net/lo");
-	device("/sys/devices/virtual/net/lo", "net", "../../../../", "INTERFACE=lo\nIFINDEX=1\n");
 }
 
 // ---- backlight (Apple panels: raw type, 0..255) ----

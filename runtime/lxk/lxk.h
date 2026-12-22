@@ -178,6 +178,16 @@ int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, 
 // netlink.c
 long lx_nl_socket(long type, long proto);
 long lx_nl_call(long nr, struct lx_regs *r, int host, int route, int *handled);
+// netif.c: the host's interfaces, for netlink, the SIOCGIF* ioctls and /sys/class/net
+#define LX_NETIF_MAX 32
+#define LX_IFADDR_MAX 96
+#define LX_TXQLEN 1000
+struct lx_netif { char name[16]; uint32_t idx, flags, mtu; int hw, v4, v6; uint8_t mac[6]; };  // Linux flags, ARPHRD
+struct lx_ifaddr { int ifc; uint8_t fam, plen, has_brd, addr[16], peer[16], brd[4]; };  // ifc: into f; fam 2 / 10
+struct lx_netlist { int n, na; struct lx_netif f[LX_NETIF_MAX]; struct lx_ifaddr a[LX_IFADDR_MAX]; };
+void lx_netlist(struct lx_netlist *l);
+long lx_if_ioctl(int host, unsigned long req, void *arg);
+void lx_sysfs_net_init(const char *root);
 // procsys.c: constant /proc files; the FILE versions return 0 if the name is not one
 void lx_procsys_init(void);
 int lx_procsys_top(const char *name, FILE *f);

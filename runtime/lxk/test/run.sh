@@ -104,6 +104,7 @@ t '^sysfs ok$'           /opt/lxtest/sysfs
 t '^made$'               /bin/sh -c 'mkdir -p /run/stale && echo 1 > /run/stale/x.pid && ln -sf /etc/passwd /run/stale/l && echo made'
 t '^clean$'              /bin/sh -c '[ -d /run/stale ] && [ ! -e /run/stale/x.pid ] && [ ! -L /run/stale/l ] && [ -s /etc/passwd ] && [ -e /run/udev/data/c226:0 ] && echo clean'
 t '^netlink ok$'      /opt/lxtest/netlink
+t '^netif ok$'        /opt/lxtest/netif
 t '^sysenv ok$'       /opt/lxtest/sysenv
 t '^devfd ok$'        /bin/sh -c 'echo devfd ok > /dev/stdout'
 t '^procfs ok$'      /opt/lxtest/procfs

@@ -1,20 +1,19 @@
 // AF_NETLINK sockets: NETLINK_KOBJECT_UEVENT (udev monitors; devices are static, so no event ever comes) and
-// NETLINK_ROUTE dumps of links, addresses and the default routes from the host's getifaddrs: musl's getifaddrs and
-// if_nameindex, GLib's GNetworkMonitor, iproute2's `ip addr`. Either is a datagram socket connected to itself
+// NETLINK_ROUTE dumps of links, addresses and the default routes (interfaces: netif.c), and gets of one link or of
+// the route to a destination: musl's getifaddrs and if_nameindex, GLib's GNetworkMonitor, iproute2. Either is a
+// datagram socket connected to itself
 // (lx_self_dgram): a request's reply is queued at send time, poll/epoll work, and fork and dup need nothing extra.
-// shortcut: no change notifications (RTMGRP_*), only dumps (no single-object gets), and nothing can be configured;
+// shortcut: no change notifications (RTMGRP_*) and nothing can be configured;
 // events need a host path monitor when a guest must follow Wi-Fi going away.
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <net/if_dl.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <unistd.h>
 
 #define NLMAX 4096  // one datagram, either way (musl reads with 8 KiB)
 #define A(i) (r->x[i])
@@ -48,96 +47,126 @@ static void attr(struct out *o, int type, const void *v, size_t len) {
 	memcpy(o->b + o->msg, &ml, 4);
 }
 
-// ---- host interfaces ----
-struct nif { char name[IFNAMSIZ]; uint32_t idx, flags, mtu; int hw, v4, v6; uint8_t mac[6]; };
-
-static int is_global(const struct sockaddr *sa) {
-	if (sa->sa_family == AF_INET) {
-		uint32_t a = ntohl(((const struct sockaddr_in *)(const void *)sa)->sin_addr.s_addr);
-		return a >> 24 != 127 && a >> 16 != 0xa9fe;
-	}
-	const struct in6_addr *a = &((const struct sockaddr_in6 *)(const void *)sa)->sin6_addr;
-	return !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_LOOPBACK(a);
-}
-
-// Loopback and the interfaces with a usable address; Darwin's idle ones (awdl0, anpi0, ...) would only confuse.
-static int links(const struct ifaddrs *l, struct nif *out, int max) {
-	int n = 0;
-	for (const struct ifaddrs *i = l; i && n < max; i = i->ifa_next) {
-		if (!i->ifa_addr || i->ifa_addr->sa_family != AF_LINK || !(i->ifa_flags & IFF_UP)) continue;
-		const struct sockaddr_dl *dl = (const void *)i->ifa_addr;
-		struct nif f = {.idx = dl->sdl_index, .hw = 65534, .mtu = 1500};  // ARPHRD_NONE
-		int lo = !!(i->ifa_flags & IFF_LOOPBACK);
-		strlcpy(f.name, lo ? "lo" : i->ifa_name, sizeof f.name);
-		if (i->ifa_data) f.mtu = ((const struct if_data *)i->ifa_data)->ifi_mtu;
-		if (lo) f.hw = 772;
-		else if (dl->sdl_alen == 6) { f.hw = 1; memcpy(f.mac, LLADDR(dl), 6); }
-		f.flags = (i->ifa_flags & 0x5b) | (i->ifa_flags & IFF_MULTICAST ? 0x1000 : 0) |  // UP BROADCAST LOOPBACK P2P RUNNING
-		          (i->ifa_flags & IFF_RUNNING ? 0x10000 : 0);                            // LOWER_UP
-		for (const struct ifaddrs *a = l; a; a = a->ifa_next) {
-			if (!a->ifa_addr || strcmp(a->ifa_name, i->ifa_name)) continue;
-			int fam = a->ifa_addr->sa_family;
-			if ((fam != AF_INET && fam != AF_INET6) || !is_global(a->ifa_addr)) continue;
-			if (fam == AF_INET) f.v4 = 1; else f.v6 = 1;
-		}
-		if (lo || f.v4 || f.v6) out[n++] = f;
-	}
-	return n;
-}
-
-static void dump_links(struct out *o, const struct nif *f, int n) {
-	for (int i = 0; i < n; i++, f++) {
-		struct { uint8_t fam, pad; uint16_t type; int32_t idx; uint32_t flags, change; } m =
-		    {0, 0, (uint16_t)f->hw, (int32_t)f->idx, f->flags, 0};
-		begin(o, 16, 2, &m, sizeof m);  // RTM_NEWLINK, NLM_F_MULTI
-		uint32_t q = 1000;
-		uint8_t oper = f->hw == 772 ? 0 : 6;  // IF_OPER_UNKNOWN / UP
-		attr(o, 3, f->name, strlen(f->name) + 1);
-		attr(o, 13, &q, 4);
-		attr(o, 16, &oper, 1);
-		attr(o, 4, &f->mtu, 4);
-		if (f->hw != 65534) {
-			attr(o, 1, f->mac, 6);
-			attr(o, 2, f->hw == 1 ? (const void *)"\xff\xff\xff\xff\xff\xff" : f->mac, 6);
-		}
+static void put_link(struct out *o, const struct lx_netif *f, int flags) {
+	struct { uint8_t fam, pad; uint16_t type; int32_t idx; uint32_t flags, change; } m =
+	    {0, 0, (uint16_t)f->hw, (int32_t)f->idx, f->flags, 0};
+	begin(o, 16, flags, &m, sizeof m);  // RTM_NEWLINK
+	uint32_t q = LX_TXQLEN;
+	uint8_t oper = f->hw == 772 ? 0 : 6;  // IF_OPER_UNKNOWN / UP
+	attr(o, 3, f->name, strlen(f->name) + 1);
+	attr(o, 13, &q, 4);
+	attr(o, 16, &oper, 1);
+	attr(o, 4, &f->mtu, 4);
+	if (f->hw != 65534) {
+		attr(o, 1, f->mac, 6);
+		attr(o, 2, f->hw == 1 ? (const void *)"\xff\xff\xff\xff\xff\xff" : f->mac, 6);
 	}
 }
 
-static void dump_addrs(struct out *o, const struct ifaddrs *l, const struct nif *f, int n, int want) {
-	for (; l; l = l->ifa_next) {
-		if (!l->ifa_addr) continue;
-		int fam = l->ifa_addr->sa_family, v6 = fam == AF_INET6, k = 0;
-		if ((fam != AF_INET && !v6) || (want && want != (v6 ? 10 : 2))) continue;
-		uint32_t idx = if_nametoindex(l->ifa_name);
-		while (k < n && f[k].idx != idx) k++;
-		if (k == n) continue;
-		uint8_t a[16], pl = 0;
-		size_t al = v6 ? 16 : 4;
-		memcpy(a, v6 ? (const void *)&((const struct sockaddr_in6 *)(const void *)l->ifa_addr)->sin6_addr
-		             : (const void *)&((const struct sockaddr_in *)(const void *)l->ifa_addr)->sin_addr, al);
-		if (l->ifa_netmask) {
-			const uint8_t *m = v6 ? (const void *)&((const struct sockaddr_in6 *)(const void *)l->ifa_netmask)->sin6_addr
-			                      : (const void *)&((const struct sockaddr_in *)(const void *)l->ifa_netmask)->sin_addr;
-			for (size_t i = 0; i < al; i++) pl += (uint8_t)__builtin_popcount(m[i]);
-		}
-		int ll = v6 && a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
-		if (ll) a[2] = a[3] = 0;  // Darwin keeps the scope id in there
+static void dump_addrs(struct out *o, const struct lx_netlist *l, int want) {
+	for (int i = 0; i < l->na; i++) {
+		const struct lx_ifaddr *g = &l->a[i];
+		const struct lx_netif *f = &l->f[g->ifc];
+		int v6 = g->fam == 10, ll = v6 && g->addr[0] == 0xfe && (g->addr[1] & 0xc0) == 0x80;
+		if (want && want != g->fam) continue;
 		struct { uint8_t fam, plen, flags, scope; uint32_t idx; } m =
-		    {v6 ? 10 : 2, pl, 0x80, f[k].hw == 772 ? 254 : ll ? 253 : 0, idx};  // IFA_F_PERMANENT
+		    {g->fam, g->plen, 0x80, f->hw == 772 ? 254 : ll ? 253 : 0, f->idx};  // IFA_F_PERMANENT
 		begin(o, 20, 2, &m, sizeof m);  // RTM_NEWADDR
-		attr(o, 1, a, al);
+		attr(o, 1, g->addr, v6 ? 16 : 4);
 		if (v6) continue;
-		attr(o, 2, a, 4);
-		attr(o, 3, f[k].name, strlen(f[k].name) + 1);
-		if ((l->ifa_flags & IFF_BROADCAST) && l->ifa_broadaddr)
-			attr(o, 4, &((const struct sockaddr_in *)(const void *)l->ifa_broadaddr)->sin_addr, 4);
+		attr(o, 2, g->addr, 4);
+		attr(o, 3, f->name, strlen(f->name) + 1);
+		if (g->has_brd) attr(o, 4, g->brd, 4);
 	}
+}
+
+// Attribute `type` in b[0..n) with its payload length, or NULL.
+static const uint8_t *find_attr(const uint8_t *b, size_t n, int type, size_t *len) {
+	for (size_t off = 0; off + 4 <= n;) {
+		uint16_t h[2];
+		memcpy(h, b + off, 4);
+		if (h[0] < 4 || h[0] > n - off) break;
+		if ((h[1] & 0x3fff) == type) { *len = h[0] - 4u; return b + off + 4; }
+		off += (h[0] + 3u) & ~3u;
+	}
+	return NULL;
+}
+
+// RTM_GETLINK of one link (`ip link show dev X`): by ifi_index, else by IFLA_IFNAME.
+static int get_link(struct out *o, const struct lx_netlist *l, const uint8_t *body, size_t n) {
+	if (n < 16) return -22;
+	int32_t idx;
+	memcpy(&idx, body + 4, 4);
+	size_t nl = 0;
+	const char *name = (const char *)find_attr(body + 16, n - 16, 3, &nl);
+	if (idx <= 0 && !name) return -22;
+	for (int i = 0; i < l->n; i++) {
+		const struct lx_netif *f = &l->f[i];
+		if (idx > 0 ? f->idx != (uint32_t)idx : strnlen(name, nl) != strlen(f->name) || memcmp(name, f->name, strlen(f->name)))
+			continue;
+		put_link(o, f, 0);
+		return 0;
+	}
+	return -19;  // ENODEV
+}
+
+// RTM_GETROUTE of one destination (`ip route get`): the host's own choice, asked by connecting a UDP socket (which
+// sends nothing) and finding the interface that has the source address it got.
+// shortcut: no gateway (see dump_routes); RTA_OIF only scopes a link-local destination
+static int get_route(struct out *o, const struct lx_netlist *l, const uint8_t *body, size_t n) {
+	if (n < 12) return -22;
+	int fam = body[0], v6 = fam == 10;
+	if (fam != 2 && !v6) return -95;
+	size_t al = v6 ? 16 : 4, len = 0, ol = 0;
+	const uint8_t *dst = find_attr(body + 12, n - 12, 1, &len), *oif = find_attr(body + 12, n - 12, 4, &ol);
+	if (!dst || len != al) return -22;
+	union { struct sockaddr sa; struct sockaddr_in in; struct sockaddr_in6 in6; } a = {0};
+	socklen_t sl = v6 ? sizeof a.in6 : sizeof a.in;
+	a.sa.sa_family = v6 ? AF_INET6 : AF_INET;
+	a.sa.sa_len = (uint8_t)sl;
+	if (v6) {
+		memcpy(&a.in6.sin6_addr, dst, 16);
+		a.in6.sin6_port = htons(9);
+		if (oif && ol == 4 && IN6_IS_ADDR_LINKLOCAL(&a.in6.sin6_addr)) memcpy(&a.in6.sin6_scope_id, oif, 4);
+	} else {
+		memcpy(&a.in.sin_addr, dst, 4);
+		a.in.sin_port = htons(9);
+	}
+	int s = socket(a.sa.sa_family, SOCK_DGRAM, 0);
+	if (s < 0) return (int)lx_err(errno);
+	if (connect(s, &a.sa, sl) || getsockname(s, &a.sa, &sl)) {
+		int e = (int)lx_err(errno);
+		close(s);
+		return e;
+	}
+	close(s);
+	uint8_t src[16] = {0};
+	memcpy(src, v6 ? (const void *)&a.in6.sin6_addr : (const void *)&a.in.sin_addr, al);
+	if (v6 && src[0] == 0xfe && (src[1] & 0xc0) == 0x80) src[2] = src[3] = 0;
+	int k = -1, local = !v6 && dst[0] == 127, lo = -1;
+	for (int i = 0; i < l->na; i++) {
+		if (l->a[i].fam != fam) continue;
+		if (k < 0 && !memcmp(l->a[i].addr, src, al)) k = l->a[i].ifc;
+		local |= !memcmp(l->a[i].addr, dst, al);
+	}
+	for (int i = 0; i < l->n; i++) if (l->f[i].hw == 772) lo = i;
+	if (local && lo >= 0) k = lo;  // the host's own addresses are reached over loopback
+	if (k < 0) return -101;        // ENETUNREACH
+	struct { uint8_t fam, dst, src, tos, table, proto, scope, type; uint32_t flags; } m =
+	    {(uint8_t)fam, (uint8_t)(al * 8), 0, 0, local ? 255 : 254, 0, local ? 254 : 0, local ? 2 : 1, 0x200};  // cloned
+	begin(o, 24, 0, &m, sizeof m);  // RTM_NEWROUTE
+	uint32_t table = m.table;
+	attr(o, 15, &table, 4);
+	attr(o, 1, dst, al);
+	attr(o, 4, &l->f[k].idx, 4);
+	attr(o, 7, src, al);  // RTA_PREFSRC
+	return 0;
 }
 
 // One default route per family, without a gateway (the host's is not readable from a sandboxed app). Always there,
 // on lo when no interface qualifies: GNetworkMonitor calls a system without one offline, and as no change is ever
 // reported here a guest started without Wi-Fi would stay offline for good.
-static void dump_routes(struct out *o, const struct nif *f, int n, int want) {
+static void dump_routes(struct out *o, const struct lx_netif *f, int n, int want) {
 	for (int v6 = 0; v6 < 2; v6++) {
 		if (want && want != (v6 ? 10 : 2)) continue;
 		uint32_t oif = 1;
@@ -161,19 +190,23 @@ static long route_request(int h, const uint8_t *b, size_t n) {
 			int32_t e = (q.type & 3) != 2 ? -1 : -95;  // changes: EPERM; gets not known here: EOPNOTSUPP
 			int known = q.type == 18 || q.type == 22 || q.type == 26;  // RTM_GETLINK, GETADDR, GETROUTE
 			if (known && (q.flags & 0x300) == 0x300) {                  // NLM_F_DUMP
-				struct ifaddrs *l = NULL;
-				struct nif f[32];
-				if (getifaddrs(&l)) l = NULL;
-				int k = links(l, f, 32);
-				if (q.type == 18) dump_links(&o, f, k);
-				else if (q.type == 22) dump_addrs(&o, l, f, k, want);
-				else dump_routes(&o, f, k, want);
-				if (l) freeifaddrs(l);
+				struct lx_netlist l;
+				lx_netlist(&l);
+				if (q.type == 18) for (int i = 0; i < l.n; i++) put_link(&o, &l.f[i], 2);  // NLM_F_MULTI
+				else if (q.type == 22) dump_addrs(&o, &l, want);
+				else dump_routes(&o, l.f, l.n, want);
 				e = 0;
 				begin(&o, 3, 2, &e, 4);  // NLMSG_DONE
 			} else {
-				struct { int32_t e; struct nlh q; } m = {e, q};
-				begin(&o, 2, 0, &m, sizeof m);  // NLMSG_ERROR
+				if (q.type == 18 || q.type == 26) {  // one link, one route
+					struct lx_netlist l;
+					lx_netlist(&l);
+					e = (q.type == 18 ? get_link : get_route)(&o, &l, b + off + sizeof q, q.len - sizeof q);
+				}
+				if (e || (q.flags & 4)) {  // NLM_F_ACK
+					struct { int32_t e; struct nlh q; } m = {e, q};
+					begin(&o, 2, 0, &m, sizeof m);  // NLMSG_ERROR
+				}
 			}
 		}
 		size_t step = ((size_t)q.len + 3) & ~(size_t)3;

@@ -105,6 +105,7 @@ void lx_sysfs_init(const char *root) {
 	lx_blk_init(root);
 	lx_input_sysfs();
 	lx_sysfs_power_init();
+	lx_sysfs_net_init(root);
 	lx_backlight_init(root);
 }
 

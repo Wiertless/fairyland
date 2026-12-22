@@ -640,6 +640,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
+		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE))
+			return lx_if_ioctl(fd, req, (void *)A(2));  // SIOC*IF*: any socket
 		if (ty >= LX_DEV_INPUT) {
 			if (req == 0x5421) {  // FIONBIO
 				int fl = fcntl(fd, F_GETFL);
