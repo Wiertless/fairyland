@@ -287,6 +287,7 @@ void lx_passcred_closed(int h) {
 	pthread_mutex_unlock(&pcl);
 }
 static int passcred_get(int h) {
+	if (!passcred_n) return 0;
 	uint64_t id = sock_id(h, 0);
 	if (!id) return 0;
 	int found = 0;
@@ -501,6 +502,25 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 	int fl = msg_out(m.msg_flags);  // carries MSG_CTRUNC from the host cbuf
 	uint64_t used = 0;
 	uint64_t cap = lm->control ? (lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf) : 0;
+	if (passcred_get(h)) {  // SCM_CREDENTIALS, before any SCM_RIGHTS
+		int32_t cred[3] = {0};
+		int ty = 0;
+		socklen_t tl = sizeof ty;
+		size_t want = 0;
+		for (int i = 0; i < m.msg_iovlen; i++) want += m.msg_iov[i].iov_len;
+		getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl);
+		// end of a stream: Linux still attaches one, all zero. shortcut: SOCK_SEQPACKET (a stream here) gets it too,
+		// Linux attaches none there; tell them apart when seqpacket gets framing
+		if (v || !want || ty != SOCK_STREAM) peercred_of(h, cred);
+		uint64_t need = sizeof(struct l_cmsg) + sizeof cred, room = lm->control ? lm->controllen : 0;
+		if (room < need) fl |= 0x8;  // MSG_CTRUNC, with as much of it as fits
+		if (room >= sizeof(struct l_cmsg)) {
+			struct l_cmsg lc = {room < need ? room : need, L_SOL_SOCKET, 2};
+			memcpy(lm->control, &lc, sizeof lc);
+			memcpy((uint8_t *)lm->control + sizeof lc, cred, lc.len - sizeof lc);
+			used = L_CMSG_ALIGN(need) < room ? L_CMSG_ALIGN(need) : room;
+		}
+	}
 	if (m.msg_control && m.msg_controllen) {
 		for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
 			if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -527,18 +547,6 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				used += L_CMSG_ALIGN(lc.len);
 			}
 		}
-	}
-	if (v > 0 && lm->control && lm->controllen && passcred_get(h)) {
-		uint64_t need = sizeof(struct l_cmsg) + 12;
-		if (used + need <= lm->controllen) {
-			int32_t cred[3];
-			peercred_of(h, cred);
-			uint8_t *out = (uint8_t *)lm->control + used;
-			struct l_cmsg lc = {need, L_SOL_SOCKET, 2};  // SCM_CREDENTIALS
-			memcpy(out, &lc, sizeof lc);
-			memcpy(out + sizeof lc, cred, sizeof cred);
-			used += L_CMSG_ALIGN(need);
-		} else fl |= 0x8;  // MSG_CTRUNC
 	}
 	lm->controllen = used;
 	lm->flags = fl;

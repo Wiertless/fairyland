@@ -151,6 +151,7 @@ static void refresh_pgids(void) {
 	pthread_mutex_unlock(&cl);
 }
 
+// options: Linux's; exited children only count with WEXITED (4). Stops and continues are never reported.
 // nowait (waitid WNOWAIT): report the child but leave it waitable
 static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int nowait) {
 	struct lx_thread *t = lx_self();
@@ -167,6 +168,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 			struct child *c = *pp;
 			if (pid > 0 && c->pid != pid) continue;
 			if (want_pg && c->pgid != want_pg) continue;
+			if (c->done && !(options & 4)) continue;  // a zombie is no child to wait for without WEXITED
 			any = 1;
 			if (!c->done) continue;
 			int r = c->pid, ws = c->ws;
@@ -569,14 +571,17 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 long sys_process(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	switch (nr) {
-	case 260: return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2], (void *)r->x[3], 0);
+	case 260:  // WNOHANG WUNTRACED WCONTINUED __WNOTHREAD __WALL __WCLONE
+		if ((uint32_t)r->x[2] & ~0xe000000bu) return -22;
+		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3], 0);
 	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2
 		int idt = (int)r->x[0], opt = (int)r->x[3], ws = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
-		if (idt < 0 || idt > 2 || !(opt & 4)) return -22;  // shortcut: only WEXITED (no WSTOPPED/WCONTINUED)
-		if (idt == 1 && (int)r->x[1] <= 0) return -22;
+		if ((uint32_t)opt & ~0xe100000fu || !(opt & (2 | 4 | 8))) return -22;  // needs WSTOPPED, WEXITED or WCONTINUED
+		if (idt < 0 || idt > 2) return -22;
+		if (idt == 1 ? (int)r->x[1] <= 0 : idt == 2 && (int)r->x[1] < 0) return -22;
 		int wp = idt == 1 ? (int)r->x[1] : idt == 2 ? ((int)r->x[1] > 0 ? -(int)r->x[1] : 0) : -1;
-		long pid = wait4_(wp, &ws, opt & 1, (void *)r->x[4], (opt & 0x1000000) != 0);
+		long pid = wait4_(wp, &ws, opt, (void *)r->x[4], (opt & 0x1000000) != 0);
 		if (pid < 0) return pid;
 		if (si) {
 			memset(si, 0, 128);

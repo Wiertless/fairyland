@@ -364,6 +364,27 @@ static const char *dbg_thread(const char *b, int pid, int tid) {
 	return l;
 }
 
+int lx_proc_tids(int pid, FILE *f) {
+	char *b = dbg_get(pid);
+	int n = 0;
+	// no line of its own: a vfork child (b is its host process) or a process still starting
+	if (b && dbg_line(b, 'T', pid))
+		for (const char *l = b; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL)
+			if (!strncmp(l, "T ", 2)) { n++; if (f) fprintf(f, "%d\n", atoi(l + 2)); }
+	free(b);
+	if (!n) { n = 1; if (f) fprintf(f, "%d\n", pid); }
+	return n;
+}
+
+void lx_proc_usage(int pid, uint64_t use[3]) {
+	struct pinfo p;
+	if (pget(pid, &p)) return;
+	use[0] += p.i.utime_ns;
+	use[1] += p.i.stime_ns;
+	use[2] += p.i.rss;
+	pfree(&p);
+}
+
 static int exists(int pid, int tid) {  // process pid, and its thread tid unless 0
 	if (!pid) return 1;
 	if (!alive(pid)) return 0;
