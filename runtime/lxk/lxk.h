@@ -213,6 +213,7 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
 int lx_vm_prot(uint64_t addr);  // guest PROT_* of the mapping at addr, -1 if none (takes the vm lock)
+int lx_vm_poke(uint64_t addr, const void *b, size_t n);
 uint64_t lx_vm_size(void);
 uint64_t lx_vm_data(void);
 int lx_thread_count(void);
@@ -482,13 +483,14 @@ void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).
 enum { LX_PT_STOP = 1, LX_PT_GET, LX_PT_RESUMED, LX_PT_DETACH, LX_PT_TRACEME, LX_PT_DOATTACH, LX_PT_KILL, LX_PT_INTERRUPT,
-       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_QUERY };
+       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_ON, LX_PT_ISON };
 #define LX_PT_SEIZED 1
 #define LX_PT_ATTACH 2  // stops with a SIGSTOP of its own
-// LX_PT_QUERY also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
+// lk_traced also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
 #define LX_PT_INTR 8
 #define LX_PT_FIRST 16
-long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts);  // LX_PT_GET -> the channel's fd
+long lk_ptrace(int op, int tid, long arg, int fd_in);  // LX_PT_GET -> the channel's fd
+int lk_traced(uint32_t *opts);  // what the server said to this process's hello: LX_PT_*, 0: not traced
 long sys_ptrace(struct lx_regs *r);
 int lx_pt_enter(struct lx_thread *t, struct lx_regs *r);
 long lx_pt_leave(struct lx_thread *t, struct lx_regs *r, long v);
@@ -501,6 +503,7 @@ void lx_pt_off(int tid);
 void lx_pt_interrupt(int tid);
 void lx_pt_send_detach(int channel);
 struct lx_pt *lx_pt_child(struct lx_thread *t, int child, int ev);  // ev: 1 fork, 2 vfork, 3 clone
+void lx_pt_free(struct lx_pt *p);
 void lx_pt_forked(struct lx_thread *t, struct lx_regs *r, int ev, int child);
 void lx_pt_first_stop(struct lx_thread *t, struct lx_regs *r);
 void lx_pt_exec(struct lx_thread *t, uint64_t entry, uint64_t sp);

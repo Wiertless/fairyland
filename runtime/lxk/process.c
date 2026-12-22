@@ -351,7 +351,7 @@ long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 	if (t->pt) {  // the server knows the child is traced before it starts
 		struct lx_pt *cp = lx_pt_child(t, pid, ev);
 		followed = cp != NULL;
-		free(cp);
+		lx_pt_free(cp);
 	}
 	if (flags & 0x1000) e = lk_pidfd(pid, &ph);  // before the child runs; installed after the copy: the parent's only
 	if (!e && lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
@@ -456,7 +456,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	umask(s->um);
 	t->blocked = s->blocked;
 	t->sched = s->sched;
-	free(t->pt);
+	lx_pt_free(t->pt);
 	t->pt = s->pt;
 	lx_cred = s->cred;
 	if (died) lk_die(pid, ws);  // now: SIGCHLD must meet the parent's signal actions, not the child's

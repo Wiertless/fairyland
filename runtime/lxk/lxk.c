@@ -277,7 +277,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	status = -1;
 	lx_cpu_start();
 	lx_fs_init();
-	free(main_thr.pt);  // of a recycled process's last guest
+	lx_pt_free(main_thr.pt);  // of a recycled process's last guest
 	memset(&main_thr, 0, sizeof main_thr);
 	lx_thread_entries(&main_thr);
 	lx_thread_init(&main_thr);

@@ -553,6 +553,21 @@ int lx_vm_prot(uint64_t addr) {
 	return r;
 }
 
+// A tracer's write into private memory that is read-only to the guest (Linux gives it a copy of the page), within one
+// page. -> 0, or -EIO: shared memory, or code (never writable on iOS)
+int lx_vm_poke(uint64_t addr, const void *b, size_t n) {
+	pthread_mutex_lock(&lock);
+	const struct lx_vma *v = lx_vm_find(addr);
+	void *pg = (void *)TRUNC(addr);
+	int ok = v && v->kind == LX_VMA_ANON && !mprotect(pg, PG, PROT_READ | PROT_WRITE);
+	if (ok) {
+		memcpy((void *)addr, b, n);
+		mprotect(pg, PG, v->prot);
+	}
+	pthread_mutex_unlock(&lock);
+	return ok ? 0 : -5;
+}
+
 uint64_t lx_vm_data(void) {  // bytes of private writable memory (RLIMIT_DATA)
 	pthread_mutex_lock(&lock);
 	uint64_t n = 0;

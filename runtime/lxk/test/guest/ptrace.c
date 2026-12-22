@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -175,6 +176,56 @@ static void follow(const char *self) {
 	CHECK(exits == 4 && ev_exits == 4 && statuses == 11 + 12 + 13 && entries > 10);
 }
 
+// attached to, looked at and let go again and again while it runs: it loses nothing and is always there to attach to
+static void again(void) {
+	pid_t k = fork();
+	CHECK(k >= 0);
+	if (!k) {
+		volatile uint64_t n = 0;
+		for (int i = 0; i < 4000; i++) { usleep(100); n += (uint64_t)syscall(SYS_getppid) == (uint64_t)getppid(); }
+		_exit(n == 4000 ? 9 : 10);
+	}
+	for (int i = 0; i < 60; i++) {
+		struct user_regs_struct r;
+		if (i & 1) {
+			CHECK(!ptrace(PTRACE_ATTACH, k, 0, 0));
+			expect_stop(k, STOP(SIGSTOP));
+		} else {
+			CHECK(!ptrace(PTRACE_SEIZE, k, 0, 0) && !ptrace(PTRACE_INTERRUPT, k, 0, 0));
+			expect_stop(k, EVENT(SIGTRAP, PTRACE_EVENT_STOP));
+		}
+		CHECK(!regs_io(PTRACE_GETREGSET, k, &r));
+		CHECK(!ptrace(PTRACE_DETACH, k, 0, 0));
+	}
+	CHECK(waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 9);
+}
+
+// PTRACE_POKEDATA writes private memory the tracee may only read, not shared memory (process_vm_writev: neither)
+static void poke(void) {
+	long pg = sysconf(_SC_PAGESIZE);
+	char *priv = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *shared = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	CHECK(priv != MAP_FAILED && shared != MAP_FAILED);
+	strcpy(priv, "private"), strcpy(shared, "shared!");
+	CHECK(!mprotect(priv, (size_t)pg, PROT_READ) && !mprotect(shared, (size_t)pg, PROT_READ));
+	pid_t k = fork();
+	CHECK(k >= 0);
+	if (!k) {
+		if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(1);
+		raise(SIGSTOP);
+		_exit(!strcmp(priv, "POKED.!") && !strcmp(shared, "shared!") ? 6 : 2);
+	}
+	expect_stop(k, STOP(SIGSTOP));
+	long w;
+	memcpy(&w, "POKED.!", 8);
+	CHECK(!ptrace(PTRACE_POKEDATA, k, priv, (void *)w));
+	CHECK(ptrace(PTRACE_POKEDATA, k, shared, (void *)w) == -1 && errno == EIO);
+	struct iovec l = {&w, 8}, rem = {priv, 8};
+	CHECK(process_vm_writev(k, &l, 1, &rem, 1, 0) == -1 && errno == EFAULT);
+	CHECK(!strcmp(priv, "private"));
+	CHECK(!ptrace(PTRACE_CONT, k, 0, 0) && waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 6);
+}
+
 static void attach(void) {
 	int go[2];
 	CHECK(!pipe(go));
@@ -241,6 +292,8 @@ int main(int argc, char **argv) {
 	traceme();
 	follow(argv[0]);
 	attach();
+	again();
+	poke();
 	printf("ptrace ok\n");
 	return 0;
 }

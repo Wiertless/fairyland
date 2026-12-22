@@ -8,6 +8,7 @@
 #include "lxk.h"
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@ enum { INFO_NONE, INFO_ENTRY, INFO_EXIT };
 
 struct pt_regs { uint64_t x[31], sp, pc, pstate; };  // struct user_pt_regs
 struct pt_fp { uint8_t v[512]; uint32_t fpsr, fpcr, pad[2]; };  // struct user_fpsimd_state
+#define PT_DATA 65536  // most data of one request
 struct lx_pt {
 	int tid, seized;
 	uint32_t opts;
@@ -40,8 +42,23 @@ struct lx_pt {
 	int signo, op;
 	uint64_t nr, args[6];
 	int64_t rval;
-	uint8_t data[65536];  // of a request (not in TLS: every thread would carry it)
+	uint8_t *data;   // of a request, from the first stop on
+	struct lx_pt *old;  // what a new tracer found here: the thread may still look at it, so it goes with this one
 };
+void lx_pt_free(struct lx_pt *p) {
+	for (struct lx_pt *o; p; p = o) o = p->old, free(p->data), free(p);
+}
+
+// t->pt is set by the kernel connection's thread (lx_pt_on) or by t; only t drops it, under this lock
+static pthread_mutex_t ptl = PTHREAD_MUTEX_INITIALIZER;
+static void forget(struct lx_thread *t, int only_dead) {
+	pthread_mutex_lock(&ptl);
+	struct lx_pt *p = t->pt;
+	if (p && only_dead && !atomic_load(&p->dead)) p = NULL;  // a new tracer's by now
+	if (p) t->pt = NULL;
+	pthread_mutex_unlock(&ptl);
+	lx_pt_free(p);
+}
 // Requests on the channel; data of len bytes follows a write and a successful read
 enum { C_GETREGS = 1, C_SETREGS, C_READ, C_WRITE, C_GETSIGINFO, C_SETSIGINFO, C_GETMASK, C_SETMASK, C_EVENTMSG, C_SYSINFO,
        C_OPTIONS, C_RESUME, C_DETACH };
@@ -50,22 +67,24 @@ struct pt_msg { int32_t op, arg; uint64_t addr, len; int64_t ret; };
 static int io_all(int s, void *p, size_t n, int out) {
 	while (n) {
 		ssize_t k = out ? send(s, p, n, 0) : recv(s, p, n, 0);
-		if (k < 0 && errno == EINTR) continue;
+		if (k < 0 && errno == EINTR && !atomic_load(&lx_exiting)) continue;
 		if (k <= 0) return -1;
 		p = (char *)p + k, n -= (size_t)k;
 	}
 	return 0;
 }
 
-// The tracee's memory, a page at a time: not mapped (or not writable) is EIO, never a fault
+// The tracee's memory, a page at a time: not mapped (or not writable) is EIO, never a fault. write_ 2 (POKEDATA): also
+// into private memory that is read-only to the tracee
 static long mem_io(uint64_t addr, uint8_t *b, size_t n, int write_) {
 	size_t done = 0;
 	while (done < n) {
 		size_t k = 0x4000 - ((addr + done) & 0x3fff);
 		if (k > n - done) k = n - done;
 		int p = lx_vm_prot(addr + done);
-		if (p < 0 || !(p & (write_ ? 2 : 1))) break;
-		if (write_) memcpy((void *)(addr + done), b + done, k);
+		if (p < 0 || !(p & (write_ ? 2 : 1))) {
+			if (p < 0 || write_ != 2 || lx_vm_poke(addr + done, b + done, k)) break;
+		} else if (write_) memcpy((void *)(addr + done), b + done, k);
 		else memcpy(b + done, (void *)(addr + done), k);
 		done += k;
 	}
@@ -77,7 +96,7 @@ static int serve(struct lx_thread *t, int s, struct pt_regs *g, struct pt_fp *fp
 	struct lx_pt *p = t->pt;
 	struct pt_msg m;
 	uint8_t *data = p->data;
-	if (io_all(s, &m, sizeof m, 0) || m.len > sizeof p->data) goto gone;
+	if (io_all(s, &m, sizeof m, 0) || m.len > PT_DATA) goto gone;
 	if ((m.op == C_WRITE || m.op == C_SETREGS || m.op == C_SETSIGINFO || m.op == C_SETMASK) && io_all(s, data, m.len, 0)) goto gone;
 	size_t out = 0;
 	m.ret = 0;
@@ -99,12 +118,12 @@ static int serve(struct lx_thread *t, int s, struct pt_regs *g, struct pt_fp *fp
 		break;
 	}
 	case C_READ: {
-		long k = mem_io(m.addr, data, m.arg, 0);
+		long k = mem_io(m.addr, data, m.arg < 0 ? 0 : m.arg < PT_DATA ? (size_t)m.arg : PT_DATA, 0);
 		m.ret = k;
 		if (k > 0) out = (size_t)k;
 		break;
 	}
-	case C_WRITE: m.ret = mem_io(m.addr, data, m.len, 1); break;
+	case C_WRITE: m.ret = mem_io(m.addr, data, m.len, m.arg ? 2 : 1); break;
 	case C_GETSIGINFO: {
 		if (!p->signo) { m.ret = -22; break; }  // a group stop
 		memset(data, 0, 128);
@@ -140,10 +159,11 @@ static int serve(struct lx_thread *t, int s, struct pt_regs *g, struct pt_fp *fp
 		if (m.addr == 2) *listen = 1;
 		else { p->to_syscall = m.addr == 1; return m.arg; }
 		break;
-	case C_DETACH: {
+	case C_DETACH: {  // answered once it is done: another tracer may come right after
 		int sig = m.arg;
-		t->pt = NULL;
-		free(p);
+		forget(t, 0);
+		m.len = 0;
+		io_all(s, &m, sizeof m, 1);
 		return sig;
 	}
 	}
@@ -151,8 +171,7 @@ static int serve(struct lx_thread *t, int s, struct pt_regs *g, struct pt_fp *fp
 	if (io_all(s, &m, sizeof m, 1) || (out && io_all(s, data, out, 1))) goto gone;
 	return -1;
 gone:  // the tracer's side went: detached
-	t->pt = NULL;
-	free(p);
+	forget(t, 0);
 	return 0;
 }
 
@@ -163,10 +182,11 @@ static int stop(struct lx_thread *t, int status, struct pt_regs *g, struct pt_fp
 	int group = status >> 16 == EV_STOP && (status >> 8 & 0xff) != SIGTRAP_, listen = 0;
 again:;
 	int sv[2];
+	if (!p->data && !(p->data = malloc(PT_DATA))) return dflt;
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return dflt;
-	long e = lk_ptrace(LX_PT_STOP, p->tid, status, sv[1], NULL);
+	long e = lk_ptrace(LX_PT_STOP, p->tid, status, sv[1]);
 	close(sv[1]);
-	if (e) { close(sv[0]); t->pt = NULL; free(p); return dflt; }
+	if (e) { close(sv[0]); forget(t, 0); return dflt; }
 	lx_signal_traced_stop(t, 1);
 	int sig = -1;
 	while (sig < 0) {
@@ -203,7 +223,7 @@ static void to_frame(struct lx_regs *r, const struct pt_regs *g, const struct pt
 }
 
 static int alive(struct lx_thread *t) {
-	if (t->pt && atomic_load(&t->pt->dead)) { free(t->pt); t->pt = NULL; }
+	if (t->pt && atomic_load(&t->pt->dead)) forget(t, 1);
 	return t->pt != NULL;
 }
 static void killed(struct lx_thread *t) {
@@ -315,7 +335,7 @@ void lx_pt_group_stop(struct lx_thread *t, int sig, void *regs, const void *v) {
 
 void lx_pt_send_detach(int s) {  // server: the tracer is gone while the tracee waits
 	struct pt_msg m = {C_DETACH, 0, 0, 0, 0};
-	(void)!send(s, &m, sizeof m, MSG_DONTWAIT);
+	(void)!send(s, &m, sizeof m, LX_SEND_NOW);
 }
 
 // ---- becoming traced ----
@@ -331,8 +351,10 @@ void lx_pt_on(int tid, int flags, uint32_t opts) {
 	if (!t || t->vfork) return;
 	struct lx_pt *p = pt_new(tid, flags, opts);
 	if (!p) return;
-	free(t->pt);  // (a dead one)
+	pthread_mutex_lock(&ptl);
+	p->old = t->pt;  // (a dead one)
 	t->pt = p;
+	pthread_mutex_unlock(&ptl);
 	if (flags & LX_PT_ATTACH) {
 		struct lk_sinfo si = {.code = 0};
 		lx_signal_send(t, SIGSTOP_, &si);
@@ -340,12 +362,17 @@ void lx_pt_on(int tid, int flags, uint32_t opts) {
 }
 void lx_pt_off(int tid) {
 	struct lx_thread *t = tid == lx_pid ? lx_main_thread : lx_find_thread(tid);
+	pthread_mutex_lock(&ptl);
 	if (t && t->pt) atomic_store(&t->pt->dead, 1);  // the thread frees it
+	pthread_mutex_unlock(&ptl);
 }
 void lx_pt_interrupt(int tid) {
 	struct lx_thread *t = tid == lx_pid ? lx_main_thread : lx_find_thread(tid);
-	if (!t || !t->pt) return;
-	atomic_store(&t->pt->intr, 1);
+	pthread_mutex_lock(&ptl);
+	int on = t && t->pt;
+	if (on) atomic_store(&t->pt->intr, 1);
+	pthread_mutex_unlock(&ptl);
+	if (!on) return;
 	lx_kick_thread(t);
 	lx_futex_kick();
 }
@@ -353,7 +380,7 @@ void lx_pt_interrupt(int tid) {
 // fork / vfork / clone by a traced thread (ev: LX_PT_FORK...): the child's tracing state, NULL if it is not followed
 struct lx_pt *lx_pt_child(struct lx_thread *t, int child, int ev) {
 	if (!alive(t)) return NULL;
-	long f = lk_ptrace(LX_PT_CHILD, t->pt->tid, child | (long)ev << 32, -1, NULL);
+	long f = lk_ptrace(LX_PT_CHILD, t->pt->tid, child | (long)ev << 32, -1);
 	return f > 0 ? pt_new(child, (int)f & LX_PT_SEIZED, t->pt->opts) : NULL;
 }
 void lx_pt_forked(struct lx_thread *t, struct lx_regs *r, int ev, int child) {  // the parent's event stop
@@ -379,46 +406,44 @@ void lx_pt_exec(struct lx_thread *t, uint64_t entry, uint64_t sp) {
 	if (alive(t) && t->pt->to_syscall) t->pt->nr = 221, t->pt->rval = 0, syscall_stop(t, &f.r, INFO_EXIT);
 }
 
-// A new process asks whether it is traced (flags and options from the server) -> LX_PT_FIRST: it owes a first stop
+// A new process: is it traced (the server said so when it connected)? -> LX_PT_FIRST: it owes a first stop
 int lx_pt_start(struct lx_thread *t) {
 	uint32_t opts = 0;
-	long f = lk_ptrace(LX_PT_QUERY, lx_pid, 0, -1, &opts);
-	if (f <= 0) return 0;
-	t->pt = pt_new(lx_pid, (int)f, opts);
+	int f = lk_traced(&opts);
+	if (!f || t->pt) return 0;  // (attached to since)
+	t->pt = pt_new(lx_pid, f, opts);
 	if (!t->pt) return 0;
 	if (f & LX_PT_INTR) atomic_store(&t->pt->intr, 1);
 	if (f & LX_PT_ATTACH) {
 		struct lk_sinfo si = {.code = 0};
 		lx_signal_send(t, SIGSTOP_, &si);
 	}
-	return (int)f & LX_PT_FIRST;
+	return f & LX_PT_FIRST;
 }
 
 void lx_pt_thread_gone(struct lx_thread *t, int status) {
 	if (!t->pt) return;
-	if (!atomic_load(&t->pt->dead)) lk_ptrace(LX_PT_EXITED, t->pt->tid, lx_wait_status(status), -1, NULL);
-	free(t->pt);
-	t->pt = NULL;
+	if (!atomic_load(&t->pt->dead)) lk_ptrace(LX_PT_EXITED, t->pt->tid, lx_wait_status(status), -1);
+	forget(t, 0);
 }
 
 // ---- the tracer's side ----
 // One request to stopped tracee pid. out / in: data sent with it / room for the reply's
 static long ask(int pid, int op, int arg, uint64_t addr, const void *out, size_t nout, void *in, size_t nin) {
 	int s = -1;
-	long e = lk_ptrace(LX_PT_GET, pid, 0, -1, NULL);
+	long e = lk_ptrace(LX_PT_GET, pid, 0, -1);
 	if (e < 0) return e;
 	s = (int)e;
-	if (op == C_RESUME || op == C_DETACH)  // before the tracee can stop again
-		lk_ptrace(op == C_DETACH ? LX_PT_DETACH : LX_PT_RESUMED, pid, 0, -1, NULL);
+	if (op == C_RESUME) lk_ptrace(LX_PT_RESUMED, pid, 0, -1);  // before the tracee can stop again
 	struct pt_msg m = {op, arg, addr, out ? nout : nin, 0};
 	long r = -3;
 	if (!io_all(s, &m, sizeof m, 1) && (!out || !io_all(s, (void *)out, nout, 1))) {
 		if (op == C_RESUME && addr != 2) r = 0;
-		else if (op == C_DETACH) r = 0;
 		else if (!io_all(s, &m, sizeof m, 0) && m.len <= nin && (!m.len || !io_all(s, in, m.len, 0))) r = (long)m.ret;
 		else if (m.len > nin) r = -5;
 	}
 	close(s);
+	if (op == C_DETACH) lk_ptrace(LX_PT_DETACH, pid, 0, -1);  // after the tracee let go, or the next tracer finds it traced
 	return r;
 }
 
@@ -451,18 +476,21 @@ long sys_ptrace(struct lx_regs *r) {
 	case 0: {  // TRACEME
 		if (t->pt && !atomic_load(&t->pt->dead)) return -1;
 		int tid = t->vfork ? lx_getpid() : t->tid;
-		long e = lk_ptrace(LX_PT_TRACEME, tid, 0, -1, NULL);
+		long e = lk_ptrace(LX_PT_TRACEME, tid, 0, -1);
 		if (e) return e;
-		free(t->pt);
+		forget(t, 0);
 		t->pt = pt_new(tid, 0, 0);
 		return 0;
 	}
 	case 16: case 0x4206: {  // ATTACH, SEIZE (data: options)
 		if (req == 0x4206 && (addr || data & ~(uint64_t)O_ALL)) return -5;
-		return lk_ptrace(LX_PT_DOATTACH, pid, (req == 16 ? LX_PT_ATTACH : LX_PT_SEIZED) | (long)(req == 16 ? 0 : data) << 8, -1, NULL);
+		long e = lk_ptrace(LX_PT_DOATTACH, pid, (req == 16 ? LX_PT_ATTACH : LX_PT_SEIZED) | (long)(req == 16 ? 0 : data) << 8, -1);
+		// traced from here on, as on Linux: its process has heard of it (0.1 s at most, one that hangs must not hang us)
+		for (int i = 0; !e && i < 1000 && !lk_ptrace(LX_PT_ISON, pid, 0, -1); i++) usleep(100);
+		return e;
 	}
-	case 8: return lk_ptrace(LX_PT_KILL, pid, 0, -1, NULL);
-	case 0x4207: return lk_ptrace(LX_PT_INTERRUPT, pid, 0, -1, NULL);
+	case 8: return lk_ptrace(LX_PT_KILL, pid, 0, -1);
+	case 0x4207: return lk_ptrace(LX_PT_INTERRUPT, pid, 0, -1);
 	case 1: case 2: {  // PEEKTEXT, PEEKDATA: into *data
 		uint64_t w = 0;
 		long k = ask(pid, C_READ, 8, addr, NULL, 0, &w, 8);
@@ -472,7 +500,7 @@ long sys_ptrace(struct lx_regs *r) {
 		return 0;
 	}
 	case 4: case 5: {
-		long k = ask(pid, C_WRITE, 0, addr, &data, 8, NULL, 0);
+		long k = ask(pid, C_WRITE, 1, addr, &data, 8, NULL, 0);
 		return k < 0 ? k : k == 8 ? 0 : -5;
 	}
 	case 7: case 24:  // CONT, SYSCALL
@@ -482,7 +510,7 @@ long sys_ptrace(struct lx_regs *r) {
 	case 0x4200: {  // SETOPTIONS
 		if (data & ~(uint64_t)O_ALL) return -22;
 		long k = ask(pid, C_OPTIONS, (int)data, 0, NULL, 0, NULL, 0);
-		if (!k) lk_ptrace(LX_PT_OPTIONS, pid, (long)data, -1, NULL);
+		if (!k) lk_ptrace(LX_PT_OPTIONS, pid, (long)data, -1);
 		return k;
 	}
 	case 0x4201: { long k = ask(pid, C_EVENTMSG, 0, 0, NULL, 0, (void *)data, 8); return k < 0 ? k : 0; }
