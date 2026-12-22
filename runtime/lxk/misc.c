@@ -307,7 +307,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 99: return 0;         // set_robust_list
 	case 90: {  // capget(hdr, data): no capabilities (there is nothing they would grant here)
 		uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
 		if (!hd) return -14;
@@ -321,11 +320,19 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 97: return -1;   // unshare
 	case 268: return -1;  // setns
 	case 167:                  // prctl: process name; a full capability bounding set
-		// PR_SET_NAME names the calling thread; only the main thread's name is the process's (/proc/PID/comm)
-		// shortcut: other threads' names are dropped, PR_GET_NAME returns the process's name in every thread
-		if (a[0] == 15) { if (lx_self() == lx_main_thread) lx_proc_set_comm((const char *)a[1]); return 0; }
+		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
+			char name[16] = {0};
+			snprintf(name, sizeof name, "%.15s", (const char *)a[1]);
+			if (!lx_self()->vfork) lx_thread_set_comm(lx_self()->tid, name);
+			return 0;
+		}
 		if (a[0] == 1 || a[0] == 4 || a[0] == 38) return 0;  // PDEATHSIG, DUMPABLE, NO_NEW_PRIVS
-		if (a[0] == 16) { snprintf((char *)a[1], 16, "%s", lx_proc_comm()); return 0; }  // PR_GET_NAME
+		if (a[0] == 16) {  // PR_GET_NAME
+			char name[16] = {0};
+			lx_thread_comm(lx_self()->tid, name);
+			memcpy((char *)a[1], name, 16);
+			return 0;
+		}
 		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
 		return -22;
 	case 172: return lx_getpid();
@@ -333,7 +340,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 175: return lx_cred.u[1];  // geteuid
 	case 176: return lx_cred.g[0];  // getgid
 	case 177: return lx_cred.g[1];  // getegid
-	case 158: return 0;             // getgroups: shortcut: no supplementary groups
+	case 158: {  // getgroups(size, list)
+		int size = (int)a[0], n = lx_cred.ngroups;
+		if (size < 0 || (size && size < n)) return -22;
+		if (size) memcpy((void *)a[1], lx_cred.groups, (size_t)n * sizeof *lx_cred.groups);
+		return n;
+	}
 	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
 		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
 		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
@@ -354,7 +366,20 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (v != 0xffffffffu && (!lx_cred.u[1] || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
 		return old;
 	}
-	case 159: return lx_cred.u[1] ? -1 : 0;  // setgroups: EPERM unless root (shortcut: the list is not kept)
+	case 159: {  // setgroups(n, list): root only; kept sorted, as Linux
+		if (lx_cred.u[1]) return -1;
+		int n = (int)a[0];
+		if (n < 0 || n > LX_NGROUPS) return -22;
+		const uint32_t *in = (const uint32_t *)a[1];
+		for (int i = 0, j; i < n; i++) {
+			uint32_t g = in[i];
+			for (j = i; j && lx_cred.groups[j - 1] > g; j--) lx_cred.groups[j] = lx_cred.groups[j - 1];
+			lx_cred.groups[j] = g;
+		}
+		lx_cred.ngroups = n;
+		lk_setgroups(lx_cred.groups, n);
+		return 0;
+	}
 	case 148: case 150: {  // getresuid, getresgid
 		const uint32_t *c = nr == 148 ? lx_cred.u : lx_cred.g;
 		for (int i = 0; i < 3; i++) if (r->x[i]) *(uint32_t *)r->x[i] = c[i];

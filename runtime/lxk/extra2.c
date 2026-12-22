@@ -239,17 +239,21 @@ static long openat2_(int dirfd, const char *path, const uint64_t *how, size_t si
 
 // ---- execveat ----
 static long execveat_(struct lx_regs *r) {
-	int dirfd = (int)A(0), h;
+	int dirfd = (int)A(0), inaccessible = 0;
 	const char *path = (const char *)A(1);
 	uint64_t fl = A(4);
-	char g[2400];
+	char g[2400], name[2400];
 	if (fl & ~0x1100ull) return -22;  // AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW
-	struct lx_regs q = *r;  // the guest's own registers survive a failed exec
-	q.x[1] = A(2); q.x[2] = A(3);
+	const char *execfn = path;  // relative to a dirfd: /dev/fd/N[/path], as Linux names it to the new image
 	if (!*path && !(fl & 0x1000)) return -2;
 	if (*path != '/' && (dirfd != -100 || !*path)) {
 		long e = base_dir(dirfd, g, 1200);
 		if (e) return e == -20 && !*path ? -13 : e;  // shortcut: EACCES for a memfd or another file without a path
+		if (dirfd != -100) {
+			snprintf(name, sizeof name, *path ? "/dev/fd/%d/%s" : "/dev/fd/%d", dirfd, path);
+			execfn = name;
+			inaccessible = lx_files[dirfd].cloexec;
+		}
 		if (*path) {
 			size_t n = strlen(g);
 			if (snprintf(g + n, sizeof g - n, "/%s", path) >= (int)(sizeof g - n)) return -36;
@@ -262,8 +266,7 @@ static long execveat_(struct lx_regs *r) {
 		if (e) return e;
 		if (S_ISLNK(st[4])) return -40;
 	}
-	q.x[0] = (uint64_t)path;
-	return sys_thread(221, &q, &h);
+	return lx_execve(path, execfn, (char *const *)A(2), (char *const *)A(3), inaccessible);
 }
 
 long sys_extra2(long nr, struct lx_regs *r, int *handled) {

@@ -218,6 +218,34 @@ static int apply_relr(int fd, const Elf64_Phdr *r, const Elf64_Phdr *ph, int phn
 	return bad ? -1 : 0;
 }
 
+// execve's format checks, before the old image goes: what map_image would refuse, for the ELF and its interpreter.
+static int elf_check(const char *hp, char *interp, size_t cap) {
+	int fd = open(hp, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return (int)lx_err(errno);
+	Elf64_Ehdr eh;
+	Elf64_Phdr ph[64];
+	int ok = pread(fd, &eh, sizeof eh, 0) == sizeof eh && !memcmp(eh.e_ident, "\x7f" "ELF\2\1", 6) && eh.e_machine == 183 &&
+	         eh.e_type == 3 && eh.e_phnum <= 64 &&
+	         pread(fd, ph, eh.e_phnum * sizeof *ph, (off_t)eh.e_phoff) == (ssize_t)(eh.e_phnum * sizeof *ph);
+	for (int i = 0; ok && i < eh.e_phnum; i++) {
+		if (ph[i].p_type == PT_LOAD && (ph[i].p_vaddr - ph[i].p_offset) % PG) ok = 0;
+		if (ph[i].p_type != PT_INTERP || !cap) continue;
+		ok = ph[i].p_filesz < cap && pread(fd, interp, ph[i].p_filesz, (off_t)ph[i].p_offset) == (ssize_t)ph[i].p_filesz;
+		if (ok) interp[ph[i].p_filesz] = 0;
+	}
+	close(fd);
+	return ok ? 0 : -8;
+}
+
+int lx_elf_check(const char *hp) {
+	char interp[256] = "", ihp[1200];
+	int e = elf_check(hp, interp, sizeof interp);
+	if (e || !*interp) return e;
+	if ((e = lx_path(-100, interp, ihp, sizeof ihp)) || (e = lx_exec_stat(ihp))) return e;
+	if ((e = lx_conv_maybe(ihp)) || elf_check(ihp, NULL, 0)) return -80;  // ELIBBAD
+	return 0;
+}
+
 // Maps the ELF at host path `hp`. Only ET_DYN (PIE / shared objects): iOS reserves the low 4 GiB
 // (__PAGEZERO) where non-PIE executables want to live; lxconv rebases those to ET_DYN (PT_LX_RELR).
 static int map_image(const char *hp, struct image *im) {
@@ -416,24 +444,25 @@ enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_B
        AT_RANDOM = 25, AT_HWCAP2 = 26, AT_EXECFN = 31,
        AT_SYSINFO_EHDR = 33 };
 
-int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint64_t *entry, uint64_t *spp) {
-	char hp[1200];
+int lx_load(const char *guest_path, const char *execfn_, char *const argv[], char *const envp[], uint64_t *entry,
+            uint64_t *spp) {
+	char hp[1200], ihp[1200];
 	struct image main, interp;
 	int e = lx_path(-100, guest_path, hp, sizeof hp);
 	if (e || (e = map_image(hp, &main))) return e;
 	for (int i = 0; envp && envp[i]; i++)  // a debugging aid like strace(1): LXK_STRACE=1 or 2 traces this process
 		if (!strncmp(envp[i], "LXK_STRACE=", 11)) lx_strace = atoi(envp[i] + 11);
-	lx_cred_exec(hp);  // shortcut: applied before the interpreter maps; a failed exec past here keeps the new ids
 	uint64_t at_base = 0;
 	*entry = main.entry;
 	if (main.interp[0]) {
-		if ((e = lx_path(-100, main.interp, hp, sizeof hp)) || (e = map_image(hp, &interp))) {
+		if ((e = lx_path(-100, main.interp, ihp, sizeof ihp)) || (e = map_image(ihp, &interp))) {
 			LOG("[lxk] interpreter %s: %d", main.interp, e);
 			return e ? e : -2;
 		}
 		at_base = interp.base;
 		*entry = interp.entry;
 	}
+	lx_cred_exec(hp);  // only once nothing can fail for the guest: its ids change with the image
 
 	uint64_t vdso = map_vdso();  // 0: none (guests fall back to the syscall)
 	if (!vdso) LOG("[lxk] vdso not mapped");
@@ -451,7 +480,7 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	uint64_t *ptrs = malloc(sizeof *ptrs * (size_t)(argc + envc + 1));
 	// As Linux, ascending: argv strings, envp strings, execfn, 8 zero bytes. libuv's process title takes the argv
 	// strings as one contiguous run from argv[0] up (pushed downward, node's memset ran off the stack's top).
-	size_t tot = strlen(guest_path) + 1 + 8;
+	size_t tot = strlen(execfn_) + 1 + 8;
 	for (int i = 0; i < argc + envc; i++) tot += strlen(i < argc ? argv[i] : envp[i - argc]) + 1;
 	char *s = top - tot, *w = s;
 	for (int i = 0; i < argc + envc; i++) {
@@ -460,7 +489,7 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 		w = stpcpy(w, a) + 1;
 	}
 	uint64_t execfn = (uint64_t)w;
-	w = stpcpy(w, guest_path) + 1;
+	w = stpcpy(w, execfn_) + 1;
 	memset(w, 0, 8);
 	uint64_t at_phdr = main.phdr;
 	if (main.rebased && !main.interp[0]) {
@@ -500,6 +529,6 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 	AUX(AT_NULL, 0);
 #undef AUX
 	*spp = (uint64_t)sp;
-	lx_proc_exec(guest_path, argv, envp);
+	lx_proc_exec(guest_path, execfn_, argv, envp);
 	return 0;
 }

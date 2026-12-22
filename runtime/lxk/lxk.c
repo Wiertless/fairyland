@@ -23,7 +23,7 @@ static int status_wfd = -1;
 // Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
 static void report_status(void) {
 	if (status_wfd < 0) return;
-	struct { int32_t ws, pad; uint64_t cpu[2]; } m = {lx_wait_status(status), 0, {0, 0}};
+	struct { int32_t ws, xsig; uint64_t cpu[2]; } m = {lx_wait_status(status), lx_xsig, {0, 0}};
 	lx_cpu_total(m.cpu);
 	(void)!write(status_wfd, &m, sizeof m);
 	close(status_wfd);
@@ -31,11 +31,11 @@ static void report_status(void) {
 }
 struct lx_thread *lx_main_thread = &main_thr;
 void lx_thread_init(struct lx_thread *t);
-void lx_check_exiting(struct lx_thread *t);
 void lxk_set_status(int s) { status = s; }
-// The first exit_group's status wins (as on Linux): a thread's exit_group that got in first keeps its status.
+// The first exit_group's status wins (as on Linux): a thread's exit_group that got in first keeps its status. The
+// main thread's own exit also wins over another thread's execve still waiting for it (LX_EXECING).
 void lxk_exit_main(int s) {
-	if (s != INT_MIN && !atomic_exchange(&lx_exiting, 1)) status = s;
+	if (s != INT_MIN && atomic_exchange(&lx_exiting, 1) != 1) status = s;
 	atomic_store(&lx_main_leaving, 1);
 	siglongjmp(done, 1);
 }
@@ -232,7 +232,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (pthread_setspecific(key, &main_thr)) { LOG("[lxk] TSD slot %d not claimed", LX_IOS_TSD_SLOT); return -1; }
 	uint64_t entry, sp;
 	snprintf(lx_exe_path, sizeof lx_exe_path, "%s", argv[0]);
-	int e = lx_load(argv[0], argv, envp, &entry, &sp);
+	int e = lx_load(argv[0], argv[0], argv, envp, &entry, &sp);
 	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); lx_fd_fini(); return -1; }
 
 	main_thr.host = (void *)pthread_self();
@@ -287,6 +287,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
 	if (mode == 1) lx_proc_push();  // exec image: lx_load could not tell the server yet
+	else if (*main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
