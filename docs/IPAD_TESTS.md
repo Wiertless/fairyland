@@ -24,6 +24,7 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 14 | Brightness: guest writes set the screen, Control Center changes show in the guest; /run emptied at start | this commit | guest test `sysfs`; `echo 40 > /sys/class/backlight/apple-panel/brightness` dims the screen; Phosh slider | |
 | 15 | Interface ioctls, single rtnetlink gets, /sys/class/net; uevents for battery, mains, backlight | merge after 8542983 | guest tests `netif`, `uevent`, `netlink`; plug the charger in: Phosh's battery icon changes at once | |
 | 16 | Shared memory, eventfd, timerfd, inotify across fork; System V shm and semaphores | c97f962 | guest tests `shmfork`, `sysvipc`, `eventfork`; `bench sys`: `eventfd-rt` (each read and write is a request to the kernel server); Phosh and Firefox feel no slower | |
+| 17 | execve, `#!` scripts, exec from threads, thread names, groups | merge of exec-threads | guest tests `execs`, `threadexec`, `exitgroup`; `su`, `nohup`, `xargs -P` in a terminal; Firefox starts and quits cleanly (exit_group now pulls threads out of guest code) | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).

@@ -101,6 +101,43 @@ t '^shmsem ok$'      /opt/lxtest/shmsem
 t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
+# execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
+t '^execs ok$'        /opt/lxtest/execs
+t '^threadexec ok$'   /opt/lxtest/threadexec
+# shell and daemon patterns, busybox only
+s() {  # s WANT SCRIPT  (WANT: grep -E pattern on stdout; a hang fails after 60 s)
+  got=$(perl -e 'alarm 60; exec @ARGV' "$run" "$w/root" "$w/cache" /bin/sh -c "$2" 2>"$w/err"); rc=$?
+  if [ $rc = 0 ] && printf '%s\n' "$got" | grep -qE "$1"; then echo "PASS $2"
+  else echo "FAIL $2 (rc $rc)"; printf '%s\n' "$got" | head -5; tail -20 "$w/err"; fail=1; fi
+}
+# --- shell patterns
+# waits up to 10 s for file $1 to have content
+wf='wf() { i=0; until [ -s $1 ] || [ $i = 100 ]; do sleep 0.1; i=$((i+1)); done; }'
+s '^grandchild$' "$wf; rm -f /tmp/df; ( ( sleep 0.2; echo grandchild > /tmp/df ) & ); wf /tmp/df; cat /tmp/df"
+s '^nohup up hup rc=0$' "$wf; rm -f /tmp/nh; nohup sh -c 'echo up; sleep 1; echo hup' > /tmp/nh 2>&1 & wf /tmp/nh; kill -HUP \$!; wait \$!; r=\$?; echo nohup \$(grep -xE 'up|hup' /tmp/nh) rc=\$r"
+s '^leader$' 'setsid sh -c '\''set -- $(cat /proc/$$/stat); [ $6 = $$ ] && echo leader'\'' | cat'
+s '^closed$' 'rm -f /tmp/bg; sh -c '\''[ -e /proc/$$/fd/0 ] || echo closed > /tmp/bg'\'' <&- >&- 2>&- & wait; cat /tmp/bg'
+s '^a aZc$' 'printf abc > /tmp/rw; exec 3<>/tmp/rw; read -n 1 x <&3; printf Z >&3; exec 3>&-; echo $x $(cat /tmp/rw)'
+s '^4 10001$' 'x=$(printf %010000d 0); a=$(wc -c <<E
+abc
+E
+); b=$(wc -c <<E
+$x
+E
+); echo $a $b'
+s '^one one piped$' 'echo one > /tmp/df3; exec 3</tmp/df3; read a <&3; echo $a $(cat /dev/fd/3) $(echo piped | cat /dev/stdin)'
+s '^access$' '[ -r /dev/stdin ] && [ -x /proc/self/exe ] && [ -e /dev/fd/2 ] && [ ! -e /dev/fd/77 ] && echo access'
+s '^hi bye t 4 rc=4$' 'echo $(sh -c '\''trap "echo bye" EXIT; echo hi'\'') $(sh -c '\''trap "echo t \$?" EXIT; exit 4'\''; echo rc=$?)'
+s '^held free$' 'echo $(flock /tmp/lk -c '\''flock -n /tmp/lk -c true || echo held'\''; flock -n /tmp/lk -c '\''echo free'\'')'
+s '^env fallback$' 'printf '\''#!/usr/bin/env sh\necho env\n'\'' > /tmp/se; printf '\''echo fallback\n'\'' > /tmp/nf; chmod +x /tmp/se /tmp/nf; echo $(/tmp/se) $(/tmp/nf)'
+# a script is found by its own name (comm), not its interpreter's
+s '^lxscript\.sh ok ok$' 'printf '\''#!/bin/sh\ntrap "kill \\$p; exit 0" TERM\nsleep 20 >/dev/null 2>&1 & p=$!\nwait\n'\'' > /tmp/lxscript.sh; chmod +x /tmp/lxscript.sh; /tmp/lxscript.sh & p=$!; i=0; until [ "$(cat /proc/$p/comm)" = lxscript.sh ] || [ $i = 100 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.5; a=; b=; [ "$(pidof lxscript.sh)" = $p ] && a=ok; [ "$(pgrep -x lxscript.sh)" = $p ] && b=ok; echo $(cat /proc/$p/comm) $a $b; kill $p; wait'
+s '^rc=143$' 'timeout 1 sleep 10; echo rc=$?'
+s '^123$' 'printf '\''1\n2\n3\n'\'' | timeout 30 xargs -P3 -n1 echo | sort | tr -d '\''\n'\''; echo'
+s '^600$' 'rm -rf /tmp/fe; mkdir /tmp/fe; cd /tmp/fe; i=0; while [ $i -lt 600 ]; do : > a-rather-long-file-name-$i; i=$((i+1)); done; find . -type f -exec sh -c '\''echo $#'\'' sh {} +'
+[ -x "$w/root/sbin/start-stop-daemon" ] && s '^running stopped$' 'start-stop-daemon -S -b -m -p /tmp/ss.pid -x /bin/sleep -- 30; sleep 1; kill -0 $(cat /tmp/ss.pid) && a=running; start-stop-daemon -K -p /tmp/ss.pid -x /bin/sleep >/dev/null && b=stopped; echo $a $b'
+s '^65534 65534$' 'echo $(su -s /bin/sh nobody -c '\''id -u; id -G'\'')'
+# --- end of shell patterns
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^sysfs ok$'           /opt/lxtest/sysfs
 # /run is emptied at start (files; directories stay)

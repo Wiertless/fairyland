@@ -482,10 +482,16 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		return;
 	}
 	if (hs == KICK) {
-		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
 		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
 		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
 		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
+		if (atomic_load(&lx_exiting)) {  // the guest is ending or execs: the EINTR, or out of guest code
+			if (guest_pc && in_guest_code(t, pc) && !t->vfork) {
+				uc->uc_mcontext->__ss.__sp = t->pad[0];
+				uc->uc_mcontext->__ss.__pc = (uint64_t)lx_thread_leave;
+			}
+			return;
+		}
 		if (!guest_pc || !in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;

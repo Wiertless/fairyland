@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <time.h>
@@ -23,7 +24,7 @@ static int is_server, kfd = -1;
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
-       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS };
+       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -68,6 +69,7 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
 struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
                uint32_t euid, egid;  // credentials others see (SO_PEERCRED, /proc/N/status)
+               int ngroups; uint32_t groups[LX_NGROUPS_SHOWN];
                int pidfd[2]; };  // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none)
 static struct kproc *procs;
 static int nprocs, capprocs, next_pid = 100;
@@ -105,6 +107,8 @@ static int srv_alloc(int ppid, int thread, int conn) {
 			memcpy(n.comm, p->comm, sizeof n.comm);
 			n.euid = p->euid;
 			n.egid = p->egid;
+			n.ngroups = p->ngroups;
+			memcpy(n.groups, p->groups, sizeof n.groups);
 			for (int i = 0; i < 4; i++)
 				if ((n.len[i] = p->len[i]) && (n.str[i] = malloc(p->len[i]))) memcpy(n.str[i], p->str[i], p->len[i]);
 				else n.len[i] = 0;
@@ -248,6 +252,8 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 		struct lk_pinfo o = {.pid = p->pid, .ppid = p->ppid, .pgid = p->pgid, .sid = p->sid, .starting = p->conn == -2,
 		                     .start_ns = p->start_ns};
 		memcpy(o.comm, p->comm, sizeof o.comm);
+		o.ngroups = p->ngroups;
+		memcpy(o.groups, p->groups, sizeof o.groups);
 		if (full) {
 			host_stats(p->hpid, &o);
 			memcpy(o.len, p->len, sizeof o.len);
@@ -375,13 +381,26 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		pthread_mutex_unlock(&sl);
 		return r;
 	}
+	case K_SETGROUPS: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find(caller);
+		if (p) {
+			p->ngroups = m->a > LX_NGROUPS_SHOWN ? LX_NGROUPS_SHOWN : (int)m->a;
+			memcpy(p->groups, m->d, sizeof p->groups);
+		}
+		pthread_mutex_unlock(&sl);
+		return p ? 0 : -3;
+	}
 	case K_SETINFO: {
 		if (fd_in < 0) return -22;
-		uint8_t *b = malloc(LK_INFO_MAX);
+		struct stat st;  // a pipe, or a file for a long command line and environment
+		size_t cap = !fstat(fd_in, &st) && S_ISREG(st.st_mode) ? (size_t)st.st_size : LK_INFO_MAX;
+		if (cap > (8u << 20)) cap = 8u << 20;
+		uint8_t *b = malloc(cap + 1);
 		size_t n = 0;
 		ssize_t k;
 		fcntl(fd_in, F_SETFL, O_NONBLOCK);  // a leaked write end (a concurrent spawn) must not hang this thread
-		while (b && n < LK_INFO_MAX && (k = read(fd_in, b + n, LK_INFO_MAX - n)) > 0) n += (size_t)k;
+		while (b && n < cap && (k = read(fd_in, b + n, cap - n)) > 0) n += (size_t)k;
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find(caller);
 		if (p && b) srv_setinfo(p, (int)m->a, b, n);
@@ -571,6 +590,12 @@ long lk_sockpid(uint64_t so) { struct kmsg m = {.type = K_SOCKPID, .a = (int64_t
 void lk_setcred(uint32_t euid, uint32_t egid) { struct kmsg m = {.type = K_SETCRED, .a = euid, .b = egid}; request(&m, NULL); }
 // -> euid << 32 | egid of process pid, or -3 (ESRCH)
 long lk_getcred(int pid) { struct kmsg m = {.type = K_GETCRED, .a = pid}; return request(&m, NULL); }
+void lk_setgroups(const uint32_t *list, int n) {
+	struct kmsg m = {.type = K_SETGROUPS, .a = n};
+	_Static_assert(LX_NGROUPS_SHOWN * 4 <= sizeof m.d, "kmsg");
+	memcpy(m.d, list, (size_t)(n < LX_NGROUPS_SHOWN ? n : LX_NGROUPS_SHOWN) * sizeof *list);
+	request(&m, NULL);
+}
 void lk_exit(int pid) { struct kmsg m = {.type = K_EXIT, .a = pid}; request(&m, NULL); }
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};
@@ -583,13 +608,18 @@ long lk_procinfo(int pid, int full, int *fd_out) { struct kmsg m = {.type = K_PR
 long lk_procdbg(int pid, int *fd_out) { struct kmsg m = {.type = K_PROCDBG, .a = pid}; return request(&m, fd_out); }
 
 long lk_setinfo(int what, const void *data, size_t len) {
-	int p[2];
-	if (pipe(p)) return lx_err(errno);
-	fcntl(p[0], F_SETFD, FD_CLOEXEC);
-	fcntl(p[1], F_SETFD, FD_CLOEXEC);
-	fcntl(p[1], F_SETFL, O_NONBLOCK);  // more than the pipe holds is cut off (the server bounds-checks)
-	if (len) (void)!write(p[1], data, len);
-	close(p[1]);
+	int p[2] = {-1, -1};
+	if (len > LK_INFO_MAX) {  // more than a pipe holds
+		if ((p[0] = lx_proc_tmp()) < 0) return p[0];
+		if (pwrite(p[0], data, len, 0) != (ssize_t)len) { close(p[0]); return -5; }
+	} else {
+		if (pipe(p)) return lx_err(errno);
+		fcntl(p[0], F_SETFD, FD_CLOEXEC);
+		fcntl(p[1], F_SETFD, FD_CLOEXEC);
+		fcntl(p[1], F_SETFL, O_NONBLOCK);  // more than the pipe holds is cut off (the server bounds-checks)
+		if (len) (void)!write(p[1], data, len);
+		close(p[1]);
+	}
 	struct kmsg m = {.type = K_SETINFO, .a = what};
 	long r = request_fd(&m, p[0], NULL);
 	close(p[0]);
