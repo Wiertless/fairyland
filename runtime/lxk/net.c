@@ -1278,8 +1278,10 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		int dom = A(0) == L_AF_UNIX ? AF_UNIX : A(0) == L_AF_INET ? AF_INET : A(0) == L_AF_INET6 ? AF_INET6 : -1;
 		if (A(0) == 16) return lx_nl_socket((long)A(1), (long)A(2));  // AF_NETLINK
 		if (dom < 0) return -97;
+		if ((A(1) & 0xf) > 10 || A(1) & ~(uint64_t)(0xf | L_SOCK_NONBLOCK | L_SOCK_CLOEXEC)) return -22;
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
-		if (s < 0) return lx_err(errno);
+		// Darwin's EPROTOTYPE, and a raw socket of no protocol before the EPERM: EPROTONOSUPPORT
+		if (s < 0) return errno == EPROTOTYPE || (dom != AF_UNIX && (A(1) & 0xf) == 3 && !A(2)) ? -93 : lx_err(errno);
 		return install(s, (long)A(1), unix_setup(s, dom, A(1)));
 	}
 	case 199: {  // socketpair(domain, type, protocol, sv)

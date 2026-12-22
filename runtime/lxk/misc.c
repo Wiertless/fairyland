@@ -765,7 +765,17 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return nanosleep(&t, rem) ? lx_err(errno) : 0;
 	}
 	case 124: sched_yield(); return 0;
-	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
+	case 278: {  // getrandom(buf, n, flags): NONBLOCK 1, RANDOM 2, INSECURE 4
+		if (a[2] & ~7ull || (a[2] & 6) == 6) return -22;
+		uint8_t b[256];  // not straight into guest memory: a fault there would leave libsystem's lock held
+		size_t n = a[1] < 0x1ffffff ? a[1] : 0x1ffffff;
+		for (size_t i = 0, k; i < n; i += k) {
+			k = n - i < sizeof b ? n - i : sizeof b;
+			arc4random_buf(b, k);
+			memcpy((uint8_t *)a[0] + i, b, k);
+		}
+		return (long)n;
+	}
 	case 163: case 164: case 261: return lx_sys_rlimit(nr, r);  // getrlimit, setrlimit, prlimit64
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);

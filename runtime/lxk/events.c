@@ -1674,7 +1674,13 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		fchmod(fd, A(1) & 8 ? 0666 : 0777);  // as fstat shows it on Linux
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}
-	case 223: return 0;   // fadvise64: advice only
+	case 223: {  // fadvise64(fd, off, len, advice): advice only
+		struct stat st;
+		int h = lx_fd_host((int)A(0));
+		if (h < 0 || lx_fd_is_path(h)) return -9;
+		if (!fstat(h, &st) && S_ISFIFO(st.st_mode)) return -29;  // ESPIPE
+		return A(3) > 5 || (int64_t)A(2) < 0 ? -22 : 0;
+	}
 	case 26:  // inotify_init1(flags)
 		if (A(0) & ~(04000ul | 02000000)) return -22;
 		return ev_new(TAG_INOTIFY, 0, 0, (int)A(0), LX_DEV_INOTIFY);

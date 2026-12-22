@@ -831,7 +831,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (e) return e;
 		RET(ftruncate(H(0), (off_t)A(1)));
 	}
-	case 82: case 83: RET(fsync(H(0)));
+	case 82: case 83:  // fsync, fdatasync; no pipes or sockets (Darwin: ENOTSUP)
+		if (!fsync(H(0))) return 0;
+		return errno == ENOTSUP ? -22 : lx_err(errno);
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);

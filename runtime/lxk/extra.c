@@ -275,8 +275,13 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_privileged()) lx_drop_setid(-1, hp);
 		return truncate(hp, (off_t)A(1)) ? lx_err(errno) : 0;
 	}
-	case 84: return H(0) < 0 ? -9 : 0;  // sync_file_range
-	case 267: sync(); return 0;        // syncfs
+	case 84: {  // sync_file_range(fd, off, n, flags): the system writes back when it likes
+		struct stat st;
+		if (H(0) < 0) return -9;
+		if (A(3) & ~7ull || (int64_t)A(1) < 0 || (int64_t)A(2) < 0 || (int64_t)(A(1) + A(2)) < 0) return -22;
+		return !fstat(H(0), &st) && (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) ? 0 : -29;
+	}
+	case 267: if (H(0) < 0) return -9; sync(); return 0;  // syncfs
 	case 69: case 70: {  // preadv, pwritev (offset in x3)
 		if (nr == 70 && lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0)
 			return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), (int64_t)A(3));
@@ -344,7 +349,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		return sys_sched(nr, r);
 	case 213: {  // readahead
 		struct stat st;
-		if (H(0) < 0 || fstat(H(0), &st)) return -9;
+		if (H(0) < 0 || fstat(H(0), &st) || (fcntl(H(0), F_GETFL) & O_ACCMODE) == O_WRONLY) return -9;
 		return S_ISREG(st.st_mode) ? 0 : -22;
 	}
 	case 100: {  // get_robust_list(pid, head*, len*)
