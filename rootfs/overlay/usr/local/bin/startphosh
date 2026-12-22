@@ -9,7 +9,7 @@ if [ "$1" = --session ]; then
   # no lock screen on idle (the one phosh shows at start unlocks with any PIN: /etc/pam.d/phosh); the OSK on text input
   gsettings set org.gnome.desktop.screensaver lock-enabled false
   gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
-  command -v squeekboard >/dev/null && { sleep 2; exec squeekboard; } &
+  command -v squeekboard >/dev/null && squeekboard &  # first: phosh talks to it (sm.puri.OSK0) as it starts
   [ -n "$PHOSH_AUTOSTART" ] && sh "$PHOSH_AUTOSTART" &  # the user's (and the CI suite's) own session program
   exec /usr/libexec/phosh
 fi
