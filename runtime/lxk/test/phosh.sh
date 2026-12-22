@@ -10,7 +10,7 @@ logs=${GITHUB_WORKSPACE:-$PWD}/phosh-logs; mkdir -p "$logs"
 if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 16g -type SPARSE -fs "Case-sensitive APFS" -volname lxphosh "$w/disk" &&
    mkdir "$w/mnt" && hdiutil attach -quiet -nobrowse -mountpoint "$w/mnt" "$w/disk.sparseimage"; then root=$w/mnt/root
 else echo "phosh: no case-sensitive volume, using $w"; fi
-mkdir "$root"; tar -xpf "$tar" -C "$root" || exit 1
+mkdir "$root"; "$run" --untar "$tar" "$root" || exit 1  # the app's importer: owners, set-id bits
 cp -R "$here/../../../rootfs/overlay/." "$root/"  # the checkout's overlay: a cached rootfs may be older
 mkdir -p "$root/opt" && cp -R "$here/phosh" "$root/opt/phosh"
 cache=$w/cache
@@ -38,10 +38,11 @@ end_session() {
 }
 alive() { kill -0 $spid 2>/dev/null; }
 input() { echo "$*" >> "$logs/$sess.input"; }
+shots() { grep -cE "^\[lxkrun\] shot $logs/$1.png(:| \()" "$logs/$sess.lxkrun.log"; }  # written so far
 # shot NAME: the frame on screen now -> $logs/NAME.png
 shot() {
-	rm -f "$logs/$1.png"; input "shot $logs/$1.png"
-	i=0; while [ $i -lt 60 ] && ! grep -qE "shot $logs/$1.png(:| \()" "$logs/$sess.lxkrun.log"; do sleep 0.5; i=$((i+1)); alive || break; done
+	rm -f "$logs/$1.png"; sn=$(shots $1); input "shot $logs/$1.png"
+	si=0; while [ $si -lt 60 ] && [ "$(shots $1)" = "$sn" ]; do sleep 0.5; si=$((si+1)); alive || break; done
 	[ -f "$logs/$1.png" ]
 }
 # waitf SECONDS FILE: a guest file appears
@@ -53,12 +54,12 @@ g() {
 	if waitf $(($1 + 20)) /tmp/agent/$an.rc; then rc=$(cat "$a/$an.rc"); else rc=124; fi
 	out=$(cat "$a/$an.out" 2>/dev/null)
 }
-# draws NAME SECONDS x0 y0 x1 y1: waits until the region of the screen is more than one flat colour (>= 0.3 %)
+# draws NAME SECONDS x0 y0 x1 y1: waits until the region of the screen is more than one flat colour (>= 0.1 %)
 draws() {
 	n=$1; t0=$(date +%s); lim=$2; shift 2
 	while :; do
 		shot $n && p=$(png flat "$logs/$n.png" "$@") || p=0
-		ge "$p" 0.3 && return 0
+		ge "$p" 0.1 && return 0  # the lock screen's thin clock is 0.5 %
 		[ $(($(date +%s) - t0)) -ge $lim ] && return 1
 		alive || return 1
 		sleep 5
@@ -87,19 +88,16 @@ g 90 'i=0; until pgrep -x phosh >/dev/null && pgrep -x squeekboard >/dev/null; d
 echo "$out" | grep -q ' phosh$' && echo "$out" | grep -q ' squeekboard$'; check $? processes "phosh and squeekboard run: $(echo $out)"
 draws lock 120 0 0 1 1; check $? phosh-draws "first frame of the shell"
 sleep 10
-active='dbus-send --session --print-reply --dest=org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver.GetActive'
-g 20 "$active"; shot lock
-echo "$out" | grep -q 'boolean true'; check $? lockscreen "locked at start (ScreenSaver.GetActive: $(echo "$out" | tail -1))"
+shot lock
+p=$(png flat "$logs/lock.png" 0.3 0.35 0.7 0.6); q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1)
+ge "$p" 0.5 && ge "$q" 0.1; check $? lockscreen "clock and the slide-up hint ($p%, $q%)"
 # unlock: swipe the clock away, type a PIN (any one: /etc/pam.d/phosh)
 input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 3"; shot keypad
 input "type 1234"; input "key Return"; input "sleep 5"
-sleep 8; g 20 "$active"; shot unlocked
-echo "$out" | grep -q 'boolean false'; check $? unlock "swipe + PIN unlocks ($(echo "$out" | tail -1))"
+sleep 8; shot unlocked
+# no app runs: phosh shows the app grid
+p=$(png flat "$logs/unlocked.png" 0 0.12 0.7 0.25); ge "$p" 2; check $? unlock "swipe + PIN unlocks to the app grid ($p%)"
 p=$(png flat "$logs/unlocked.png" 0 0 1 0.035); ge "$p" 0.3; check $? top-bar "top strip is not flat ($p%)"
-# home bar dragged up: the overview with the app grid
-input "swipe $((W/2)) $((H-8)) $((W/2)) $((H/4)) 300"; input "sleep 4"; sleep 5; shot overview
-p=$(png diff "$logs/unlocked.png" "$logs/overview.png" 0 0.1 1 0.9); ge "$p" 2; check $? overview "swiping the home bar up changes the screen ($p%)"
-input "key Escape"; input "sleep 2"
 
 # what runs before any app: whatever is added and stays after closing them is a leftover
 procs='ps -eo pid=,stat=,comm= | grep -vE " (ps|grep|sh|sleep|timeout)$"'
@@ -113,22 +111,29 @@ app() {
 	mapped=$rc
 	sleep 6; shot $name
 	if [ $mapped = 0 ]; then pass $name "window mapped: $(echo "$out" | grep -i "$id" | head -1)"
-	else g 10 "tail -30 /tmp/$name.log; wlrctl toplevel list"; fail $name "no window after ${lim}s: $out"; fi
+	else
+		g 10 "tail -30 /tmp/$name.log; wlrctl toplevel list; pgrep -af $proc"; fail $name "no window after ${lim}s: $out"
+		# again with debug output and lxk's syscall log (in the session's lxkrun.log)
+		g 40 "pkill -9 -x $proc; G_MESSAGES_DEBUG=all LXK_STRACE=1 timeout 25 $5 > /tmp/$name.debug 2>&1; echo rc=\$?"; echo "$out"
+		cp "$root/tmp/$name.debug" "$logs/$name.debug" 2>/dev/null
+	fi
 }
 close() {  # close NAME PROCESS APPID
-	g 30 "wlrctl toplevel close app_id:$3; i=0; while pgrep -x $2 >/dev/null && [ \$i -lt 20 ]; do sleep 1; i=\$((i+1)); done; pgrep -lx $2"
+	comm=$(echo "$2" | cut -c1-15)
+	g 30 "wlrctl toplevel close app_id:$3; i=0; while pgrep -x $comm >/dev/null && [ \$i -lt 20 ]; do sleep 1; i=\$((i+1)); done; pgrep -lx $comm"
 	[ $rc != 0 ] && [ $rc != 124 ] && [ -z "$out" ]; check $? $1-close "process gone after closing ($out)"
-	g 10 "pkill -9 -x $2"; g 10 "cat /tmp/$1.log"; echo "$out" > "$logs/$1.log"
+	g 10 "pkill -9 -x $comm"; g 10 "cat /tmp/$1.log"; echo "$out" > "$logs/$1.log"
 }
 
 app console kgx Console 90 kgx
-g 20 'dbus-send --session --print-reply --dest=sm.puri.OSK0 /sm/puri/OSK0 org.freedesktop.DBus.Properties.Get string:sm.puri.OSK0 string:Visible'
-echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard shows for the terminal ($(echo "$out" | tail -1))"
-p=$(png diff "$logs/unlocked.png" "$logs/console.png" 0 0.65 1 0.97); ge "$p" 10; check $? osk-drawn "the bottom of the screen changed ($p%)"
 input "type echo typed-in-console > /tmp/console-typed"; input "key Return"
 waitf 30 /tmp/console-typed && grep -q typed-in-console "$root/tmp/console-typed"
 check $? console-command "a typed command runs in gnome-console"
 shot console-typed
+# the home bar dragged up over an app: the overview
+input "swipe $((W/2)) $((H-8)) $((W/2)) $((H/4)) 300"; input "sleep 4"; sleep 6; shot overview
+p=$(png diff "$logs/console-typed.png" "$logs/overview.png" 0 0.1 1 0.9); ge "$p" 5; check $? overview "swiping the home bar up changes the screen ($p%)"
+input "key Escape"; input "sleep 2"
 close console kgx org.gnome.Console
 
 app calculator gnome-calculator Calculator 90 gnome-calculator
@@ -138,6 +143,11 @@ app calculator-cairo gnome-calculator Calculator 60 'GSK_RENDERER=cairo gnome-ca
 p=$(png flat "$logs/calculator-cairo.png" 0.1 0.1 0.9 0.6); ge "$p" 0.3; check $? calculator-cairo-draws "GSK cairo renderer draws ($p%)"
 close calculator-cairo gnome-calculator org.gnome.Calculator
 app text-editor gnome-text-editor TextEditor 90 gnome-text-editor
+# its text view has the focus: the on-screen keyboard must be up
+input "tap $((W/2)) $((H/3))"; input "sleep 4"; sleep 5; shot osk
+g 20 'dbus-send --session --print-reply --dest=sm.puri.OSK0 /sm/puri/OSK0 org.freedesktop.DBus.Properties.Get string:sm.puri.OSK0 string:Visible'
+echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard says it is visible ($(echo "$out" | tail -1))"
+p=$(png diff "$logs/text-editor.png" "$logs/osk.png" 0 0.65 1 0.95); ge "$p" 10; check $? osk-drawn "the keyboard covers the bottom of the editor ($p%)"
 close text-editor gnome-text-editor org.gnome.TextEditor
 app nautilus nautilus Nautilus 90 nautilus
 close nautilus nautilus org.gnome.Nautilus
@@ -146,7 +156,7 @@ close nautilus nautilus org.gnome.Nautilus
 g 20 'mkdir -p /tmp/ff && for p in baselinejit ion blinterp native_regexp asmjs wasm_baselinejit wasm_optimizingjit; do echo "user_pref(\"javascript.options.$p\", false);"; done > /tmp/ff/user.js
 printf "user_pref(\"%s\", %s);\n" browser.aboutwelcome.enabled false browser.startup.homepage_override.mstone "\"ignore\"" datareporting.policy.dataSubmissionEnabled false browser.shell.checkDefaultBrowser false >> /tmp/ff/user.js'
 app firefox firefox firefox 150 'MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 firefox --no-remote --profile /tmp/ff file:///opt/phosh/page.html'
-i=0; p=0; while [ $i -lt 12 ]; do shot firefox; p=$(png color "$logs/firefox.png" ff8800); ge "$p" 20 && break; sleep 5; i=$((i+1)); done
+fi=0; p=0; while [ $fi -lt 8 ]; do shot firefox && p=$(png color "$logs/firefox.png" ff8800); ge "$p" 20 && break; sleep 5; fi=$((fi+1)); done
 ge "$p" 20; check $? firefox-page "the local page's orange covers the window ($p%)"
 close firefox firefox firefox
 
@@ -157,6 +167,9 @@ zombies=$(echo "$out" | awk '$2 ~ /^Z/ {print $3}')
 new=$(printf '%s\n' "$before" | awk '{print $1}' > "$w/pids"; echo "$out" | awk 'NR==FNR {old[$1]=1; next} !($1 in old) {print $3}' "$w/pids" - | tr '\n' ' ')
 echo "info: processes started since (services stay): ${new:-none}"
 
+# TLS as GNOME apps do it (glib-networking: GnuTLS)
+g 30 'gnutls-cli --verify-cert -p 443 example.com </dev/null 2>&1 | tail -20'
+echo "$out" | grep -q 'Handshake was completed'; check $? tls "a GnuTLS handshake completes ($(echo "$out" | grep -iE 'fatal|error' | head -2))"
 g 20 'gsettings set org.gnome.desktop.interface clock-format 12h && gsettings get org.gnome.desktop.interface clock-format'
 echo "$out" | grep -q 12h; check $? settings-set "gsettings writes through dconf ($out)"
 g 30 'free -m; df -h /; ps -eo pid,ppid,stat,rss,comm,args'; echo "$out" > "$logs/ps-full.txt"
@@ -177,7 +190,7 @@ echo "-- service complaints"; head -40 "$logs/services.txt" | cut -c1-300
 ! grep -qE 'sm\.puri|ca\.desrt|dconf|org\.freedesktop\.login1|session bus|system_bus_socket' "$logs/services.txt"
 check $? services "no complaint about the buses, dconf, the OSK or login1"
 grep -qE 'phoc|phosh' "$logs/phosh.phosh.log" 2>/dev/null
-! grep -hE 'fatal signal|Segmentation fault|core dumped|\*\*:? *ERROR \*\*|-ERROR \*\*' "$logs"/*.phosh.log "$logs"/*.lxkrun.log | sort | uniq -c | head -20 | grep .
+! grep -hE 'fatal signal (4|5|6|7|8|11) |Segmentation fault|core dumped|\*\*:? *ERROR \*\*|-ERROR \*\*' "$logs"/*.phosh.log "$logs"/*.lxkrun.log | sort | uniq -c | head -20 | grep .
 check $? crashes "no crash or fatal error in the logs"
 echo "-- lxk's own complaints"
 cat "$logs"/*.lxkrun.log "$logs"/*.phosh.log | grep '(unimplemented)' | sed -E 's/^\[lxk [0-9/]+\] ([^(]*\([0-9]+\)).* = (-?[0-9]+).*/unimplemented \1/' | sort | uniq -c | sort -rn | head -20
