@@ -43,8 +43,8 @@ struct lx_thread {
 	uint64_t robust;            // set_robust_list head (guest)
 	char comm[16];              // name; the main thread's is the process's (proc.c)
 	_Atomic int parked;         // waits out a stop (signal.c)
-	int restarted;              // number of the syscall being made again after a stop, else 0 (signal.c)
-	struct timespec deadline;   // of the relative sleep (monotonic) or futex wait (realtime) in flight: kept over that
+	int restarted;              // number of the syscall being made again after an EINTR nobody may see, else 0 (signal.c)
+	struct timespec deadline;   // of the relative sleep or epoll wait (monotonic) or futex wait (realtime) in flight: kept over that
 	struct lx_sched {           // what the thread was told (extra.c); new threads and processes inherit it
 		uint64_t affinity;      // 0: every CPU
 		int32_t policy, rtprio, ioprio;
