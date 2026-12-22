@@ -198,6 +198,10 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 			return r;
 		}
 		if (!any) { pthread_mutex_unlock(&cl); return -10; }  // ECHILD
+		if (!(options & 1) && lx_signal_deliverable(t)) {  // EINTR, only once no child has anything to report
+			pthread_mutex_unlock(&cl);
+			return -4;
+		}
 		if (options & 1) {  // WNOHANG
 			pthread_mutex_unlock(&cl);
 			// The kernel server forgets a child (its pidfd becomes readable) just before its status reaches us:
@@ -211,7 +215,6 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 		if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
 		pthread_cond_timedwait(&cc, &cl, &ts);
 		pthread_mutex_unlock(&cl);
-		if (!(options & 1) && lx_signal_deliverable(t)) return -4;  // EINTR
 	}
 }
 

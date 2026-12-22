@@ -81,6 +81,7 @@ int main(int argc, char **argv) {
 	int one = 1;
 	CHECK(!setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
 	if (!(p = fork())) {
+		close(sv[0]);  // the parent's end: held open here, the read below would never see it close
 		if (setresgid(1002, 1002, 1002) || setresuid(1003, 1003, 1003)) _exit(10);
 		if (send(sv[1], "z", 1, 0) != 1) _exit(11);
 		char ch;

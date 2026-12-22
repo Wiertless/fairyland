@@ -868,7 +868,6 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}
 	case 223: return 0;   // fadvise64: advice only
-	case 47: return -95;  // fallocate: EOPNOTSUPP (posix_fallocate callers fall back to ftruncate)
 	case 26:  // inotify_init1(flags)
 		if (A(0) & ~(04000ul | 02000000)) return -22;
 		return ev_new(TAG_INOTIFY, 0, 0, (int)A(0), LX_DEV_INOTIFY);

@@ -53,6 +53,33 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 285:  // copy_file_range(in, *off_in, out, *off_out, len, flags)
 		if (A(5)) return -22;
 		return copy_range((int)A(0), (uint64_t *)A(1), (int)A(2), (uint64_t *)A(3), A(4));
+	case 47: {  // fallocate(fd, mode, off, len): 0 grows the file, KEEP_SIZE (1) only reserves, PUNCH_HOLE (2) zeroes
+		int64_t off = (int64_t)A(2), len = (int64_t)A(3), end;
+		struct stat st;
+		if (H(0) < 0) return -9;
+		if (off < 0 || len <= 0) return -22;
+		if (A(1) != 0 && A(1) != 1 && A(1) != 3) return -95;
+		if (__builtin_add_overflow(off, len, &end)) return -27;
+		if ((fcntl(H(0), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
+		if (fstat(H(0), &st)) return lx_err(errno);
+		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -29 : -19;
+		if (A(1) == 3) {
+			static const char zero[65536];  // shortcut: writes zeros, which frees no disk space
+			if (end > st.st_size) end = st.st_size;
+			while (off < end) {
+				ssize_t w = pwrite(H(0), zero, end - off < (int64_t)sizeof zero ? (size_t)(end - off) : sizeof zero, off);
+				if (w <= 0) return w ? lx_err(errno) : -5;
+				off += w;
+			}
+			return 0;
+		}
+		if (end > st.st_size) {  // ENOSPC now, not at a later write (or SIGBUS through a mapping)
+			fstore_t f = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, end - st.st_size, 0};
+			if (fcntl(H(0), F_PREALLOCATE, &f) && errno == ENOSPC) return -28;
+			if (!A(1) && ftruncate(H(0), end)) return lx_err(errno);
+		}
+		return 0;
+	}
 	case 291: {  // statx(dirfd, path, flags, mask, buf): built on newfstatat
 		struct lx_regs f = {0};
 		uint8_t st[128], *o = (uint8_t *)A(4);

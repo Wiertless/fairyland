@@ -37,7 +37,7 @@ int main(void) {
 	// munmap/mprotect/madvise alignment and holes
 	CHECK(munmap(a + 4096, pg) == -1 && errno == EINVAL, "munmap 4K-aligned -> EINVAL");
 	CHECK(munmap(a, 0) == -1 && errno == EINVAL, "munmap len 0 -> EINVAL");
-	CHECK(mprotect(a + 4096, pg, PROT_READ) == -1 && errno == EINVAL, "mprotect unaligned -> EINVAL");
+	CHECK(syscall(SYS_mprotect, a + 4096, pg, PROT_READ) == -1 && errno == EINVAL, "mprotect unaligned -> EINVAL");
 	CHECK(munmap(a + pg, pg) == 0, "punch hole");
 	CHECK(mprotect(a, 3 * pg, PROT_READ) == -1 && errno == ENOMEM, "mprotect over hole -> ENOMEM");
 	CHECK(madvise(a, 3 * pg, MADV_NORMAL) == -1 && errno == ENOMEM, "madvise over hole -> ENOMEM");

@@ -5,9 +5,18 @@ here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
 tar=${1:?usage: run.sh ROOT.tar}
 w=$(mktemp -d); mkdir "$w/root"; tar -xf "$tar" -C "$w/root"
 fail=0
+# limited CMD...: CMD with stdout in $got, stderr in $w/err; after 60 s its whole process group is killed (macOS has
+# no timeout(1)) and rc is 124. Output goes to a file: with $(...) a leftover guest process would hold the pipe open.
+limited() {
+  perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill "KILL", -$p; waitpid($p, 0); exit 124 };
+    alarm 60; waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@" >"$w/out" 2>"$w/err"; rc=$?
+  [ $rc = 124 ] && { echo "TIMEOUT: $*" | cut -c1-200; pkill -9 -f lxkrun 2>/dev/null; }
+  got=$(cat "$w/out")
+}
 t() {  # t WANT CMD...  (WANT: grep -E pattern on stdout)
   want=$1; shift
-  got=$("$run" "$w/root" "$w/cache" "$@" 2>"$w/err"); rc=$?
+  limited "$run" "$w/root" "$w/cache" "$@"
   if [ $rc = 0 ] && printf '%s\n' "$got" | grep -qE "$want"; then echo "PASS $*"
   else echo "FAIL $* (rc $rc)"; printf '%s\n' "$got" | head -5; tail -20 "$w/err"; fail=1; fi
 }
@@ -106,7 +115,7 @@ t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec
 # shell and daemon patterns, busybox only
 s() {  # s WANT SCRIPT  (WANT: grep -E pattern on stdout; a hang fails after 60 s)
-  got=$(perl -e 'alarm 60; exec @ARGV' "$run" "$w/root" "$w/cache" /bin/sh -c "$2" 2>"$w/err"); rc=$?
+  limited "$run" "$w/root" "$w/cache" /bin/sh -c "$2"
   if [ $rc = 0 ] && printf '%s\n' "$got" | grep -qE "$1"; then echo "PASS $2"
   else echo "FAIL $2 (rc $rc)"; printf '%s\n' "$got" | head -5; tail -20 "$w/err"; fail=1; fi
 }
@@ -177,14 +186,14 @@ if [ -n "$got" ] && [ $((got - $(date +%s))) -le 2 ] && [ $(($(date +%s) - got))
    grep -q '\] writev*(6[46])' "$w/err"; then echo "PASS vdso clock_gettime"  # strace on: output logged, clock_gettime not
 else echo "FAIL vdso clock_gettime ($got)"; grep -E 'clock_gettime|vdso|write' "$w/err" | head -5; fail=1; fi
 # syscall costs in the log (informational, never fails the run): "bench <name> <value> <unit>"
-"$run" "$w/root" "$w/cache" /opt/lxtest/bench sys 2>/dev/null | grep '^bench '
-"$run" "$w/root" "$w/cache" /opt/lxtest/bench proc 2>/dev/null | grep '^bench '
+limited "$run" "$w/root" "$w/cache" /opt/lxtest/bench sys; printf '%s\n' "$got" | grep '^bench '
+limited "$run" "$w/root" "$w/cache" /opt/lxtest/bench proc; printf '%s\n' "$got" | grep '^bench '
 
 # interactive sh on the lxk tty: line editing, ^C interrupting a builtin read, ^D ending one, then exit
 tt() {  # tt WANT SCRIPT CMD...
   want=$1; script=$2; shift 2
   t0=$(date +%s)
-  got=$(perl -e 'alarm 60; exec @ARGV' "$run" -T "$script" "$w/root" "$w/cache" "$@" 2>"$w/err"); rc=$?  # watchdog: a hang fails, not stalls CI
+  limited "$run" -T "$script" "$w/root" "$w/cache" "$@"
   dt=$(( $(date +%s) - t0 ))
   if [ $dt -lt 20 ] && printf '%s' "$got" | tr -d '\r' | grep -qE "$want"; then echo "PASS tty: $script (${dt}s)"
   else echo "FAIL tty: $script (rc $rc, ${dt}s)"; printf '%s\n' "$got" | head -20; tail -20 "$w/err"; fail=1; fi
