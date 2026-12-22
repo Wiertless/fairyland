@@ -549,10 +549,19 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long cv = lx_cg_open(hp, g, fl, &iscg);
 			if (cv != 1) return cv < 0 ? cv : lx_fd_install((int)cv, 0, -1, cx, iscg ? LX_DEV_CGROUP : 0);
 		}
-		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
-		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
-		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
-		return lx_fd_install(open_file(hp, fl, (mode_t)A(3)), 0, -1, cx, 0);
+		int h = open_file(hp, fl, (mode_t)A(3));
+		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c). Only an ELF costs more than
+		// the one read; converting it replaces the file, which is then opened again
+		char magic[4];
+		if (h >= 0 && !(fl & 3) && !(fl & (040000 | 010000000)) && pread(h, magic, 4, 0) == 4 && !memcmp(magic, "\177ELF", 4)) {
+			struct stat was, now;
+			lx_conv_maybe(hp);
+			if (!fstat(h, &was) && !stat(hp, &now) && (was.st_ino != now.st_ino || was.st_dev != now.st_dev)) {
+				close(h);
+				h = open_file(hp, fl & ~(long)0300 /* O_CREAT | O_EXCL */, 0);
+			}
+		}
+		return lx_fd_install(h, 0, -1, cx, 0);
 	}
 	case 80: {
 		struct stat st;
