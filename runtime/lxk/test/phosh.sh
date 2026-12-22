@@ -33,7 +33,8 @@ session() {
 }
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
-	pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
+	# children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
+	pkill -9 -f 'lxkrun --fork-child' 2>/dev/null; pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
 }
 alive() { kill -0 $spid 2>/dev/null; }
@@ -95,9 +96,12 @@ ge "$p" 0.5 && ge "$q" 0.1; check $? lockscreen "clock and the slide-up hint ($p
 g 40 'dbus-send --system --print-reply --reply-timeout=30000 --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.ListSessions 2>&1'
 login=$rc; echo "$out" | grep -q 'method return'; check $? login1 "elogind answers on the system bus ($(echo $out | cut -c1-200))"
 if [ $login != 0 ] || ! echo "$out" | grep -q 'method return'; then
-	g 40 'pgrep -af "elogind|upowerd|dbus-daemon"; pkill -x elogind-daemon; rm -f /run/elogind.pid; sleep 1
-		SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console LXK_STRACE=1 timeout 15 /usr/libexec/elogind/elogind >/tmp/elogind.log 2>&1; echo rc=$?'
-	echo "$out"; cp "$root/tmp/elogind.log" "$logs/elogind.log" 2>/dev/null; head -c 3000 "$logs/elogind.log"
+	g 40 'for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; ls -l /proc/$p/fd | tail -n +2 | awk "{print \$(NF-2), \$NF}"; done
+		pkill -x elogind-daemon; rm -f /run/elogind.pid; sleep 1
+		LXK_STRACE=1 /usr/libexec/elogind/elogind --daemon; sleep 8
+		dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.DBus.Properties.GetAll string:org.freedesktop.login1.Session 2>&1
+		for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; done'
+	echo "$out" | head -40
 fi
 # unlock: swipe the clock away, type a PIN (any one: /etc/pam.d/phosh)
 input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 3"; shot keypad
