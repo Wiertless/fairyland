@@ -212,7 +212,7 @@ tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
 # job control: ^Z stops the foreground job, jobs shows it, bg and fg resume it, ^C then kills it. A stopped job gets
 # its SIGTERM only once continued; until then ash refuses to exit (as on Linux)
-tt 'Stopped.*sleep 30' 'sleep 30\r|\x1a|jobs\r|kill %1; kill -CONT %1; wait\r|exit\r' /bin/sh -i
+tt 'Stopped.*sleep 30' 'sleep 30\r|\x1a|jobs\r|kill %1; fg\r|exit\r' /bin/sh -i
 tt '^fg-done 130$' 'sleep 30\r|\x1a|bg\r|fg\r|\x03|echo fg-done $?\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 # Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (legacy KMS), libseat noop,
