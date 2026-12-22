@@ -214,6 +214,11 @@ static int msg_in(long f) {
 	if (f & 0x4000) o |= MSG_NOSIGNAL;
 	return o;
 }
+// Darwin's send waits on a blocking socket in spite of MSG_DONTWAIT (XNU sosendcheck asks for SS_NBIO or this flag of
+// the kernel's sys/socket.h, which sendto and sendmsg pass on). libwayland sends so: a compositor would hang on one
+// client that does not read.
+#define SEND_NOW (MSG_DONTWAIT | 0x20000)  // MSG_NBIO [VERIFY] on iOS
+static int send_in(long f) { return msg_in(f) | (f & 0x40 ? SEND_NOW : 0); }
 static int msg_out(int f) {
 	int o = f & 7;
 	if (f & MSG_TRUNC) o |= 0x20;
@@ -321,14 +326,15 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	if (getsockopt(h, SOL_SOCKET, SO_SNDBUF, &buf, &bl)) return lx_err(errno);
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
 	struct pollfd p = {.fd = h, .events = POLLOUT};
-	if (((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK)) && poll(&p, 1, 0) <= 0) return -11;
+	int now = (lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK);
+	if (now && poll(&p, 1, 0) <= 0) return -11;
 	struct iovec v[1024], *vp = v;
 	hd.len = (uint32_t)total;
 	v[0] = (struct iovec){&hd, sizeof hd};
 	memcpy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v);
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
-	ssize_t k = sendmsg(h, &o, 0);
+	ssize_t k = sendmsg(h, &o, now ? SEND_NOW : 0);
 	if (k < 0) return lx_err(errno);
 	iov_skip(&vp, &cnt, (size_t)k);
 	long e = seq_rest(h, vp, cnt, 1);
@@ -426,7 +432,7 @@ static long dgram_send(int h, const struct msghdr *m, long lflags) {
 	getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl);
 	uint64_t end = to.tv_sec || to.tv_usec ? clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u : 0;
 	for (useconds_t us = 50;;) {
-		ssize_t v = sendmsg(h, m, msg_in(lflags));
+		ssize_t v = sendmsg(h, m, send_in(lflags));
 		if (v >= 0) return v;
 		if (errno == ENOBUFS) {
 			if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK) || (end && clock_gettime_nsec_np(CLOCK_MONOTONIC) > end)) return -11;
@@ -1010,7 +1016,7 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	}
 	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
 	if (kind == LX_DEV_SEQPACKET) return seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
-	ssize_t v = sendmsg(h, &m, msg_in(lflags));
+	ssize_t v = sendmsg(h, &m, send_in(lflags));
 	long r = v < 0 ? lx_err(errno) : v;
 	// what only unix datagrams do: a full or vanished receiver
 	if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
