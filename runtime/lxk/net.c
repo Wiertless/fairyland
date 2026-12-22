@@ -731,6 +731,13 @@ static int opt_special(int set, int h, long level, long name, void *val, uint32_
 // struct socket_fdinfo offsets (MacOSX.sdk sys/proc_info.h; iPhoneOS.sdk has no header): size 792, psi.soi_so 160,
 // psi.soi_family 184, psi.soi_proto.pri_un.unsi_conn_so 264. [VERIFY] the opaque ids match across processes on iOS
 int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
+uint64_t lx_sock_so(int h) {
+	uint8_t b[792];
+	uint64_t id;
+	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
+	memcpy(&id, b + 160, 8);
+	return id;
+}
 static uint64_t sock_id(int h, int peer) {
 	uint8_t b[792];
 	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
@@ -959,7 +966,8 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	uint8_t cbuf[1024];
 	socklen_t cl = 0;
 	uint32_t cred[3];
-	int have_cred = 0;
+	int have_cred = 0, nheld = 0;
+	uint64_t held[256];  // the sockets in the message (lk_hold): as many fds as cbuf has room for
 	if (lm->control && lm->controllen >= sizeof(struct l_cmsg)) {
 		for (uint64_t off = 0; off + sizeof(struct l_cmsg) <= lm->controllen;) {
 			struct l_cmsg lc;
@@ -1014,13 +1022,27 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 		}
 	}
 	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
-	if (kind == LX_DEV_SEQPACKET) return seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
-	ssize_t v = sendmsg(h, &m, send_in(lflags));
-	long r = v < 0 ? lx_err(errno) : v;
-	// what only unix datagrams do: a full or vanished receiver
-	if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
-		return dgram_send(h, &m, lflags);
-	return pipe_check(r, lflags);
+	for (struct cmsghdr *c = cl ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
+		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+		for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / 4; i++) {
+			int hf;
+			memcpy(&hf, CMSG_DATA(c) + i * 4, 4);
+			uint64_t so = lx_sock_so(hf);
+			if (so && nheld < 256 && !lk_hold(hf, so)) held[nheld++] = so;
+		}
+	}
+	long r;
+	if (kind == LX_DEV_SEQPACKET) r = seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
+	else {
+		ssize_t v = sendmsg(h, &m, send_in(lflags));
+		r = v < 0 ? lx_err(errno) : v;
+		// what only unix datagrams do: a full or vanished receiver
+		if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
+			r = dgram_send(h, &m, lflags);
+		else r = pipe_check(r, lflags);
+	}
+	while (r < 0 && nheld) lk_unhold(held[--nheld]);
+	return r;
 }
 
 // Appends host control message c, translated, to the guest's buffer -> bytes used
@@ -1149,6 +1171,8 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 			for (size_t i = 0; i < nfd; i++) {
 				int32_t hf;
 				memcpy(&hf, hfds + i, 4);
+				uint64_t so = lx_sock_so(hf);
+				if (so) lk_unhold(so);  // the sender's lk_hold
 				if (i >= fit) { close(hf); continue; }
 				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), sock_kind(hf));
 				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped

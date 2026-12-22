@@ -5,6 +5,7 @@
 // process groups and sessions, kill across processes, and the tty (termios, window size, foreground group): ^C,
 // ^D and SIGWINCH go to the foreground process group wherever its processes run.
 #include "lxk.h"
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -29,6 +30,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
        K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND,
+       K_REPLYSOCK, K_GOTSOCK, K_HOLD, K_UNHOLD,  // sockets on their way, below
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -66,6 +68,47 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 		fcntl(got, F_SETFD, FD_CLOEXEC);
 		if (fd) *fd = got; else close(got);
 	}
+	return 0;
+}
+
+// ---- sockets on their way ----
+// A socket must stay open in some process while it travels in an SCM_RIGHTS message. XNU's collector of lost sockets
+// (uipc_usrreq.c unp_gc) runs when any process closes a unix socket while any fd travels, and shuts down the receiving
+// side of each travelling socket that no process has open: it looks for the messages only in sockets that travel
+// themselves. The receiver then gets a socket at end of file (a new process lost its kernel connection, an eventfd or
+// a tty was dead from the start, a TCP connection was reset).
+// So the server closes the socket of a reply only once the client says it has it (K_REPLYSOCK, K_GOTSOCK), and keeps
+// a copy of each socket a guest sends to another process (lk_hold) until the receiver has it (lk_unhold), or for
+// HOLD_NS where that never comes (a message nobody reads): a copy also keeps the other end from seeing its close.
+#define HOLD_NS 10000000000ull
+static struct sockhold { uint64_t so, t; int fd; } *holds;
+static int nholds, capholds;
+static pthread_mutex_t hl = PTHREAD_MUTEX_INITIALIZER;
+
+static void unhold_sock(uint64_t so) {  // one copy of so goes, and all that are too old (0: only those)
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_lock(&hl);
+	for (int i = 0; i < nholds;) {
+		if (holds[i].so != so && now - holds[i].t < HOLD_NS) { i++; continue; }
+		if (holds[i].so == so) so = 0;
+		close(holds[i].fd);
+		holds[i] = holds[--nholds];
+	}
+	pthread_mutex_unlock(&hl);
+}
+
+static long hold_sock(int fd, uint64_t so) {
+	int d = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	if (d < 0) return -9;
+	pthread_mutex_lock(&hl);
+	if (nholds == capholds) {
+		struct sockhold *n = realloc(holds, (size_t)(capholds + 64) * sizeof *n);
+		if (!n) { pthread_mutex_unlock(&hl); close(d); return -12; }
+		holds = n, capholds += 64;
+	}
+	holds[nholds++] = (struct sockhold){so, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), d};
+	pthread_mutex_unlock(&hl);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)HOLD_NS + 100000000), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ unhold_sock(0); });
 	return 0;
 }
 
@@ -897,6 +940,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return p ? 0 : -3;
 	}
 	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
+	case K_HOLD: return hold_sock(fd_in, (uint64_t)m->a);
 	case K_SETPGID: case K_GETPGID: case K_SETSID: case K_GETSID: return srv_pg((int)m->type, caller, (int)m->a, (int)m->b);
 	case K_KILL: {
 		struct lk_sinfo si;
@@ -1069,18 +1113,30 @@ static void *serve(void *arg) {
 	// ones peaked near the ~1000 thread limit at 60 s); once used, it lives until its process ends (conn_release).
 	struct timeval tv = {10, 0}, none = {0, 0};
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	struct { uint32_t id; int fd; } sent[32];  // sockets in replies the client has not confirmed
+	int nsent = 0;
 	for (int first = 1; !krecv(s, &m, &in); first = 0) {
 		if (first) setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+		if (m.type == K_GOTSOCK) {
+			for (int i = 0; i < nsent; i++) if (sent[i].id == m.id) { close(sent[i].fd); sent[i] = sent[--nsent]; break; }
+			continue;
+		}
+		if (m.type == K_UNHOLD) { unhold_sock((uint64_t)m.a); continue; }
 		int fd;
 		// shortcut: a connect here blocks this connection's requests until it completes (unix: immediate or
 		// ECONNREFUSED/EAGAIN, so short)
 		long r = srv_handle(&m, s, in, &fd);
 		if (in >= 0) close(in);
-		m.type = K_REPLY;
+		int sock = fd >= 0 && lx_sock_so(fd);
+		m.type = sock ? K_REPLYSOCK : K_REPLY;
 		m.a = r;
 		ksend(s, &m, fd);
-		if (fd >= 0) close(fd);
+		if (sock) {
+			if (nsent == 32) { close(sent[0].fd); sent[0] = sent[--nsent]; }  // that many threads wait on no connection
+			sent[nsent].id = m.id, sent[nsent++].fd = fd;
+		} else if (fd >= 0) close(fd);
 	}
+	while (nsent) close(sent[--nsent].fd);
 	srv_gone(s);  // the process is gone (its last fd to us closed)
 	close(s);
 	nserve--;
@@ -1170,6 +1226,7 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			pthread_attr_destroy(&at);
 			continue;
 		}
+		if (m.type == K_REPLYSOCK) { struct kmsg k = {.type = K_GOTSOCK, .id = m.id}; ksend(kc, &k, -1); }
 		pthread_mutex_lock(&cl);
 		for (int i = 0; i < NW; i++)
 			if (waits[i].used && waits[i].id == (int)m.id) { waits[i].m = m; waits[i].fd = fd; waits[i].done = 1; fd = -1; }
@@ -1254,6 +1311,13 @@ long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si) {
 long lk_pidfd(int pid, int *fd_out) { struct kmsg m = {.type = K_PIDFD, .a = pid}; return request(&m, fd_out); }
 void lk_pending(int pid, int exec) { struct kmsg m = {.type = K_PENDING, .a = pid, .b = exec}; request(&m, NULL); }
 long lk_peerpid(int hpid) { struct kmsg m = {.type = K_PEERPID, .a = hpid}; return request(&m, NULL); }
+// Before fd (a socket, so = lx_sock_so) is sent to another process, and once that has it, or the sending failed
+long lk_hold(int fd, uint64_t so) { struct kmsg m = {.type = K_HOLD, .a = (int64_t)so}; return request_fd(&m, fd, NULL); }
+void lk_unhold(uint64_t so) {
+	struct kmsg m = {.type = K_UNHOLD, .a = (int64_t)so};
+	if (is_server) unhold_sock(so);
+	else if (kfd >= 0) ksend(kfd, &m, -1);
+}
 void lk_regsock(uint64_t so) { struct kmsg m = {.type = K_REGSOCK, .a = (int64_t)so}; request(&m, NULL); }
 long lk_sockpid(uint64_t so) { struct kmsg m = {.type = K_SOCKPID, .a = (int64_t)so}; return request(&m, NULL); }
 void lk_setcred(void) {

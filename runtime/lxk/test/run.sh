@@ -43,6 +43,7 @@ t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net
 t '^seqpacket ok$'         /opt/lxtest/seqpacket
 t '^dontwait ok$'          /opt/lxtest/dontwait
+t '^scmsock ok$'           /opt/lxtest/scmsock
 t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm

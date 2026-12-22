@@ -370,6 +370,9 @@ void lk_exit(int pid);
 void lk_setcred(void);                           // this process's ids (lx_cred), for others (kill, SO_PEERCRED, /proc)
 long lk_getcred(int pid);                       // -> euid << 32 | egid, or -3
 void lk_setgroups(const uint32_t *list, int n);  // supplementary groups, for /proc
+long lk_hold(int fd, uint64_t so);  // kernel.c, sockets on their way
+void lk_unhold(uint64_t so);
+uint64_t lx_sock_so(int h);     // the kernel's id of a socket, the same in every process; 0: h is no socket (net.c)
 void lk_regsock(uint64_t so);   // this process owns the unix socket with kernel id so (connect/accept)
 long lk_sockpid(uint64_t so);   // -> guest pid that registered so, 0 if none
 long lk_peerpid(int hpid);  // guest pid running in host process hpid, 0 if none

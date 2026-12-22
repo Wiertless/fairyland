@@ -37,6 +37,9 @@ jobs:
       - run: brew install capstone pkg-config
       # ANGLE (macOS arm64 build) for the guest GL thunk test (gles)
       - run: sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"
+      # Darwin's loss of sockets in transit, which kernel.c ("sockets on their way") works around: is it still there?
+      - run: cc -O2 -o /tmp/scmgc runtime/lxk/test/scmgc.c && /tmp/scmgc
+        continue-on-error: true
       - run: make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
       - uses: actions/upload-artifact@v4
         if: always()
