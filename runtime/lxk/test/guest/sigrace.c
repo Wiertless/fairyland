@@ -4,12 +4,16 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("sigrace: FAIL %s (line %d, errno %d)\n", #c, __LINE__, errno); fflush(stdout); _exit(1); } } while (0)
@@ -47,8 +51,67 @@ static void *poker(void *a) {  // from a thread of the same process
 	return NULL;
 }
 
+// A signal that every thread blocks, or that is ignored, sent again and again: no call hears of it, and none of the
+// timed ones gets shorter or longer
+static volatile int quiet;
+static void *pester(void *a) {
+	(void)a;
+	while (!quiet) { kill(getpid(), SIGUSR2); kill(getpid(), SIGWINCH); usleep(7000); }
+	return NULL;
+}
+static double now(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+#define TIMED(call, want) do { double t0 = now(); errno = 0; long r_ = (long)(call); double d = now() - t0; \
+	if (r_ != (want) || d < 0.119 || d > 0.4) { printf("sigrace: FAIL %s = %ld, errno %d, after %.3f s (line %d)\n", #call, r_, errno, d, __LINE__); _exit(1); } } while (0)
+
+static void undisturbed(void) {
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR2);
+	CHECK(!pthread_sigmask(SIG_BLOCK, &s, NULL));
+	pthread_t t;
+	CHECK(!pthread_create(&t, NULL, pester, NULL));
+	struct timespec ts = {0, 120000000}, end;
+	struct timeval tv = {0, 120000};
+	int ep = epoll_create1(0), sv[2], p[2];
+	struct epoll_event ev;
+	sem_t sem;
+	char c;
+	CHECK(ep >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, sv) && !pipe(p) && !sem_init(&sem, 0, 0));
+	CHECK(!setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+	TIMED(nanosleep(&ts, NULL), 0);
+	TIMED(clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL), 0);
+	TIMED(poll(NULL, 0, 120), 0);
+	TIMED(select(0, NULL, NULL, NULL, &tv), 0);
+	TIMED(epoll_wait(ep, &ev, 1, 120), 0);
+	TIMED(epoll_pwait(ep, &ev, 1, 120, &s), 0);
+	clock_gettime(CLOCK_REALTIME, &end);
+	end.tv_nsec += 120000000;
+	if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
+	TIMED(sem_timedwait(&sem, &end), -1);
+	CHECK(errno == ETIMEDOUT);
+	double t0 = now();
+	CHECK(recv(sv[0], &c, 1, 0) == -1 && errno == EAGAIN && now() - t0 > 0.119);
+	pid_t k = fork();
+	if (!k) { usleep(120000); _exit(write(p[1], "x", 1) != 1); }
+	TIMED(read(p[0], &c, 1), 1);
+	int ws;
+	CHECK(waitpid(k, &ws, 0) == k && ws == 0);
+	k = fork();
+	if (!k) { usleep(150000); _exit(0); }
+	TIMED(waitpid(k, &ws, 0), k);
+	quiet = 1;
+	CHECK(!pthread_join(t, NULL));
+	signal(SIGUSR2, SIG_IGN);  // the one still pending goes
+	close(ep), close(sv[0]), close(sv[1]), close(p[0]), close(p[1]);
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	undisturbed();
 	sigset_t usr1, old;
 	sigemptyset(&usr1);
 	sigaddset(&usr1, SIGUSR1);

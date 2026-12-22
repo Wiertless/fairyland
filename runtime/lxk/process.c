@@ -40,6 +40,10 @@ struct img_hdr {
 	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, tries;      // tries: processes that had no room for this fork's arena (lxk_image_place)
+	uint64_t secoff, seclen;    // seccomp filters (seccomp.c), after everything else
+	int32_t seccomp, pad5_;
+	int32_t timing, pad2_;
+	uint64_t t_fork, t_image;   // lx_now
 	struct lx_epsave eps[4096];  // shortcut: registrations past this many are lost in a fork child  // fork: epoll fds and their entries (kqueues cannot be passed)
 	int32_t naio, pad4_;
 	struct lx_aiosave aio[LX_NAIOSAVE];
@@ -182,6 +186,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
                         int gpid, const struct lx_clone *c) {
 	const struct lxk_config *cfg = lxk_cfg;
 	if (!cfg->spawn) return -38;
+	uint64_t t0 = lx_now();
 	struct lx_thread *t = lx_self();
 	static _Atomic int seq;
 	char tmp[1200];
@@ -310,6 +315,16 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 		}
 	}
 	if (r) e = e || ftruncate(img, (off_t)data);  // trailing holes: mapped by the child, so inside the file
+	size_t secl;
+	void *sec = lx_seccomp_save(t, &secl);
+	h->seccomp = t->seccomp;
+	if (secl) h->secoff = data, h->seclen = secl, e = e || !sec || write_all(img, sec, secl, (off_t)data);
+	free(sec);
+	h->timing = lx_timing;
+	h->t_fork = t0;
+	uint64_t t1 = h->t_image = lx_now(), imgsz = 0;
+	struct stat ist;
+	if (lx_timing && !fstat(img, &ist)) imgsz = (uint64_t)ist.st_blocks * 512 / 1024;
 	e = e || write_all(img, h, sizeof *h, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
 	int nfd = h->nfd, xsig = h->xsig;
 	free(h);
@@ -326,8 +341,12 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	if (kfd >= 0) close(kfd);
 	close(sp[1]);
 	close(img);
+	uint64_t t2 = lx_now();
 	if (hp >= 0) lk_watch(gpid, xsig, sp[0]);
 	close(sp[0]);
+	if (lx_timing)
+		LOG("[lxk t] parent of %d (%s): image %u us (%llu KiB on disk), spawn %u us, watch %u us", gpid, r ? "fork" : "exec",
+		    lx_us(t0, t1), (unsigned long long)imgsz, lx_us(t1, t2), lx_us(t2, lx_now()));
 	return hp < 0 ? hp : gpid;
 toomany:
 	LOG("[lxk] fork: too many shared mappings and fds");
@@ -387,6 +406,8 @@ struct vsave {
 	mode_t um;
 	uint64_t blocked;
 	struct lx_sched sched;
+	struct lx_filter *filter;
+	uint8_t seccomp;
 	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
 	struct lx_pt *pt;  // the parent's tracing state (the child has its own, on the same thread)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
@@ -426,6 +447,7 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	umask(s->um);
 	s->blocked = t->blocked;
 	s->sched = t->sched;
+	s->filter = atomic_load(&t->filter), s->seccomp = t->seccomp;
 	s->cred = lx_cred;  // shortcut: process-wide, the parent's other threads see the child's ids until it execs
 	// after the child's table was copied: the pidfd is the parent's only
 	if (flags & 0x1000) {
@@ -464,6 +486,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	umask(s->um);
 	t->blocked = s->blocked;
 	t->sched = s->sched;
+	atomic_store(&t->filter, s->filter), t->seccomp = s->seccomp;
 	free(t->pt);
 	t->pt = s->pt;
 	lx_cred = s->cred;
@@ -495,6 +518,17 @@ void lx_vfork_exit(struct lx_thread *t, int status) {
 }
 
 // ---- fork / exec images (child side) ----
+// The filters a new process starts with. -1: it must not run
+static int seccomp_restore(int img, const struct img_hdr *h, struct lx_thread *t) {
+	t->seccomp = (uint8_t)h->seccomp;
+	if (!h->seclen) return 0;
+	void *b = malloc(h->seclen);
+	int e = !b || read_all(img, b, h->seclen, (off_t)h->secoff) || lx_seccomp_load(t, b, h->seclen) ? -1 : 0;
+	free(b);
+	return e;
+}
+uint64_t lx_t_fork, lx_t_image;
+
 static void common_restore(const struct img_hdr *h, const int *fds, int nfds, struct lx_thread *t) {
 	static const int none[3] = {-1, -1, -1};
 	lx_fd_init(none, 0);
@@ -520,6 +554,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	lx_proc_forget();
 	lx_aio_restore(h->aio, h->naio);  // after lx_pid: it watches what this process owns
 	if (h->strace > lx_strace) lx_strace = h->strace;
+	lx_timing |= h->timing;
 }
 
 // Exec image: returns 1 with regs->sp / regs->pad = initial sp / entry.
@@ -543,6 +578,7 @@ static int exec_restore(int img, struct img_hdr *h, const int *fds, int nfds, st
 	if (lx_vm_init(0, 0)) goto out;
 	lx_vm_reset(0, 0);
 	common_restore(h, fds, nfds, t);
+	if (seccomp_restore(img, h, t)) goto out;
 	struct lx_regs *rr = regs;
 	uint64_t entry, sp;
 	int e = lx_load(h->exe, h->execfn, vec, vec + n[0] + 1, &entry, &sp);
@@ -610,6 +646,9 @@ int lxk_image_fits(int img) {
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs) {
 	struct img_hdr *h = malloc(sizeof *h);
 	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); LOG("[lxk] fork image: bad header"); return -1; }
+	lx_timing = h->timing;  // the load of an exec image is timed too
+	lx_t_fork = h->t_fork;
+	lx_t_image = h->t_image;
 	if (h->exec) return exec_restore(img, h, fds, nfds, t, regs);
 	if (lx_vm_init(h->arena_lo, h->arena_hi - h->arena_lo)) {
 		LOG("[lxk] fork child: arena %#llx not available", (unsigned long long)h->arena_lo);
@@ -673,6 +712,7 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
 	common_restore(h, gfd, nfds, t);
+	if (seccomp_restore(img, h, t)) { free(h); LOG("[lxk] fork child: seccomp filters lost"); return -1; }
 	lx_epoll_restore(h->eps, h->neps, h->fdfl);
 	t->tp = h->tp;
 	t->x18 = h->x18;

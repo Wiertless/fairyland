@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -105,6 +106,53 @@ static void abstract_reap(const struct haddr *h) {
 	if (v && (errno == EPERM || errno == EACCES) && !lk_is_server()) v = (int)lk_sockop(1, s, &h->ss, h->len), errno = v == -111 ? ECONNREFUSED : 0;
 	if (v && errno == ECONNREFUSED) unlink(p);
 	close(s);
+}
+
+// ---- connections waiting for a unix server ----
+// Darwin refuses a connection (ECONNREFUSED) when the server's queue is full; Linux lets a blocking connect wait and
+// says EAGAIN to others. Darwin does not tell a full queue from a socket that does not listen, so listen() leaves a
+// mark on the socket's file. shortcut: the waiting is polling, up to 10 ms apart.
+#define LISTENS "lxk.listens"
+static void mark_listening(int h) {
+	union hsa u;
+	socklen_t l = sizeof u;
+	const char *p = (const char *)u.big + offsetof(struct sockaddr_un, sun_path);
+	if (getsockname(h, (struct sockaddr *)&u.ss, &l) || u.ss.ss_family != AF_UNIX || l <= offsetof(struct sockaddr_un, sun_path)) return;
+	u.big[l < sizeof u ? l : sizeof u - 1] = 0;
+	if (*p) setxattr(p, LISTENS, "", 0, 0, XATTR_NOFOLLOW);  // [VERIFY] on iOS from an extension
+}
+
+static long unix_connect_once(int h, const struct haddr *a) {
+	long r = connect(h, (const struct sockaddr *)&a->ss, a->len) ? lx_err(errno) : 0;
+	// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in the
+	// app connects the same socket for it
+	if ((r == -1 || r == -13) && !lk_is_server()) r = lk_sockop(1, h, &a->ss, a->len);
+	return r;
+}
+static int queue_full(const struct haddr *a) {  // refused: is the server there, and listening?
+	if (getxattr((const char *)a->big + offsetof(struct sockaddr_un, sun_path), LISTENS, NULL, 0, 0, XATTR_NOFOLLOW) < 0) return 0;
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+	long r = s < 0 ? 0 : unix_connect_once(s, a);  // the wrong type (EPROTOTYPE), unless its socket is gone
+	if (s >= 0) close(s);
+	return r == -91;
+}
+static long unix_connect(int h, const struct haddr *a) {
+	struct timeval to = {0};
+	socklen_t tl = sizeof to;
+	uint64_t end = 0;
+	for (useconds_t us = 100;; us = us < 10000 ? us * 2 : us) {
+		long r = unix_connect_once(h, a);
+		if (r != -111 || !queue_full(a)) return r;
+		if (fcntl(h, F_GETFL) & O_NONBLOCK) return -11;
+		uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		if (!end) {
+			getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl);
+			end = to.tv_sec || to.tv_usec ? now + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u : ~0ull;
+		}
+		if (now >= end) return -11;
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+		usleep(us);
+	}
 }
 
 static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
@@ -733,6 +781,13 @@ static int opt_special(int set, int h, long level, long name, void *val, uint32_
 // struct socket_fdinfo offsets (MacOSX.sdk sys/proc_info.h; iPhoneOS.sdk has no header): size 792, psi.soi_so 160,
 // psi.soi_family 184, psi.soi_proto.pri_un.unsi_conn_so 264. [VERIFY] the opaque ids match across processes on iOS
 int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
+uint64_t lx_sock_so(int h) {
+	uint8_t b[792];
+	uint64_t id;
+	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
+	memcpy(&id, b + 160, 8);
+	return id;
+}
 static uint64_t sock_id(int h, int peer) {
 	uint8_t b[792];
 	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
@@ -915,7 +970,13 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		memcpy(&iv, val, len < 4 ? len : 4);
 		// below the seqpacket mark the host would lower it (and the socket stop being one)
 		if (kind == LX_DEV_SEQPACKET && o.level == SOL_SOCKET && o.name == SO_SNDBUF && iv < SEQ_LOWAT * 2) iv = SEQ_LOWAT * 2;
-		return sso(h, o.level, o.name, &iv, sizeof iv);
+		long e = sso(h, o.level, o.name, &iv, sizeof iv);
+		int ty = 0;
+		socklen_t tl = sizeof ty;
+		// Linux: enough for two UDP sockets on one port (mDNS responders). Darwin wants the other option for that
+		if (!e && o.level == SOL_SOCKET && o.name == SO_REUSEADDR && !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM)
+			setsockopt(h, SOL_SOCKET, SO_REUSEPORT, &iv, sizeof iv);
+		return e;
 	}
 	case OPT_TV: {
 		if (len < 16) return -22;
@@ -961,7 +1022,8 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	uint8_t cbuf[1024];
 	socklen_t cl = 0;
 	uint32_t cred[3];
-	int have_cred = 0;
+	int have_cred = 0, nheld = 0;
+	uint64_t held[256];  // the sockets in the message (lk_hold): as many fds as cbuf has room for
 	if (lm->control && lm->controllen >= sizeof(struct l_cmsg)) {
 		for (uint64_t off = 0; off + sizeof(struct l_cmsg) <= lm->controllen;) {
 			struct l_cmsg lc;
@@ -1017,13 +1079,27 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 		}
 	}
 	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
-	if (kind == LX_DEV_SEQPACKET) return seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
-	ssize_t v = sendmsg(h, &m, send_in(lflags));
-	long r = v < 0 ? lx_err(errno) : v;
-	// what only unix datagrams do: a full or vanished receiver
-	if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
-		return dgram_send(h, &m, lflags);
-	return pipe_check(r, lflags);
+	for (struct cmsghdr *c = cl ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
+		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+		for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / 4; i++) {
+			int hf;
+			memcpy(&hf, CMSG_DATA(c) + i * 4, 4);
+			uint64_t so = lx_sock_so(hf);
+			if (so && nheld < 256 && !lk_hold(hf, so)) held[nheld++] = so;
+		}
+	}
+	long r;
+	if (kind == LX_DEV_SEQPACKET) r = seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
+	else {
+		ssize_t v = sendmsg(h, &m, send_in(lflags));
+		r = v < 0 ? lx_err(errno) : v;
+		// what only unix datagrams do: a full or vanished receiver
+		if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
+			r = dgram_send(h, &m, lflags);
+		else r = pipe_check(r, lflags);
+	}
+	while (r < 0 && nheld) lk_unhold(held[--nheld]);
+	return r;
 }
 
 // Appends host control message c, translated, to the guest's buffer -> bytes used
@@ -1152,6 +1228,8 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 			for (size_t i = 0; i < nfd; i++) {
 				int32_t hf;
 				memcpy(&hf, hfds + i, 4);
+				uint64_t so = lx_sock_so(hf);
+				if (so) lk_unhold(so);  // the sender's lk_hold
 				if (i >= fit) { close(hf); continue; }
 				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), sock_kind(hf));
 				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped
@@ -1216,6 +1294,10 @@ static int unix_setup(int s, int dom, uint64_t t) {
 	if (dom != AF_UNIX) return 0;
 	if ((t & 0xf) == 5) { seq_setup(s); return LX_DEV_SEQPACKET; }
 	if ((t & 0xf) == 2) big_bufs(s, 212992);  // Darwin's default stops datagrams at 2 KiB
+	else {  // Linux's default, not Darwin's 8 KiB: a writer would wait for its reader where Linux takes it all
+		int snd = 212992;
+		setsockopt(s, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);  // (what limits a unix stream; a listener's goes to its connections)
+	}
 	return 0;
 }
 
@@ -1302,13 +1384,15 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (nr == 200 && A(2) == 2 && A(1) && *(const uint16_t *)A(1) == L_AF_UNIX) return bind_auto(h);
 		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
 		if (e < 0) return e;
+		if (nr == 203 && a.ss.ss_family == AF_UNIX) {
+			long r2 = unix_connect(h, &a);
+			if (!r2) sock_register(h);
+			return r2;
+		}
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
-		// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in
-		// the app binds/connects the same socket for it
-		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
-			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
-			if (!r2 && nr == 203) sock_register(h);
-			if (!r2 && nr == 200) {  // and with its own umask: the caller's, which decides who may connect
+		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {  // as unix_connect_once
+			long r2 = lk_sockop(0, h, &a.ss, a.len);
+			if (!r2) {  // and with its own umask: the caller's, which decides who may connect
 				mode_t um = umask(0);
 				umask(um);
 				chmod((const char *)a.big + offsetof(struct sockaddr_un, sun_path), 0777 & ~um);
@@ -1332,7 +1416,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			interrupted = err == EINTR ? h + 1 : 0;
 			errno = err;
 		}
-		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
 		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
 		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
@@ -1344,13 +1427,19 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		}
 		return v ? lx_err(errno) : 0;
 	}
-	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;
+	case 201: {
+		int n = (int)A(1);  // Linux lets one connection more wait than asked for (Darwin: 0 and less mean its maximum)
+		if (listen(h, n > 0 && n < SOMAXCONN ? n + 1 : n)) return lx_err(errno);
+		mark_listening(h);
+		return 0;
+	}
 	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
 		union hsa ss;
 		socklen_t sl = sizeof ss;
 		if (!lx_fd_room(1)) return -24;  // the connection stays queued
 		int c = accept(h, (struct sockaddr *)&ss, &sl);
 		if (c < 0) return lx_err(errno);
+		if (fcntl(c, F_GETFL) & O_NONBLOCK) fcntl(c, F_SETFL, 0);  // Darwin hands the listener's on, Linux does not
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
 		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
 		if (ty == LX_DEV_SEQPACKET) seq_setup(c);

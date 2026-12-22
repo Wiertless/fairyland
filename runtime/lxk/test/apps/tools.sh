@@ -38,4 +38,6 @@ is sed 'bar1 bar2|3' s 'printf "foo1\nfoo2\nfoo3\n" > s; sed -i.bak "s/foo/bar/;
 is grep '3 tree/3/3.txt|42|2' s 'echo "$(grep -rl "^33$" tree | wc -l | sed s/1/3/) $(grep -rl "^33$" tree)|$(echo id=42 | grep -oP "id=\K\d+")|$(printf "ab\nAB\nx\n" | grep -ic "^ab")"'
 is tee-fifo '3 3' s 'mkfifo p; wc -l < p > n & seq 3 | tee p | wc -l | tr "\n" " "; wait $!; cat n'
 is timeout 'rc=124' s 'timeout 0.5 sleep 10; echo rc=$?'
+# holes: cp and tar look for them (SEEK_DATA, SEEK_HOLE have each other's numbers on the host)
+is sparse ok sh -c 'dd if=/dev/urandom of=s bs=64k count=1 2>/dev/null && truncate -s 20M s && printf end >> s && cp s t && cp --sparse=always s u && cmp s t && cmp s u && tar -cSf s.tar s && mkdir x && tar -xf s.tar -C x && cmp s x/s && echo ok'
 finish

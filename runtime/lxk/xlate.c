@@ -5,7 +5,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-// Darwin errno -> Linux errno. 1..34 are identical; the rest differ.
+// Darwin errno -> Linux errno. 1..34 are identical but for 11 (EDEADLK; Linux: EAGAIN); the rest differ.
 static const unsigned char ERR[] = {
 	[EAGAIN] = 11, [EINPROGRESS] = 115, [EALREADY] = 114, [ENOTSOCK] = 88, [EDESTADDRREQ] = 89,
 	[EMSGSIZE] = 90, [EPROTOTYPE] = 91, [ENOPROTOOPT] = 92, [EPROTONOSUPPORT] = 93, [ESOCKTNOSUPPORT] = 94,
@@ -16,10 +16,14 @@ static const unsigned char ERR[] = {
 	[EHOSTUNREACH] = 113, [ENOTEMPTY] = 39, [EUSERS] = 87, [EDQUOT] = 122, [ESTALE] = 116, [ENOLCK] = 37,
 	[ENOSYS] = 38, [EOVERFLOW] = 75, [ECANCELED] = 125, [EIDRM] = 43, [ENOMSG] = 42, [EILSEQ] = 84,
 	[EBADMSG] = 74, [EMULTIHOP] = 72, [ENODATA] = 61, [ENOLINK] = 67, [ENOSR] = 63, [ENOSTR] = 60,
-	[EPROTO] = 71, [ETIME] = 62, [EOPNOTSUPP] = 95, [ENOTRECOVERABLE] = 131, [EOWNERDEAD] = 130,
+	[EPROTO] = 71, [ETIME] = 62, [EOPNOTSUPP] = 95, [ENOTRECOVERABLE] = 131, [EOWNERDEAD] = 130, [EREMOTE] = 66,
+	// what Linux has no name for
+	[EPROCLIM] = 11, [EFTYPE] = 22, [ENOATTR] = 61, [EBADEXEC] = 8, [EBADARCH] = 8, [ESHLIBVERS] = 8, [EBADMACHO] = 8,
+	[EAUTH] = 13, [ENEEDAUTH] = 13, [EQFULL] = 105,
 };
 
 long lx_err(int e) {
+	if (e == EDEADLK) return -35;
 	if (e > 0 && e <= 34) return -e;
 	if (e > 0 && (size_t)e < sizeof ERR && ERR[e]) return -(long)ERR[e];
 	return -5;  // EIO

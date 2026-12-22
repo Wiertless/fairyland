@@ -4,8 +4,8 @@
 delete_module finit_module init_module reboot swapon swapoff
 # syscalls of other architectures, or removed ones
 arch_prctl cacheflush ioperm iopl modify_ldt set_thread_area sgetmask ssetmask socketcall switch ustat sysfs profil remap_file_pages stime
-# kernel keyring, BPF, perf events, LSMs, landlock, seccomp, memory protection keys: not there, programs do without
-add_key keyctl request_key bpf perf_event_open lsm landlock seccomp pkeys mseal
+# kernel keyring, BPF, perf events, LSMs, landlock, memory protection keys: not there, programs do without
+add_key keyctl request_key bpf perf_event_open lsm landlock pkeys mseal
 # AIO, io_uring, fanotify, userfaultfd, file handles, kcmp: not there, programs fall back
 io_cancel io_destroy io_getevents io_pgetevents io_setup io_submit io_uring fanotify userfaultfd
 name_to_handle_at open_by_handle_at kcmp cachestat process_madvise

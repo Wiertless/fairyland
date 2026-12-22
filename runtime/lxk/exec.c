@@ -146,7 +146,7 @@ static int prepare(char **file, const char *name, char ***av, int inaccessible) 
 }
 
 // The execve the main thread is to carry out (filled before lx_exiting becomes LX_EXECING).
-static struct { char *file, *execfn, **av, **ev; uint64_t blocked; } req;
+static struct { char *file, *execfn, **av, **ev; uint64_t blocked, t0, checked; struct lx_sched sched; struct lx_filter *filter; uint8_t seccomp; } req;  // t0, checked: lx_now
 static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void drop(char *file, char *execfn, char **av, char **ev) { free(file); free(execfn); free(av); free(ev); }
@@ -162,12 +162,15 @@ void lx_exec_take(struct lx_thread *t) {
 	}
 	lx_robust_release(t);
 	t->blocked = req.blocked;
+	t->sched = req.sched, t->seccomp = req.seccomp;
+	atomic_store(&t->filter, req.filter);
 	t->saved_mask_valid = 0;
 	atomic_store(&lx_main_leaving, 0);
 	atomic_store(&lx_exiting, 0);
+	uint64_t t1 = lx_now();
 	// past the point of no return: the old image goes (lxk itself runs on the host thread's stack)
 	lx_vm_reset(0, 0);
-	uint64_t entry, sp;
+	uint64_t entry, sp, t2 = lx_now();
 	int e = lx_load(req.file, req.execfn, req.av, req.ev, &entry, &sp);
 	if (e) { LOG("[lxk] execve %s: load failed %d after teardown", req.file, e); lx_exit_group(-1000 - 11); }
 	extern char lx_exe_path[];
@@ -184,12 +187,16 @@ void lx_exec_take(struct lx_thread *t) {
 	t->pad[1] = 0;
 	lx_pt_exec(t, entry, sp);
 	t->in_sys = 0;
+	if (lx_timing)
+		LOG("[lxk t] execve: checks %u us, threads %u us, teardown %u us, load and close %u us, total %u us",
+		    lx_us(req.t0, req.checked), lx_us(req.checked, t1), lx_us(t1, t2), lx_us(t2, lx_now()), lx_us(req.t0, lx_now()));
 	lxk_enter(sp, entry);
 }
 
 // execve of guest path `path`, known to the new image as execfn (execveat: /dev/fd/N...). Returns only on failure.
 long lx_execve(const char *path, const char *execfn, char *const argv[], char *const envp[], int inaccessible) {
 	struct lx_thread *t = lx_self();
+	uint64_t t0 = lx_now();
 	int e = too_big(execfn, argv, envp);
 	if (e) return e;
 	static char *const empty[] = {"", NULL};  // as Linux: a program always gets an argv[0]
@@ -207,6 +214,8 @@ long lx_execve(const char *path, const char *execfn, char *const argv[], char *c
 	if (!atomic_load(&lx_exiting)) {
 		req.file = file; req.execfn = name; req.av = av; req.ev = ev;
 		req.blocked = t->blocked;
+		req.sched = t->sched, req.filter = atomic_load(&t->filter), req.seccomp = t->seccomp;
+		req.t0 = t0, req.checked = lx_now();
 		won = atomic_compare_exchange_strong(&lx_exiting, &none, LX_EXECING);
 		if (won && t != lx_main_thread) lx_signal_move(t, lx_main_thread);
 	}

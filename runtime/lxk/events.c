@@ -90,7 +90,7 @@ short lx_poll_fix(int h, short events, short re) {
 // the file: when the registered fd closes and a dup stays open, it moves to a private copy of the descriptor.
 // shortcut: other processes holding the file (fork) do not keep it.
 // Own lock: fd.c calls lx_epoll_closed with its lock held.
-static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan; uint64_t data; } *regs;
+static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan, ptm; uint64_t data; } *regs;  // ptm: a pty's master
 static int nregs, capregs;
 static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
 #define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
@@ -213,7 +213,7 @@ static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev)
 	else {
 		uint8_t flt = (uint8_t)((RD(want) ? 1 : 0) | (want & EPOLLOUT ? 2 : 0));
 		if (!flt) flt = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY ? 2 : 1;
-		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, ev->data};
+		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, lx_fd_tty(fdg) < 0, ev->data};
 		if ((rc = filters(&nr_, 1))) { if (g) *g = regs[--nregs]; }
 		else if (g) *g = nr_;
 		else regs[nregs++] = nr_;
@@ -223,17 +223,33 @@ static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev)
 }
 
 // One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
+// What is left until `end` (monotonic). 0: nothing
+static int left_until(const struct timespec *end, struct timespec *left) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	*left = (struct timespec){end->tv_sec - now.tv_sec, end->tv_nsec - now.tv_nsec};
+	if (left->tv_nsec < 0) left->tv_sec--, left->tv_nsec += 1000000000;
+	if (left->tv_sec < 0) { *left = (struct timespec){0, 0}; return 0; }
+	return 1;
+}
+
 static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
 	struct timespec left, end = {0, 0};
-	if (ts) {
+	struct lx_thread *th = lx_self();
+	if (ts && (th->restarted == 22 || th->restarted == 441)) {  // made again: until the same deadline
+		end = th->deadline;
+		left_until(&end, &left);
+		ts = &left;
+	} else if (ts) {
 		clock_gettime(CLOCK_MONOTONIC, &end);
 		end.tv_sec += ts->tv_sec < 1000000000 ? ts->tv_sec : 1000000000;
 		end.tv_nsec += ts->tv_nsec;
 		if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
+		th->deadline = end;
 	}
 	struct kevent kev[64];
 	struct lx_thread *self = lx_self();
@@ -264,8 +280,9 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			uint32_t e;
 			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
 			// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
-			uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
-			if (kev[i].filter == EVFILT_READ)
+			uint32_t hup = sock && !g->ptm && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
+			if (g->ptm && eof) e = (kev[i].filter == EVFILT_READ && kev[i].data > 0 ? EPOLLIN : 0) | EPOLLHUP;  // no slave is open
+			else if (kev[i].filter == EVFILT_READ)
 				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
 				    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
 			else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
@@ -292,11 +309,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			// everything that fired was filtered away: go on waiting for what is left of the timeout
 			usleep(1000);
 			if (ts) {
-				struct timespec now;
-				clock_gettime(CLOCK_MONOTONIC, &now);
-				left = (struct timespec){end.tv_sec - now.tv_sec, end.tv_nsec - now.tv_nsec};
-				if (left.tv_nsec < 0) left.tv_sec--, left.tv_nsec += 1000000000;
-				if (left.tv_sec < 0) break;
+				if (!left_until(&end, &left)) break;
 				ts = &left;
 			}
 			if (lx_signal_deliverable(lx_self()) || atomic_load(&lx_exiting)) return -4;
