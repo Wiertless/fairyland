@@ -426,8 +426,26 @@ struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
 #define LX_DEV_DRM 64
 // A vfork child runs on its parent's thread (process.c) but has its own fd table, signal actions and cwd. They
 // live in the thread's vfork save (which starts with this), so the parent's other threads keep seeing the parent's.
-struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024], jail[1024]; };
+#define LX_RLIM_N 16
+struct lx_rlim { uint64_t cur, max; };  // ~0: unlimited
+struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024], jail[1024];
+                  struct lx_rlim rl[LX_RLIM_N]; };
 struct lx_vview *lx_vview(void);  // the calling thread's vfork child view, or NULL
+// rlimit.c
+struct lx_rlim *lx_rlimits(void);  // the calling thread's table
+uint64_t lx_rlim_cur(int res);
+void lx_rlimit_defaults(struct lx_rlim *l);
+void lx_rlimit_remote(int res, const struct lx_rlim *v);
+long lx_sys_rlimit(long nr, struct lx_regs *r);
+void lx_rlimit_proc(FILE *f, int pid);
+int lx_write_limited(int g);  // then writes go through the checks below
+long lx_write_check(int g, int64_t pos, size_t *n);
+long lx_size_check(int host, int64_t size);
+struct iovec;
+long lx_writev_checked(int g, const struct iovec *iv, int cnt, int64_t pos);
+long lk_rlimit(int pid, int res, const struct lx_rlim *nw, struct lx_rlim *old);  // kernel.c
+long lk_rlimits(int pid, struct lx_rlim *out);
+int lx_fd_room(int n);  // fd.c: are n more fds allowed?
 struct lx_file *lx_ftab(void);    // the calling thread's fd table
 #define lx_files (lx_ftab())
 void lx_fd_init(const int stdio[3], int tty_mask);

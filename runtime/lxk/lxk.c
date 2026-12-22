@@ -217,6 +217,7 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_cpu_start();
+	lx_rlimit_defaults(lx_rlimits());
 	if (cfg->jit_mib) lx_jit_init(cfg->jit_mib);  // logs why if JIT mode stays off
 	lx_fs_init();
 	lx_net_resolv_conf();

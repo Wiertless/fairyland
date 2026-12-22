@@ -496,15 +496,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 124: sched_yield(); return 0;
 	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
-	case 261: {  // prlimit64(pid, res, new, old)
-		if (a[3]) {
-			uint64_t *o = (uint64_t *)a[3];
-			o[0] = o[1] = ~0ull;
-			if (a[1] == 3) o[0] = o[1] = 8 << 20;  // RLIMIT_STACK
-			if (a[1] == 7) o[0] = o[1] = 1024;     // RLIMIT_NOFILE
-		}
-		return 0;
-	}
+	case 163: case 164: case 261: return lx_sys_rlimit(nr, r);  // getrlimit, setrlimit, prlimit64
 	case 123: {  // sched_getaffinity: report one CPU per core
 		long n = sysconf(_SC_NPROCESSORS_ONLN), sz = (long)a[1] < 8 ? (long)a[1] : 8;
 		uint64_t m = n >= 64 ? ~0ull : (1ull << n) - 1;
@@ -577,9 +569,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
-		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // RLIMIT_NOFILE as reported
+		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // LX_MAXFD
 		nfds_t n = (nfds_t)a[1];
-		if (n > 1024) return -22;
+		if (n > 1024 || n > lx_rlim_cur(7)) return -22;
 		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
 		if (lx_strace) {
 			char d[512]; size_t o = 0;

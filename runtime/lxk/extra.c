@@ -26,6 +26,10 @@ static long copy_range(int gin, uint64_t *poff_in, int gout, uint64_t *poff_out,
 	if (in < 0 || out < 0) return -9;
 	static __thread char buf[65536];
 	long total = 0;
+	if (lx_write_limited(gout)) {
+		long e = lx_write_check(gout, poff_out ? (int64_t)*poff_out : -1, &n);
+		if (e) return e;
+	}
 	while (n) {
 		size_t c = n < sizeof buf ? n : sizeof buf;
 		ssize_t got = poff_in ? pread(in, buf, c, (off_t)*poff_in) : read(in, buf, c);
@@ -63,6 +67,10 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		if ((fcntl(H(0), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
 		if (fstat(H(0), &st)) return lx_err(errno);
 		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -29 : -19;
+		if (!(A(1) & 1)) {  // not KEEP_SIZE
+			long e = lx_size_check(H(0), end);
+			if (e) return e;
+		}
 		if (A(1) == 3) {
 			static const char zero[65536];  // shortcut: writes zeros, which frees no disk space
 			if (end > st.st_size) end = st.st_size;
@@ -109,11 +117,19 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		char hp[1200];
 		long rc = lx_path(-100, (const char *)A(0), hp, sizeof hp);
 		if (rc) return rc;
+		struct stat st;
+		if ((int64_t)A(1) >= 0 && lx_rlim_cur(1) != ~0ull && !stat(hp, &st) && S_ISREG(st.st_mode) &&
+		    A(1) > lx_rlim_cur(1) && (off_t)A(1) > st.st_size) {
+			lx_signal_thread(lx_self(), 25);
+			return -27;
+		}
 		return truncate(hp, (off_t)A(1)) ? lx_err(errno) : 0;
 	}
 	case 84: return H(0) < 0 ? -9 : 0;  // sync_file_range
 	case 267: sync(); return 0;        // syncfs
 	case 69: case 70: {  // preadv, pwritev (offset in x3)
+		if (nr == 70 && lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0)
+			return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), (int64_t)A(3));
 		ssize_t v = nr == 69 ? preadv(H(0), (const struct iovec *)A(1), (int)A(2), (off_t)A(3))
 		                     : pwritev(H(0), (const struct iovec *)A(1), (int)A(2), (off_t)A(3));
 		return v < 0 ? lx_err(errno) : v;
@@ -122,17 +138,11 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		int fd = H(0), w = nr == 287;
 		if (fd < 0) return -9;
 		const struct iovec *iv = (const struct iovec *)A(1);
+		if (w && lx_write_limited((int)A(0)))
+			return lx_writev_checked((int)A(0), iv, (int)A(2), (int64_t)A(3) < 0 ? -1 : (int64_t)A(3));
 		ssize_t v = (int64_t)A(3) == -1 ? (w ? writev(fd, iv, (int)A(2)) : readv(fd, iv, (int)A(2)))
 		                                : (w ? pwritev(fd, iv, (int)A(2), (off_t)A(3)) : preadv(fd, iv, (int)A(2), (off_t)A(3)));
 		return v < 0 ? lx_err(errno) : v;
-	}
-	case 163: case 164: {  // getrlimit/setrlimit: same answers as prlimit64
-		if (nr == 164) return 0;
-		uint64_t *o = (uint64_t *)A(1);
-		o[0] = o[1] = ~0ull;
-		if (A(0) == 3) o[0] = o[1] = 8 << 20;
-		if (A(0) == 7) o[0] = o[1] = 1024;
-		return 0;
 	}
 	case 168: if (A(0)) *(uint32_t *)A(0) = 0; if (A(1)) *(uint32_t *)A(1) = 0; return 0;  // getcpu
 	case 30: case 31: return 0;  // ioprio_set/get (IOPRIO_CLASS_NONE)

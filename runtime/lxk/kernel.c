@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -76,6 +76,7 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
                uint32_t u[4], g[4];  // credentials others see (kill, SO_PEERCRED, /proc/N/status): as lx_cred
                int ngroups; uint32_t groups[LX_NGROUPS_SHOWN];
+               struct lx_rlim rl[LX_RLIM_N];
                int pidfd[2];   // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none, -1: closed, it exited)
                uint8_t zombie, dying, vfork, execed, subreaper, pdeathsig;  // vfork: runs on its parent's process until exec
                uint8_t watched;  // its status pipe is in wkq: that says when and how it died
@@ -130,7 +131,9 @@ static int srv_alloc(int ppid, int kind, int conn) {
 		                  .hpid = conn == -1 ? getpid() : 0, .cg_id = p ? p->cg_id : 0, .start_ns = mono_ns(),
 		                  .vfork = kind == 2, .xsig = 17};
 		cg_id = n.cg_id;
-		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
+		lx_rlimit_defaults(n.rl);
+		if (p) {
+			memcpy(n.rl, p->rl, sizeof n.rl);  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
 			memcpy(n.u, p->u, sizeof n.u);
 			memcpy(n.g, p->g, sizeof n.g);
@@ -428,6 +431,35 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 	return r;
 }
 
+// prlimit64 on pid (d: set it or not, the new limit; out: the old one)
+static long srv_rlimit(int caller, int pid, int res, uint64_t *d) {
+	struct lx_rlim nw = {d[1], d[2]};
+	if ((unsigned)res >= LX_RLIM_N) return -22;
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller), *p = find(pid);
+	long r = !p || p == &init_proc ? -3 : 0;
+	if (!r && p != c && c && c->u[1] &&
+	    (c->u[0] != p->u[0] || c->u[0] != p->u[1] || c->u[0] != p->u[2] || c->g[0] != p->g[0] || c->g[0] != p->g[1] || c->g[0] != p->g[2]))
+		r = -1;
+	// the process itself has checked (prlimit_); for another one, raising the hard limit is root's
+	if (!r && d[0] && p != c && c && c->u[1] && nw.max > p->rl[res].max) r = -1;
+	if (!r) {
+		struct lx_rlim old = p->rl[res];
+		if (d[0]) {
+			p->rl[res] = nw;
+			if (p != c && p->conn == -1) lx_rlimit_remote(res, &nw);
+			else if (p != c && p->conn >= 0) {
+				struct kmsg m = {.type = K_RLSET, .a = res, .b = p->pid};
+				memcpy(m.d, &nw, sizeof nw);
+				ksend(p->conn, &m, -1);
+			}
+		}
+		memcpy(d, &old, sizeof old);
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
 static long srv_prctl(int caller, int op, int arg) {
 	pthread_mutex_lock(&sl);
 	struct kproc *p = find(caller);
@@ -701,6 +733,18 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return 0;
 	}
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
+	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
+	case K_RLIMITS: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find((int)m->a);
+		if (p) {
+			_Static_assert(sizeof p->rl <= sizeof m->d, "kmsg");
+			memcpy(m->d, p->rl, sizeof p->rl);
+			if (p == &init_proc) lx_rlimit_defaults((struct lx_rlim *)(void *)m->d);
+		}
+		pthread_mutex_unlock(&sl);
+		return p ? 0 : -3;
+	}
 	case K_STOPPED: return srv_stopped(caller, (int)m->a, (uint32_t)m->b);
 	case K_TTYCHK: return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
 	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
@@ -897,6 +941,12 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			continue;
 		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
+		if (m.type == K_RLSET) {
+			struct lx_rlim v;
+			memcpy(&v, m.d, sizeof v);
+			if (m.b == lx_pid) lx_rlimit_remote((int)m.a, &v);
+			continue;
+		}
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c, m.d[0]); continue; }
 		if (m.type == K_PPID) {
 			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
@@ -1035,6 +1085,20 @@ void lk_uts_set(int which, const char *s, size_t n) {
 	struct kmsg m = {.type = K_UTS, .a = which, .b = (int64_t)n};
 	memcpy(m.d, s, n);
 	request(&m, NULL);
+}
+long lk_rlimit(int pid, int res, const struct lx_rlim *nw, struct lx_rlim *old) {
+	struct kmsg m = {.type = K_RLIMIT, .a = pid, .b = res};
+	uint64_t d[3] = {nw != NULL, nw ? nw->cur : 0, nw ? nw->max : 0};
+	memcpy(m.d, d, sizeof d);
+	long r = request(&m, NULL);
+	if (!r && old) memcpy(old, m.d, sizeof *old);
+	return r;
+}
+long lk_rlimits(int pid, struct lx_rlim *out) {
+	struct kmsg m = {.type = K_RLIMITS, .a = pid};
+	long r = request(&m, NULL);
+	if (!r) memcpy(out, m.d, LX_RLIM_N * sizeof *out);
+	return r;
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }

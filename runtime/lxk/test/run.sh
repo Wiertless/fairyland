@@ -117,6 +117,7 @@ t '^locks ok$'       /opt/lxtest/locks
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
 t '^mmsg ok$'        /opt/lxtest/mmsg
+t '^rlimits ok$'     /opt/lxtest/rlimits
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
 t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec

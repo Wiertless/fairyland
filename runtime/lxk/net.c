@@ -558,6 +558,7 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				memcpy(&hf, hfds + i, 4);
 				if (i >= fit) { close(hf); continue; }
 				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), lx_events_kind(hf));
+				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped
 				int32_t gi = (int32_t)g;
 				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
 			}
@@ -702,6 +703,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
 		union hsa ss;
 		socklen_t sl = sizeof ss;
+		if (!lx_fd_room(1)) return -24;  // the connection stays queued
 		int c = accept(h, (struct sockaddr *)&ss, &sl);
 		if (c < 0) return lx_err(errno);
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);

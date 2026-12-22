@@ -279,6 +279,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME)
 			return lx_uts_write(lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME, H(0), (const void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }  // TOSTOP
+		if (lx_write_limited((int)A(0))) {
+			size_t n = A(2);
+			long e = lx_write_check((int)A(0), -1, &n);
+			if (e) return e;
+			RET(write(H(0), (const void *)A(1), n));
+		}
 		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -354,9 +360,17 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return tot;
 		}
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
+		if (lx_write_limited((int)A(0))) return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), -1);
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
-	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
+	case 68: {
+		size_t n = A(2);
+		if (lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0) {
+			long e = lx_write_check((int)A(0), (int64_t)A(3), &n);
+			if (e) return e;
+		}
+		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
+	}
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
@@ -373,6 +387,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_is_tty((int)A(1))) return -22;
 		int64_t *offp = (int64_t *)A(2);
 		size_t left = A(3), done = 0;
+		if (lx_write_limited((int)A(0))) {
+			long e = lx_write_check((int)A(0), -1, &left);
+			if (e) return e;
+		}
 		char buf[65536];
 		while (left) {
 			size_t want = left < sizeof buf ? left : sizeof buf;
@@ -417,6 +435,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
+		if (!lx_fd_room(1)) return -24;  // before anything is created
 		// emulated devices (shortcut: absolute paths only)
 		int dk = 0, dh = -1;
 		if (!strcmp(S(1), "/dev/dri/card0")) {
@@ -653,14 +672,18 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
 		RET(utimensat(AT_FDCWD, hp, tp, (A(3) & 0x100) ? AT_SYMLINK_NOFOLLOW : 0));
 	}
-	case 46: RET(ftruncate(H(0), (off_t)A(1)));
+	case 46: {
+		long e = lx_size_check(H(0), (int64_t)A(1));
+		if (e) return e;
+		RET(ftruncate(H(0), (off_t)A(1)));
+	}
 	case 82: case 83: RET(fsync(H(0)));
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);
 	case 24:  // dup3
 		if (A(0) == A(1)) return -22;
-		if ((long)A(1) < 0 || A(1) >= LX_MAXFD) return -9;
+		if ((long)A(1) < 0 || A(1) >= LX_MAXFD || A(1) >= lx_rlim_cur(7)) return -9;
 		return lx_fd_dup((int)A(0), 0, (int)A(1), (A(2) & 02000000) != 0);
 	case 59: {  // pipe2
 		int p[2], g[2];
@@ -680,7 +703,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (fd < 0) return -9;
 		switch ((int)A(1)) {
 		case 0: case 1030:  // F_DUPFD, F_DUPFD_CLOEXEC
-			if ((long)A(2) < 0 || A(2) >= LX_MAXFD) return -22;
+			if ((long)A(2) < 0 || A(2) >= LX_MAXFD || A(2) >= lx_rlim_cur(7)) return -22;
 			return lx_fd_dup(g, (int)A(2), -1, A(1) == 1030);
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;

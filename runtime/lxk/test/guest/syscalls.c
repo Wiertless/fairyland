@@ -1,0 +1,141 @@
+// lxk guest test: smaller calls: faccessat2, preadv2/pwritev2 flags, getcpu, scheduler affinity and policies, ioprio,
+// adjtimex reading, personality, process_vm_readv/writev on itself, unshare and setns, readahead, get_robust_list.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/timex.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
+
+struct attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t rt, dl, period; };
+
+int main(void) {
+	alarm(30);
+	// faccessat2
+	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
+	int fd = open("/tmp/sc", O_CREAT | O_RDWR, 0600);
+	CHECK(fd >= 0 && symlink("/tmp/sc-none", "/tmp/sc-ln") == 0);
+	CHECK(syscall(SYS_faccessat2, AT_FDCWD, "/tmp/sc-ln", F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+	CHECK(syscall(SYS_faccessat2, AT_FDCWD, "/tmp/sc-ln", F_OK, 0) == -1 && errno == ENOENT);
+	CHECK(syscall(SYS_faccessat2, fd, "", R_OK, AT_EMPTY_PATH) == 0);
+	CHECK(syscall(SYS_faccessat2, AT_FDCWD, "/tmp/sc", F_OK, AT_EACCESS) == 0);
+	CHECK(syscall(SYS_faccessat2, AT_FDCWD, "/tmp/sc", F_OK, 0x4000) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_faccessat2, AT_FDCWD, "/tmp/sc", 8, 0) == -1 && errno == EINVAL);
+	// preadv2 / pwritev2
+	char b[16] = {0};
+	struct iovec iv = {"abc", 3}, ri = {b, sizeof b};
+	CHECK(pwritev2(fd, &iv, 1, -1, 0) == 3 && lseek(fd, 0, SEEK_CUR) == 3);
+	CHECK(pwritev2(fd, &iv, 1, 0, RWF_APPEND) == 3 && lseek(fd, 0, SEEK_CUR) == 3 && lseek(fd, 0, SEEK_END) == 6);
+	CHECK(pwritev2(fd, &iv, 1, -1, RWF_APPEND) == 3 && lseek(fd, 0, SEEK_CUR) == 9);
+	CHECK(!(fcntl(fd, F_GETFL) & O_APPEND));
+	CHECK(pwritev2(fd, &iv, 1, 0, RWF_DSYNC | RWF_SYNC) == 3);
+	long got9 = preadv2(fd, &ri, 1, 0, RWF_NOWAIT);
+	if (got9 < 0 && errno == EOPNOTSUPP) got9 = preadv2(fd, &ri, 1, 0, 0);  // some filesystems lack NOWAIT
+	CHECK(got9 == 9 && !memcmp(b, "abcabcabc", 9));
+	CHECK(preadv2(fd, &ri, 1, 0, 0x8000) == -1 && errno == EOPNOTSUPP);
+	int s[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+	CHECK(preadv2(s[0], &ri, 1, -1, RWF_NOWAIT) == -1 && errno == EAGAIN);
+	CHECK(write(s[1], "z", 1) == 1 && preadv2(s[0], &ri, 1, -1, RWF_NOWAIT) == 1 && b[0] == 'z');
+	CHECK(preadv2(s[0], &ri, 1, 0, 0) == -1 && errno == ESPIPE);
+	// readahead
+	CHECK(syscall(SYS_readahead, fd, 0, 4096) == 0);
+	CHECK(syscall(SYS_readahead, s[0], 0, 4096) == -1 && errno == EINVAL);
+	// epoll_pwait2
+	int ep = epoll_create1(0);
+	struct epoll_event e;
+	struct timespec ts = {0, 1000000000}, z = {0, 1000000};
+	CHECK(syscall(441, ep, &e, 1, &z, NULL, 8) == 0);
+	CHECK(syscall(441, ep, &e, 1, &ts, NULL, 8) == -1 && errno == EINVAL);
+	// statx
+	struct statx sx;
+	CHECK(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, 0x7ff, &sx) == 0 && sx.stx_size == 9);
+	CHECK(syscall(SYS_statx, AT_FDCWD, "/tmp/sc", 0x6000, 0x7ff, &sx) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_statx, AT_FDCWD, "/tmp/sc", 0, 0x80000000u, &sx) == -1 && errno == EINVAL);
+	// getcpu
+	unsigned cpu = 999, node = 999;
+	CHECK(syscall(SYS_getcpu, &cpu, &node, NULL) == 0 && cpu < 1024 && node == 0);
+	// affinity: what is set is what is read, a child inherits it
+	cpu_set_t all, one, got;
+	CHECK(sched_getaffinity(0, sizeof all, &all) == 0 && CPU_COUNT(&all) >= 1);
+	CPU_ZERO(&one);
+	for (int c = 0; c < CPU_SETSIZE; c++) if (CPU_ISSET(c, &all)) { CPU_SET(c, &one); break; }
+	CHECK(sched_setaffinity(0, sizeof one, &one) == 0);
+	CHECK(sched_getaffinity(0, sizeof got, &got) == 0 && CPU_EQUAL(&one, &got));
+	int pid = fork();
+	if (!pid) _exit(sched_getaffinity(0, sizeof got, &got) || !CPU_EQUAL(&one, &got));
+	int st;
+	CHECK(waitpid(pid, &st, 0) == pid && st == 0);
+	cpu_set_t none;
+	CPU_ZERO(&none);
+	CHECK(sched_setaffinity(0, sizeof none, &none) == -1 && errno == EINVAL);
+	CHECK(sched_setaffinity(999999, sizeof all, &all) == -1 && errno == ESRCH);
+	CHECK(sched_setaffinity(0, sizeof all, &all) == 0);
+	// policies (raw: musl's wrappers answer ENOSYS)
+	CHECK(syscall(SYS_sched_getscheduler, 0) == 0);
+	CHECK(syscall(SYS_sched_get_priority_max, 1) == 99 && syscall(SYS_sched_get_priority_min, 1) == 1);
+	CHECK(syscall(SYS_sched_get_priority_max, 0) == 0 && syscall(SYS_sched_get_priority_max, 77) == -1 && errno == EINVAL);
+	int prio = 5;
+	CHECK(syscall(SYS_sched_setscheduler, 0, 0, &prio) == -1 && errno == EINVAL);  // SCHED_OTHER has priority 0
+	CHECK(syscall(SYS_sched_setscheduler, 0, 77, &prio) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_sched_setparam, 0, &prio) == -1 && errno == EINVAL);
+	prio = 0;
+	CHECK(syscall(SYS_sched_setscheduler, 0, 3 /* SCHED_BATCH */, &prio) == 0 && syscall(SYS_sched_getscheduler, 0) == 3);
+	struct attr a = {0};
+	CHECK(syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) == 0 && a.policy == 3 && a.size == 48);
+	a = (struct attr){.size = 48, .policy = 0};
+	CHECK(syscall(SYS_sched_setattr, 0, &a, 0) == 0 && syscall(SYS_sched_getscheduler, 0) == 0);
+	CHECK(syscall(SYS_sched_getparam, 0, &prio) == 0 && prio == 0);
+	CHECK(syscall(SYS_sched_getscheduler, 999999) == -1 && errno == ESRCH);
+	// ioprio: best effort 4
+	CHECK(syscall(SYS_ioprio_set, 1, 0, 2 << 13 | 4) == 0 && syscall(SYS_ioprio_get, 1, 0) == (2 << 13 | 4));
+	CHECK(syscall(SYS_ioprio_set, 9, 0, 0) == -1 && errno == EINVAL);
+	// adjtimex: reading
+	struct timex tx = {0};
+	int r = adjtimex(&tx);
+	CHECK(r >= 0 && r <= 5 && tx.tick >= 9000 && tx.tick <= 11000 && tx.time.tv_sec > 1000000000);
+	// personality
+	long old = syscall(SYS_personality, 0xffffffffu);
+	CHECK(old == 0);
+	long set = syscall(SYS_personality, 0x40000);
+	if (set != -1 || errno != ENOSYS) {  // containers filter it
+		CHECK(set == 0 && syscall(SYS_personality, 0xffffffffu) == 0x40000);
+		CHECK(syscall(SYS_personality, 0) == 0x40000);
+	}
+	// process_vm_readv / writev on itself
+	char src[32] = "0123456789abcdef", dst[32] = {0};
+	struct iovec l[2] = {{dst, 4}, {dst + 4, 12}}, rm = {src, 16};
+	CHECK(process_vm_readv(getpid(), l, 2, &rm, 1, 0) == 16 && !memcmp(dst, src, 16));
+	l[0] = (struct iovec){"XY", 2};
+	CHECK(process_vm_writev(getpid(), l, 1, &rm, 1, 0) == 2 && src[0] == 'X' && src[2] == '2');
+	rm.iov_base = (void *)8;
+	l[0] = (struct iovec){dst, 4};
+	CHECK(process_vm_readv(getpid(), l, 1, &rm, 1, 0) == -1 && errno == EFAULT);
+	CHECK(process_vm_readv(999999, l, 1, &rm, 1, 0) == -1 && errno == ESRCH);
+	CHECK(process_vm_readv(getpid(), l, 1, &rm, 1, 1) == -1 && errno == EINVAL);
+	// unshare, setns
+	CHECK(unshare(0) == 0 && unshare(CLONE_FILES | CLONE_FS) == 0);
+	CHECK(unshare(0x1) == -1 && errno == EINVAL);
+	CHECK(setns(999, 0) == -1 && errno == EBADF);
+	CHECK(setns(fd, 0) == -1 && errno == EINVAL);
+	// get_robust_list
+	void *head = NULL;
+	size_t len = 0;
+	CHECK(syscall(SYS_get_robust_list, 0, &head, &len) == 0 && len == 24);
+	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
+	puts("syscalls ok");
+	return 0;
+}

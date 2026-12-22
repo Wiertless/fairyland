@@ -37,6 +37,7 @@ struct img_hdr {
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
 	int32_t neps, pad_;
 	struct lx_cred cred;
+	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
 	int32_t nsfd, pad3_;
@@ -198,6 +199,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	h->tp = t->tp;
 	h->x18 = t->x18;
 	h->cred = lx_cred;
+	memcpy(h->rlim, lx_rlimits(), sizeof h->rlim);
 	h->strace = lx_strace;
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
 	h->xsig = r ? (int32_t)(flags & 0xff) : 17;
@@ -357,6 +359,7 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid) {
 	lx_signal_save(s->v.acts);
 	snprintf(s->v.cwd, sizeof s->v.cwd, "%s", lx_fs_cwd());
 	snprintf(s->v.jail, sizeof s->v.jail, "%s", lx_fs_jail());
+	memcpy(s->v.rl, lx_rlimits(), sizeof s->v.rl);
 	s->um = umask(0);
 	umask(s->um);
 	s->blocked = t->blocked;
@@ -430,6 +433,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	t->tid = h->pid;
 	t->blocked = h->blocked;
 	lx_cred = h->cred;
+	memcpy(lx_rlimits(), h->rlim, sizeof h->rlim);
 	lx_xsig = h->xsig;
 	lx_proc_forget();
 	if (h->strace > lx_strace) lx_strace = h->strace;

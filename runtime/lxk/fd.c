@@ -33,6 +33,16 @@ static void release(struct lx_file *f) {  // caller holds lock
 	*f = (struct lx_file){.host = -1};
 }
 
+static int fd_limit(void) {
+	uint64_t l = lx_rlim_cur(7);  // RLIMIT_NOFILE
+	return l < LX_MAXFD ? (int)l : LX_MAXFD;
+}
+int lx_fd_room(int n) {
+	for (int g = 0, l = fd_limit(); g < l; g++)
+		if (lx_files[g].host < 0 && !--n) return 1;
+	return 0;
+}
+
 // Installs host fd h at the lowest free guest fd >= min (or exactly at `at` if at >= 0, replacing it).
 // Takes ownership of h. Returns the guest fd or -errno.
 long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
@@ -40,8 +50,10 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 	fcntl(h, F_SETFD, FD_CLOEXEC);  // host-side: never leaks into host children
 	pthread_mutex_lock(&lock);
 	int g = at;
-	if (at < 0) for (g = min < 0 ? 0 : min; g < LX_MAXFD && lx_files[g].host >= 0; g++) {}
-	if (g < 0 || g >= LX_MAXFD) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
+	// the limit is for new numbers: fds open above a lowered one stay usable, and `at` is checked by dup3
+	int lim = at < 0 ? fd_limit() : LX_MAXFD;
+	if (at < 0) for (g = min < 0 ? 0 : min; g < lim && lx_files[g].host >= 0; g++) {}
+	if (g < 0 || g >= lim) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
 	if (lx_files[g].host >= 0) lx_plk_closed(lx_files[g].host);
 	release(&lx_files[g]);
 	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty};
