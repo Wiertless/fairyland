@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 // Guest register frame saved by lxk_entry (see lxk.c). x[16], x[30] hold the guest's values.
 struct lx_regs {
@@ -40,6 +41,8 @@ struct lx_thread {
 	uint64_t sc[9];             // syscall in flight (valid while in_sys): nr, x0-x5, sp, pc. /proc/PID/syscall
 	uint64_t robust;            // set_robust_list head (guest)
 	char comm[16];              // name; the main thread's is the process's (proc.c)
+	int restarted;              // number of the syscall being made again after a stop, else 0 (signal.c)
+	struct timespec deadline;   // of the relative sleep (monotonic) or futex wait (realtime) in flight: kept over that
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");

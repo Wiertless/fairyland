@@ -27,6 +27,33 @@ static clockid_t clock_of(long id) {
 
 static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
 
+// ---- relative timeouts ----
+static int ts_valid(const struct timespec *t) { return t->tv_sec >= 0 && t->tv_nsec >= 0 && t->tv_nsec < 1000000000; }
+static struct timespec mono_after(struct timespec rel) {  // CLOCK_MONOTONIC now + rel
+	struct timespec n;
+	clock_gettime(CLOCK_MONOTONIC, &n);
+	if (rel.tv_sec > 1000000000000) rel.tv_sec = 1000000000000;  // "forever" must not overflow
+	n.tv_sec += rel.tv_sec;
+	n.tv_nsec += rel.tv_nsec;
+	if (n.tv_nsec >= 1000000000) { n.tv_sec++; n.tv_nsec -= 1000000000; }
+	return n;
+}
+static struct timespec mono_left(struct timespec dl) {
+	struct timespec n;
+	clock_gettime(CLOCK_MONOTONIC, &n);
+	dl.tv_sec -= n.tv_sec;
+	dl.tv_nsec -= n.tv_nsec;
+	if (dl.tv_nsec < 0) { dl.tv_sec--; dl.tv_nsec += 1000000000; }
+	return dl.tv_sec < 0 ? (struct timespec){0, 0} : dl;
+}
+// ppoll, pselect6: Linux writes the time left into the guest's timespec however the call ends (not for a zero
+// timeout, and not where it cannot), so a restart after a stop waits that much longer. dl: NULL if nothing to write.
+static void put_left(uint64_t g, const struct timespec *dl, int expired) {
+	if (!dl) return;
+	int pr = lx_vm_prot(g);
+	if (pr > 0 && pr & 2) *(struct timespec *)g = expired ? (struct timespec){0, 0} : mono_left(*dl);
+}
+
 // ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
 // reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
 // In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
@@ -439,17 +466,23 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 169: return gettimeofday((struct timeval *)a[0], NULL) ? lx_err(errno) : 0;
-	case 101: return nanosleep((const struct timespec *)a[0], (struct timespec *)a[1]) ? lx_err(errno) : 0;
-	case 115: {  // clock_nanosleep
-		struct timespec t = *(const struct timespec *)a[2];
-		if (a[1] & 1) {  // TIMER_ABSTIME
+	case 101: case 115: {  // nanosleep(req, rem), clock_nanosleep(clock, flags, req, rem)
+		int absolute = nr == 115 && (a[1] & 1);
+		struct timespec t = *(const struct timespec *)a[nr == 101 ? 0 : 2];
+		if (!absolute && ts_valid(&t)) {  // made again after a stop: until the same deadline, whatever req holds now
+			struct lx_thread *th = lx_self();
+			if (th->restarted == nr) t = mono_left(th->deadline);
+			else th->deadline = mono_after(t);
+		}
+		if (absolute) {  // TIMER_ABSTIME
 			struct timespec now;
 			clock_gettime(clock_of((long)a[0]), &now);
 			t.tv_sec -= now.tv_sec; t.tv_nsec -= now.tv_nsec;
 			if (t.tv_nsec < 0) { t.tv_nsec += 1000000000; t.tv_sec--; }
 			if (t.tv_sec < 0) return 0;
 		}
-		return nanosleep(&t, a[1] & 1 ? NULL : (struct timespec *)a[3]) ? lx_err(errno) : 0;  // *rem: relative only
+		struct timespec *rem = absolute ? NULL : (struct timespec *)a[nr == 101 ? 1 : 3];  // relative only
+		return nanosleep(&t, rem) ? lx_err(errno) : 0;
 	}
 	case 124: sched_yield(); return 0;
 	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
@@ -478,7 +511,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 72: {  // pselect6(n, rd, wr, ex, timeout, sigmask): as ppoll over the set bits (guest fds -> host fds)
-		// shortcut: the timeout is not updated, as in ppoll here. a[5]: {const sigset_t *, size_t} (lx_sigmask_begin)
+		// a[5]: {const sigset_t *, size_t} (lx_sigmask_begin)
 		int n = (int)a[0];
 		uint64_t *set[3] = {(uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3]};
 		if (n < 0 || n > 1024) return -22;
@@ -496,11 +529,16 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			gfd[k++] = fd;
 		}
 		const struct timespec *t = (const struct timespec *)a[4];
+		if (t && !ts_valid(t)) return -22;
 		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
+		struct timespec dls, *dl = NULL;
+		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		const uint64_t *sm = a[5] ? *(const uint64_t **)a[5] : NULL;
 		long rc = lx_sigmask_begin(sm, a[5] ? ((const uint64_t *)a[5])[1] : 8);
 		int v = rc ? -1 : poll(hp, (nfds_t)k, ms);
-		if (rc || v < 0) return lx_sigmask_end(sm, rc ? rc : lx_err(errno));
+		long err = rc ? rc : v < 0 ? lx_err(errno) : 0;
+		put_left(a[4], dl, !err && !v);
+		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
 		for (int i = 0; i < 3; i++) if (set[i]) memset(set[i], 0, (size_t)(n + 63) / 64 * 8);
 		int count = 0;
@@ -525,7 +563,10 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
+		if (t && !ts_valid(t)) return -22;
 		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
+		struct timespec dls, *dl = NULL;
+		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // RLIMIT_NOFILE as reported
 		nfds_t n = (nfds_t)a[1];
 		if (n > 1024) return -22;
@@ -538,7 +579,10 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		const uint64_t *sm = (const uint64_t *)a[3];
 		long rc = lx_sigmask_begin(sm, a[4]);
-		if (rc) return lx_sigmask_end(sm, rc);
+		if (rc) {
+			put_left(a[2], dl, 0);
+			return lx_sigmask_end(sm, rc);
+		}
 		int v;
 		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
 			while ((v = poll(hp, n, 2000)) == 0) {
@@ -554,7 +598,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else {
 			v = poll(hp, n, ms);
 		}
-		if (v < 0) return lx_sigmask_end(sm, lx_err(errno));
+		long err = v < 0 ? lx_err(errno) : 0;
+		put_left(a[2], dl, !v);
+		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;

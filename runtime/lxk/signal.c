@@ -331,7 +331,8 @@ static int sock_timeout(uint64_t gfd, int opt) {
 // Where to resume to make the syscall in t->sc again after EINTR, or 0 if Linux fails it with EINTR even with
 // SA_RESTART (signal(7): sleeps, poll/select/epoll, sigsuspend, sockets with a timeout, futex waits with a timeout).
 // stopped: it was a stop with no handler, after which sleeps, poll, select, sigsuspend and futex waits go on too
-// (epoll and timed sockets still fail). shortcut: poll and select restart with their whole timeout.
+// (epoll and timed sockets still fail). ppoll and pselect6 wait for what they wrote back as left (misc.c), sleeps
+// and futex waits until their old deadline (t->deadline).
 // shortcut: connect is not restarted (EINTR; Linux restarts it): Darwin answers a second connect with EALREADY.
 // Upgrade to waiting for writability if a guest gives up on that EINTR.
 static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int stopped) {
@@ -361,9 +362,6 @@ static void syscall_state(struct lx_thread *t, const struct lx_regs *r, long v, 
 	memcpy(in->regs, r->x, sizeof in->regs);
 	if (again) {
 		memcpy(in->regs, &t->sc[1], 6 * sizeof *in->regs);
-		// a relative sleep goes on with what the host left in *rem
-		if (t->sc[0] == 101 && t->sc[2]) in->regs[0] = t->sc[2];
-		if (t->sc[0] == 115 && !(t->sc[2] & 1) && t->sc[4]) in->regs[2] = t->sc[4];
 		in->sp = r->sp;
 		in->pc = again;
 	} else {
@@ -376,6 +374,7 @@ static void syscall_state(struct lx_thread *t, const struct lx_regs *r, long v, 
 // Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	t->in_sys = 0;
+	t->restarted = 0;
 	uint64_t again = v == -4 ? restart_pc(t, r, 0) : 0;
 	if (!again && !lx_signal_deliverable(t) && !atomic_load(&stop_sig)) return;
 	t->in_sys = 1;
@@ -406,6 +405,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	if (v == -4 && stops != before) again = restart_pc(t, r, 1);
 	if (again) {  // no handler ran (a stop, ignored meanwhile, or a late KICK for one already handled): no EINTR on Linux
 		syscall_state(t, r, v, again, &in);
+		t->restarted = (int)t->sc[0];
 		resume(t, &in);
 	}
 }
@@ -594,6 +594,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		while ((sig = take_signal(t))) {
 			if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 		}
+		if (ran) t->restarted = 0;  // the handler's calls are new ones
 		if (atomic_load(&lx_exiting) && !t->vfork) leave_guest(t, uc);  // ended while a stop parked us here
 		else if (ran) to_darwin(uc, &out);
 		return;

@@ -258,6 +258,11 @@ static long sys_futex(struct lx_regs *r) {
 	switch (op) {
 	case 0: case 9: {
 		const struct timespec *dl = to_abs((const struct timespec *)r->x[3], op == 9, op == 9 && rt, &ts);
+		if (op == 0 && dl) {  // relative: a restart after a stop keeps the deadline
+			struct lx_thread *t = lx_self();
+			if (t->restarted == 98) ts = t->deadline;
+			else t->deadline = ts;
+		}
 		return shared ? futex_wait_shared(a, (uint32_t)r->x[2], dl) : futex_wait(a, (uint32_t)r->x[2], dl);
 	}
 	case 1: case 10: return futex_wake((uint64_t)a, (long)(int)r->x[2], 0, 0, shared);

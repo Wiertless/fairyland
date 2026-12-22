@@ -12,6 +12,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -287,6 +289,79 @@ static void test_stop_stress(void) {
 	munmap(s, sizeof *s);
 }
 
+// Relative timeouts across a stop (at 200 ms, continued at 800 ms). ppoll and pselect6 write the time left into the
+// guest's timespec, so their restart waits that long again; sleeps and futex waits keep their deadline.
+static long ms_since(const struct timespec *a) {
+	struct timespec b;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return (b.tv_sec - a->tv_sec) * 1000 + (b.tv_nsec - a->tv_nsec) / 1000000;
+}
+static long ts_ms(const struct timespec *t) { return t->tv_sec * 1000 + t->tv_nsec / 1000000; }
+
+static int timed_call(int what) {  // 0 if it behaved
+	static uint32_t word;
+	struct timespec ts = {1, 0}, rem = {0, 0}, t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	long r = -1;
+	switch (what) {
+	case 0: r = syscall(SYS_ppoll, NULL, 0, &ts, NULL, 8); break;
+	case 1: r = syscall(SYS_pselect6, 0, NULL, NULL, NULL, &ts, NULL); break;
+	case 2: r = syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &ts, NULL, 0); break;
+	case 3: r = syscall(SYS_futex, &word, FUTEX_WAIT, 0, &ts, NULL, 0); break;
+	case 4: r = syscall(SYS_nanosleep, &ts, NULL); break;
+	case 5: r = syscall(SYS_nanosleep, &ts, &rem); break;
+	case 6: r = syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &ts, NULL); break;
+	}
+	long ms = ms_since(&t0);
+	int ok = what < 2 ? r == 0 && ms >= 1450 && ms < 2100 && !ts.tv_sec && !ts.tv_nsec
+	       : what < 4 ? r == -1 && errno == ETIMEDOUT && ms >= 950 && ms < 1400 && ts.tv_sec == 1 && !ts.tv_nsec
+	                  : r == 0 && ms >= 950 && ms < 1400 && ts.tv_sec == 1;
+	if (!ok) dprintf(report, "jobctl: timeout case %d: r %ld errno %d after %ld ms, ts %ld ms\n", what, r, errno, ms, ts_ms(&ts));
+	return !ok;
+}
+
+static void test_timeouts(void) {
+	enum { N = 7 };
+	pid_t c[N];
+	int ready[2];
+	CHECK(!pipe(ready));
+	for (int i = 0; i < N; i++) {
+		c[i] = job();
+		if (!c[i]) { put(ready[1], 0); _exit(timed_call(i)); }
+	}
+	for (int i = 0; i < N; i++) get(ready[0]);
+	msleep(200);
+	for (int i = 0; i < N; i++) CHECK(!kill(c[i], SIGSTOP));
+	msleep(600);
+	for (int i = 0; i < N; i++) CHECK(!kill(c[i], SIGCONT));
+	for (int i = 0; i < N; i++) must_exit(c[i], 0);
+	close(ready[0]); close(ready[1]);
+	// the time left is written back however the call ends; a zero timeout is left alone
+	int p[2];
+	CHECK(!pipe(p) && write(p[1], "x", 1) == 1);
+	struct pollfd pf = {.fd = p[0], .events = POLLIN};
+	struct timespec ts = {5, 0};
+	CHECK(syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8) == 1 && ts_ms(&ts) > 4000 && ts_ms(&ts) < 5000);
+	ts = (struct timespec){0, 0};
+	CHECK(syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8) == 1 && !ts.tv_sec && !ts.tv_nsec);
+	ts = (struct timespec){-1, 0};
+	CHECK(syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_pselect6, 0, NULL, NULL, NULL, &ts, NULL) == -1 && errno == EINVAL);
+	// a handler: EINTR, with the time left
+	pid_t h = job();
+	if (!h) {
+		handle(SIGUSR1, on_sig, SA_RESTART);
+		struct timespec t = {5, 0};
+		struct timespec a = {0, 100000000};
+		pid_t me = getpid();
+		if (!fork()) { nanosleep(&a, NULL); kill(me, SIGUSR1); _exit(0); }
+		long r = syscall(SYS_ppoll, NULL, 0, &t, NULL, 8);
+		_exit(r == -1 && errno == EINTR && ts_ms(&t) > 4000 && ts_ms(&t) < 4950 ? 0 : 1);
+	}
+	must_exit(h, 0);
+	close(p[0]); close(p[1]);
+}
+
 // A session on a new pty: the leader is the shell, its children the jobs.
 static int master;
 static struct termios tio;
@@ -480,6 +555,7 @@ int main(int argc, char **argv) {
 	test_stop();
 	test_stop_stress();
 	test_orphan();
+	test_timeouts();
 	test_tty();
 	puts("jobctl ok");
 	return 0;
