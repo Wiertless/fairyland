@@ -2,6 +2,7 @@
 name: apps
 on:
   push:
+    branches-ignore: [ltp]  # temporary, for the LTP work
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml, .github/workflows/apps.yml]
   workflow_dispatch:
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
