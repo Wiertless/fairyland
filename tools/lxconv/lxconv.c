@@ -281,6 +281,20 @@ static int stub_x18(struct ctx *c, uint32_t w, uint64_t site, const cs_insn *in)
 		int g = in->detail->groups[i];
 		if (g == CS_GRP_JUMP || g == CS_GRP_CALL || g == CS_GRP_RET || g == CS_GRP_BRANCH_RELATIVE) return 0;
 	}
+	// add sp, x18, #imm (`mov sp, x18`: a variable-size stack allocation): the stack the scratch registers were saved
+	// on is not the one we leave with, so reach them through x17.
+	// shortcut: allocations under 128 bytes leave the save area below the new sp for the last two instructions; a
+	// signal right there would overwrite the guest's x16/x17.
+	if ((w & 0xFF8003FFu) == (0x9100001Fu | 18u << 5)) {
+		e_push2(c, 16, 17); e_locate(c, 16); e_ldr_x(c, 16, 16, LX_THREAD_X18);
+		emit(c, (w & 0xFFFFFC00u) | 16u << 5 | 16u);  // add x16, x16, #imm{, lsl #12}
+		emit(c, 0x910003F1u);                          // mov x17, sp
+		emit(c, 0x9100021Fu);                          // mov sp, x16
+		emit(c, 0xA9400000u | 17u << 10 | 17u << 5 | 16u);  // ldp x16, x17, [x17]
+		e_b(c, ret);
+		c->st->x18++;
+		return 1;
+	}
 	// Generic: run I with x18 renamed to U, x18's value loaded from / stored back to lx_thread. If the base
 	// register (Rn, bits 5-9) is sp, it becomes V = the guest's sp (we pushed XF bytes: T/U/V saved below the
 	// guest's red zone, lx_abi.h LX_STUB_SP); a pre/post-index writeback to sp becomes a separate sp adjust

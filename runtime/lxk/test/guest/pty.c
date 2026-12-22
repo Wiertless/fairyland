@@ -98,6 +98,18 @@ int main(void) {
 		FAIL("waitid: pid %d signo %d code %d", si.si_pid, si.si_signo, si.si_code);
 	if (waitpid(c, &ws_, 0) != c) FAIL("waitpid after WNOWAIT");
 	if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG) != -1 || errno != ECHILD) FAIL("waitid ECHILD");
+	// packet mode (VTE turns it on): data read from the master leads with TIOCPKT_DATA (0)
+	int m3, s3, on = 1;
+	if (openpty(&m3, &s3, NULL, NULL, NULL)) FAIL("openpty 2");
+	if (ioctl(m3, TIOCPKT, &on)) FAIL("TIOCPKT: %s", strerror(errno));
+	if (write(s3, "pk", 2) != 2) FAIL("write slave");
+	char pk[8] = {9, 9, 9};
+	ssize_t pn = read(m3, pk, sizeof pk);
+	if (pn < 2 || pk[0] != 0 || pk[1] != 'p') FAIL("packet read %zd %d %d", pn, pk[0], pk[1]);
+	on = 0;
+	if (ioctl(m3, TIOCPKT, &on) || write(s3, "q", 1) != 1) FAIL("packet off");
+	if (pn == 2 && (read(m3, pk, sizeof pk) != 1 || pk[0] != 'k')) FAIL("rest of the data %d", pk[0]);
+	close(m3), close(s3);
 	printf("pty ok\n");
 	return 0;
 }

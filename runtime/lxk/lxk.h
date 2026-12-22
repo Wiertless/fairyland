@@ -329,6 +329,7 @@ void lxk_tty_resize(int rows, int cols);
 long lx_tty_read(int id, int fd, void *buf, size_t n);
 struct iovec;
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt);
+long lx_tty_master_read(int id, int fd, void *buf, size_t n);
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg);
 long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
 long lx_pty_local(int op, int id, int *fd_out);

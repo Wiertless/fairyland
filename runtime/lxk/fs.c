@@ -289,9 +289,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) < 0) return lx_tty_master_read(-lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		for (;;) {
 			ssize_t k = read(H(0), (void *)A(1), A(2));
-			if (!k && A(2) && lx_fd_tty((int)A(0)) < 0) return -5;  // a pty's master without slaves
 			if (k >= 0) return k;
 			if (errno != ECONNRESET || !lx_dgram_reset(H(0))) return lx_err(errno);
 		}
@@ -345,9 +345,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return (int)A(2) > 0 ? lx_signalfd_read(H(0), iv[0].iov_base, iv[0].iov_len) : 0;
 		}
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
-		if (lx_fd_tty((int)A(0)) < 0) {  // a pty's master without slaves
-			ssize_t k = readv(H(0), (const struct iovec *)A(1), (int)A(2));
-			return k > 0 ? k : k ? lx_err(errno) : -5;
+		if (lx_fd_tty((int)A(0)) < 0 && (int)A(2) > 0) {  // a pty master: the first piece (a short read is allowed)
+			const struct iovec *iv = (const struct iovec *)A(1);
+			return lx_tty_master_read(-lx_fd_tty((int)A(0)) - 1, H(0), iv[0].iov_base, iv[0].iov_len);
 		}
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) {  // stdio: the first piece is the name
