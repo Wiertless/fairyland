@@ -40,6 +40,7 @@ struct lx_pt {
 	int signo, op;
 	uint64_t nr, args[6];
 	int64_t rval;
+	uint8_t data[65536];  // of a request (not in TLS: every thread would carry it)
 };
 // Requests on the channel; data of len bytes follows a write and a successful read
 enum { C_GETREGS = 1, C_SETREGS, C_READ, C_WRITE, C_GETSIGINFO, C_SETSIGINFO, C_GETMASK, C_SETMASK, C_EVENTMSG, C_SYSINFO,
@@ -75,8 +76,8 @@ static long mem_io(uint64_t addr, uint8_t *b, size_t n, int write_) {
 static int serve(struct lx_thread *t, int s, struct pt_regs *g, struct pt_fp *fp, int *listen) {
 	struct lx_pt *p = t->pt;
 	struct pt_msg m;
-	static __thread uint8_t data[65536];
-	if (io_all(s, &m, sizeof m, 0) || m.len > sizeof data) goto gone;
+	uint8_t *data = p->data;
+	if (io_all(s, &m, sizeof m, 0) || m.len > sizeof p->data) goto gone;
 	if ((m.op == C_WRITE || m.op == C_SETREGS || m.op == C_SETSIGINFO || m.op == C_SETMASK) && io_all(s, data, m.len, 0)) goto gone;
 	size_t out = 0;
 	m.ret = 0;

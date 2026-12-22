@@ -124,7 +124,7 @@ static void reg_drop(struct reg *g) {  // caller holds eplock
 
 // A guest fd is going (fd.c, before the host close, which drops the knotes of its number)
 void lx_epoll_closed(const struct lx_file *f) {
-	if (lx_vview()) return;  // a vfork child's copies hold no registrations
+	if (lx_vview() || !__atomic_load_n(&nregs, __ATOMIC_RELAXED)) return;  // a vfork child's copies hold no registrations
 	int other = -1;          // another fd of the same open file
 	struct lx_file *t = lx_files;
 	for (int i = 0; i < LX_MAXFD && other < 0; i++) if (&t[i] != f && t[i].host >= 0 && t[i].ofd == f->ofd) other = t[i].host;

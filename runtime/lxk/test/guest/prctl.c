@@ -17,6 +17,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA 0x53564d41
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 #define CHECK(c) do { if (!(c)) { printf("prctl FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
 #define P(...) prctl_(__VA_ARGS__, 0, 0, 0, 0)
 #define prctl_(a, b, c, d, e, ...) prctl(a, (unsigned long)(b), (unsigned long)(c), (unsigned long)(d), (unsigned long)(e))

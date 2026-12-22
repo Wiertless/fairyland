@@ -26,7 +26,7 @@ struct info {  // struct ptrace_syscall_info (PTRACE_GET_SYSCALL_INFO 0x420e)
 	uint64_t ip, sp;
 	union { struct { uint64_t nr, args[6]; } entry; struct { int64_t rval; uint8_t is_error; } exit; };
 };
-#define GET_INFO(p, i) ptrace((enum __ptrace_request)0x420e, p, (void *)sizeof(i), &(i))
+#define GET_INFO(p, i) ptrace(0x420e, p, (void *)sizeof(i), &(i))
 
 static long regs_io(int req, pid_t p, struct user_regs_struct *r) {
 	struct iovec v = {r, sizeof *r};
@@ -203,7 +203,7 @@ static void attach(void) {
 	expect_stop(k, STOP(SIGSTOP));
 	CHECK(!ptrace(PTRACE_CONT, k, 0, (void *)(long)SIGSTOP));
 	expect_stop(k, EVENT(SIGSTOP, PTRACE_EVENT_STOP));
-	CHECK(!ptrace((enum __ptrace_request)0x4208 /* PTRACE_LISTEN */, k, 0, 0));
+	CHECK(!ptrace(0x4208 /* PTRACE_LISTEN */, k, 0, 0));
 	usleep(50000);
 	CHECK(waitpid(k, &st, WNOHANG) == 0);
 	kill(k, SIGCONT);

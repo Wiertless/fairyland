@@ -16,12 +16,14 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 struct lx_vview *lx_vview(void) { struct lx_thread *t = lx_self(); return t ? t->vfork : NULL; }
 struct lx_file *lx_ftab(void) { struct lx_vview *v = lx_vview(); return v ? v->files : files_; }
 
+static _Atomic uint32_t next_ofd;
+
 void lx_fd_init(const int stdio[3], int tty_mask) {
 	for (int i = 0; i < LX_MAXFD; i++) files_[i] = (struct lx_file){.host = -1};
 	for (int i = 0; i < 3; i++) {
 		if (stdio[i] < 0) continue;
 		int h = fcntl(stdio[i], F_DUPFD_CLOEXEC, 3);
-		files_[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1};
+		files_[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1, .ofd = ++next_ofd};
 	}
 }
 
@@ -29,7 +31,6 @@ int lx_fd_host(int g) { return g >= 0 && g < LX_MAXFD ? lx_files[g].host : -1; }
 int lx_fd_tty(int g) { return g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 ? lx_files[g].tty : 0; }
 int lx_fd_is_tty(int g) { int t = lx_fd_tty(g); return t > 0 && t < LX_DEV_DRM; }
 
-static _Atomic uint32_t next_ofd;
 static int ofd_elsewhere(const struct lx_file *f) {
 	struct lx_file *t = lx_files;
 	for (int i = 0; i < LX_MAXFD; i++) if (&t[i] != f && t[i].host >= 0 && t[i].ofd == f->ofd) return 1;

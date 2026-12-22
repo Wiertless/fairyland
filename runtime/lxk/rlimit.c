@@ -1,6 +1,7 @@
 // Resource limits (getrlimit, setrlimit, prlimit64, /proc/PID/limits), per guest process: inherited over fork, vfork
 // and exec, and kept in the kernel server too, for other processes. Never the host's: they would hit lxk's own files.
-// Enforced where programs can tell: RLIMIT_NOFILE (fd.c, poll), RLIMIT_FSIZE (here), RLIMIT_SIGPENDING (signal.c).
+// Enforced where programs can tell: RLIMIT_NOFILE (fd.c, poll), RLIMIT_FSIZE (here), RLIMIT_SIGPENDING (signal.c),
+// RLIMIT_CPU (misc.c), RLIMIT_AS and DATA (mem.c).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
