@@ -720,6 +720,7 @@ void lx_signalfd_wake(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
+int lx_signal_fatal(void);                  // one that ends the guest waits for the calling thread
 void lx_signal_cont_gen(uint32_t gen);  // before a SIGCONT from the server is raised
 int lx_signal_nocldstop(void);
 int lx_signal_shielded(int sig);

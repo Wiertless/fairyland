@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -143,7 +144,53 @@ static void seq_basics(int a, int b) {
 	CHECK(!(events_of(a, POLLOUT) & POLLOUT));
 	for (int i = 0; i < sent; i++) CHECK(recv(b, back, sizeof back, 0) == 4000);
 	CHECK(events_of(a, POLLOUT) & POLLOUT);
-	CHECK(!fcntl(a, F_SETFL, 0));
+	// large ones neither: whole or EAGAIN, in both directions at once, and writable means that it goes
+	CHECK(!fcntl(b, F_SETFL, O_NONBLOCK));
+	for (int round = 0; round < 3; round++) {
+		int na = 0, nb = 0;
+		while (na < 100 && send(a, big, 100000, 0) == 100000) na++;
+		CHECK(na > 0 && na < 100 && errno == EAGAIN && !(events_of(a, POLLOUT) & POLLOUT));
+		while (nb < 100 && send(b, big + 7, 100000, MSG_DONTWAIT) == 100000) nb++;
+		CHECK(nb > 0 && nb < 100 && errno == EAGAIN);
+		for (int i = 0; i < na; i++) CHECK(recv(b, back, sizeof back, 0) == 100000 && !memcmp(big, back, 100000));
+		ERR(recv(b, back, sizeof back, 0), EAGAIN);
+		for (int i = 0; i < nb; i++) CHECK(recv(a, back, sizeof back, 0) == 100000 && !memcmp(big + 7, back, 100000));
+		CHECK(events_of(a, POLLOUT) & POLLOUT);
+	}
+	CHECK(!fcntl(a, F_SETFL, 0) && !fcntl(b, F_SETFL, 0));
+}
+
+// threads that send large messages over one socket, blocking: none gets into another
+static int many_s;
+static void *many_send(void *x) {
+	char *m = malloc(70000);
+	memset(m, (int)(long)x, 70000);
+	for (int i = 0; i < 60; i++) CHECK(send(many_s, m, (size_t)(40000 + i * 500), 0) == 40000 + i * 500);
+	free(m);
+	return NULL;
+}
+static void seq_many(void) {
+	int sv[2], seen[4] = {0};
+	pthread_t th[4];
+	CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv));
+	many_s = sv[0];
+	for (long i = 0; i < 4; i++) CHECK(!pthread_create(&th[i], NULL, many_send, (void *)(i + 1)));
+	for (int i = 0; i < 240; i++) {
+		ssize_t n = recv(sv[1], back, sizeof back, 0);
+		int who = back[0] - 1;
+		CHECK(who >= 0 && who < 4 && n == 40000 + 500 * seen[who]++);
+		for (ssize_t k = 0; k < n; k++) CHECK(back[k] == who + 1);
+	}
+	for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+	// a sender that waits for room dies of a signal like any other process
+	pid_t k = fork();
+	CHECK(k >= 0);
+	if (!k) for (;;) send(sv[0], big, 150000, 0);
+	usleep(300000);
+	int st;
+	CHECK(waitpid(k, &st, WNOHANG) == 0 && !kill(k, SIGTERM));
+	CHECK(waitpid(k, &st, 0) == k && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+	close(sv[0]); close(sv[1]);
 }
 
 static void seq_eof(int a, int b) {
@@ -233,7 +280,7 @@ static void dgram(void) {
 	ERR(send(sv[1], "x", 1, 0), ENOTCONN);
 	close(sv[1]);
 	// the same when the send is the first to hear of it; a poll or epoll that waits does not end early
-	for (int how = 0; how < 3; how++) {
+	for (int how = 0; how < 4; how++) {
 		CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, sv));
 		int ep = epoll_create1(0);
 		struct epoll_event ev = {.events = EPOLLIN}, out;
@@ -244,7 +291,11 @@ static void dgram(void) {
 		if (how == 1) CHECK(poll(&p, 1, 200) == 0);
 		if (how == 2) CHECK(epoll_wait(ep, &out, 1, 200) == 0);
 		clock_gettime(CLOCK_MONOTONIC, &b);
-		CHECK(!how || (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 >= 190);
+		CHECK(!how || how == 3 || (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 >= 190);
+		if (how == 3) {
+			ERR(recv(sv[1], buf, 1, MSG_PEEK | MSG_DONTWAIT), EAGAIN);
+			ERR(recv(sv[1], buf, 1, MSG_TRUNC | MSG_DONTWAIT), EAGAIN);
+		}
 		ERR(how == 2 ? write(sv[1], "x", 1) : send(sv[1], "x", 1, 0), ECONNREFUSED);
 		ERR(send(sv[1], "x", 1, 0), ENOTCONN);
 		close(sv[1]); close(ep);
@@ -295,6 +346,7 @@ int main(void) {
 	CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv));
 	seq_basics(sv[0], sv[1]);
 	seq_eof(sv[0], sv[1]);
+	seq_many();
 	struct sockaddr_un sa;
 	socklen_t len = abstract(&sa, "seqpacket-listen");
 	seq_listen(&sa, len);

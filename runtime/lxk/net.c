@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -261,8 +262,10 @@ static long install(int h, long lflags, int kind) {
 // Darwin has none: a stream socket carries each message as a header (length, the sender's credentials) and its
 // bytes. Connections, end of file, poll states and SCM_RIGHTS (they arrive with the header) are the stream's own.
 // The socket is marked by its send low-water mark, which travels with it (fork, exec, SCM_RIGHTS) and doubles as the
-// room POLLOUT means: a message up to that size sent after it is never cut.
+// room POLLOUT means: a message up to that size sent after it is never cut. A larger one that finds no room raises the
+// mark until it is sent, by multiples of 64 KiB (the low 16 bits are what is looked for).
 #define SEQ_LOWAT 32771
+#define SEQ_MARK(low) (((low) & 0xffff) == SEQ_LOWAT)
 #define SEQ_SNDBUF (256 << 10)
 struct seq_hdr { uint32_t len, pid, uid, gid; };
 
@@ -286,15 +289,68 @@ static int sock_kind(int h) {
 	int ty = 0, low = 0;
 	socklen_t tl = sizeof ty, l = sizeof low;
 	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl)) return 0;  // no socket: the usual case (shared memory, dma-bufs)
-	if (ty == SOCK_STREAM && !getsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, &l) && low == SEQ_LOWAT) return LX_DEV_SEQPACKET;
+	if (ty == SOCK_STREAM && !getsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, &l) && SEQ_MARK(low)) return LX_DEV_SEQPACKET;
 	int k = lx_events_kind(h);
 	return k || ty != SOCK_DGRAM || !is_unix(h) ? k : LX_DEV_DGRAM;
 }
 
-// Two threads must not split a header from its bytes. shortcut: two processes reading one end at once could.
-static pthread_mutex_t seq_rl[8] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-	PTHREAD_MUTEX_INITIALIZER};
+// One thread at a time reads a socket's messages, and one writes them: another's must not get in between a header and
+// its bytes. shortcut: two processes at one end could do that (reading at once, or sending messages over SEQ_LOWAT).
+static pthread_mutex_t seq_l = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t seq_c = PTHREAD_COND_INITIALIZER;
+static int seq_busy[64];  // host fd * 2 + 1, + 1 for writing; 0: free
+static int seq_raised[64];  // host fd + 1: its mark was raised
+// lflags: MSG_DONTWAIT or not. -> 0, -EAGAIN, -EINTR
+static long seq_take(int h, int out, long lflags) {
+	int me = h * 2 + 1 + out;
+	long e = 0;
+	pthread_mutex_lock(&seq_l);
+	for (;;) {
+		int at = -1, busy = 0;
+		for (int i = 0; i < 64; i++) {
+			busy |= seq_busy[i] == me;
+			if (!seq_busy[i]) at = i;
+		}
+		if (!busy && at >= 0) { seq_busy[at] = me; break; }
+		if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK)) e = -11;
+		else if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) e = -4;
+		if (e) break;
+		struct timespec ts = {0, 20000000};
+		pthread_cond_timedwait_relative_np(&seq_c, &seq_l, &ts);
+	}
+	pthread_mutex_unlock(&seq_l);
+	return e;
+}
+static void seq_give(int h, int out) {
+	pthread_mutex_lock(&seq_l);
+	for (int i = 0; i < 64; i++) if (seq_busy[i] == h * 2 + 1 + out) seq_busy[i] = 0;
+	pthread_cond_broadcast(&seq_c);
+	pthread_mutex_unlock(&seq_l);
+}
+
+static int seq_room(int h) {  // bytes that a send would take now
+	int kq = kqueue(), room = 0;
+	struct kevent k;
+	static const struct timespec zero;
+	if (kq < 0) return 0;
+	EV_SET(&k, h, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+	if (kevent(kq, &k, 1, &k, 1, &zero) == 1) room = k.flags & EV_EOF ? INT32_MAX : (int)k.data;
+	close(kq);
+	return room;
+}
+// The mark for a message that must wait for `need` bytes of room; 0: the usual one again
+static void seq_mark(int h, size_t need) {
+	int low = SEQ_LOWAT, at = -1, was = 0;
+	while ((size_t)low < need) low += 65536;
+	pthread_mutex_lock(&seq_l);
+	for (int i = 0; i < 64; i++) {
+		if (seq_raised[i] == h + 1) seq_raised[i] = 0, was = 1;
+		if (!seq_raised[i]) at = i;
+	}
+	if (need && at >= 0) seq_raised[at] = h + 1;
+	pthread_mutex_unlock(&seq_l);
+	if (need ? at >= 0 : was) setsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof low);
+}
 
 static int iov_copy(struct iovec *out, const struct iovec *in, int cnt, size_t max) {  // the first max bytes
 	int n = 0;
@@ -310,7 +366,7 @@ static void iov_skip(struct iovec **v, int *cnt, size_t n) {
 	if (*cnt) (*v)->iov_base = (char *)(*v)->iov_base + n, (*v)->iov_len -= n;
 }
 
-// Moves the rest of a message that has been started: signals wait, only the guest's end stops it
+// Moves the rest of a message that has been started: signals wait, only the guest's end stops it (or one that is it)
 static long seq_rest(int h, struct iovec *v, int cnt, int out) {
 	while (cnt) {
 		struct msghdr m = {.msg_iov = v, .msg_iovlen = cnt};
@@ -318,7 +374,7 @@ static long seq_rest(int h, struct iovec *v, int cnt, int out) {
 		if (k > 0) { iov_skip(&v, &cnt, (size_t)k); continue; }
 		if (!k && !out) return -104;
 		if (k < 0 && errno != EAGAIN && errno != EINTR) return lx_err(errno);
-		if (atomic_load(&lx_exiting)) return -4;
+		if (atomic_load(&lx_exiting) || lx_signal_fatal()) return -4;
 		struct pollfd p = {.fd = h, .events = out ? POLLOUT : POLLIN};
 		poll(&p, 1, 100);
 	}
@@ -338,7 +394,15 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
 	struct pollfd p = {.fd = h, .events = POLLOUT};
 	int now = (lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK);
-	if (now && poll(&p, 1, 0) <= 0) return -11;
+	if (now && poll(&p, 1, 0) == 0) return -11;
+	long e = seq_take(h, 1, lflags);
+	if (e) return e;
+	size_t need = sizeof hd + total + m->msg_controllen;
+	if (now && need > SEQ_LOWAT && (size_t)seq_room(h) < need) {  // it must not be cut: not writable
+		seq_mark(h, need);
+		seq_give(h, 1);
+		return -11;
+	}
 	struct iovec v[1024], *vp = v;
 	hd.len = (uint32_t)total;
 	v[0] = (struct iovec){&hd, sizeof hd};
@@ -346,16 +410,20 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
 	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
-	if (k < 0) return lx_err(errno);
-	iov_skip(&vp, &cnt, (size_t)k);
-	long e = seq_rest(h, vp, cnt, 1);
+	if (k < 0) e = lx_err(errno);
+	else {
+		iov_skip(&vp, &cnt, (size_t)k);
+		e = seq_rest(h, vp, cnt, 1);
+		if (need > SEQ_LOWAT) seq_mark(h, 0);
+	}
+	seq_give(h, 1);
 	return e ? e : (long)total;
 }
 
 // -> bytes (with MSG_TRUNC in lflags: the message's), m->msg_flags, the control buffer filled; cred[0] 0: no message
 static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
-	pthread_mutex_t *lk = &seq_rl[h & 7];
 	struct seq_hdr hd;
+	long e = 0;
 	cred[0] = cred[1] = cred[2] = 0;
 	socklen_t cl = m->msg_controllen;
 	m->msg_controllen = 0;
@@ -365,13 +433,15 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 		if (k < 0) return lx_err(errno);
 		if (!k) return 0;
 		if (k < (ssize_t)sizeof hd) { usleep(100); continue; }
-		pthread_mutex_lock(lk);
+		if ((e = seq_take(h, 0, lflags))) return e;
 		if (lflags & 2) break;  // MSG_PEEK
 		struct iovec hv = {&hd, sizeof hd};
 		struct msghdr r = {.msg_iov = &hv, .msg_iovlen = 1, .msg_control = m->msg_control, .msg_controllen = m->msg_control ? cl : 0};
 		k = recvmsg(h, &r, MSG_DONTWAIT);
-		if (k < 0 && errno == EAGAIN) { pthread_mutex_unlock(lk); continue; }  // another thread took it
-		if (k != (ssize_t)sizeof hd) { pthread_mutex_unlock(lk); return k < 0 ? lx_err(errno) : -104; }
+		if (k != (ssize_t)sizeof hd) e = k < 0 ? lx_err(errno) : -104;
+		if (e) seq_give(h, 0);
+		if (e == -11) continue;  // another thread took it
+		if (e) return e;
 		m->msg_controllen = r.msg_controllen;
 		m->msg_flags = r.msg_flags;
 		break;
@@ -380,14 +450,13 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 	size_t room = 0;
 	for (int i = 0; i < (int)m->msg_iovlen; i++) room += m->msg_iov[i].iov_len;
 	size_t want = hd.len < room ? hd.len : room;
-	long e = 0;
 	struct iovec v[1024];
 	int cnt = iov_copy(v, m->msg_iov, (int)m->msg_iovlen < 1024 ? (int)m->msg_iovlen : 1024, want);
 	if (lflags & 2) {  // the whole message has to be there to look past the header. shortcut: PEEK passes no fds
 		size_t all = sizeof hd + hd.len;
 		uint8_t *t = malloc(all);
 		ssize_t k = 0;
-		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting)) usleep(1000);
+		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting) && !lx_signal_fatal()) usleep(1000);
 		if (!t || k < (ssize_t)all) e = -12;
 		for (size_t i = 0, at = sizeof hd; !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
 		free(t);
@@ -400,7 +469,7 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 			e = seq_rest(h, &s1, 1, 0);
 		}
 	}
-	pthread_mutex_unlock(lk);
+	seq_give(h, 0);
 	if (e) return e;
 	if (hd.len > want) m->msg_flags |= MSG_TRUNC;
 	return (long)(lflags & 0x20 ? hd.len : want);
