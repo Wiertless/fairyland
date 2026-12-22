@@ -388,6 +388,7 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	t->tp = flags & CLONE_SETTLS ? tls : parent->tp;
 	t->tid = lk_alloc_pid(1, 0);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
+	t->sched = parent->sched;
 	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
 	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;

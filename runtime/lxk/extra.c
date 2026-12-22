@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/times.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -49,6 +51,148 @@ static long copy_range(int gin, uint64_t *poff_in, int gout, uint64_t *poff_out,
 }
 
 static void put_ts(uint8_t *p, int64_t s, uint32_t ns) { memcpy(p, &s, 8); memcpy(p + 8, &ns, 4); memset(p + 12, 0, 4); }
+
+// preadv2, pwritev2(fd, iov, cnt, pos, pos_hi, flags): pos -1 is the current position
+static long rw2(long nr, struct lx_regs *r) {
+	uint64_t *a = r->x;
+	int w = nr == 287, fd = H(0), h;
+	uint64_t fl = A(5);
+	if (fd < 0) return -9;
+	if (fl & ~0x1full) return -95;  // HIPRI 1, DSYNC 2, SYNC 4, NOWAIT 8, APPEND 16
+	struct stat st;
+	if (fstat(fd, &st)) return lx_err(errno);
+	if (fl & 8 && !S_ISREG(st.st_mode)) {
+		struct pollfd p = {.fd = fd, .events = w ? POLLOUT : POLLIN};
+		if (poll(&p, 1, 0) == 0) return -11;
+	}
+	// O_APPEND for this one write. shortcut: other holders of the open file see it meanwhile
+	int append = w && fl & 16, hfl = 0;
+	off_t was = 0;
+	if (append) {
+		if ((hfl = fcntl(fd, F_GETFL)) < 0 || fcntl(fd, F_SETFL, hfl | O_APPEND)) return lx_err(errno);
+		if ((int64_t)A(3) != -1) was = lseek(fd, 0, SEEK_CUR);
+	}
+	long v;
+	if (append || (int64_t)A(3) == -1) {
+		struct lx_regs q = {.x = {A(0), A(1), A(2)}};
+		v = sys_fs(w ? 66 : 65, &q, &h);
+	} else if (w && lx_write_limited((int)A(0))) {
+		v = lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), (int64_t)A(3));
+	} else {
+		ssize_t k = w ? pwritev(fd, (const struct iovec *)A(1), (int)A(2), (off_t)A(3))
+		              : preadv(fd, (const struct iovec *)A(1), (int)A(2), (off_t)A(3));
+		v = k < 0 ? lx_err(errno) : k;
+	}
+	if (append) {
+		fcntl(fd, F_SETFL, hfl);
+		if ((int64_t)A(3) != -1) lseek(fd, was, SEEK_SET);  // a given offset: the position stays
+	}
+	if (w && v > 0 && fl & 6) fsync(fd);
+	return v;
+}
+
+// ---- scheduler: policies, priorities and affinity are kept per thread and told back; the host schedules ----
+static struct lx_thread *sched_target(int pid) {  // 0 or a thread of this process; NULL: another's, or none
+	struct lx_thread *self = lx_self();
+	return !pid || pid == self->tid || pid == lx_getpid() ? self : lx_find_thread(pid);
+}
+
+static int prio_ok(int policy, int prio) { return policy == 1 || policy == 2 ? prio >= 1 && prio <= 99 : !prio; }
+
+static long set_policy(struct lx_thread *t, int policy, int prio) {
+	int p = policy & ~0x40000000;  // SCHED_RESET_ON_FORK
+	if (p < 0 || p > 5 || p == 4 || !prio_ok(p, prio)) return -22;
+	if ((p == 1 || p == 2) && lx_cred.u[1]) return -1;  // RLIMIT_RTPRIO is 0
+	if (t) t->sched.policy = policy, t->sched.rtprio = prio;
+	return 0;
+}
+
+static long sys_sched(long nr, struct lx_regs *r) {
+	uint64_t *a = r->x;
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	uint64_t online = ncpu >= 64 ? ~0ull : (1ull << ncpu) - 1;
+	if (nr == 125 || nr == 126) {  // priority max, min
+		int p = (int)A(0);
+		if (p < 0 || p > 6 || p == 4) return -22;
+		return p == 1 || p == 2 ? nr == 125 ? 99 : 1 : 0;
+	}
+	int pid = (int)A(0);
+	if (pid < 0) return -22;
+	struct lx_thread *t = sched_target(pid);
+	if (!t && lk_getpgid(pid) < 0) return -3;  // another process: set has no effect, get shows the defaults
+	struct lx_sched s = t ? t->sched : (struct lx_sched){0};
+	switch (nr) {
+	case 122: {  // setaffinity(pid, len, mask)
+		uint64_t m = 0;
+		memcpy(&m, (const void *)A(2), A(1) < 8 ? A(1) : 8);
+		if (!(m & online)) return -22;
+		if (t) t->sched.affinity = m & online;
+		return 0;
+	}
+	case 123:  // getaffinity: one CPU per core
+		if (A(1) < 8 || A(1) & 7) return -22;
+		memset((void *)A(2), 0, A(1));
+		*(uint64_t *)A(2) = s.affinity ? s.affinity : online;
+		return 8;
+	case 119: return !A(2) ? -22 : set_policy(t, (int)A(1), *(const int *)A(2));
+	case 120: return s.policy;
+	case 118: {  // setparam
+		if (!A(1)) return -22;
+		int prio = *(const int *)A(1);
+		if (!prio_ok(s.policy & ~0x40000000, prio)) return -22;
+		if (t) t->sched.rtprio = prio;
+		return 0;
+	}
+	case 121: if (!A(1)) return -22; *(int *)A(1) = s.rtprio; return 0;
+	case 127: {  // rr_get_interval
+		if (!A(1)) return -14;
+		struct timespec *ts = (struct timespec *)A(1);
+		*ts = (struct timespec){0, (s.policy & 7) == 1 ? 0 : 100000000};
+		return 0;
+	}
+	case 274: {  // setattr(pid, attr, flags): {u32 size, policy; u64 flags; s32 nice; u32 priority; ...}
+		const uint32_t *at = (const uint32_t *)A(1);
+		if (!at || A(2) || (at[0] && at[0] < 48)) return -22;
+		long e = set_policy(t, (int)at[1], (int)at[5]);
+		if (!e && t && (at[1] == 0 || at[1] == 3)) lx_nice_set((int)at[4]);
+		return e;
+	}
+	case 275: {  // getattr(pid, attr, size, flags)
+		if (!A(1) || A(2) < 48 || A(3)) return -22;
+		uint32_t at[14] = {A(2) < 56 ? (uint32_t)A(2) : 56, (uint32_t)(s.policy & ~0x40000000)};
+		at[4] = (uint32_t)lx_nice_get();
+		at[5] = (uint32_t)s.rtprio;
+		memcpy((void *)A(1), at, at[0]);
+		return 0;
+	}
+	}
+	return -38;
+}
+
+// process_vm_readv / writev of the process itself (crash handlers read their own memory this way): EFAULT, not a
+// fault, for what is not mapped. Other processes: EPERM, as without ptrace rights.
+static long vm_rw(int write_, struct lx_regs *r) {
+	uint64_t *a = r->x;
+	int pid = (int)A(0);
+	const struct iovec *l = (const struct iovec *)A(1), *m = (const struct iovec *)A(3);
+	if (A(5) || A(2) > 1024 || A(4) > 1024) return -22;
+	if (!sched_target(pid) || !pid) return pid > 0 && lk_getpgid(pid) >= 0 ? -1 : -3;
+	size_t total = 0, lo = 0, mo = 0;
+	for (uint64_t i = 0, j = 0; i < A(2) && j < A(4);) {
+		if (lo == l[i].iov_len) { i++; lo = 0; continue; }
+		if (mo == m[j].iov_len) { j++; mo = 0; continue; }
+		uint64_t x = (uint64_t)l[i].iov_base + lo, y = (uint64_t)m[j].iov_base + mo;
+		size_t n = l[i].iov_len - lo < m[j].iov_len - mo ? l[i].iov_len - lo : m[j].iov_len - mo;
+		if (n > 0x4000 - (x & 0x3fff)) n = 0x4000 - (x & 0x3fff);
+		if (n > 0x4000 - (y & 0x3fff)) n = 0x4000 - (y & 0x3fff);
+		int px = lx_vm_prot(x), py = lx_vm_prot(y), nx = write_ ? 1 : 2, ny = write_ ? 2 : 1;
+		if (px < 0 || py < 0 || !(px & nx) || !(py & ny)) return total ? (long)total : -14;
+		if (write_) memcpy((void *)y, (const void *)x, n);
+		else memcpy((void *)x, (const void *)y, n);
+		total += n; lo += n; mo += n;
+	}
+	return (long)total;
+}
 
 long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
@@ -90,6 +234,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 291: {  // statx(dirfd, path, flags, mask, buf): built on newfstatat
+		if (A(2) & ~0x7900ull || (A(2) & 0x6000) == 0x6000 || A(3) & 0x80000000u) return -22;
 		struct lx_regs f = {0};
 		uint8_t st[128], *o = (uint8_t *)A(4);
 		f.x[0] = A(0); f.x[1] = A(1); f.x[2] = (uint64_t)st; f.x[3] = A(2) & (0x100 | 0x1000);  // NOFOLLOW, EMPTY_PATH
@@ -135,29 +280,76 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		                     : pwritev(H(0), (const struct iovec *)A(1), (int)A(2), (off_t)A(3));
 		return v < 0 ? lx_err(errno) : v;
 	}
-	case 286: case 287: {  // preadv2, pwritev2 (offset -1 = current position; flags ignored)
-		int fd = H(0), w = nr == 287;
-		if (fd < 0) return -9;
-		const struct iovec *iv = (const struct iovec *)A(1);
-		if (w && lx_write_limited((int)A(0)))
-			return lx_writev_checked((int)A(0), iv, (int)A(2), (int64_t)A(3) < 0 ? -1 : (int64_t)A(3));
-		ssize_t v = (int64_t)A(3) == -1 ? (w ? writev(fd, iv, (int)A(2)) : readv(fd, iv, (int)A(2)))
-		                                : (w ? pwritev(fd, iv, (int)A(2), (off_t)A(3)) : preadv(fd, iv, (int)A(2), (off_t)A(3)));
-		return v < 0 ? lx_err(errno) : v;
-	}
-	case 168: if (A(0)) *(uint32_t *)A(0) = 0; if (A(1)) *(uint32_t *)A(1) = 0; return 0;  // getcpu
-	case 30: case 31: return 0;  // ioprio_set/get (IOPRIO_CLASS_NONE)
-	case 118: case 119: case 122: case 274: return 0;  // sched_setparam/setscheduler/setaffinity/setattr
-	case 120: case 125: case 126: return 0;             // sched_getscheduler (SCHED_OTHER), priority max/min
-	case 121: if (A(1)) *(int *)A(1) = 0; return 0;     // sched_getparam: priority 0
-	case 127: if (A(1)) memset((void *)A(1), 0, 16); return 0;  // sched_rr_get_interval
-	case 92: return 0;    // personality: PER_LINUX
+	case 286: case 287: return rw2(nr, r);
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
 		return lx_sys_xattr(nr, r);
-	// privileged or unsupported-by-design calls: EPERM (settimeofday, adjtimex, ptrace, clock_settime, clock_adjtime,
-	// syslog, reboot, swapon/off, vhangup, acct, module/kexec loading)
-	case 170: case 171: case 117: case 112: case 266: case 116: case 142: case 224: case 225:
+	// privileged or unsupported-by-design calls: EPERM (settimeofday, ptrace, clock_settime, syslog, reboot,
+	// swapon/off, vhangup, acct, module/kexec loading)
+	case 170: case 117: case 112: case 116: case 142: case 224: case 225:
 	case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
+	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
+	// recognise it and fall back to running unsandboxed
+	case 97: {  // unshare: FS, FILES, SYSVSEM of a process are already its own (shortcut: not of one thread of many)
+		if (A(0) & (0x7e020000ull | 0x80)) return -1;
+		if (A(0) & ~0x50f00ull) return -22;
+		return A(0) & 0x10900 && lx_thread_count() > 1 ? -22 : 0;  // VM, SIGHAND, THREAD: single-threaded only
+	}
+	case 268: {  // setns(fd, type): a /proc/PID/ns file (an empty nameless one) is one we may not enter
+		struct stat st;
+		if (H(0) < 0 || fstat(H(0), &st)) return -9;
+		return S_ISREG(st.st_mode) && !st.st_nlink && !st.st_size ? -1 : -22;
+	}
+	case 171: case 266: {  // adjtimex(tx), clock_adjtime(clock, tx): reading only
+		if (nr == 266 && A(0) != 0) return -95;
+		uint8_t *tx = (uint8_t *)A(nr == 266 ? 1 : 0);
+		uint32_t modes;
+		if (!tx) return -14;
+		memcpy(&modes, tx, 4);
+		if (modes && modes != 0xa001 /* ADJ_OFFSET_SS_READ */) return -1;
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		int64_t precision = 1, tolerance = 500 << 16, now[2] = {tv.tv_sec, tv.tv_usec}, tick = 10000;
+		memset(tx + 4, 0, 208 - 4);  // struct timex: offset, frequency, errors 0 (the host keeps the clock)
+		memcpy(tx + 56, &precision, 8); memcpy(tx + 64, &tolerance, 8); memcpy(tx + 72, now, 16); memcpy(tx + 88, &tick, 8);
+		return 0;  // TIME_OK
+	}
+	case 92: {  // personality: kept and told, nothing changes (guests have no address randomisation to turn off)
+		struct lx_thread *t = lx_self();
+		uint32_t old = t->sched.persona, v = (uint32_t)A(0);
+		if (v != 0xffffffffu) t->sched.persona = v;
+		return old;
+	}
+	case 168: {  // getcpu(cpu, node, cache)
+		size_t c = 0;
+		pthread_cpu_number_np(&c);
+		if (A(0)) *(uint32_t *)A(0) = (uint32_t)c;
+		if (A(1)) *(uint32_t *)A(1) = 0;
+		return 0;
+	}
+	case 30: case 31: {  // ioprio_set(which, who, prio), ioprio_get: kept, the host schedules as it likes
+		if (A(0) < 1 || A(0) > 3) return -22;
+		if (nr == 30 && (A(2) >> 13) > 3) return -22;
+		struct lx_thread *t = sched_target(A(1) && A(0) == 1 ? (int)A(1) : 0);
+		if (A(1) && A(0) == 1 && !t) return lk_getpgid((int)A(1)) < 0 ? -3 : nr == 30 ? 0 : 4;
+		if (nr == 31) return t->sched.ioprio;
+		t->sched.ioprio = (int)A(2);
+		return 0;
+	}
+	case 118: case 119: case 120: case 121: case 122: case 123: case 125: case 126: case 127: case 274: case 275:
+		return sys_sched(nr, r);
+	case 213: {  // readahead
+		struct stat st;
+		if (H(0) < 0 || fstat(H(0), &st)) return -9;
+		return S_ISREG(st.st_mode) ? 0 : -22;
+	}
+	case 100: {  // get_robust_list(pid, head*, len*)
+		struct lx_thread *t = sched_target((int)A(0));
+		if (!t) return lk_getpgid((int)A(0)) < 0 ? -3 : -1;
+		*(uint64_t *)A(1) = t->robust;
+		*(uint64_t *)A(2) = 24;
+		return 0;
+	}
+	case 270: case 271: return vm_rw(nr == 271, r);  // process_vm_readv, writev
 	}
 	*handled = 0;
 	return 0;

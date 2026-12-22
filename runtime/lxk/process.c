@@ -37,6 +37,7 @@ struct img_hdr {
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
 	int32_t neps, pad_;
 	struct lx_cred cred;
+	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
@@ -202,6 +203,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	h->tp = t->tp;
 	h->x18 = t->x18;
 	h->cred = lx_cred;
+	h->sched = t->sched;
 	memcpy(h->rlim, lx_rlimits(), sizeof h->rlim);
 	h->strace = lx_strace;
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
@@ -368,6 +370,7 @@ struct vsave {
 	uint8_t regs[784], child[784];
 	mode_t um;
 	uint64_t blocked;
+	struct lx_sched sched;
 	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	int ppid;  // its getppid: the caller, or the caller's parent (CLONE_PARENT)
@@ -405,6 +408,7 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	s->um = umask(0);
 	umask(s->um);
 	s->blocked = t->blocked;
+	s->sched = t->sched;
 	s->cred = lx_cred;  // shortcut: process-wide, the parent's other threads see the child's ids until it execs
 	// after the child's table was copied: the pidfd is the parent's only
 	if (flags & 0x1000) {
@@ -434,6 +438,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	// shortcut: umask is the host's, process-wide: a child's umask() is seen by the parent's other threads until here
 	umask(s->um);
 	t->blocked = s->blocked;
+	t->sched = s->sched;
 	lx_cred = s->cred;
 	if (died) lk_die(pid, ws);  // now: SIGCHLD must meet the parent's signal actions, not the child's
 	struct lx_regs *p = (struct lx_regs *)s->regs;
@@ -479,6 +484,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	lx_pid = h->pid;
 	t->tid = h->pid;
 	t->blocked = h->blocked;
+	t->sched = h->sched;
 	lx_cred = h->cred;
 	memcpy(lx_rlimits(), h->rlim, sizeof h->rlim);
 	lx_xsig = h->xsig;

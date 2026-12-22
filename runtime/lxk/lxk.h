@@ -43,6 +43,11 @@ struct lx_thread {
 	char comm[16];              // name; the main thread's is the process's (proc.c)
 	int restarted;              // number of the syscall being made again after a stop, else 0 (signal.c)
 	struct timespec deadline;   // of the relative sleep (monotonic) or futex wait (realtime) in flight: kept over that
+	struct lx_sched {           // what the thread was told (extra.c); new threads and processes inherit it
+		uint64_t affinity;      // 0: every CPU
+		int32_t policy, rtprio, ioprio;
+		uint32_t persona;
+	} sched;
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");

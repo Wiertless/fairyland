@@ -344,10 +344,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 91: return -1;  // capset: EPERM
-	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
-	// recognise it and fall back to running unsandboxed
-	case 97: return -1;   // unshare
-	case 268: return -1;  // setns
 	case 167:                  // prctl: process name; a full capability bounding set
 		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
 			char name[16] = {0};
@@ -498,13 +494,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 124: sched_yield(); return 0;
 	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
 	case 163: case 164: case 261: return lx_sys_rlimit(nr, r);  // getrlimit, setrlimit, prlimit64
-	case 123: {  // sched_getaffinity: report one CPU per core
-		long n = sysconf(_SC_NPROCESSORS_ONLN), sz = (long)a[1] < 8 ? (long)a[1] : 8;
-		uint64_t m = n >= 64 ? ~0ull : (1ull << n) - 1;
-		memset((void *)a[2], 0, a[1]);
-		memcpy((void *)a[2], &m, (size_t)sz);
-		return sz;
-	}
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];

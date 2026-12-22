@@ -1045,7 +1045,10 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) != LX_DEV_EPOLL || (int)A(2) <= 0) return -22;
 		struct timespec ts, *tp = NULL;
 		if (nr == 22 && (int)A(3) >= 0) { ts = (struct timespec){(int)A(3) / 1000, (long)((int)A(3) % 1000) * 1000000}; tp = &ts; }
-		if (nr == 441 && A(3)) { ts = *(const struct timespec *)A(3); tp = &ts; }
+		if (nr == 441 && A(3)) {
+			ts = *(const struct timespec *)A(3); tp = &ts;
+			if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -22;
+		}
 		const uint64_t *mask = (const uint64_t *)A(4);
 		long v = lx_sigmask_begin(mask, A(5));
 		if (!v) v = epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);

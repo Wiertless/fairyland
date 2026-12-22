@@ -123,6 +123,7 @@ t '^sigqueue ok$'    /opt/lxtest/sigqueue
 t '^sigio ok$'       /opt/lxtest/sigio
 t '^xattr ok$'       /opt/lxtest/xattr
 t '^seals ok$'       /opt/lxtest/seals
+t '^syscalls ok$'    /opt/lxtest/syscalls
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
 t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec

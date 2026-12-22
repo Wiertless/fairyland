@@ -551,14 +551,17 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (pv != 1) return pv;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
-	case 48: case 439: {  // faccessat(2)
-		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+	case 48: case 439: {  // faccessat(2); the flags are faccessat2's: AT_EACCESS, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH
+		uint64_t fl = nr == 439 ? A(3) : 0;
+		if (A(2) & ~7ull || fl & ~0x1300ull) return -22;
+		if (fl & 0x1000 && !*S(1)) return lx_fd_host((int)A(0)) < 0 && (int)A(0) != -100 ? -9 : 0;  // shortcut: no X check
+		if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 		// Root semantics from stat, not access(): access(X_OK) is EPERM inside the iOS sandbox.
 		struct stat st;
 		const char *g = lx_guest_of_host(hp);
-		long pv = g ? lx_proc_stat(g, 1, &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
+		long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
 		if (pv < 0) return pv;
-		if (pv == 1 && stat(hp, &st)) return lx_err(errno);
+		if (pv == 1 && (fl & 0x100 ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 		if ((A(2) & 1) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return -13;
 		return 0;
 	}
