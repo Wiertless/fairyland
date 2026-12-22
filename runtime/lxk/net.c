@@ -1117,7 +1117,10 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 		// MSG_TRUNC on a datagram socket: the datagram's length (Darwin does not take the flag)
 		if ((lflags & 0x20) && !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM) {
 			char c;
-			if (recv(h, &c, 1, msg_in(lflags) | MSG_PEEK) < 0) return lx_err(errno);
+			while (recv(h, &c, 1, msg_in(lflags) | MSG_PEEK) < 0) {
+				if (errno != ECONNRESET || kind != LX_DEV_DGRAM) return lx_err(errno);
+				lx_dgram_reset(h);
+			}
 			if (getsockopt(h, SOL_SOCKET, SO_NREAD, &full, &fl2)) full = -1;
 		}
 		while ((v = recvmsg(h, &m, msg_in(lflags))) < 0) {
