@@ -1,13 +1,16 @@
 // Path lookups must never be stale: names change under a process (by itself and by another one) between two
 // lookups of the same path, and symlinks in the middle of a path resolve as on Linux. Also the mount table as
 // another process changes it (root, where mount works). Prints "pathcache ok".
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -165,12 +168,68 @@ static void mounts(void) {
 	CHECK(waitpid(pid, &ws, 0) == pid && !ws);
 }
 
+// Every entry exactly once, whatever the buffer: one that does not fit comes back with the next call
+static int entry_no(const char *name) { return name[0] == 'e' ? atoi(name + 1) : -1; }
+static void readdirs(void) {
+	enum { N = 300 };
+	CHECK(!mkdir(D "/many", 0755));
+	char p[512];
+	for (int i = 0; i < N; i++) {
+		int n = snprintf(p, sizeof p, D "/many/e%d", i);
+		if (i % 7 == 0) { memset(p + n, '_', (size_t)(i % 250)); p[n + i % 250] = 0; }
+		put(p, "");
+	}
+	int seen[N];
+	DIR *d = opendir(D "/many");
+	CHECK(d);
+	for (int pass = 0; pass < 2; pass++) {
+		memset(seen, 0, sizeof seen);
+		struct dirent *e;
+		int n = 0;
+		while ((e = readdir(d))) { n++; int i = entry_no(e->d_name); if (i >= 0) seen[i]++; }
+		CHECK(n == N + 2);
+		for (int i = 0; i < N; i++) CHECK(seen[i] == 1);
+		rewinddir(d);
+	}
+	CHECK(readdir(d));  // then start over halfway
+	rewinddir(d);
+	int n = 0;
+	while (readdir(d)) n++;
+	CHECK(n == N + 2);
+	closedir(d);
+	int fd = open(D "/many", O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0);
+	memset(seen, 0, sizeof seen);
+	static char buf[1024];
+	size_t cap = 40;
+	int total = 0, refused = 0;
+	for (;;) {
+		long r = syscall(SYS_getdents64, fd, buf, cap);
+		if (r < 0) { CHECK(errno == EINVAL && cap < sizeof buf); cap += 40; refused++; continue; }
+		if (!r) break;
+		for (long at = 0; at < r;) {
+			uint16_t len;
+			memcpy(&len, buf + at + 16, 2);
+			const char *name = buf + at + 19;
+			total++;
+			int i = entry_no(name);
+			if (i >= 0) seen[i]++;
+			at += len;
+		}
+		cap = 40 + (size_t)(total % 5) * 100;
+	}
+	close(fd);
+	CHECK(total == N + 2 && refused > 0);
+	for (int i = 0; i < N; i++) CHECK(seen[i] == 1);
+}
+
 int main(void) {
 	umask(022);
 	CHECK(!system("rm -rf " D) && !mkdir(D, 0755));
 	names();
 	perms();
 	mounts();
+	readdirs();
 	CHECK(!system("rm -rf " D));
 	puts("pathcache ok");
 	return 0;

@@ -439,8 +439,8 @@ void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ void *held; /* its entry read but not returned */ int aio;  // events.c, 0 = never asked for
+                 int anon, pipesz, wrote, onroot; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -555,7 +555,7 @@ long lk_umount(const char *target, int flags);
 long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
-int lx_mnt_stat(const char *guest_path, struct stat *st);
+int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);
 long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg);

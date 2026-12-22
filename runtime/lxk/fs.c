@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,14 +247,17 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 		lx_files[g].dir = dir;
 	}
 	size_t used = 0;
+	static _Atomic long cookie = 1;  // d_off: opaque, and lseek on a directory only rewinds (case 62)
 	for (;;) {
-		long pos = telldir(dir);
-		struct dirent *e = readdir(dir);
+		// an entry that did not fit is kept for the next call: it stays valid until the next readdir. Not telldir
+		// and seekdir: Darwin keeps a list of every position handed out and searches it
+		struct dirent *e = lx_files[g].held ? lx_files[g].held : readdir(dir);
 		if (!e) break;
+		lx_files[g].held = NULL;
 		size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
-		if (used + rl > cap) { seekdir(dir, pos); if (!used) return -22; break; }
+		if (used + rl > cap) { lx_files[g].held = e; if (!used) return -22; break; }
 		uint8_t *d = buf + used;
-		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
+		uint64_t ino = e->d_ino; int64_t off = atomic_fetch_add(&cookie, 1); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
 		d[18] = e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
@@ -431,7 +435,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
 	}
-	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
+	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir), lx_files[A(0)].held = NULL; RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
 		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;

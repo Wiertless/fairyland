@@ -89,7 +89,7 @@ void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory stream
 	for (int i = 0; i < LX_MAXFD; i++) {
 		if (lx_files[i].host < 0) continue;
 		if (lx_files[i].cloexec) { lx_plk_closed(lx_files[i].host); release(&lx_files[i]); }
-		else if (lx_files[i].dir) { closedir(lx_files[i].dir); lx_files[i].dir = NULL; }
+		else if (lx_files[i].dir) { closedir(lx_files[i].dir); lx_files[i].dir = NULL; lx_files[i].held = NULL; }
 	}
 	pthread_mutex_unlock(&lock);
 }
