@@ -37,6 +37,7 @@ t '^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$' /opt/lxtest/threads
 t '^signals ok$'           /opt/lxtest/signals
 t '^mem ok$'             /opt/lxtest/mem
 t '^signals2 ok$'          /opt/lxtest/signals2
+t '^sigrace ok$'           /opt/lxtest/sigrace
 t '^extra ok$'           /opt/lxtest/extra
 t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net

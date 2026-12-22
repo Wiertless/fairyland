@@ -41,6 +41,7 @@ struct lx_thread {
 	uint64_t sc[9];             // syscall in flight (valid while in_sys): nr, x0-x5, sp, pc. /proc/PID/syscall
 	uint64_t robust;            // set_robust_list head (guest)
 	char comm[16];              // name; the main thread's is the process's (proc.c)
+	_Atomic int parked;         // waits out a stop (signal.c)
 	int restarted;              // number of the syscall being made again after a stop, else 0 (signal.c)
 	struct timespec deadline;   // of the relative sleep (monotonic) or futex wait (realtime) in flight: kept over that
 };
@@ -557,6 +558,8 @@ int lx_signal_nocldstop(void);
 int lx_signal_shielded(int sig);
 void lx_threads_discard(uint64_t sigs);
 void lx_threads_kick(void);
+int lx_signal_untaken(struct lx_thread *t, int stops);
+int lx_threads_rekick(int stops);
 void lx_park_wake(void);  // after a change that may end a stop (SIGCONT, SIGKILL, lx_exiting)
 // Temporary sigmask of ppoll / pselect6 / epoll_pwait: begin returns 0 to go on waiting, else the result
 // (-EINTR: a signal it unblocks is pending); end(mask, result of the wait) returns the syscall result.

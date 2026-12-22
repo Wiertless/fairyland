@@ -2,6 +2,9 @@ name: lxk
 on:
   push:
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
+concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   rootfs:
     runs-on: ubuntu-24.04

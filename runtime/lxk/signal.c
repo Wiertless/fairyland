@@ -13,6 +13,7 @@
 // never stopped: lxk's own threads (kernel connection, server) must keep running.
 #include "lxk.h"
 #include <errno.h>
+#include <mach/mach.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <signal.h>
@@ -106,6 +107,7 @@ void lx_park_wake(void) {  // after the change
 static void park(struct lx_thread *t, uint32_t only) {
 	stops++;
 	int e = errno;
+	atomic_store(&t->parked, 1);
 	for (;;) {
 		uint32_t w = atomic_load(&park_word);  // before the checks: a change after them ends the wait at once
 		uint32_t s = atomic_load(&stop_sig);
@@ -117,6 +119,7 @@ static void park(struct lx_thread *t, uint32_t only) {
 		struct timespec ts = {0, 10000000};
 		nanosleep(&ts, NULL);
 	}
+	atomic_store(&t->parked, 0);
 	errno = e;
 }
 
@@ -207,9 +210,7 @@ int lx_signal_deliverable(struct lx_thread *t) {
 
 // The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to
 // deliver: then the handler frame records the old mask (saved_mask, as rt_sigsuspend) and sigreturn restores it.
-// shortcut: not atomic: a signal sent after the pending check but before the host call blocks only kicks the
-// thread (KICK lands outside the host call), so the wait runs to its timeout or next event. Upgrade (e.g. a
-// self-pipe per thread in the wait set) if a loop that relies on pselect/ppoll/epoll_pwait masks stalls.
+// A signal sent after the pending check but before the host call blocks: see rekick.
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size) {
 	if (!mask) return 0;
 	if (size != 8) return -22;
@@ -477,6 +478,24 @@ void lx_kick_thread(struct lx_thread *t) {
 }
 
 // ---- host signal handlers (path A) ----
+// ---- signals that find their thread inside lxk ----
+// The EINTR a KICK causes comes to nothing if it lands between lxk's last look at `pending` and the blocking host
+// call, or in some other host call on the way there; and one that meets resume()'s own KICK is swallowed. So a KICK
+// that cannot act has this thread look again shortly, until its thread has taken the signal, or parked for the stop.
+static semaphore_t again;
+static void *rekick(void *arg) {
+	for (;;) {
+		if (semaphore_wait(again) != KERN_SUCCESS) continue;
+		useconds_t us = 100;
+		for (int round = 0; usleep(us), lx_threads_rekick(round < 10); round++)  // a thread may sit out a stop in a host call
+			if (us < 100000) us *= 2;
+	}
+	return NULL;
+}
+int lx_signal_untaken(struct lx_thread *t, int stops) {
+	return !atomic_load(&t->parked) && (takeable(t) || (stops && atomic_load(&stop_sig)));
+}
+
 static int in_guest_code(struct lx_thread *t, uint64_t pc) {
 	return t && !t->in_sys && !(pc >= (uint64_t)lx_asm_begin && pc < (uint64_t)lx_asm_end);
 }
@@ -592,6 +611,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	if (hs == KICK && resume_req) {  // resume(): this thread's own KICK, from lxk code
 		to_darwin_full(uc, resume_req);
 		resume_req = NULL;
+		if (t && lx_signal_untaken(t, 1)) semaphore_signal(again);
 		return;
 	}
 	if (hs == KICK) {
@@ -604,7 +624,11 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 			if (guest && !t->vfork) leave_guest(t, uc);
 			return;
 		}
-		if (!guest || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
+		if (!guest) {  // inside lxk: the syscall's return delivers
+			if (t && lx_signal_untaken(t, 1)) semaphore_signal(again);
+			return;
+		}
+		if (!lx_signal_deliverable(t)) return;
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
 		while ((sig = take_signal(t))) {
@@ -691,6 +715,14 @@ void lx_signal_reset(void) { memset(acts, 0, sizeof acts); stop_sig = 0; cont_ge
 
 void lx_signal_init(void) {
 	lx_signal_unblock_host();
+	if (!again && semaphore_create(mach_task_self(), &again, SYNC_POLICY_FIFO, 0) == KERN_SUCCESS) {
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		pthread_create(&th, &at, rekick, NULL);
+		pthread_attr_destroy(&at);
+	}
 	static __thread uint8_t altstk[64 << 10];
 	stack_t as = {.ss_sp = altstk, .ss_size = sizeof altstk};
 	sigaltstack(&as, NULL);

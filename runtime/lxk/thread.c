@@ -104,6 +104,16 @@ void lx_threads_kick(void) {  // every other thread comes out of guest code or i
 	pthread_mutex_unlock(&reg);
 }
 
+// KICK again for threads that have a signal to take (stops: or a stop to park for). Returns how many there were.
+int lx_threads_rekick(int stops) {
+	int n = 0;
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t; t = t->next)
+		if (t->host && lx_signal_untaken(t, stops)) { pthread_kill((pthread_t)t->host, SIGUSR2); n++; }
+	pthread_mutex_unlock(&reg);
+	return n;
+}
+
 static void unregister(struct lx_thread *t) {
 	pthread_mutex_lock(&reg);
 	for (struct lx_thread **p = &threads; *p; p = &(*p)->next)
