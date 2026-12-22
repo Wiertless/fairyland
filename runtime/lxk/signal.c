@@ -356,10 +356,10 @@ static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int sto
 	case 25: if (a[1] != 7 && a[1] != 38) return 0; break;                          // fcntl: F_SETLKW, F_OFD_SETLKW
 	case 71: if (!a[2]) return 0; break;  // sendfile: without an offset, input already read may be gone
 	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || (a[3] && !stopped)) return 0; break;  // futex WAIT, WAIT_BITSET
-	case 63: case 65: case 202: case 242: case 207: case 212:  // read, readv, accept, accept4, recvfrom, recvmsg
+	case 63: case 65: case 202: case 242: case 207: case 212: case 243:  // read, readv, accept, accept4, recvfrom, recv(m)msg
 		if (sock_timeout(a[0], SO_RCVTIMEO)) return 0;
 		break;
-	case 64: case 66: case 206: case 211:  // write, writev, sendto, sendmsg
+	case 64: case 66: case 206: case 211: case 269:  // write, writev, sendto, send(m)msg
 		if (sock_timeout(a[0], SO_SNDTIMEO)) return 0;
 		break;
 	default: return 0;

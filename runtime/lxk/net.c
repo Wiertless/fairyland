@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <resolv.h>
@@ -572,6 +573,40 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 	return v;
 }
 
+// recvmmsg / sendmmsg: one recvmsg / sendmsg per element (through sys_net: netlink sockets too)
+struct l_mmsghdr { struct l_msghdr hdr; uint32_t len; };
+#define L_MSG_WAITFORONE 0x10000
+
+static uint64_t mono(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+
+static long mmsg(int recv_, struct lx_regs *r) {
+	struct l_mmsghdr *v = (struct l_mmsghdr *)A(1);
+	uint32_t vlen = (uint32_t)A(2) > 1024 ? 1024 : (uint32_t)A(2), flags = (uint32_t)A(3), n = 0;
+	struct timespec *to = recv_ ? (struct timespec *)A(4) : NULL;
+	uint64_t end = 0;
+	if (to) {
+		if (to->tv_sec < 0 || to->tv_nsec < 0 || to->tv_nsec >= 1000000000) return -22;
+		end = mono() + (to->tv_sec > 1000000000 ? 1000000000ull : (uint64_t)to->tv_sec) * 1000000000u + (uint64_t)to->tv_nsec;
+	}
+	long e = 0;
+	while (n < vlen) {
+		struct lx_regs q = {.x = {A(0), (uint64_t)&v[n].hdr, flags & ~L_MSG_WAITFORONE}};
+		int h;
+		e = sys_net(recv_ ? 212 : 211, &q, &h);
+		if (e < 0) break;
+		v[n++].len = (uint32_t)e;
+		if (flags & L_MSG_WAITFORONE) flags |= 0x40;  // MSG_DONTWAIT
+		if (to) {  // as Linux: looked at only after a datagram, and what is left is written back
+			uint64_t now = mono(), left = end > now ? end - now : 0;
+			to->tv_sec = (time_t)(left / 1000000000u);
+			to->tv_nsec = (long)(left % 1000000000u);
+			if (!left) break;
+		}
+	}
+	// shortcut: an error after the first message is dropped (Linux reports it at the socket's next call)
+	return n ? (long)n : e;
+}
+
 // ---- syscalls ----
 
 // Linux socket type (low bits) -> Darwin. Darwin AF_UNIX has no SOCK_SEQPACKET (glycin runs D-Bus over one).
@@ -608,11 +643,12 @@ int lx_self_dgram(void) {
 long sys_net(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	int h = -1;
-	if ((nr >= 200 && nr <= 212) || nr == 242) {
+	if ((nr >= 200 && nr <= 212) || nr == 242 || nr == 243 || nr == 269) {
 		h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
 	}
 	int ty = h >= 0 ? lx_fd_tty((int)A(0)) : 0;
+	if (nr == 243 || nr == 269) return mmsg(nr == 243, r);
 	if (ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON) {
 		long v = lx_nl_call(nr, r, h, ty == LX_DEV_NLMON ? 2 : ty == LX_DEV_NLROUTE, handled);
 		if (*handled) return v;
@@ -697,7 +733,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 210: return shutdown(h, (int)A(1)) ? lx_err(errno) : 0;
 	case 211: return sendmsg_(h, (const struct l_msghdr *)A(1), (long)A(2));
 	case 212: return recvmsg_(h, (struct l_msghdr *)A(1), (long)A(2));
-	case 243: case 269: return -38;  // recvmmsg, sendmmsg: callers fall back to the single-message calls
 	}
 	*handled = 0;
 	return 0;
