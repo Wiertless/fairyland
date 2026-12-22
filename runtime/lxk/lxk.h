@@ -326,7 +326,7 @@ long lk_getpgid(int pid);
 long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
-struct lk_sinfo { int32_t code, pad; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24
+struct lk_sinfo { int32_t code, set; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24; set: sent
 long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si);  // kill carrying that
 #define LX_PIDFD_MAGIC 434
 long lk_pidfd(int pid, int *fd_out);  // a socket that reads EOF once pid is gone, or -ESRCH
@@ -408,8 +408,7 @@ long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
 long lx_inotify_read(int host, void *buf, size_t n);
-int lx_signalfd_take(int sig);
-void lx_sigchld_note(int pid, int code, int status);  // child exit info for the next SIGCHLD record  // 1: a signalfd took the (blocked) signal
+long lx_signalfd_read(int host, void *buf, size_t n);
 struct lx_sfsave { int32_t fd, id; uint64_t mask; };
 int lx_signalfd_save(struct lx_sfsave *out, int max);  // fork, exec images: signalfds, by guest fd
 void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl);
@@ -570,7 +569,17 @@ long sys_signal(long nr, struct lx_regs *r, int *handled);
 void lx_signal_init(void);
 void lx_signal_reset(void);
 void lx_signal_unblock_host(void);
-void lx_signal_remote(int sig);
+struct lk_sinfo;
+void lx_signal_remote(int sig, const struct lk_sinfo *si);
+long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si);  // t NULL: to the process
+int lx_signal_take(uint64_t want, struct lk_sinfo *si);  // consumes a pending signal of the calling thread
+uint64_t lx_signal_pending(void);
+void lx_signal_discard(uint64_t sigs);
+void lx_signal_retarget(struct lx_thread *t, uint64_t sigs);
+void lx_signal_thread_gone(struct lx_thread *t);
+void lx_signal_move(struct lx_thread *from, struct lx_thread *to);
+void lx_timer_taken(int id, int overrun);  // misc.c: a timer's signal was delivered
+void lx_signalfd_wake(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
@@ -585,9 +594,7 @@ void lx_park_wake(void);  // after a change that may end a stop (SIGCONT, SIGKIL
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size);
 long lx_sigmask_end(const uint64_t *mask, long rc);
 void lx_signal_thread(struct lx_thread *t, int sig);
-// siginfo for the next delivery of sig (si_code, the 8 bytes at offset 16 and at 24); call before lx_signal_*
 int lx_signal_nocldwait(void);
-void lx_signal_info(int sig, int code, uint64_t a, uint64_t b);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // Bytes the svc stub that made syscall r pushed below the guest sp: LX_STUB_SP, or 16 for binaries converted before
 // lxconv format v6 (on-device conversion leaves converted files alone). Decoded from the stub's ldp at r->pad.

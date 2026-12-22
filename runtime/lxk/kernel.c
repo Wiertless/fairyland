@@ -73,7 +73,8 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects),
 // -3 = gone (a zombie, pid 1, or waiting for its status)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
-struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
+struct ksig { int sig; struct lk_sinfo si; };
+struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; struct ksig *q; int nq; uint64_t start_ns; char comm[16]; char *str[4]; uint32_t len[4];
                uint32_t u[4], g[4];  // credentials others see (kill, SO_PEERCRED, /proc/N/status): as lx_cred
                int ngroups; uint32_t groups[LX_NGROUPS_SHOWN];
                struct lx_rlim rl[LX_RLIM_N];
@@ -109,6 +110,17 @@ static void kfree(struct kproc *p) {
 	for (int i = 0; i < 4; i++) free(p->str[i]);
 	if (p->pidfd[1] > 0) close(p->pidfd[1]);  // every pidfd of it becomes readable
 	if (p->pidfd[1]) close(p->pidfd[0]);
+	free(p->q);
+}
+
+// Signals for a process that cannot take them yet, in the order sent; a standard one once. 1024 at most.
+static void hold(struct kproc *p, int sig, const struct lk_sinfo *si) {
+	for (int i = 0; sig < 32 && i < p->nq; i++) if (p->q[i].sig == sig) return;
+	if (p->nq >= 1024) return;
+	struct ksig *q = realloc(p->q, sizeof *q * (size_t)(p->nq + 1));
+	if (!q) return;
+	p->q = q;
+	q[p->nq++] = (struct ksig){sig, *si};
 }
 
 static void reap(struct kproc *p) {  // forget it (moves the last record into its place)
@@ -169,38 +181,42 @@ static void notify(struct kproc *p, const struct kproc *child, int code, int sta
 	}
 }
 
-#define STOP_SIGS (0xfull << 18)  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU in a signal set
 static int is_stop(int sig) { return sig >= 19 && sig <= 22; }
 
-// si: siginfo of a queued or thread-directed signal (rt_sigqueueinfo, tgkill), NULL: a plain one
+// si: the signal's siginfo, NULL: the kernel's own (tty, job control)
 static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *si) {  // caller holds sl
 	if (p->zombie || p == &init_proc) return;  // pid 1 ignores every signal
+	struct lk_sinfo own = {.code = 0x80 /* SI_KERNEL */, .set = 1};
+	if (!si) si = &own;
 	if (type == K_SIGNAL) {
 		if (sig == 18) {  // SIGCONT resumes the process whatever it does with the signal
 			p->contgen++;
-			p->queued &= ~STOP_SIGS;
+			for (int i = 0; i < p->nq; i++)
+				if (is_stop(p->q[i].sig)) memmove(&p->q[i], &p->q[i + 1], sizeof *p->q * (size_t)(--p->nq - i)), i--;
 			if (p->stopped) {
 				p->stopped = p->stop_report = 0;
 				p->cont_report = 1;
 				struct kproc *par = find(p->ppid);
 				if (par && par != &init_proc) notify(par, p, 6, 18);  // CLD_CONTINUED
 			}
-		} else if (is_stop(sig)) p->queued &= ~(1ull << 17);
+		} else if (is_stop(sig)) {
+			for (int i = 0; i < p->nq; i++)
+				if (p->q[i].sig == 18) memmove(&p->q[i], &p->q[i + 1], sizeof *p->q * (size_t)(--p->nq - i)), i--;
+		}
 		else if (sig == 9) p->stopped = p->stop_report = 0;
 	}
 	// not connected yet; or a stop for a vfork child, which must not stop the parent whose process it runs on
 	if (p->conn == -2 || (p->vfork && type == K_SIGNAL && is_stop(sig))) {
-		if (type == K_SIGNAL && sig > 0 && sig <= 64) p->queued |= 1ull << (sig - 1);
+		if (type == K_SIGNAL && sig > 0 && sig <= 64) hold(p, sig, si);
 		return;
 	}
 	if (p->conn == -1) {
 		if (type == K_TTYEOF) { lx_tty_eof_local(sig); return; }
 		if (sig == 18) lx_signal_cont_gen(p->contgen);
-		if (si) lx_signal_info(sig, si->code, si->a, si->b);
-		lx_signal_process(sig);
+		if (lx_signal_send(NULL, sig, si)) LOG("[lxk] signal %d dropped: the queue is full", sig);
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid, .c = p->contgen};
-		if (si) memcpy(m.d, si, sizeof *si);
+		memcpy(m.d, si, sizeof *si);
 		ksend(p->conn, &m, -1);
 	}
 }
@@ -238,6 +254,8 @@ static long srv_kill(int caller, int pid, int sig, int type, const struct lk_sin
 	pthread_mutex_lock(&sl);
 	struct kproc *c = caller > 1 ? find(caller) : NULL;  // NULL: the server itself (tty)
 	long r = -3;
+	struct lk_sinfo from = {.code = 0 /* SI_USER */, .set = 1};
+	if (!si && c && type == K_SIGNAL) from.a = (uint32_t)c->pid | (uint64_t)c->u[0] << 32, si = &from;
 	if (pid == 1) r = may_signal(c, &init_proc, sig) ? 0 : -1;
 	else for (int i = 0; i < nprocs; i++) {
 		struct kproc *p = &procs[i];
@@ -302,7 +320,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 	p->ws = ws;
 	if (cpu) memcpy(p->cpu, cpu, sizeof p->cpu);
 	p->hpid = 0;
-	p->queued = 0;
+	p->nq = 0;
 	for (int i = 0; i < 4; i++) { free(p->str[i]); p->str[i] = NULL; p->len[i] = 0; }
 	if (p->pidfd[1] > 0) { close(p->pidfd[1]); p->pidfd[1] = -1; }
 	conn_release(old);
@@ -693,8 +711,11 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 			p->vfork = 0;
 			if (old != conn) conn_release(old);  // exec: the old image's connection
 			push_ppid(p);  // its parent may have died while it started
-			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s, NULL);
-			p->queued = 0;
+			struct ksig *q = p->q;
+			int nq = p->nq;
+			p->q = NULL, p->nq = 0;
+			for (int i = 0; i < nq; i++) deliver(p, K_SIGNAL, q[i].sig, &q[i].si);
+			free(q);
 		}
 		pthread_mutex_unlock(&sl);
 		return p ? 0 : -3;
@@ -704,7 +725,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_KILL: {
 		struct lk_sinfo si;
 		memcpy(&si, m->d, sizeof si);
-		return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL, si.code ? &si : NULL);
+		return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL, si.set ? &si : NULL);
 	}
 	case K_WATCH: return fd_in < 0 ? -9 : srv_watch((int)m->a, (int)m->b, fd_in);
 	case K_WAIT: {
@@ -936,8 +957,7 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			if (m.a == 18) lx_signal_cont_gen((uint32_t)m.c);
 			struct lk_sinfo si;
 			memcpy(&si, m.d, sizeof si);
-			if (si.code) lx_signal_info((int)m.a, si.code, si.a, si.b);
-			lx_signal_remote((int)m.a);
+			lx_signal_remote((int)m.a, &si);
 			continue;
 		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
@@ -1037,7 +1057,9 @@ long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return r
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
 long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si) {
 	struct kmsg m = {.type = K_KILL, .a = pid, .b = sig};
-	memcpy(m.d, si, sizeof *si);
+	struct lk_sinfo s = *si;
+	s.set = 1;
+	memcpy(m.d, &s, sizeof s);
 	return request(&m, NULL);
 }
 long lk_pidfd(int pid, int *fd_out) { struct kmsg m = {.type = K_PIDFD, .a = pid}; return request(&m, fd_out); }

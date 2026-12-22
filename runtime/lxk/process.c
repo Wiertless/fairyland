@@ -121,15 +121,14 @@ static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
 void lx_child_event(int pid, int code, int status, int xsig) {  // from the server (root process: with its lock held)
-	if (xsig == 17) lx_sigchld_note(pid, code, status);
 	pthread_mutex_lock(&cl);
 	atomic_fetch_add(&chld_gen, 1);  // before the signal: a waiter that sees SIGCHLD also sees this
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
 	int sig = code >= 5 ? 17 : xsig;  // stops and continues are always SIGCHLD
 	if (sig >= 1 && sig <= 64 && (code <= 2 || !lx_signal_nocldstop())) {
-		if (sig == 17) lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
-		lx_signal_process(sig);
+		struct lk_sinfo si = {.code = code, .a = (uint32_t)pid, .b = (uint32_t)status};  // si_pid, si_status
+		lx_signal_send(NULL, sig, &si);
 	}
 	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
 	if (code <= 2 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);

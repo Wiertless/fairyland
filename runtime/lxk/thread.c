@@ -448,6 +448,7 @@ static void thread_exit(struct lx_thread *t) {
 	lx_robust_release(t);
 	atomic_fetch_add(&leaving, 1);
 	unregister(t);
+	lx_signal_thread_gone(t);
 	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main
 }
 
@@ -533,6 +534,7 @@ static void main_thread_exit(struct lx_thread *t, int status) {
 		clear_tid(t);
 		t->clear_child_tid = 0;
 		t->blocked = ~0ull;
+		lx_signal_retarget(t, ~0ull);
 		for (;;) {
 			lx_check_exiting(t);
 			pthread_mutex_lock(&reg);

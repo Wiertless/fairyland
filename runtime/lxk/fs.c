@@ -270,6 +270,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
 			return lx_counter_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
@@ -311,6 +312,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				at += n;
 			}
 			return k;
+		}
+		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) {  // the first buffer: shortcut, nobody scatters records
+			const struct iovec *iv = (const struct iovec *)A(1);
+			return (int)A(2) > 0 ? lx_signalfd_read(H(0), iv[0].iov_base, iv[0].iov_len) : 0;
 		}
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));

@@ -431,34 +431,24 @@ static long timerfd_settime_(int host, int flags, const struct l_itimerspec *in,
 #define NSIGFD 16
 static struct sigfd { int id, w; uint64_t mask; } sigfds[NSIGFD];  // w: our end, 0 = free
 
-// The latest child exit, for SIGCHLD's ssi_pid/ssi_code/ssi_status (util-linux script/expect act on those).
-// shortcut: one slot; two children exiting at once can pair a record with the other one's info (waitpid still sees both)
-static _Atomic int64_t chld_pid, chld_code_status;
-void lx_sigchld_note(int pid, int code, int status) { chld_code_status = (int64_t)code << 32 | (uint32_t)status; chld_pid = pid; }
+static _Atomic uint64_t watched;  // the union of the signalfds' masks: cheap when no signal is read this way
 
-// A signal sent to a thread that blocks it: if a signalfd watches it, it becomes a record there (consumed).
-int lx_signalfd_take(int sig) {
+static void wake_one(struct sigfd *s) {  // readable: a byte per signal that came; caller holds lock
+	if (send(s->w, "", 1, 0) < 0 && errno != EAGAIN && errno != ENOBUFS) { close(s->w); s->w = 0; }  // every copy closed
+}
+
+void lx_signalfd_wake(int sig) {  // sig just became pending
+	if (!(atomic_load(&watched) >> (sig - 1) & 1)) return;
 	pthread_mutex_lock(&lock);
-	int done = 0;
-	for (int i = 0; i < NSIGFD && !done; i++) {
-		if (sigfds[i].w <= 0 || !(sigfds[i].mask >> (sig - 1) & 1)) continue;
-		uint8_t rec[128] = {0};  // struct signalfd_siginfo: ssi_signo first
-		uint32_t s = (uint32_t)sig;
-		memcpy(rec, &s, 4);
-		if (sig == 17) {  // ssi_code @8, ssi_pid @12, ssi_status @40
-			int64_t cs = chld_code_status;
-			int32_t code = (int32_t)(cs >> 32), st = (int32_t)cs;
-			uint32_t pid = (uint32_t)chld_pid;
-			memcpy(rec + 8, &code, 4); memcpy(rec + 12, &pid, 4); memcpy(rec + 40, &st, 4);
-		} else {  // SI_USER (0) from this process, as fill_info does for the handler's siginfo
-			uint32_t pid = (uint32_t)lx_getpid();
-			memcpy(rec + 12, &pid, 4);
-		}
-		if (send(sigfds[i].w, rec, sizeof rec, 0) == (ssize_t)sizeof rec) done = 1;
-		else if (errno != EAGAIN && errno != ENOBUFS) { close(sigfds[i].w); sigfds[i].w = 0; }  // every copy was closed
-	}
+	for (int i = 0; i < NSIGFD; i++)
+		if (sigfds[i].w > 0 && sigfds[i].mask >> (sig - 1) & 1) wake_one(&sigfds[i]);
 	pthread_mutex_unlock(&lock);
-	return done;
+}
+
+static void watch(struct sigfd *s) {  // a new mask; caller holds lock
+	s->mask &= ~(1ull << 8 | 1ull << 18);  // SIGKILL, SIGSTOP
+	atomic_fetch_or(&watched, s->mask);
+	if (lx_signal_pending() & s->mask) wake_one(s);
 }
 
 // A datagram socketpair has no EOF: its closed peer shows as ENOTCONN. [VERIFY] on iOS.
@@ -482,6 +472,7 @@ static long sigfd_new(uint64_t mask) {
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	sigfds[i] = (struct sigfd){next++, sv[1], mask};
 	tag(sv[0], sigfds[i].id, TAG_SIGNAL);
+	watch(&sigfds[i]);
 	pthread_mutex_unlock(&lock);
 	return sv[0];
 }
@@ -496,7 +487,7 @@ static long signalfd_(int g, const uint64_t *mask, int flags) {
 	if (g >= 0) {  // update the mask of an existing one
 		pthread_mutex_lock(&lock);
 		struct sigfd *s = sigfd_of(lx_fd_host(g));
-		if (s) s->mask = *mask;
+		if (s) s->mask = *mask, watch(s);
 		pthread_mutex_unlock(&lock);
 		return s ? g : -22;
 	}
@@ -530,6 +521,43 @@ void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl)
 		if (h < 0) { LOG("[lxk] signalfd %d: %ld", in[i].fd, h); continue; }
 		fcntl((int)h, F_SETFL, fl & O_NONBLOCK);
 		lx_fd_install((int)h, 0, in[i].fd, fdfl[in[i].fd] & 1, LX_DEV_SIGNALFD);
+	}
+}
+
+// read(signalfd): pending signals of the mask, a struct signalfd_siginfo each, taken from the reading thread
+long lx_signalfd_read(int host, void *buf, size_t n) {
+	if (n < 128) return -22;
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		struct sigfd *s = sigfd_of(host);
+		uint64_t mask = s ? s->mask : 0;
+		pthread_mutex_unlock(&lock);
+		if (!s) return -22;
+		size_t got = 0;
+		struct lk_sinfo si;
+		for (int sig; got + 128 <= n && (sig = lx_signal_take(mask, &si)); got += 128) {
+			uint8_t *o = (uint8_t *)buf + got;
+			memset(o, 0, 128);
+			uint32_t v[2] = {(uint32_t)si.a, (uint32_t)(si.a >> 32)}, num = (uint32_t)sig, st = (uint32_t)si.b;
+			memcpy(o, &num, 4);
+			memcpy(o + 8, &si.code, 4);
+			if (si.code == -2) {  // SI_TIMER: ssi_tid, ssi_overrun, ssi_int, ssi_ptr
+				memcpy(o + 24, &v[0], 4); memcpy(o + 32, &v[1], 4); memcpy(o + 44, &st, 4); memcpy(o + 48, &si.b, 8);
+			} else if (sig == 29 && si.code > 0 && si.code < 0x80) {  // SIGIO: ssi_band, ssi_fd
+				memcpy(o + 28, &v[0], 4); memcpy(o + 20, &st, 4);
+			} else {  // ssi_pid, ssi_uid, then SIGCHLD's ssi_status or the queued value
+				memcpy(o + 12, &v[0], 4); memcpy(o + 16, &v[1], 4);
+				if (sig == 17 && si.code > 0 && si.code < 0x80) memcpy(o + 40, &st, 4);
+				else { memcpy(o + 44, &st, 4); memcpy(o + 48, &si.b, 8); }
+			}
+		}
+		// nothing left: not readable any more. A signal that came meanwhile brought its own byte or shows here.
+		if (!(lx_signal_pending() & mask)) drain(host);
+		if (got) return (long)got;
+		if (lx_signal_pending() & mask) continue;
+		if (fcntl(host, F_GETFL) & O_NONBLOCK) return -11;
+		long r = nap(host, 100);
+		if (r) return r;
 	}
 }
 

@@ -124,8 +124,10 @@ int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, 
 // shortcut: a vfork child shares this state with its parent until it execs (its exec image starts disarmed, as a
 // Linux vfork child that set no timer); alarm() between vfork and exec (not allowed by POSIX) arms the parent's timer.
 #define NTIMERS 33  // [0] ITIMER_REAL; [1 + id] the POSIX timer `id`
-struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, overrun, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
+struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, miss, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
 static struct ptimer tm[NTIMERS];
+static _Atomic int overrun[NTIMERS];  // of each timer's last delivered signal (timer_getoverrun)
+void lx_timer_taken(int id, int n) { if (id >= 0 && id < NTIMERS - 1) overrun[id + 1] = n; }
 static pthread_mutex_t itl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t itc = PTHREAD_COND_INITIALIZER;
 static int it_thread;
@@ -156,16 +158,15 @@ static void *itimer_main(void *arg) {
 		}
 		struct ptimer *p = &tm[fire];
 		uint64_t miss = p->every ? (n - p->due) / p->every : 0;  // periods that went by unsignalled
-		p->overrun = miss > 0x7fffffff ? 0x7fffffff : (int)miss;
+		p->miss = miss > 0x7fffffff ? 0x7fffffff : (int)miss;
 		p->due = p->every ? p->due + (miss + 1) * p->every : 0;
 		struct ptimer f = *p;
 		pthread_mutex_unlock(&itl);
 		if (!fire) lx_signal_process(14);  // SIGALRM
 		else if (f.notify != 1) {          // not SIGEV_NONE: SI_TIMER with si_timerid, si_overrun, si_value
-			lx_signal_info(f.sig, -2, (uint64_t)(uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.overrun << 32, f.val);
+			struct lk_sinfo si = {.code = -2, .a = (uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.miss << 32, .b = f.val};
 			struct lx_thread *t = f.notify == 4 ? lx_find_thread(f.tid) : NULL;  // SIGEV_THREAD_ID
-			if (t) lx_signal_thread(t, f.sig);
-			else lx_signal_process(f.sig);
+			if (t || f.notify != 4) lx_signal_send(t, f.sig, &si);
 		}
 		pthread_mutex_lock(&itl);
 	}
@@ -221,7 +222,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 		pthread_mutex_lock(&itl);
 		int i = 1;
 		while (i < NTIMERS && tm[i].used) i++;
-		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; }
+		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; overrun[i] = 0; }
 		pthread_mutex_unlock(&itl);
 		if (i == NTIMERS) return -11;  // EAGAIN. shortcut: 32 timers per process, raise NTIMERS if a guest needs more
 		*(int32_t *)a[2] = i - 1;
@@ -233,7 +234,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 	pthread_mutex_lock(&itl);
 	if (!tm[i].used) r = -22;
 	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
-	else if (nr == 109) r = tm[i].overrun;
+	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
 		const uint64_t *nv = (const uint64_t *)a[2];
