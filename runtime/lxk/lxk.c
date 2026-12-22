@@ -182,6 +182,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_mount(nr, r, &h);
 	if (!h) v = sys_fs(nr, r, &h);
 	if (!h) v = sys_mem(nr, r, &h);
+	if (!h) v = sys_sysv(nr, r, &h);
 	if (!h) v = sys_process(nr, r, &h);
 	if (!h) v = sys_net(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);

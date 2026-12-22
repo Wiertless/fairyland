@@ -1,7 +1,9 @@
 // Processes: fork into a fresh host process (cfg->spawn: posix_spawn on macOS, an extension process on iOS),
 // wait4, exit status. fork writes an image file: lxk state + mapping records + the contents of private readable
-// memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same addresses (no eager copy), maps code from the same
-// signed wrappers, and resumes at the fork syscall's return with x0 = 0. Exit status comes back over a pipe.
+// memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same
+// addresses (no eager copy), maps code from the same signed wrappers and shared memory from the same files (their
+// fds travel in slots of the fd table that no guest fd uses), and resumes at the fork syscall's return with x0 = 0.
+// Exit status comes back over a pipe.
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -34,7 +36,7 @@ struct img_hdr {
 	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
 };
-struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, pad; };
+struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, pad; };  // slot: in fds
 
 static int write_all(int fd, const void *p, size_t n, off_t off) {
 	const uint8_t *b = p;
@@ -61,7 +63,7 @@ static int read_all(int fd, void *p, size_t n, off_t off) {
 // resident, not compressed) and, for memory mapped from this process's own fork image, not data in that file
 // either. A sparse heap or a thread stack costs what was touched, not its size.
 // [VERIFY] on iOS: mincore reports compressed anonymous pages (MINCORE_PAGED_OUT), APFS keeps holes (SEEK_DATA).
-// A run of guest memory into the fork image. Pages the host can't read (EFAULT: e.g. a shared mapping past its
+// A run of guest memory into the fork image. Pages the host can't read (EFAULT: e.g. a file mapping past its
 // file's end, which faults on Linux too) are left as holes, read as zero by the child, instead of failing the fork.
 static int write_run(int img, const struct lx_vma *m, uint64_t a, uint64_t n, off_t off) {
 	if (!write_all(img, (const void *)a, n, off)) return 0;
@@ -285,6 +287,24 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		}
 	}
 	if (r) h->neps = lx_epoll_save(h->eps, 512);
+	// one slot per distinct shared file (and access mode): records split by mprotect or munmap share it
+	struct { dev_t dev; ino_t ino; int acc, slot; } sh[256];
+	int nsh = 0, slot = 0;
+	for (int i = 0; i < nv; i++) {
+		if (lx_vmas[i].kind != LX_VMA_SHARED) continue;
+		struct stat st;
+		int fd = lx_vmas[i].fd, acc = fcntl(fd, F_GETFL) & O_ACCMODE, k = 0;
+		if (fstat(fd, &st)) goto toomany;
+		while (k < nsh && (sh[k].dev != st.st_dev || sh[k].ino != st.st_ino || sh[k].acc != acc)) k++;
+		if (k == nsh) {
+			while (slot < LX_MAXFD && (lx_fd_host(slot) >= 0)) slot++;
+			if (slot == LX_MAXFD || nsh == 256) goto toomany;
+			hfd[slot] = fd;
+			if (slot >= h->nfd) h->nfd = slot + 1;
+			sh[nsh].dev = st.st_dev; sh[nsh].ino = st.st_ino; sh[nsh].acc = acc; sh[nsh++].slot = slot++;
+		}
+		v[i].slot = sh[k].slot;
+	}
 	int e = 0;
 	uint64_t off = sizeof *h + sizeof *v * (uint64_t)nv;
 	if (!r) {  // argv/envp blob: int32 argc, envc, then NUL-terminated strings
@@ -306,15 +326,13 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	for (int i = 0; i < nv && !e; i++) {
 		const struct lx_vma *m = &lx_vmas[i];
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
-		                        .prot = m->prot, .kind = m->kind};
+		                        .prot = m->prot, .kind = m->kind, .slot = v[i].slot, .shm = m->shm};
 		if (m->path) {
 			v[i].pathlen = (int32_t)strlen(m->path) + 1;
 			e = write_all(img, m->path, (size_t)v[i].pathlen, (off_t)off);
 			off += (uint64_t)v[i].pathlen;
 		}
-		// shortcut: MAP_SHARED memory is copied, not shared, into the child (needs a shared backing file)
-		if ((m->kind == LX_VMA_ANON || m->kind == LX_VMA_SHARED) && (m->prot & PROT_READ)) {
-			v[i].kind = LX_VMA_ANON;
+		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ)) {
 			v[i].data = data;
 			e = e || write_mem(img, m, data);
 			data += m->end - m->start;
@@ -340,11 +358,18 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	if (hp < 0) { close(sp[0]); return hp; }
 	add_child(gpid, sp[0], 0, 0);
 	return gpid;
+toomany:
+	LOG("[lxk] fork: too many shared mappings and fds");
+	free(h);
+	free(v);
+	close(img);
+	return -12;
 }
 
 long lx_fork(struct lx_regs *r) {
 	int pid = lk_alloc_pid(0);
 	if (pid < 0) return pid;
+	if (lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
 	long e = spawn_image(r, NULL, NULL, NULL, pid);
 	if (e < 0) { LOG("[lxk] fork failed: %ld", e); lk_exit(pid); }
 	return e;
@@ -538,7 +563,8 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	struct img_vma *v = calloc((size_t)h->nvma + 1, sizeof *v);
 	if (!v || read_all(img, v, sizeof *v * (size_t)h->nvma, sizeof *h)) { free(v); free(h); return -1; }
 	uint64_t off = sizeof *h + sizeof *v * (uint64_t)h->nvma;
-	int e = 0;
+	int e = 0, gfd[LX_MAXFD];  // the guest's fds: fds without the shared memory slots
+	for (int i = 0; i < LX_MAXFD; i++) gfd[i] = i < nfds ? fds[i] : -1;
 	for (int i = 0; i < h->nvma && !e; i++) {
 		char path[1200] = "";
 		if (v[i].pathlen) {
@@ -559,6 +585,12 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			break;
 		}
 		case LX_VMA_DEAD: lx_vm_add_dead(v[i].start, v[i].end); break;
+		case LX_VMA_SHARED:
+			a = v[i].slot >= LX_MAXFD || gfd[v[i].slot] < 0  // never anonymous memory in its place
+			        ? -9 : lx_vm_map(v[i].start, len, v[i].prot, 1, gfd[v[i].slot], (int64_t)v[i].off, 1, LX_VMA_SHARED, NULL);
+			if (a < 0) e = -1;
+			else ((struct lx_vma *)lx_vm_find((uint64_t)a))->shm = v[i].shm;  // the server counted it at fork
+			break;
 		default:
 			if (v[i].data) a = lx_vm_map(v[i].start, len, v[i].prot, 0, img, (int64_t)v[i].data, 1, LX_VMA_ANON, NULL);
 			else a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
@@ -566,12 +598,16 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			else if (v[i].data) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sparse = LX_SPARSE_IMG;
 		}
 	}
+	for (int i = 0; i < h->nvma; i++) {  // the records hold their own dups
+		int k = v[i].slot;
+		if (v[i].kind == LX_VMA_SHARED && k < nfds && gfd[k] >= 0) { close(gfd[k]); gfd[k] = -1; }
+	}
 	free(v);
 	if (e) { free(h); LOG("[lxk] fork child: mapping failed"); return -1; }
 	lx_img_fd = fcntl(img, F_DUPFD_CLOEXEC, 3);  // this process's forks skip its holes (write_mem)
 	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
-	common_restore(h, fds, nfds, t);
+	common_restore(h, gfd, nfds, t);
 	lx_epoll_restore(h->eps, h->neps, h->fdfl);
 	t->tp = h->tp;
 	t->x18 = h->x18;

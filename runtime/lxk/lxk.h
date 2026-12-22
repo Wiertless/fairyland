@@ -130,7 +130,8 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse, shm; };
+// fd: shared memory's file (every LX_VMA_SHARED record has its own). shm: System V segment id + 1, 0 = none
 // ino: the wrapper's inode (EXEC, and DEAD with a path: former code still mapped, see vm.c adopt)
 // sparse: what a page fork does not copy reads as. 0: unknown (fork copies every page); LX_SPARSE_ZERO: anonymous
 // memory, a page never touched is zero; LX_SPARSE_IMG: private mapping of this process's fork image (lx_img_fd), a
@@ -149,6 +150,19 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on 
 int lx_vm_covered(uint64_t s, uint64_t e);   // [s,e) entirely mapped
 int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too) in [s,e), or outside the arena
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
+long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
+int lx_vm_has_shm(void);
+long lx_vm_shmdt(uint64_t addr);
+// sysv.c: System V shared memory and semaphores, held by the kernel server
+long sys_sysv(long nr, struct lx_regs *r, int *handled);
+void lx_sysv_count(int id, int n);  // this process now has n attachments of segment id
+void lx_sysv_fork(int child);       // a fork child starts with this process's attachments
+void lx_sysv_exit(int pid);         // server: process gone (detach, SEM_UNDO)
+// A request to the kernel server (kernel.c): 256 bytes, answered in place
+struct lx_ipc { int32_t op, id; int64_t a, b, c; uint32_t uid, gid; uint8_t d[216]; };
+_Static_assert(sizeof(struct lx_ipc) == 256, "kmsg.d");
+long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out);
+long lx_sysv_server(int caller, struct lx_ipc *q, int fd_in, int *fd_out);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there

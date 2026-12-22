@@ -98,6 +98,8 @@ t '^passcred ok$'    /opt/lxtest/passcred
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
+t '^shmfork ok$'     /opt/lxtest/shmfork
+t '^sysvipc ok$'     /opt/lxtest/sysvipc
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^sysfs ok$'           /opt/lxtest/sysfs
 # /run is emptied at start (files; directories stay)

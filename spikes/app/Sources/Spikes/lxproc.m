@@ -87,6 +87,9 @@ static int recv_job(int s, int *img, int *st, int *kfd, int *fds, int *nfds) {
 static NSFileHandle *job_socket(int img, int st, int kfd, const int *fds, int nfds) {
 	int sv[2];
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return nil;  // datagrams: one recvmsg per message
+	// every message is queued before anyone reads: room for all 1024 slots (the default holds a few messages)
+	int room = 64 << 10;
+	setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
 	int e = send_job(sv[0], img, st, kfd, fds, nfds);
 	close(sv[0]);
 	if (e) { close(sv[1]); return nil; }

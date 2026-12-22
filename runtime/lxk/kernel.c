@@ -23,7 +23,7 @@ static int is_server, kfd = -1;
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
-       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT };
+       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -134,6 +134,7 @@ static void srv_remove_if(int pid, int conn) {  // pid > 0: that process; else e
 			if (procs[i].sid == procs[i].pid && nl < 64) leaders[nl++] = procs[i].pid;
 			if (pid > 0 && ng < 64) gone[ng++] = procs[i].conn;
 			if (nc < 64) cgs[nc++] = procs[i].cg_id;
+			lx_sysv_exit(procs[i].pid);
 			kfree(&procs[i]);
 			procs[i--] = procs[--nprocs];
 		}
@@ -335,6 +336,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
 	case K_INPUT: return lx_input_local((int)m->a, fd_out);
 	case K_UEVENT: return lx_uevent_local(fd_out);
+	case K_SYSV: return lx_sysv_server(caller, (struct lx_ipc *)m->d, fd_in, fd_out);
 	case K_DRMSIZE: return lx_drm_size_local();
 	case K_PEERPID: {  // host pid -> guest pid of the process running there (newest if several)
 		pthread_mutex_lock(&sl);
@@ -442,7 +444,7 @@ void lx_kernel_server_init(void) {
 	is_server = 1;
 	kfd = -1;
 	pthread_mutex_lock(&sl);
-	for (int i = 0; i < nprocs; i++) kfree(&procs[i]);
+	for (int i = 0; i < nprocs; i++) { lx_sysv_exit(procs[i].pid); kfree(&procs[i]); }
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	pthread_mutex_unlock(&sl);
 	lx_pid = srv_alloc(1, 0, -1);
@@ -613,6 +615,14 @@ long lk_drm_present(int fd, const uint32_t geo[5]) {
 }
 
 long lk_drm_size(void) { struct kmsg m = {.type = K_DRMSIZE}; return request(&m, NULL); }
+
+long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) {
+	struct kmsg m = {.type = K_SYSV};
+	memcpy(m.d, q, sizeof *q);
+	long r = request_fd(&m, fd_in, fd_out);
+	memcpy(q, m.d, sizeof *q);
+	return r;
+}
 
 long lk_uevent(int *fd_out) { struct kmsg m = {.type = K_UEVENT}; return request(&m, fd_out); }
 

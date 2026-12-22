@@ -124,7 +124,7 @@ static void *(*angle_init(void))(const char *) {
 
 static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
-	int hi[LX_MAXFD + 2], n = 0, r;
+	int hi[LX_MAXFD + 3], n = 0, r;
 	posix_spawn_file_actions_t fa;
 	posix_spawnattr_t at;
 	posix_spawn_file_actions_init(&fa);
