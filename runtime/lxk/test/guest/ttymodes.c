@@ -89,6 +89,17 @@ int main(void) {
 	CHECK(is("ab"));
 	type("next\n");
 	CHECK(is("next\n"));
+	type("\x04");  // on an empty line: the end, for one read, and poll hears of it
+	struct pollfd pf = {s, POLLIN, 0};
+	CHECK(poll(&pf, 1, 1000) == 1 && get(10) == 0 && poll(&pf, 1, 100) == 0);
+	type("line\n\x04" "cd\x04\x04" "after\n");  // in its place among what is typed ahead
+	CHECK(is("line\n") && get(10) == 0 && is("cd") && get(10) == 0 && is("after\n"));
+	type("ls");  // a line begun before the terminal goes raw is input then, and no part of a later one
+	mode(1, 1, 0);
+	CHECK(is("ls"));
+	mode(0, 0, 0);
+	type("later\n");
+	CHECK(is("later\n"));
 	type("x\ny\n");  // typed ahead: the next program gets its line
 	CHECK(is("x\n"));
 	pid_t p = fork();

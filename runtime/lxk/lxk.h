@@ -345,7 +345,6 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
 long lx_pty_local(int op, int id, int *fd_out);
 void lx_tty_session_exit(int sid);  // server: a session leader exited, hang up its controlling pty  // K_PTY, server side (tty.c)
 void lx_tty_set_pgrp(int pid);
-void lx_tty_eof_local(int id);
 // kernel.c: cross-process state (server in the root process, clients elsewhere)
 extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
@@ -499,7 +498,6 @@ int lx_input_path(const char *g);
 void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
-void lk_tty_eof(int pgrp, int id);
 // ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).
 enum { LX_PT_STOP = 1, LX_PT_GET, LX_PT_RESUMED, LX_PT_DETACH, LX_PT_TRACEME, LX_PT_DOATTACH, LX_PT_KILL, LX_PT_INTERRUPT,
        LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_ON, LX_PT_ISON };

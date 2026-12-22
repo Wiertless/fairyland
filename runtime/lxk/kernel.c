@@ -25,14 +25,14 @@
 int lx_pid;                 // this guest process's pid
 static int is_server, kfd = -1;
 
-enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
+enum { K_REPLY = 1, K_SIGNAL, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
        K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND,
        K_REPLYSOCK, K_GOTSOCK, K_HOLD, K_UNHOLD,  // sockets on their way, below
        K_PTYGONE,
-       K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
+       K_CHLD, K_PPID };  // the last two, like K_SIGNAL, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 // tries: how often to look again, 0.1 ms apart, at a queue that is full (many threads at once fill one)
@@ -432,7 +432,6 @@ static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *s
 		return;
 	}
 	if (p->conn == -1) {
-		if (type == K_TTYEOF) { lx_tty_eof_local(sig); return; }
 		if (sig == 18) lx_signal_cont_gen(p->contgen);
 		if (lx_signal_send(NULL, sig, si)) LOG("[lxk] signal %d dropped: the queue is full", sig);
 	} else if (p->conn >= 0) {
@@ -485,7 +484,7 @@ static long srv_kill(int caller, int pid, int sig, int type, const struct lk_sin
 		if (!hit) continue;
 		if (type == K_SIGNAL && !may_signal(c, p, sig)) { if (r) r = pid == -1 ? 0 : -1; continue; }
 		r = 0;
-		if (sig || type == K_TTYEOF) deliver(p, type, sig, si);
+		if (sig) deliver(p, type, sig, si);
 	}
 	pthread_mutex_unlock(&sl);
 	return r;
@@ -1228,7 +1227,6 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			lx_signal_remote((int)m.a, &si);
 			continue;
 		}
-		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
 		if (m.type == K_RLSET) {
 			struct lx_rlim v;
 			memcpy(&v, m.d, sizeof v);
@@ -1522,7 +1520,6 @@ void lx_kernel_client_fini(void) {
 
 // From the tty (server only): signal / EOF to the foreground process group.
 void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL, NULL); }  // -pid: that process only
-void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF, NULL); }  // id rides in the signal field
 
 // ---- mount.c helpers (server-side procs[] access; never call back into mount.c while holding sl) ----
 int lx_kproc_cg_count(int cg_id) {
