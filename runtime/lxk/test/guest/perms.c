@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <stdint.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +221,42 @@ static void attributes(void) {
 	CHECK(!utimensat(AT_FDCWD, "work/f", ts, 0));
 }
 
+// a pty belongs to whoever opened it (group tty), until root chowns it (login)
+static void ptys(void) {
+	struct stat st;
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	CHECK(m >= 0 && !grantpt(m) && !unlockpt(m));
+	char *p = ptsname(m);
+	CHECK(p && !stat(p, &st) && st.st_uid == U && (st.st_mode & 07777) == 0620);
+	int s = open(p, O_RDWR | O_NOCTTY);
+	CHECK(s >= 0 && !fstat(s, &st) && st.st_uid == U);
+	CHECK(!chmod(p, 0600) && !stat(p, &st) && (st.st_mode & 07777) == 0600);
+	ERR(chown(p, OTHER, -1), EPERM);
+	close(s);
+	close(m);
+}
+
+static void chowned_pty(void) {
+	struct stat st;
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	CHECK(m >= 0 && !grantpt(m) && !unlockpt(m));
+	char *p = ptsname(m);
+	CHECK(p && !chown(p, U, G) && !stat(p, &st) && st.st_uid == U && st.st_gid == G);
+	int s = open(p, O_RDWR | O_NOCTTY);
+	CHECK(s >= 0 && !fchown(s, OTHER, -1) && !fstat(s, &st) && st.st_uid == OTHER && st.st_gid == G);
+	close(s);
+	close(m);
+}
+
+// capabilities can always be given up (setpriv applies empty sets), never gained
+static void caps(void) {
+	struct { uint32_t version; int pid; } h = {0x20080522, 0};  // linux/capability.h is not in musl
+	struct { uint32_t effective, permitted, inheritable; } d[2] = {0};
+	CHECK(!syscall(SYS_capset, &h, d));
+	d[0].permitted = d[0].effective = 1;
+	ERR(syscall(SYS_capset, &h, d), EPERM);
+}
+
 static void proc_of_others(void) {
 	char p[64], t[256];
 	pid_t pp = getppid();  // root
@@ -279,6 +317,9 @@ int main(int argc, char **argv) {
 	as_user(creating);
 	as_user(attributes);
 	as_user(proc_of_others);
+	as_user(ptys);
+	as_user(caps);
+	chowned_pty();
 
 	// root: no checks, but executing needs one x bit
 	put("zero", "x", 0, U, G);

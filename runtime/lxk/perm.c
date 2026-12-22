@@ -36,19 +36,15 @@ static void side_path(const struct stat *st, char *out, size_t cap) {
 // A pipe or socket that is no file (Darwin: st_dev 0) has no record; chmod and chown of one change nothing
 static int nameless(const struct stat *st) { return special(st) && !st->st_dev; }
 
-static int rec_get(int fd, const char *hp, int nofollow, const struct stat *st, struct lx_meta *m) {
-	if (!special(st)) return lx_meta_read(fd, hp, nofollow, m);
-	char p[1200], v[64] = {0};
-	side_path(st, p, sizeof p);
+// A record kept as a symlink "uid.gid.extra" in the cache
+static int side_read(const char *p, struct lx_meta *m) {
+	char v[64] = {0};
 	*m = (struct lx_meta){0, 0, 0};
-	if (nameless(st) || readlink(p, v, sizeof v - 1) <= 0) return 0;
-	return sscanf(v, "%u.%u.%u", &m->uid, &m->gid, &m->extra) == 3;
+	return readlink(p, v, sizeof v - 1) > 0 && sscanf(v, "%u.%u.%u", &m->uid, &m->gid, &m->extra) == 3;
 }
 
-static int rec_set(int fd, const char *hp, int nofollow, const struct stat *st, const struct lx_meta *m) {
-	if (!special(st)) return lx_meta_write(fd, hp, nofollow, m);
-	char p[1200], tmp[1300], v[64];
-	side_path(st, p, sizeof p);
+static int side_write(const char *p, const struct lx_meta *m) {
+	char tmp[1300], v[64];
 	if (!m->uid && !m->gid && !m->extra) return unlink(p) && errno != ENOENT ? -1 : 0;
 	snprintf(tmp, sizeof tmp, "%s/own", lxk_cfg->cache);
 	mkdir(tmp, 0755);
@@ -56,6 +52,22 @@ static int rec_set(int fd, const char *hp, int nofollow, const struct stat *st, 
 	snprintf(tmp, sizeof tmp, "%s.%d.tmp", p, getpid());
 	unlink(tmp);
 	return symlink(v, tmp) || rename(tmp, p) ? -1 : 0;
+}
+
+static int rec_get(int fd, const char *hp, int nofollow, const struct stat *st, struct lx_meta *m) {
+	if (!special(st)) return lx_meta_read(fd, hp, nofollow, m);
+	*m = (struct lx_meta){0, 0, 0};
+	if (nameless(st)) return 0;
+	char p[1200];
+	side_path(st, p, sizeof p);
+	return side_read(p, m);
+}
+
+static int rec_set(int fd, const char *hp, int nofollow, const struct stat *st, const struct lx_meta *m) {
+	if (!special(st)) return lx_meta_write(fd, hp, nofollow, m);
+	char p[1200];
+	side_path(st, p, sizeof p);
+	return side_write(p, m);
 }
 
 // Host stat -> what the guest sees
@@ -268,4 +280,46 @@ void lx_new_record(int fd, const char *hp, long mode, const struct lx_newown *n)
 	}
 	if (!m.uid && !m.gid && !m.extra) return;
 	if (rec_set(fd, hp, 1, &st, &m)) LOG("[lxk] owner of a new file: %s", strerror(errno));
+}
+
+// ---- ptys ----
+// A slave (/dev/pts/n) has no file, and every process must see who it belongs to (login and sshd chown it):
+// the record {uid, gid, mode} in the cache, made when the pair is opened.
+static void pty_rec(int n, struct lx_meta *m) {
+	char p[1200];
+	snprintf(p, sizeof p, "%s/own/pts.%d", lxk_cfg->cache, n);
+	if (!side_read(p, m)) *m = (struct lx_meta){0, 5, 0620};  // root:tty
+}
+static long pty_put(int n, const struct lx_meta *m) {
+	char p[1200];
+	snprintf(p, sizeof p, "%s/own/pts.%d", lxk_cfg->cache, n);
+	return side_write(p, m) ? lx_err(errno) : 0;
+}
+
+void lx_pty_new(int n) { pty_put(n, &(struct lx_meta){fsuid(), 5, 0620}); }  // devpts: gid=5,mode=620
+
+void lx_pty_stat(int n, struct stat *st) {
+	struct lx_meta m;
+	pty_rec(n, &m);
+	st->st_uid = m.uid; st->st_gid = m.gid;
+	st->st_mode = S_IFCHR | (m.extra & 07777);
+}
+
+long lx_pty_chown(int n, uint32_t uid, uint32_t gid) {
+	struct lx_meta m;
+	pty_rec(n, &m);
+	uint32_t none = 0xffffffffu;
+	if (!lx_privileged() && ((uid != none && (m.uid != fsuid() || uid != m.uid)) ||
+	                         (gid != none && (m.uid != fsuid() || (gid != m.gid && !in_group(gid)))))) return -1;
+	if (uid != none) m.uid = uid;
+	if (gid != none) m.gid = gid;
+	return pty_put(n, &m);
+}
+
+long lx_pty_chmod(int n, mode_t mode) {
+	struct lx_meta m;
+	pty_rec(n, &m);
+	if (!lx_privileged() && m.uid != fsuid()) return -1;
+	m.extra = mode & 07777;
+	return pty_put(n, &m);
 }

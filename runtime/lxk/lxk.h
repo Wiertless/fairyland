@@ -469,6 +469,10 @@ long lx_chown(int fd, const char *hp, int nofollow, uint32_t uid, uint32_t gid);
 void lx_drop_setid(int fd, const char *hp);
 void lx_perm_write(long nr, const uint64_t *a);
 int lx_new_owner(const char *hp, struct lx_newown *n);
+void lx_pty_new(int n);              // /dev/pts/n: opened, its owner is the caller
+void lx_pty_stat(int n, struct stat *st);
+long lx_pty_chown(int n, uint32_t uid, uint32_t gid);
+long lx_pty_chmod(int n, mode_t mode);
 void lx_new_record(int fd, const char *hp, long mode, const struct lx_newown *n);
 // proc.c
 long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -errno, or 1 = not a /proc path.

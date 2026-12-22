@@ -60,6 +60,8 @@ static void tty_stat(struct stat *st, int pts) {
 	st->st_ino = 0x7700 + (ino_t)(pts + 100);
 	st->st_dev = makedev(0, 5);  // one "devtmpfs" for path stat and fd fstat alike (ttyname compares dev + ino)
 	st->st_nlink = 1;
+	st->st_uid = st->st_gid = 0;
+	if (pts >= 0) lx_pty_stat(pts, st);
 }
 static int dev_of(int ty) {
 	return ty >= LX_DEV_INPUT ? -10 - (ty - LX_DEV_INPUT) : ty == LX_DEV_DRM ? -3 : ty < 0 ? -2 : ty - 2;
@@ -212,6 +214,8 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 #define A(i) (r->x[i])
 #define S(i) ((const char *)r->x[i])
 #define H(i) ({ int _h = lx_fd_host((int)r->x[i]); if (_h < 0) return -9; _h; })  // guest fd arg -> host fd
+// the /dev/pts number of a guest fd that is a pty slave, else -1
+static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file
@@ -444,6 +448,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
 			if (id < 0) return id;
 			dk = pty == -2 ? -(int)id - 1 : pty + 2;
+			if (pty == -2) lx_pty_new((int)id - 1);
 		}
 		if (dk) {
 			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
@@ -478,7 +483,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (fstat(H(0), &st)) return lx_err(errno);
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
-		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 		else if (!ty || ty == LX_DEV_CGROUP) {
 			char gbuf[1200];
@@ -496,7 +501,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (fstat(H(0), &st)) return lx_err(errno);
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
-			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 			else if (!ty || ty == LX_DEV_CGROUP) {
 				char gbuf[1200];
@@ -637,24 +642,29 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		{ long e = lx_may_link(hp); if (e || (e = lx_may_create(hp2))) return e; }
 		RET(link(hp, hp2));
 	case 53:
-		if (pty_path(S(1)) != -1) return 0;  // pty nodes: no file underneath (shortcut: mode not kept)
+		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
+		if (pty_path(S(1)) != -1) return 0;  // ptmx
 		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
 		return lx_chmod(-1, hp, (mode_t)A(2));
 	case 452: {  // fchmodat2: AT_SYMLINK_NOFOLLOW (symlinks have no mode on Linux: EOPNOTSUPP), AT_EMPTY_PATH
 		if ((A(3) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chmod(H(0), NULL, (mode_t)A(2));
+		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;
 		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
 		struct stat st;
 		if ((A(3) & 0x100) && !lstat(hp, &st) && S_ISLNK(st.st_mode)) return -95;
 		return lx_chmod(-1, hp, (mode_t)A(2));
 	}
-	case 52: if (lx_fd_tty((int)A(0))) return 0; return lx_chmod(H(0), NULL, (mode_t)A(1));
+	case 52: if (fd_pts((int)A(0)) >= 0) return lx_pty_chmod(fd_pts((int)A(0)), (mode_t)A(1));
+		if (lx_fd_tty((int)A(0))) return 0; return lx_chmod(H(0), NULL, (mode_t)A(1));
 	case 54:  // fchownat
 		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chown(H(0), NULL, 0, (uint32_t)A(2), (uint32_t)A(3));
+		if (pty_path(S(1)) >= 0) return lx_pty_chown(pty_path(S(1)), (uint32_t)A(2), (uint32_t)A(3));
 		if (pty_path(S(1)) != -1) return 0;
 		if ((rc = path_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
 		return lx_chown(-1, hp, (A(4) & 0x100) != 0, (uint32_t)A(2), (uint32_t)A(3));
-	case 55: if (lx_fd_tty((int)A(0))) return 0; return lx_chown(H(0), NULL, 0, (uint32_t)A(1), (uint32_t)A(2));
+	case 55: if (fd_pts((int)A(0)) >= 0) return lx_pty_chown(fd_pts((int)A(0)), (uint32_t)A(1), (uint32_t)A(2));
+		if (lx_fd_tty((int)A(0))) return 0; return lx_chown(H(0), NULL, 0, (uint32_t)A(1), (uint32_t)A(2));
 	case 33: {  // mknodat: FIFOs and regular files; device nodes need privileges we don't emulate (EPERM, as in a container)
 		mode_t mode = (mode_t)A(2);
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
