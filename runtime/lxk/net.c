@@ -682,14 +682,17 @@ static int opt_special(int set, int h, long level, long name, void *val, uint32_
 			if (name == 62) GET_INT((int)idx);
 			else if (!idx || !if_indextoname(idx, n)) *lenp = 0;
 			else if (len < IF_NAMESIZE) *r = -22;
-			else *r = put_opt(val, lenp, n, (uint32_t)strlen(n) + 1);
+			else {
+				if (!strcmp(n, "lo0")) n[2] = 0;  // Linux's name, as in netif.c
+				*r = put_opt(val, lenp, n, (uint32_t)strlen(n) + 1);
+			}
 			return 1;
 		}
 		if (idx && !lx_privileged()) { *r = -1; return 1; }
 		if (name == 62) idx = (unsigned)iv;
 		else {
 			memcpy(n, val, len < IF_NAMESIZE - 1 ? len : IF_NAMESIZE - 1);
-			idx = *n ? if_nametoindex(n) : 0;
+			idx = !*n ? 0 : if_nametoindex(strcmp(n, "lo") ? n : "lo0");
 			if (*n && !idx) { *r = -19; return 1; }
 		}
 		if (setsockopt(h, lv, on, &idx, sizeof idx)) *r = lx_err(errno);
@@ -913,7 +916,15 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		memcpy(&iv, val, len < 4 ? len : 4);
 		// below the seqpacket mark the host would lower it (and the socket stop being one)
 		if (kind == LX_DEV_SEQPACKET && o.level == SOL_SOCKET && o.name == SO_SNDBUF && iv < SEQ_LOWAT * 2) iv = SEQ_LOWAT * 2;
-		return sso(h, o.level, o.name, &iv, sizeof iv);
+		long e = sso(h, o.level, o.name, &iv, sizeof iv);
+		// Darwin keeps what TCP_NOPUSH held back until its persist timer (5 s); Linux sends it on uncorking. An empty
+		// send runs its output (not with nothing queued: it would take the guest's SO_ERROR)
+		if (!e && level == IPPROTO_TCP && name == 3 && !iv) {
+			int q = 0;
+			socklen_t ql = sizeof q;
+			if (!getsockopt(h, SOL_SOCKET, SO_NWRITE, &q, &ql) && q > 0) (void)!send(h, "", 0, LX_SEND_NOW);
+		}
+		return e;
 	}
 	case OPT_TV: {
 		if (len < 16) return -22;

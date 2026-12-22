@@ -154,8 +154,10 @@ static void tcp(void) {
 	// corked: nothing leaves until uncorked
 	char b[64];
 	CHECK(!seti(c, IPPROTO_TCP, TCP_CORK, 1) && geti(c, IPPROTO_TCP, TCP_CORK) == 1 && send(c, "cork", 4, 0) == 4);
+	struct pollfd corked = {s, POLLIN, 0};
+	CHECK(poll(&corked, 1, 50) == 0);
 	CHECK(!seti(c, IPPROTO_TCP, TCP_CORK, 0));
-	CHECK(recv(s, b, sizeof b, 0) == 4);
+	CHECK(poll(&corked, 1, 1000) == 1 && recv(s, b, sizeof b, 0) == 4);
 	struct tcp_info ti;
 	socklen_t tl = sizeof ti;
 	memset(&ti, 0, sizeof ti);
