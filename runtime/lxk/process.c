@@ -41,6 +41,8 @@ struct img_hdr {
 	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, tries;      // tries: processes that had no room for this fork's arena (lxk_image_place)
+	uint64_t secoff, seclen;    // seccomp filters (seccomp.c), after everything else
+	int32_t seccomp, pad5_;
 	int32_t naio, pad4_;
 	struct lx_aiosave aio[LX_NAIOSAVE];
 	int32_t nsfd, pad3_;
@@ -304,6 +306,11 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 		}
 	}
 	if (r) e = e || ftruncate(img, (off_t)data);  // trailing holes: mapped by the child, so inside the file
+	size_t secl;
+	void *sec = lx_seccomp_save(t, &secl);
+	h->seccomp = t->seccomp;
+	if (secl) h->secoff = data, h->seclen = secl, e = e || !sec || write_all(img, sec, secl, (off_t)data);
+	free(sec);
 	e = e || write_all(img, h, offsetof(struct img_hdr, eps) + (size_t)h->neps * sizeof *h->eps, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
 	int nfd = h->nfd, xsig = h->xsig;
 	free(h);
@@ -381,6 +388,8 @@ struct vsave {
 	mode_t um;
 	uint64_t blocked;
 	struct lx_sched sched;
+	struct lx_filter *filter;
+	uint8_t seccomp;
 	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
 	struct lx_pt *pt;  // the parent's tracing state (the child has its own, on the same thread)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
@@ -420,6 +429,7 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	umask(s->um);
 	s->blocked = t->blocked;
 	s->sched = t->sched;
+	s->filter = atomic_load(&t->filter), s->seccomp = t->seccomp;
 	s->cred = lx_cred;  // shortcut: process-wide, the parent's other threads see the child's ids until it execs
 	// after the child's table was copied: the pidfd is the parent's only
 	if (flags & 0x1000) {
@@ -458,6 +468,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	umask(s->um);
 	t->blocked = s->blocked;
 	t->sched = s->sched;
+	atomic_store(&t->filter, s->filter), t->seccomp = s->seccomp;
 	lx_pt_free(t->pt);
 	t->pt = s->pt;
 	lx_cred = s->cred;
@@ -489,6 +500,16 @@ void lx_vfork_exit(struct lx_thread *t, int status) {
 }
 
 // ---- fork / exec images (child side) ----
+// The filters a new process starts with. -1: it must not run
+static int seccomp_restore(int img, const struct img_hdr *h, struct lx_thread *t) {
+	t->seccomp = (uint8_t)h->seccomp;
+	if (!h->seclen) return 0;
+	void *b = malloc(h->seclen);
+	int e = !b || read_all(img, b, h->seclen, (off_t)h->secoff) || lx_seccomp_load(t, b, h->seclen) ? -1 : 0;
+	free(b);
+	return e;
+}
+
 static void common_restore(const struct img_hdr *h, const int *fds, int nfds, struct lx_thread *t) {
 	static const int none[3] = {-1, -1, -1};
 	lx_fd_init(none, 0);
@@ -537,6 +558,7 @@ static int exec_restore(int img, struct img_hdr *h, const int *fds, int nfds, st
 	if (lx_vm_init(0, 0)) goto out;
 	lx_vm_reset(0, 0);
 	common_restore(h, fds, nfds, t);
+	if (seccomp_restore(img, h, t)) goto out;
 	struct lx_regs *rr = regs;
 	uint64_t entry, sp;
 	int e = lx_load(h->exe, h->execfn, vec, vec + n[0] + 1, &entry, &sp);
@@ -672,6 +694,7 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
 	common_restore(h, gfd, nfds, t);
+	if (seccomp_restore(img, h, t)) { free(h); LOG("[lxk] fork child: seccomp filters lost"); return -1; }
 	lx_epoll_restore(h->eps, h->neps, h->fdfl);
 	t->tp = h->tp;
 	t->x18 = h->x18;

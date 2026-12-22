@@ -22,7 +22,6 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 262, 263 | fanotify | ENOSYS | file managers, antivirus (fall back to inotify) | none |
 | 264, 265 | name_to_handle_at, open_by_handle_at | ENOSYS | systemd, findmnt (fall back) | none |
 | 272 | kcmp | ENOSYS | Mesa, systemd (fall back) | none |
-| 277 | seccomp | ENOSYS; `prctl(PR_SET_SECCOMP)` EINVAL | sshd, Chromium, bubblewrap | none |
 | 280 | bpf | ENOSYS | systemd, tracing | none |
 | 282 | userfaultfd | ENOSYS | JVMs, QEMU (fall back) | none |
 | 288-290 | pkey_* | ENOSYS | JITs (fall back) | none |
@@ -56,6 +55,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 25 | fcntl | record and OFD locks do not see each other; F_SETLEASE and F_NOTIFY are EINVAL; F_ADD_SEALS sees only the caller's mappings; F_SETPIPE_SZ is told, not set, and stops at 64 KiB | databases, Samba (leases), Wayland | low |
 | 26-28 | inotify | no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE; IN_CLOSE_WRITE at each process's last close of an inherited file; the queue holds what 512 KiB do, not 16384 events; 8192 watches, 4096 watched files (beyond: modifications show at their close) | file managers, GLib, editors | low |
 | 29 | ioctl | the tty, socket, fd and DRM/evdev ones; others ENOTTY | various | low |
+| 63-66, 73, 22 | terminals | a pty that was hung up (last slave closed) cannot be opened again; VMIN/VTIME are ignored (a read waits for one byte); no ^S/^Q, ^V, ^R; separate opens of a slave share O_NONBLOCK | editors, serial tools | mid |
 | 33 | mknodat | FIFOs and files; device nodes EPERM | apk scripts | low |
 | 40 | mount | the kinds in `mount.c`; no real filesystems | init scripts, elogind | mid |
 | 47 | fallocate | punching a hole writes zeros; other modes EOPNOTSUPP | databases, qemu-img | low |
@@ -70,7 +70,8 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 161, 162 | sethostname, setdomainname | the guest's own names | hostname | none |
 | 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS and DATA are enforced (not STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
 | 165 | getrusage | children have no ru_maxrss | time, make | low |
-| 167 | prctl | the ones a kernel on arm64 without seccomp has; dumpable, securebits and the capability bounding set change nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
+| 167 | prctl | the ones a kernel on arm64 has; dumpable, securebits and the capability bounding set change nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
+| 277 | seccomp | filters (checked and run as the kernel's), strict mode, TSYNC; no user notification (NEW_LISTENER EINVAL), RET_TRACE is ENOSYS, the filter sees the svc stub as instruction pointer; /proc shows it for the reader's own process only | sshd, Chromium, Firefox, GNOME's indexer | low |
 | 116 | syslog | a fixed boot log | dmesg, klogd | low |
 | 180-185 | mq_* | no SIGEV_THREAD notification, no /dev/mqueue, poll always says writable | a few daemons, LTP | low |
 | 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |

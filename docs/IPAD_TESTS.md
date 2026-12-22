@@ -32,6 +32,8 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 22 | Sound card: `/dev/snd`, Audio Queue output | branch `sound` | guest test `snd`; `apk add alsa-utils`, `speaker-test -c 2 -t sine -l 1` is heard cleanly on the speaker and on Bluetooth; `aplay` two files at once; `amixer sset Master 30%`; with `mpv` on a video, picture and sound stay together; app log has no `[sound]` errors | |
 | 23 | Sound: interruptions, routes, background | branch `sound` | while `speaker-test` runs: a phone call or Siri, unplug headphones, connect Bluetooth, go to the home screen and back: sound returns each time, the program keeps running | |
 | 24 | Sound: microphone | branch `sound` | `arecord -d 5 -f cd r.wav; aplay r.wav`: iOS asks for the microphone only at the first `arecord`, the recording is heard; with the permission refused, `arecord` records silence | |
+| 25 | Sockets survive being handed over; no EINTR without a signal; pty hangup and ^C in a flood; seccomp | merge of `next` | guest tests `scmsock`, `dontwait`, `sigrace`, `ptyhup`, `seccomp`; `ssh localhost` logs in; `yes` in a terminal stops at once on ^C; `script -c ls /dev/null` ends by itself; `su` asks for a password and works | |
+| 26 | Firefox's own sandbox | rootfs `MOZ_FAKE_NO_SANDBOX` | `unset MOZ_FAKE_NO_SANDBOX; firefox`: about:support shows "Seccomp-BPF: true", pages load, speed as before? If so, drop the variable from profile.d and startphosh | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).

@@ -43,8 +43,11 @@ t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net
 t '^seqpacket ok$'         /opt/lxtest/seqpacket
 t '^dontwait ok$'          /opt/lxtest/dontwait
+t '^scmsock ok$'           /opt/lxtest/scmsock
+t '^backlog ok$'           /opt/lxtest/backlog
 t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
+t '^ptyhup ok$'            /opt/lxtest/ptyhup
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^snd ok$'               /opt/lxtest/snd
@@ -108,6 +111,7 @@ t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
 t '^prctl ok$'       /opt/lxtest/prctl
+t '^seccomp ok$'     /opt/lxtest/seccomp
 t '^ptrace ok$'      /opt/lxtest/ptrace
 t '^mqueue ok$'      /opt/lxtest/mqueue
 t '^perms ok$'       /opt/lxtest/perms

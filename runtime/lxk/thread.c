@@ -120,6 +120,23 @@ int lx_threads_rekick(int stops) {
 	return n;
 }
 
+// seccomp's TSYNC. set NULL: the id of a thread whose filters are not among those from `base` on, 0 if there is none;
+// else every thread gets `set`
+int lx_threads_filter(struct lx_thread *self, const struct lx_filter *base, struct lx_filter *set,
+                      int (*fits)(const struct lx_filter *, const struct lx_filter *)) {
+	int bad = 0;
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t && !bad; t = t->next) {
+		if (t == self) continue;
+		if (!set) { if (t->seccomp == 1 || !fits(base, atomic_load(&t->filter))) bad = t->tid; continue; }
+		atomic_store(&t->filter, set);
+		t->seccomp = 2;
+		t->sched.prctl |= self->sched.prctl & 4;  // misc.c P_NNP
+	}
+	pthread_mutex_unlock(&reg);
+	return bad;
+}
+
 static void unregister(struct lx_thread *t) {
 	pthread_mutex_lock(&reg);
 	for (struct lx_thread **p = &threads; *p; p = &(*p)->next)
@@ -403,6 +420,8 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	t->tid = lk_alloc_pid(1, 0);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
 	t->sched = parent->sched;
+	t->seccomp = parent->seccomp;
+	atomic_store(&t->filter, atomic_load(&parent->filter));
 	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
 	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;

@@ -172,6 +172,7 @@ long lxk_syscall(struct lx_regs *r) {
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
 	if (lx_cred.u[3]) lx_perm_write(nr, r->x);  // set-id bits go when others write
 	if (t->pt && lx_pt_enter(t, r)) { v = (long)r->x[0]; h = 1; }  // skipped by the tracer
+	else if (t->seccomp && lx_seccomp_check(t, r, &v)) h = 1;       // answered by a filter
 	else if ((nr = (long)r->x[8]), lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
 	else switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
 	case 63: case 64: v = sys_fs(nr, r, &h); break;                                        // read, write

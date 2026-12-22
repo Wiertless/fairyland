@@ -4,11 +4,13 @@
 // Both ends of one socketpair. Echo is written into the guest end, so it reaches the UI in order with the guest's
 // own output. Termios/winsize/pgrp ioctls are answered here; which guest fds are the tty is tracked in fs.c.
 #include "lxk.h"
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -46,6 +48,11 @@ struct tty {
 	char line[4096];
 	size_t n;
 	int pgrp, sid;  // foreground process group, session
+	uint8_t opened, hup;  // pty: a slave has been given out; the last one is closed
+	char *iq;             // input the slave's socket had no room for
+	size_t iqn, iqcap;
+	char eq[512];         // pty: echo that found the output queue full
+	size_t eqn;
 };
 static struct tty ttys[NTTY] = {{.guest_fd = -1, .ui_fd = -1, .master = -1, .rows = 24, .cols = 80}};
 static pthread_mutex_t tlock = PTHREAD_MUTEX_INITIALIZER;  // all ttys' line state
@@ -83,8 +90,17 @@ int lxk_tty_create(int *guest_fd) {
 	return sv[1];
 }
 
+// Echo goes through the slave's end, to keep its place in the slave's output. It must not wait for room there: the
+// caller is the thread that makes the room (^C while a program floods the terminal).
 static void echo(struct tty *T, const char *s, size_t n) {
-	if (n) (void)!write(T->guest_fd, s, n);
+	if (!n || T->hup) return;
+	ssize_t k = T->eqn ? 0 : send(T->guest_fd, s, n, LX_SEND_NOW);
+	if (T == con || k == (ssize_t)n) return;
+	if (k < 0) k = 0;
+	n -= (size_t)k;
+	if (n > sizeof T->eq - T->eqn) n = sizeof T->eq - T->eqn;  // the rest is lost, as on Linux
+	memcpy(T->eq + T->eqn, s + k, n);
+	T->eqn += n;
 }
 
 static void echo_char(struct tty *T, uint8_t c) {
@@ -96,8 +112,39 @@ static void echo_char(struct tty *T, uint8_t c) {
 	else echo(T, (const char *)&c, 1);
 }
 
-static void push(struct tty *T, const char *s, size_t n) {
-	if (n) (void)!write(T->ui_fd, s, n);
+#define IQ_STOP 4096  // with that much input waiting the pump reads no more from the master: its writer waits, as on Linux
+
+static void input_flush(struct tty *T) {  // what waits, as far as there is room now. Caller holds tlock
+	ssize_t k = T->iqn ? send(T->ui_fd, T->iq, T->iqn, LX_SEND_NOW) : 0;
+	if (k > 0) T->iqn -= (size_t)k, memmove(T->iq, T->iq + k, T->iqn);
+}
+static void con_flush(void) {  // the console has no pump
+	pthread_mutex_lock(&tlock);
+	input_flush(con);
+	int more = con->iqn != 0;
+	pthread_mutex_unlock(&tlock);
+	if (more) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20000000), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ con_flush(); });
+}
+static void push(struct tty *T, const char *s, size_t n) {  // input for the slave; never waits. Caller holds tlock
+	if (!n || T->hup) return;
+	ssize_t k = T->iqn ? 0 : send(T->ui_fd, s, n, LX_SEND_NOW);
+	if (k == (ssize_t)n) return;
+	if (k > 0) s += k, n -= (size_t)k;
+	if (T->iqn + n > T->iqcap) {
+		size_t cap = T->iqn + n + 8192;
+		char *q = cap > 4 << 20 ? NULL : realloc(T->iq, cap);  // that much only from a paste into the console: it is cut
+		if (!q) return;
+		T->iq = q, T->iqcap = cap;
+	}
+	int first = !T->iqn;
+	memcpy(T->iq + T->iqn, s, n);
+	T->iqn += n;
+	if (T == con && first) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20000000), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ con_flush(); });
+}
+static void input_drop(struct tty *T) {  // TCIFLUSH: all that has not been read. Caller holds tlock
+	char b[4096];
+	T->n = T->iqn = 0;
+	while (T->guest_fd >= 0 && recv(T->guest_fd, b, sizeof b, MSG_DONTWAIT) > 0) {}
 }
 
 static void erase_one(struct tty *T) {
@@ -185,30 +232,50 @@ void lx_tty_set_pgrp(int pid) { con->pgrp = con->sid = pid; }
 // ---- ptys (server side). Data path of pty `id`:
 //   master writes -> master socket -> pump -> tty_input (line discipline) -> ui_fd -> slave reads guest_fd
 //   slave writes guest_fd -> ui_fd -> pump -> tty_output (OPOST) -> master socket -> master reads
+// Neither direction waits for the other: a master that does not read still gets its ^C through, a slave that does not
+// read still has its output shown.
 static void *pump(void *arg) {
 	struct tty *T = arg;
 	static char b[NTTY][4096], o[NTTY][8192];  // per pty: one pump each
 	const int id = (int)(T - ttys);
-	struct pollfd p[2] = {{.fd = T->master, .events = POLLIN}, {.fd = T->ui_fd, .events = POLLIN}};
-	for (;;) {
-		if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-		if (p[0].revents) {
-			ssize_t k = read(T->master, b[id], sizeof b[id]);
-			if (k <= 0) break;  // the master is closed: hang up
-			tty_input(T, b[id], (size_t)k);
+	struct pollfd p[2] = {{.fd = T->master}, {.fd = T->ui_fd}};
+	size_t on = 0, oo = 0;  // o: output on its way to the master
+	for (int ended = 0;;) {
+		pthread_mutex_lock(&tlock);
+		input_flush(T);
+		size_t waiting = T->iqn;
+		if (T->eqn && !on) on = tty_output(T, T->eq, T->eqn, o[id], sizeof o[id]), T->eqn = 0;
+		pthread_mutex_unlock(&tlock);
+		while (oo < on) {
+			ssize_t d = send(T->master, o[id] + oo, on - oo, LX_SEND_NOW);
+			if (d > 0) { oo += (size_t)d; continue; }
+			if (d < 0 && errno == EINTR) continue;
+			if (d < 0 && errno != EAGAIN) oo = on;  // the master is closed: its read below says so
+			break;
 		}
-		if (p[1].revents) {
-			ssize_t k = read(T->ui_fd, b[id], sizeof b[id]);
-			if (k <= 0) break;
-			pthread_mutex_lock(&tlock);
-			size_t n = tty_output(T, b[id], (size_t)k, o[id], sizeof o[id]);
-			pthread_mutex_unlock(&tlock);
-			for (size_t w = 0; w < n;) {
-				ssize_t d = write(T->master, o[id] + w, n - w);
-				if (d < 0 && errno == EINTR) continue;
-				if (d <= 0) { w = n; break; }
-				w += (size_t)d;
-			}
+		if (oo == on) on = oo = 0;
+		int listen = waiting < IQ_STOP;
+		p[0].events = (short)((listen ? POLLIN : 0) | (on ? POLLOUT : 0));
+		p[1].events = (short)((on ? 0 : POLLIN) | (waiting ? POLLOUT : 0));
+		int n = poll(p, 2, listen ? -1 : 250);
+		if (n < 0) { if (errno == EINTR) continue; break; }
+		if (!listen && lx_sock_shut(T->master) & 1) break;  // closed while its input waits
+		if (listen && p[0].revents) {
+			ssize_t k = recv(T->master, b[id], sizeof b[id], MSG_DONTWAIT);
+			if (!k || (k < 0 && errno != EAGAIN && errno != EINTR)) break;  // the master is closed: hang up
+			if (k > 0) tty_input(T, b[id], (size_t)k);
+		}
+		if (!on && !ended && p[1].revents & ~POLLOUT) {
+			ssize_t k = recv(T->ui_fd, b[id], sizeof b[id], MSG_DONTWAIT);
+			if (k > 0) {
+				pthread_mutex_lock(&tlock);
+				on = tty_output(T, b[id], (size_t)k, o[id], sizeof o[id]);
+				pthread_mutex_unlock(&tlock);
+			} else if (!k) {  // T->hup, and all output is read: the master gets it, then EIO (fs.c)
+				ended = 1;
+				p[1].fd = -1;
+				shutdown(T->master, SHUT_WR);
+			} else if (errno != EAGAIN && errno != EINTR) break;
 		}
 	}
 	if (lxk_cfg->strace) LOG("[lxk] pty %d: hangup (sid %d pgrp %d)", id, T->sid, T->pgrp);
@@ -219,17 +286,47 @@ static void *pump(void *arg) {
 	close(T->master); close(T->ui_fd); close(T->guest_fd);
 	T->master = T->ui_fd = T->guest_fd = -1;
 	T->pgrp = T->sid = 0;
+	free(T->iq);
+	T->iq = NULL, T->iqn = T->iqcap = T->eqn = 0;
 	T->used = 0;
 	pthread_mutex_unlock(&tlock);
 	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }  // SIGHUP, SIGCONT
 	return NULL;
 }
 
+// ---- the last slave's end ----
+// Linux tells the master when no slave is open any more. Slaves are copies of guest_fd in any number of processes;
+// whether there is one but the server's own shows in that one's status (PROC_FP_SHARED: the open file has more than
+// one reference, messages on their way included). The server looks shortly after a process closed a slave or ended,
+// and some times more, as a guest's host process may take a while to go. The delay lets one be closed and opened again.
+// shortcut: a pty that has been hung up so stays it: opening its slave again fails with EIO (Linux: goes on)
+int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
+static int slaves(const struct tty *T) {
+	uint32_t b[198];  // struct socket_fdinfo: fi_openflags, fi_status, ...
+	return proc_pidfdinfo(getpid(), T->guest_fd, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b || b[1] & 1;
+}
+static void look(void) {
+	pthread_mutex_lock(&tlock);
+	for (int i = 1; i < NTTY; i++) {
+		struct tty *T = &ttys[i];
+		if (!T->used || !T->opened || T->hup || T->guest_fd < 0 || slaves(T)) continue;
+		T->hup = 1;
+		shutdown(T->guest_fd, SHUT_WR);  // the pump reads on to that end
+	}
+	pthread_mutex_unlock(&tlock);
+}
+void lx_tty_slaves_check(void) {  // server: a process closed a slave, or ended
+	pthread_mutex_lock(&tlock);
+	int any = 0;
+	for (int i = 1; i < NTTY; i++) any |= ttys[i].used && ttys[i].opened && !ttys[i].hup;
+	pthread_mutex_unlock(&tlock);
+	for (int64_t ms = 20; any && ms < 3000; ms *= 5)  // 20, 100, 500, 2500
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * 1000000), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ look(); });
+}
+
 // A session leader exited (server side). Linux (disassociate_ctty): for a pty only SIGHUP + SIGCONT to its
 // foreground group;
-// no vhangup, the pty stays usable (a new session can take it). Master EOF/EIO comes from the last slave close.
-// shortcut: lxk can't see the last slave close (dups live in other processes), so that EIO never comes; readers that
-// wait for it rather than for SIGCHLD hang
+// no vhangup, the pty stays usable (a new session can take it). Master EIO comes from the last slave close.
 void lx_tty_session_exit(int sid) {
 	int pg[NTTY], n = 0;
 	pthread_mutex_lock(&tlock);
@@ -259,9 +356,10 @@ long lx_pty_local(int op, int id, int *fd_out) {
 	if (op == 1) {
 		pthread_mutex_lock(&tlock);
 		int ok = id > 0 && okid(id) && ttys[id].used;
-		int fd = ok ? fcntl(ttys[id].guest_fd, F_DUPFD_CLOEXEC, 3) : -1;
+		int hup = ok && ttys[id].hup, fd = ok && !hup ? fcntl(ttys[id].guest_fd, F_DUPFD_CLOEXEC, 3) : -1;
+		if (fd >= 0) ttys[id].opened = 1;
 		pthread_mutex_unlock(&tlock);
-		if (!ok) return -6;  // ENXIO
+		if (!ok || hup) return hup ? -5 : -6;  // EIO, ENXIO
 		*fd_out = fd;
 		return fd < 0 ? lx_err(errno) : 0;
 	}
@@ -280,6 +378,7 @@ long lx_pty_local(int op, int id, int *fd_out) {
 	struct tty *T = &ttys[got];
 	defaults(T);
 	T->used = 1;
+	T->opened = T->hup = 0;
 	T->guest_fd = sv[0]; T->ui_fd = sv[1]; T->master = mv[1];
 	T->pgrp = T->sid = 0;
 	pthread_mutex_unlock(&tlock);
@@ -355,7 +454,8 @@ long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
 	case 0x5401: case 0x5402: case 0x5403: case 0x5404: return lk_tty(id, req, arg, sizeof(struct ltermios));
 	case 0x5413: case 0x5414: return lk_tty(id, req, arg, 8);
 	case 0x540f: case 0x5410: case 0x5429: return lk_tty(id, req, arg, 4);
-	case 0x540b: case 0x5409: case 0x540a: case 0x540e: case 0x5422: { int32_t v = 0; return lk_tty(id, req, &v, 0); }
+	case 0x540b: { int32_t v = (int32_t)(intptr_t)arg; return v < 0 || v > 2 ? -22 : lk_tty(id, req, &v, 4); }
+	case 0x5409: case 0x540a: case 0x540e: case 0x5422: { int32_t v = 0; return lk_tty(id, req, &v, 0); }
 	}
 	return -25;  // ENOTTY
 }
@@ -368,7 +468,7 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 	case 0x5402: case 0x5403: case 0x5404:                       // TCSETS, TCSETSW, TCSETSF
 		pthread_mutex_lock(&tlock);
 		memcpy(&T->t, arg, sizeof T->t);
-		if (req == 0x5404) T->n = 0;
+		if (req == 0x5404) input_drop(T);
 		pthread_mutex_unlock(&tlock);
 		return 0;
 	case 0x5413: {  // TIOCGWINSZ
@@ -396,7 +496,11 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 		if (id > 0 && caller > 0) T->pgrp = T->sid = caller;
 		return 0;
 	case 0x5422: return 0;  // TIOCNOTTY
-	case 0x540b: pthread_mutex_lock(&tlock); T->n = 0; pthread_mutex_unlock(&tlock); return 0;  // TCFLSH
+	case 0x540b:  // TCFLSH: TCIFLUSH, TCOFLUSH, TCIOFLUSH. shortcut: output is not dropped
+		pthread_mutex_lock(&tlock);
+		if (*(int32_t *)arg != 1) input_drop(T);
+		pthread_mutex_unlock(&tlock);
+		return 0;
 	case 0x5409: case 0x540a: return 0;                // TCSBRK, TCXONC
 	}
 	return -25;

@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
 		CHECK(setuid(1000) == 0 && geteuid() == 1000 && setuid(100) == 0);  // saved id lets it switch back
 		return 0;
 	}
+	alarm(50);
 	CHECK(getuid() == 0 && geteuid() == 0);
 	// a set-user-ID copy owned by 100:101
 	const char *cp = "/tmp/creds-suid";
@@ -58,7 +59,7 @@ int main(int argc, char **argv) {
 	snprintf(a.sun_path, sizeof a.sun_path, "/tmp/creds-%d.sock", getpid());
 	unlink(a.sun_path);
 	int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-	CHECK(ls >= 0 && !bind(ls, (struct sockaddr *)&a, sizeof a) && !listen(ls, 1));
+	CHECK(ls >= 0 && !bind(ls, (struct sockaddr *)&a, sizeof a) && !listen(ls, 1) && !chmod(a.sun_path, 0666));  // others may connect
 	if (!(p = fork())) {
 		if (setresgid(1001, 1001, 1001) || setresuid(1000, 1000, 1000)) _exit(10);
 		int c = socket(AF_UNIX, SOCK_STREAM, 0);

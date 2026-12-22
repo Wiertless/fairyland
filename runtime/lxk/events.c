@@ -68,7 +68,7 @@ short lx_poll_fix(int h, int kind, short events, short re) {
 		lx_dgram_reset(h);
 		return (short)(re & ~(POLLIN | POLLERR));
 	}
-	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM) return re;  // pipes and ttys: as they are
+	if (kind < 0 || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM) return re;  // pipes and a pty's master: as they are
 	int shut = lx_sock_shut(h);
 	if (shut != 3) re = (short)(re & ~POLLHUP);
 	if (shut & 1) re |= (short)(events & (POLLIN | 0x2000 /* POLLRDHUP */));
@@ -86,8 +86,8 @@ short lx_poll_fix(int h, int kind, short events, short re) {
 // the file: when the registered fd closes and a dup stays open, it moves to a private copy of the descriptor.
 // shortcut: other processes holding the file (fork) do not keep it.
 // Own lock: fd.c calls lx_epoll_closed with its lock held.
-static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan, kind; uint64_t data; } *regs;  // kind: lx_file.tty
-_Static_assert(LX_DEV_MQ + 5 < 256, "reg.kind");
+static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan; int8_t kind; uint64_t data; } *regs;  // kind: lx_file.tty
+_Static_assert(LX_DEV_MQ + 5 < 128, "reg.kind");
 static int nregs, capregs;
 static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
 #define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
@@ -212,7 +212,7 @@ static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev)
 		uint8_t flt = (uint8_t)((RD(want) ? 1 : 0) | (want & EPOLLOUT ? 2 : 0));
 		if (nest) flt = 1;  // never writable (and kqueue refuses to watch one for that)
 		if (!flt) flt = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY ? 2 : 1;
-		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, (uint8_t)lx_fd_tty(fdg), ev->data};
+		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, (int8_t)lx_fd_tty(fdg), ev->data};
 		if ((rc = filters(&nr_, 1))) { filters(&nr_, 0); if (g) *g = regs[--nregs]; }
 		else if (g) *g = nr_;
 		else regs[nregs++] = nr_;
@@ -234,8 +234,9 @@ static uint32_t ep_events(const struct reg *g, const struct kevent *k, int depth
 	if (g->kind == LX_DEV_DGRAM && !k->data && !eof && k->filter == EVFILT_READ && !lx_poll_fix(fd, g->kind, POLLIN, POLLIN)) return 0;
 	// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
 	// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
-	uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
-	if (k->filter == EVFILT_READ)
+	uint32_t hup = sock && g->kind >= 0 && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
+	if (g->kind < 0 && eof) e = (k->filter == EVFILT_READ && k->data > 0 ? EPOLLIN : 0) | EPOLLHUP;  // a pty's master: no slave is open
+	else if (k->filter == EVFILT_READ)
 		e = (!eof || sock || k->data > 0 ? EPOLLIN : 0) |
 		    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && k->fflags ? EPOLLERR : 0) : 0);
 	else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
@@ -281,17 +282,33 @@ static void other_half(uint32_t ep, struct l_epoll_event *out, int m) {
 }
 
 // One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
+// What is left until `end` (monotonic). 0: nothing
+static int left_until(const struct timespec *end, struct timespec *left) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	*left = (struct timespec){end->tv_sec - now.tv_sec, end->tv_nsec - now.tv_nsec};
+	if (left->tv_nsec < 0) left->tv_sec--, left->tv_nsec += 1000000000;
+	if (left->tv_sec < 0) { *left = (struct timespec){0, 0}; return 0; }
+	return 1;
+}
+
 static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
 	struct timespec left, end = {0, 0};
-	if (ts) {
+	struct lx_thread *th = lx_self();
+	if (ts && (th->restarted == 22 || th->restarted == 441)) {  // made again: until the same deadline
+		end = th->deadline;
+		left_until(&end, &left);
+		ts = &left;
+	} else if (ts) {
 		clock_gettime(CLOCK_MONOTONIC, &end);
 		end.tv_sec += ts->tv_sec < 1000000000 ? ts->tv_sec : 1000000000;
 		end.tv_nsec += ts->tv_nsec;
 		if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
+		th->deadline = end;
 	}
 	struct kevent kev[64];
 	int m = 0, rounds = 0;
@@ -347,11 +364,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			// everything that fired was filtered away: go on waiting for what is left of the timeout
 			if (rounds++) usleep(1000);
 			if (ts) {
-				struct timespec now;
-				clock_gettime(CLOCK_MONOTONIC, &now);
-				left = (struct timespec){end.tv_sec - now.tv_sec, end.tv_nsec - now.tv_nsec};
-				if (left.tv_nsec < 0) left.tv_sec--, left.tv_nsec += 1000000000;
-				if (left.tv_sec < 0) break;
+				if (!left_until(&end, &left)) break;
 				ts = &left;
 			}
 			if (lx_signal_deliverable(lx_self()) || atomic_load(&lx_exiting)) return -4;
