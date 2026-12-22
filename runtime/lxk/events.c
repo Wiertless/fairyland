@@ -1009,9 +1009,7 @@ int lx_aio_save(struct lx_aiosave *out, int max) {
 
 // A new process: it keeps what F_GETOWN and F_GETFL show, and watches only the files it owns itself.
 void lx_aio_restore(const struct lx_aiosave *in, int n) {
-	pthread_mutex_lock(&aiolock);
-	if (akq >= 0) close(akq), akq = -1;  // never in a fresh process; a reused one has no thread to lose here
-	pthread_mutex_unlock(&aiolock);
+	// a reused host process keeps the kqueue and its thread: the last guest's knotes went with its fds
 	memset(aios, 0, sizeof aios);
 	for (int i = 0; i < n; i++) {
 		if (lx_fd_host(in[i].fd) < 0 || in[i].id < 1 || in[i].id > NAIO) continue;
