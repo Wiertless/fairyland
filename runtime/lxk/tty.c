@@ -54,6 +54,9 @@ static pthread_mutex_t tlock = PTHREAD_MUTEX_INITIALIZER;  // all ttys' line sta
 // Process side: ^D on an empty line (sent by the server to the reading process) ends one read with 0.
 static _Atomic int eof_pending[NTTY];
 static struct lx_thread *_Atomic reader[NTTY];  // guest thread blocked in read() on that tty
+// TIOCPKT: this process's reads of the pty master lead with a status byte.
+// shortcut: only the process that set it (not its fork children), and only TIOCPKT_DATA, no flush/stop notices
+static _Atomic char packet[NTTY];
 
 static int okid(int id) { return id >= 0 && id < NTTY; }
 
@@ -295,7 +298,15 @@ long lx_pty_local(int op, int id, int *fd_out) {
 
 // ^D on an empty line (via the kernel server, in the reading process): its read() returns 0 once.
 void lx_tty_recycle(void) {
-	for (int i = 0; i < NTTY; i++) { atomic_store(&eof_pending[i], 0); atomic_store(&reader[i], NULL); }
+	for (int i = 0; i < NTTY; i++) { atomic_store(&eof_pending[i], 0); atomic_store(&reader[i], NULL); atomic_store(&packet[i], 0); }
+}
+
+long lx_tty_master_read(int id, int fd, void *buf, size_t n) {
+	int pkt = okid(id) && atomic_load(&packet[id]) && n;
+	ssize_t k = read(fd, (char *)buf + pkt, n - (size_t)pkt);
+	if (k < 0) return lx_err(errno);
+	if (pkt && (k > 0 || n == 1)) *(char *)buf = 0, k++;  // TIOCPKT_DATA
+	return k;
 }
 
 void lx_tty_eof_local(int id) {
@@ -350,6 +361,7 @@ long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
 		int fl = fcntl(fd, F_GETFL);
 		return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK : fl & ~O_NONBLOCK) ? lx_err(errno) : 0;
 	}
+	case 0x5420: if (!master || !okid(id)) break; atomic_store(&packet[id], *(int32_t *)arg != 0); return 0;  // TIOCPKT
 	case 0x80045430: if (!master) break; *(int32_t *)arg = id - 1; return 0;  // TIOCGPTN
 	case 0x40045431: if (!master) break; return 0;                           // TIOCSPTLCK: never locked
 	case 0x5401: case 0x5402: case 0x5403: case 0x5404: return lk_tty(id, req, arg, sizeof(struct ltermios));
