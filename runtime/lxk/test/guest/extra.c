@@ -26,6 +26,14 @@ int main(void) {
 	CHECK(syscall(SYS_copy_file_range, m, &off, m2, NULL, 5, 0) == 5 && off == 11);
 	char b[8] = {0};
 	CHECK(pread(m2, b, 5, 0) == 5 && !strcmp(b, "world"));
+	// not from directories, into pipes or onto itself
+	int dfd = open("/", O_RDONLY), pp[2];
+	long to = 3;
+	CHECK(syscall(SYS_copy_file_range, dfd, NULL, m2, NULL, 5, 0) == -1 && errno == EISDIR && !pipe(pp));
+	CHECK(syscall(SYS_copy_file_range, m, NULL, pp[1], NULL, 5, 0) == -1 && errno == EINVAL);
+	off = 0;
+	CHECK(syscall(SYS_copy_file_range, m, &off, m, &to, 5, 0) == -1 && errno == EINVAL && off == 0);
+	close(dfd), close(pp[0]), close(pp[1]);
 	off = 0;
 	CHECK(sendfile(m2, m, &off, 5) == 5 && off == 5);
 

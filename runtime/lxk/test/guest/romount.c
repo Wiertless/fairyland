@@ -52,6 +52,10 @@ int main(void) {
 		if (ws) fails++, printf("child %d: %#x\n", how, ws);
 	}
 	IS(mount("none", dir, "tmpfs", MS_REMOUNT, NULL), 0);
+	// a mount point is busy, and nothing is renamed or linked into another mount
+	char out[64];
+	snprintf(out, sizeof out, "%s.out", dir);
+	IS(rmdir(dir), EBUSY); IS(rename("f", out), EXDEV); IS(link("f", out), EXDEV); IS(rename("f", "g"), 0); IS(rename("g", "f"), 0);
 	IS(mkdir("new", 0755), 0); IS(unlink("f"), 0); IS(rmdir("new"), 0); IS(rmdir("d"), 0);
 	for (int f = 3; f < 20; f++) close(f);
 	IS(chdir("/"), 0); IS(umount(dir), 0); IS(rmdir(dir), 0);

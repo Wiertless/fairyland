@@ -65,6 +65,7 @@ int main(void) {
 	IS(openat(dp, "x", O_CREAT | O_WRONLY, 0644), 0); IS(unlinkat(dp, "x", 0), 0); IS(fchdir(dp), 0);
 	IS(mkfifo("ff", 0600), 0); IS(open("ff", O_PATH), 0);  // does not wait for a writer
 	IS(open("ff", O_WRONLY | O_NONBLOCK), ENXIO); IS(unlink("ff"), 0);
+	IS(mknod("so", S_IFSOCK | 0600, 0), 0); IS(lstat("so", &l), 0); TRUE(S_ISSOCK(l.st_mode)); IS(open("so", O_RDWR), ENXIO); IS(unlink("so"), 0);
 	snprintf(name, sizeof name, "/proc/self/fd/%d", p);
 	int again = open(name, O_RDWR);
 	TRUE(again >= 0 && pread(again, buf, 1, 1 << 20) == 1 && buf[0] == 1);

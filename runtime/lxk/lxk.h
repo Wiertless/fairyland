@@ -641,6 +641,7 @@ void lx_mnt_client_refresh(void);
 int lx_mnt_stat(const char *guest_path, struct stat *st);
 extern _Atomic int lx_ro_mounts;  // how many mounts are read-only: known in every process (K_ROMNT), so that none costs nothing
 int lx_mnt_readonly(const char *guest_path);
+int lx_mnt_id(const char *guest_path, int *top);  // of the mount the path is on; top: is it a mount point?
 void lx_kproc_ro_mounts(int n);  // server: tells every process
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);

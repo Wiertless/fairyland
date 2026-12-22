@@ -201,16 +201,29 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 285:  // copy_file_range(in, *off_in, out, *off_out, len, flags)
+	case 285: {  // copy_file_range(in, *off_in, out, *off_out, len, flags): between regular files only
+		struct stat s, d;
+		int in = H(0), out = H(2), fi, fo;
+		if (in < 0 || out < 0) return -9;
 		if (A(5)) return -22;
+		if (fstat(in, &s) || fstat(out, &d) || (fi = fcntl(in, F_GETFL)) < 0 || (fo = fcntl(out, F_GETFL)) < 0) return lx_err(errno);
+		if (S_ISDIR(s.st_mode) || S_ISDIR(d.st_mode)) return -21;
+		if (!S_ISREG(s.st_mode) || !S_ISREG(d.st_mode)) return -22;
+		if ((fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fi | fo) & O_EVTONLY || fo & O_APPEND) return -9;
+		int64_t pi = A(1) ? *(int64_t *)A(1) : lseek(in, 0, SEEK_CUR), po = A(3) ? *(int64_t *)A(3) : lseek(out, 0, SEEK_CUR), end;
+		if (pi < 0 || po < 0) return -22;
+		if (A(4) > INT64_MAX || __builtin_add_overflow(pi, (int64_t)A(4), &end) || __builtin_add_overflow(po, (int64_t)A(4), &end)) return -75;
+		if (s.st_dev == d.st_dev && s.st_ino == d.st_ino && pi < po + (int64_t)A(4) && po < pi + (int64_t)A(4)) return -22;  // overlap
+		if (po >= 1ll << 44) return -27;  // ext4's largest file
 		return copy_range((int)A(0), (uint64_t *)A(1), (int)A(2), (uint64_t *)A(3), A(4));
+	}
 	case 47: {  // fallocate(fd, mode, off, len): 0 grows the file, KEEP_SIZE (1) only reserves, PUNCH_HOLE (2) zeroes
 		int64_t off = (int64_t)A(2), len = (int64_t)A(3), end;
 		struct stat st;
 		if (H(0) < 0) return -9;
 		if (off < 0 || len <= 0) return -22;
 		if (A(1) != 0 && A(1) != 1 && A(1) != 3) return -95;
-		if (__builtin_add_overflow(off, len, &end)) return -27;
+		if (__builtin_add_overflow(off, len, &end) || end > 1ll << 44) return -27;  // ext4's largest file
 		if ((fcntl(H(0), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
 		if (fstat(H(0), &st)) return lx_err(errno);
 		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -29 : -19;

@@ -864,6 +864,13 @@ int lx_mnt_readonly(const char *g) {
 	return find_mnt_for(g, &m) && m.flags & LX_MS_RDONLY;
 }
 
+int lx_mnt_id(const char *g, int *top) {
+	struct mnt m;
+	if (!g || !find_mnt_for(g, &m)) return 0;
+	if (top) *top = !strcmp(m.target, g);
+	return m.id;
+}
+
 int lx_mnt_statfs(const char *g, uint64_t *o) {
 	struct mnt m;
 	if (!g || !find_mnt_for(g, &m)) return 0;

@@ -12,7 +12,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -215,7 +217,9 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 	if (lx_fd_tty(g) == LX_DEV_PROCDIR) return lx_proc_getdents(h, buf, cap);
 	DIR *dir = lx_files[g].dir;
 	if (!dir) {
+		struct stat st;
 		if (lx_fd_is_path(h)) return -9;
+		if (!fstat(h, &st) && S_ISDIR(st.st_mode) && !st.st_nlink) return -2;  // removed
 		int d = dup(h);
 		if (d < 0 || !(dir = fdopendir(d))) { if (d >= 0) close(d); return lx_err(errno); }
 		lx_files[g].dir = dir;
@@ -263,7 +267,14 @@ static long open_check(const char *hp, long fl) {
 	// O_EXCL, a symlink (ELOOP), writing to a directory (EISDIR): the host's errors come first
 	if ((creat && (fl & 0200)) || S_ISLNK(st.st_mode) || (S_ISDIR(st.st_mode) ? want & 2 : fl & 040000)) return 0;
 	lx_meta_apply(&st, -1, hp, nofollow);
+	if (fl & 01000000 && st.st_uid != lx_cred.u[3]) return -1;  // O_NOATIME: the owner's (it does nothing here)
 	return lx_may(&st, want);
+}
+
+// rename and link do not cross mounts, though here they all are one disk
+static int cross_mount(const char *hp, const char *hp2) {
+	int a = lx_mnt_id(lx_guest_of_host(hp), NULL), b = lx_mnt_id(lx_guest_of_host(hp2), NULL);
+	return a && b && a != b;
 }
 
 static int open_file(const char *hp, long fl, mode_t mode) {  // -> host fd, or -1 with errno
@@ -295,6 +306,17 @@ static long make_node(const char *hp, long mode, int isdir, int (*make)(const ch
 }
 static int make_dir(const char *hp, mode_t mode, const char *arg) { return mkdir(hp, mode); }
 static int make_fifo(const char *hp, mode_t mode, const char *arg) { return mkfifo(hp, mode & 0777); }
+static int make_sock(const char *hp, mode_t mode, const char *arg) {  // Darwin's mknod does not make any
+	union { struct sockaddr_un un; uint8_t room[256]; } a = {.un.sun_family = AF_UNIX};
+	size_t n = strlen(hp), at = offsetof(struct sockaddr_un, sun_path);
+	if (at + n + 1 > 255) return errno = ENAMETOOLONG, -1;
+	memcpy(a.room + at, hp, n + 1);
+	a.un.sun_len = (unsigned char)(at + n + 1);
+	int s = socket(AF_UNIX, SOCK_STREAM, 0), r = s < 0 ? -1 : bind(s, (struct sockaddr *)&a, a.un.sun_len), e = errno;
+	if (s >= 0) close(s);
+	if (!r) chmod(hp, mode & 0777);
+	return errno = e, r;
+}
 static int make_link(const char *hp, mode_t mode, const char *arg) { return symlink(arg, hp); }
 static int make_file(const char *hp, mode_t mode, const char *arg) {
 	int fd = open(hp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode & 0777);
@@ -447,7 +469,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (lx_files[g].host >= 0) { if (A(2) & 4) lx_files[g].cloexec = 1; else lx_fd_close((int)g); }
 		return 0;
 	}
-	case 32: RET(flock(H(0), (int)A(1)));
+	case 32: {  // LOCK_SH 1, EX 2, NB 4, UN 8, as Darwin's
+		int op = (int)A(1) & ~4, h = H(0);
+		if (op != 1 && op != 2 && op != 8) return -22;
+		RET(flock(h, (int)A(1)));
+	}
 	case 71: {  // sendfile(out, in, offset*, count): copy through a buffer (Darwin sendfile only does file -> socket)
 		int out = H(0), in = H(1);
 		// as Linux: a tty is no sendfile source (EINVAL; callers fall back to read/write). Reading the tty's host
@@ -681,12 +707,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 51: {  // chroot: root only (sshd's privilege separation, start-stop-daemon --chroot)
 		struct stat st;
-		if (!lx_capable(CAP_SYS_CHROOT)) return -1;
 		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;
+		long e = lx_may_path(hp, 1);
+		if (e) return e;
 		const char *g = lx_guest_of_host(hp);
-		if (!g) return -1;
+		if (!g || !lx_capable(CAP_SYS_CHROOT)) return -1;
 		lx_fs_set_jail(strcmp(g, "/") ? g : "");
 		return 0;
 	}
@@ -725,6 +752,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (g) {
 				long cv = lx_cg_rmdir(g);
 				if (cv != 1) return cv;
+				int top = 0;
+				lx_mnt_id(g, &top);
+				if (top) return -16;
 			}
 			RET(rmdir(hp));
 		}
@@ -746,7 +776,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		{
 			struct stat st;  // only a directory can be "name/"
 			if (S(3)[strlen(S(3)) - 1] == '/' && !lstat(hp, &st) && !S_ISDIR(st.st_mode)) return -20;
-			long e = lx_may_change(-1, hp);
+			long e = cross_mount(hp, hp2) ? -18 : lx_may_change(-1, hp);
 			if (e || (e = lx_may_change(-1, hp2)) || (e = lx_may_rename(hp, hp2, nr == 276 && A(4) == 2))) return e;
 		}
 		if (nr == 276 && A(4)) {
@@ -756,7 +786,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 36: if (!*S(0)) return -2; if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
 	case 37: if (A(4) & ~0x400ull) return -22;  // AT_SYMLINK_FOLLOW. shortcut: no AT_EMPTY_PATH
 		if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
-		{ long e = lx_may_change(-1, hp2); if (e || (e = lx_may_link(hp)) || (e = lx_may_create(hp2))) return e; }
+		{ long e = cross_mount(hp, hp2) ? -18 : lx_may_change(-1, hp2); if (e || (e = lx_may_link(hp)) || (e = lx_may_create(hp2))) return e; }
 		RET(linkat(AT_FDCWD, hp, AT_FDCWD, hp2, 0));  // link() would have the host follow a symlink
 	case 53:
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
@@ -790,7 +820,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		if (S_ISFIFO(mode)) return make_node(hp, mode & 07777, 0, make_fifo, NULL);
 		if (S_ISREG(mode) || !(mode & S_IFMT)) return make_node(hp, mode & 07777, 0, make_file, NULL);
-		return -1;
+		if (S_ISSOCK(mode)) return make_node(hp, mode & 07777, 0, make_sock, NULL);
+		return S_ISCHR(mode) || S_ISBLK(mode) || S_ISDIR(mode) ? -1 : -22;
 	}
 	case 88: {  // utimensat; Linux UTIME_NOW/OMIT ((1<<30)-1/-2) -> Darwin's; NULL path = the fd itself (futimens)
 		struct timespec ts[2], *tp = NULL;
