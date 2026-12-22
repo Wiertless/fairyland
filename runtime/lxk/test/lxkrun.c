@@ -16,6 +16,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <dlfcn.h>
+#include <time.h>
 
 extern char **environ;
 static char self[1024];
@@ -71,6 +72,231 @@ static void *reader(void *p) {
 	return NULL;
 }
 
+// Screenshots and input for the Phosh suite (test/phosh.sh), root process only.
+//   LXKRUN_SIZE=WxH        display mode (default 1920x1080)
+//   LXKRUN_SHOTS=DIR       latest.png every LXKRUN_SHOT_EVERY seconds (default 10) and final.png at the end
+//   LXKRUN_INPUT=FILE      input script, followed as it grows. One command a line; coordinates are display pixels:
+//       at N | sleep N                         seconds since start | from now
+//       tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 [MS]     touchscreen
+//       type TEXT | key [ctrl+|alt+|shift+|super+]NAME     US keyboard
+//       shot PATH                              the latest frame as PNG
+static struct { pthread_mutex_t m; int fd; uint32_t w, h, pitch, offset; long n; } shot = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, 0};
+
+static void shot_keep(int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t offset) {
+	pthread_mutex_lock(&shot.m);  // held while a shot is read: the flip's reply waits, the buffer is not redrawn
+	if (shot.fd >= 0) close(shot.fd);
+	shot.fd = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+	shot.w = w, shot.h = h, shot.pitch = pitch, shot.offset = offset, shot.n++;
+	pthread_mutex_unlock(&shot.m);
+}
+
+// PNG: rows filtered "Up", one fixed-Huffman deflate block with runs (distance 1 or 3): flat UI shrinks a lot.
+struct png { uint8_t *p; size_t n; uint32_t bits; int nbits; };
+static void bits(struct png *o, uint32_t v, int n) {  // LSB first
+	o->bits |= v << o->nbits;
+	for (o->nbits += n; o->nbits >= 8; o->nbits -= 8, o->bits >>= 8) o->p[o->n++] = (uint8_t)o->bits;
+}
+static void huff(struct png *o, int sym) {  // literal / length symbol, fixed code, sent MSB first
+	int len = sym < 144 ? 8 : sym < 256 ? 9 : sym < 280 ? 7 : 8;
+	uint32_t c = sym < 144 ? 0x30 + sym : sym < 256 ? 0x190 + sym - 144 : sym < 280 ? sym - 256 : 0xc0 + sym - 280, r = 0;
+	for (int i = 0; i < len; i++) r |= (c >> i & 1) << (len - 1 - i);
+	bits(o, r, len);
+}
+static void be32(struct png *o, uint32_t v) {
+	for (int i = 24; i >= 0; i -= 8) o->p[o->n++] = (uint8_t)(v >> i);
+}
+static void chunk(FILE *f, const char *type, const uint8_t *d, size_t n) {
+	static uint32_t tab[256];
+	if (!tab[1])
+		for (uint32_t i = 0; i < 256; i++) {
+			uint32_t c = i;
+			for (int k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >> 1 : c >> 1;
+			tab[i] = c;
+		}
+	uint32_t crc = ~0u;
+	for (int i = 0; i < 4; i++) crc = tab[(crc ^ (uint8_t)type[i]) & 255] ^ crc >> 8;
+	for (size_t i = 0; i < n; i++) crc = tab[(crc ^ d[i]) & 255] ^ crc >> 8;
+	uint8_t h[8];
+	struct png o = {h, 0, 0, 0};
+	be32(&o, (uint32_t)n);
+	memcpy(h + 4, type, 4);
+	fwrite(h, 1, 8, f);
+	fwrite(d, 1, n, f);
+	o.n = 0;
+	be32(&o, ~crc);
+	fwrite(h, 1, 4, f);
+}
+static void shot_write(const char *path) {
+	pthread_mutex_lock(&shot.m);
+	uint32_t w = shot.w, h = shot.h, pitch = shot.pitch;
+	uint8_t *px = shot.fd >= 0 ? malloc((size_t)pitch * h) : NULL;
+	if (px && pread(shot.fd, px, (size_t)pitch * h, shot.offset) != (ssize_t)((size_t)pitch * h)) free(px), px = NULL;
+	long frame = shot.n;
+	pthread_mutex_unlock(&shot.m);
+	if (!px) { logf_("[lxkrun] shot %s: no frame", path); return; }
+	size_t row = (size_t)w * 3 + 1, raw = row * h;
+	uint8_t *d = malloc(raw);
+	for (uint32_t y = 0; y < h; y++) {
+		d[y * row] = 2;  // Up
+		for (uint32_t x = 0; x < w; x++)
+			for (int c = 0; c < 3; c++) {
+				uint8_t v = px[(size_t)y * pitch + x * 4 + 2 - c];
+				if (y) v = (uint8_t)(v - px[(size_t)(y - 1) * pitch + x * 4 + 2 - c]);
+				d[y * row + 1 + x * 3 + c] = v;
+			}
+	}
+	struct png o = {malloc(raw + raw / 8 + 64), 0, 0, 0};
+	o.p[o.n++] = 0x78, o.p[o.n++] = 0x01;
+	bits(&o, 3, 3);  // last block, fixed codes
+	static const uint16_t base[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+	                                  115, 131, 163, 195, 227, 258};
+	static const uint8_t extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+	for (size_t i = 0; i < raw;) {
+		size_t best = 0;
+		int dist = 1;
+		for (int k = 1; k <= 3; k += 2) {
+			size_t l = 0;
+			if (i >= (size_t)k)
+				while (l < 258 && i + l < raw && d[i + l] == d[i + l - k]) l++;
+			if (l > best) best = l, dist = k;
+		}
+		if (best < 3) { huff(&o, d[i++]); continue; }
+		int c = 28;
+		while (base[c] > best) c--;
+		huff(&o, 257 + c);
+		bits(&o, (uint32_t)(best - base[c]), extra[c]);
+		bits(&o, dist == 1 ? 0 : 8, 5);  // distance code 0 or 2, bit-reversed
+		i += best;
+	}
+	huff(&o, 256);
+	bits(&o, 0, 7);
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < raw; i++) a = (a + d[i]) % 65521, b = (b + a) % 65521;
+	be32(&o, b << 16 | a);
+	FILE *f = fopen(path, "wb");
+	if (f) {
+		uint8_t hdr[13];
+		struct png ih = {hdr, 0, 0, 0};
+		be32(&ih, w), be32(&ih, h);
+		memcpy(hdr + 8, "\x08\x02\0\0\0", 5);
+		fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+		chunk(f, "IHDR", hdr, 13);
+		chunk(f, "IDAT", o.p, o.n);
+		chunk(f, "IEND", hdr, 0);
+		fclose(f);
+		logf_("[lxkrun] shot %s (frame %ld)", path, frame);
+	} else logf_("[lxkrun] shot %s: %s", path, strerror(errno));
+	free(px), free(d), free(o.p);
+}
+
+static void *shooter(void *p) {
+	const char *dir = p, *e = getenv("LXKRUN_SHOT_EVERY");
+	int every = e ? atoi(e) : 10;
+	char path[1100];
+	snprintf(path, sizeof path, "%s/latest.png", dir);
+	for (;;) {
+		sleep(every > 0 ? (unsigned)every : 10);
+		shot_write(path);
+	}
+	return NULL;
+}
+
+static void ev(int dev, int type, int code, int value) { lxk_input_event(dev, type, code, value); }
+static uint32_t disp_w = 1920, disp_h = 1080;
+static void touch_at(int x, int y) {
+	ev(2, 3, 0x35, (int)((long)x * 32767 / (disp_w - 1)));  // ABS_MT_POSITION_X
+	ev(2, 3, 0x36, (int)((long)y * 32767 / (disp_h - 1)));
+}
+static void swipe(int x1, int y1, int x2, int y2, int ms) {
+	static int id;
+	ev(2, 3, 0x2f, 0), ev(2, 3, 0x39, ++id & 0xffff);
+	touch_at(x1, y1);
+	ev(2, 1, 0x14a, 1), ev(2, 0, 0, 0);
+	int steps = ms / 16 > 0 ? ms / 16 : 1;
+	for (int i = 1; i <= steps; i++) {
+		usleep((useconds_t)(ms * 1000 / steps));
+		if (x1 == x2 && y1 == y2) continue;
+		touch_at(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+		ev(2, 0, 0, 0);
+	}
+	ev(2, 3, 0x39, -1), ev(2, 1, 0x14a, 0), ev(2, 0, 0, 0);
+}
+
+static void stroke(int code, int down) { ev(0, 1, code, down), ev(0, 0, 0, 0); }
+static void press(int code, int shift) {
+	if (shift) stroke(42, 1);
+	stroke(code, 1), usleep(10000), stroke(code, 0);
+	if (shift) stroke(42, 0);
+	usleep(20000);
+}
+static void type_text(const char *s) {
+	// keys of a US keyboard by keycode from 2: what they give without and with shift
+	static const char *row[][2] = {{"1234567890-=", "!@#$%^&*()_+"}, {"qwertyuiop[]", "QWERTYUIOP{}"},
+	                               {"asdfghjkl;'`", "ASDFGHJKL:\"~"}, {"\\zxcvbnm,./", "|ZXCVBNM<>?"}};
+	static const int first[] = {2, 16, 30, 43};
+	for (; *s; s++) {
+		if (*s == ' ') { press(57, 0); continue; }
+		for (int r = 0; r < 4; r++)
+			for (int sh = 0; sh < 2; sh++) {
+				const char *k = strchr(row[r][sh], *s);
+				if (k) press(first[r] + (int)(k - row[r][sh]), sh);
+			}
+	}
+}
+static void key(char *name) {
+	static const struct { const char *n; int c; } k[] = {{"Return", 28}, {"Tab", 15}, {"Escape", 1}, {"BackSpace", 14},
+	    {"space", 57}, {"Up", 103}, {"Down", 108}, {"Left", 105}, {"Right", 106}, {"F4", 62}, {"ctrl", 29}, {"alt", 56},
+	    {"shift", 42}, {"super", 125}};
+	int held[8], nh = 0, code = 0;
+	for (char *t = strtok(name, "+"); t; t = strtok(NULL, "+")) {
+		if (code && nh < 8) held[nh++] = code, stroke(code, 1);
+		code = 0;
+		for (size_t i = 0; i < sizeof k / sizeof *k; i++)
+			if (!strcmp(t, k[i].n)) code = k[i].c;
+		if (!code && strlen(t) == 1) {
+			static const char *l = "qwertyuiop\0\0\0\0asdfghjkl\0\0\0\0\0zxcvbnm";
+			for (int i = 0; i < 35; i++)
+				if (l[i] == *t) code = 16 + i;
+		}
+	}
+	if (code) press(code, 0);
+	while (nh) stroke(held[--nh], 0);
+}
+
+static void *injector(void *p) {
+	const char *path = p;
+	struct timespec t0, t;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	FILE *f;
+	while (!(f = fopen(path, "r"))) usleep(100000);
+	char line[1024];
+	size_t n = 0;
+	for (;;) {
+		int c = fgetc(f);
+		if (c == EOF) { clearerr(f); usleep(100000); continue; }
+		if (c != '\n') { if (n < sizeof line - 1) line[n++] = (char)c; continue; }
+		line[n] = 0, n = 0;
+		logf_("[lxkrun] input: %s", line);
+		int x, y, x2, y2, ms = 300;
+		double s;
+		if (sscanf(line, "at %lf", &s) == 1) {
+			for (;;) {
+				clock_gettime(CLOCK_MONOTONIC, &t);
+				if ((double)(t.tv_sec - t0.tv_sec) >= s) break;
+				usleep(100000);
+			}
+		} else if (sscanf(line, "sleep %lf", &s) == 1) usleep((useconds_t)(s * 1e6));
+		else if (sscanf(line, "tap %d %d", &x, &y) == 2) swipe(x, y, x, y, 80);
+		else if (sscanf(line, "hold %d %d %d", &x, &y, &ms) == 3) swipe(x, y, x, y, ms);
+		else if (sscanf(line, "swipe %d %d %d %d %d", &x, &y, &x2, &y2, &ms) >= 4) swipe(x, y, x2, y2, ms);
+		else if (!strncmp(line, "type ", 5)) type_text(line + 5);
+		else if (!strncmp(line, "key ", 4)) key(line + 4);
+		else if (!strncmp(line, "shot ", 5)) shot_write(line + 5);
+		else logf_("[lxkrun] input: unknown command");
+	}
+	return NULL;
+}
+
 // Display: count frames; log the first, every 60th and (up to 30) those whose middle row changed, with a checksum
 // of that row, its centre pixel and the pixel a quarter of the height above it (the test greps these). Also the
 // zero-copy scanout texture the app presents (lx_mtl_scanout_texture): its centre pixel (must equal the file's) and
@@ -78,6 +304,7 @@ static void *reader(void *p) {
 static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
                     uint32_t offset) {
 	(void)cfg;
+	if (getenv("LXKRUN_SHOTS") || getenv("LXKRUN_INPUT")) shot_keep(fd, w, h, pitch, offset);
 	static void *seen[64];
 	static int nseen;
 	void *tex = lx_mtl_scanout_texture(NULL, fd, w, h, pitch, format, offset);
@@ -186,7 +413,17 @@ int main(int argc, char **argv) {
 		pthread_create(&th[1], NULL, typist, NULL);
 	}
 	cfg.jit_mib = getenv("LXK_JIT") ? atoi(getenv("LXK_JIT")) : 0;  // JIT mode: window MiB
+	const char *size = getenv("LXKRUN_SIZE"), *shots = getenv("LXKRUN_SHOTS"), *input = getenv("LXKRUN_INPUT");
+	if (size && sscanf(size, "%ux%u", &disp_w, &disp_h) == 2) lx_drm_set_size(disp_w, disp_h);
+	pthread_t ui_th;
+	if (shots) pthread_create(&ui_th, NULL, shooter, (void *)shots);
+	if (input) pthread_create(&ui_th, NULL, injector, (void *)input);
 	int st = lxk_run(&cfg, argv + 3, envp);
+	if (shots) {
+		char last[1100];
+		snprintf(last, sizeof last, "%s/final.png", shots);
+		shot_write(last);
+	}
 	if (script) { usleep(200000); fflush(stdout); }
 	if (st < 0) fprintf(stderr, "lxkrun: guest status %d\n", st);
 	return st < 0 ? 128 + (st <= -1000 ? -1000 - st : 1) : st;

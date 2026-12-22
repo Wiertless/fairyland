@@ -10,6 +10,7 @@ if [ "$1" = --session ]; then
   gsettings set org.gnome.desktop.screensaver lock-enabled false
   gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
   command -v squeekboard >/dev/null && { sleep 2; exec squeekboard; } &
+  [ -n "$PHOSH_AUTOSTART" ] && sh "$PHOSH_AUTOSTART" &  # the user's (and the CI suite's) own session program
   exec /usr/libexec/phosh
 fi
 mkdir -p /tmp/xdg && chmod 700 /tmp/xdg

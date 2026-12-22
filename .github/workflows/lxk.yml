@@ -1,6 +1,7 @@
 name: lxk
 on:
   push:
+    branches-ignore: [phosh-ci]
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
 jobs:
   rootfs:
