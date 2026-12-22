@@ -28,8 +28,8 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND,
-       K_CHLD, K_PPID, K_ROMNT };  // the last three, like K_SIGNAL and K_TTYEOF, go from the server to a process
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND, K_NICE,
+       K_CHLD, K_PPID, K_ROMNT, K_NICED };  // the last four, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -84,6 +84,7 @@ struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; struct ksig *q; int 
                uint8_t stopped;  // the stop signal it is stopped by, 0: running
                uint8_t stop_report, cont_report;  // for the parent's wait (WUNTRACED, WCONTINUED)
                uint32_t contgen;  // SIGCONTs sent to it (a stop report older than the last is stale)
+               int8_t nice;
                uint8_t xsig;     // signal its parent gets at its exit (SIGCHLD but for some clones)
                int ws;           // zombie: Linux wait status
                uint64_t cpu[2]; };  // zombie: its lx_cpu_total, ns
@@ -150,6 +151,7 @@ static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 		if (p) {
 			memcpy(n.rl, p->rl, sizeof n.rl);  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
+			n.nice = p->nice;
 			memcpy(n.u, p->u, sizeof n.u);
 			memcpy(n.g, p->g, sizeof n.g);
 			n.ngroups = p->ngroups;
@@ -654,6 +656,28 @@ static long srv_rlimit(int caller, int pid, int res, uint64_t *d) {
 	return r;
 }
 
+// setpriority and getpriority: which PRIO_PROCESS 0, PRIO_PGRP 1, PRIO_USER 2. can: the caller has CAP_SYS_NICE
+static long srv_nice(int caller, int which, int who, int set, int nice, int can) {
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller);
+	long r = -3;
+	for (int i = 0; c && i < nprocs; i++) {
+		struct kproc *p = &procs[i];
+		if (p->zombie || !(which == 0 ? p->pid == (who ? who : caller) : which == 1 ? p->pgid == (who ? who : c->pgid) : p->u[0] == (who ? (uint32_t)who : c->u[0]))) continue;
+		if (!set) { if (20 - p->nice > r) r = 20 - p->nice; continue; }
+		uint64_t lim = p->rl[13].cur;  // RLIMIT_NICE
+		if (!can && c->u[1] != p->u[0] && c->u[1] != p->u[1]) { r = -1; continue; }
+		if (!can && nice < p->nice && (uint64_t)(20 - nice) > lim) { r = -13; continue; }
+		p->nice = (int8_t)nice;
+		if (r == -3) r = 0;
+		struct kmsg m = {.type = K_NICED, .a = nice, .b = p->pid};
+		if (p->conn == -1) lx_nice_set(nice);
+		else if (p->conn >= 0 && !p->vfork) ksend(p->conn, &m, -1);
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
 static long srv_prctl(int caller, int op, int arg) {
 	pthread_mutex_lock(&sl);
 	struct kproc *p = find(caller);
@@ -806,6 +830,7 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 		struct lk_pinfo o = {.pid = p->pid, .ppid = p->ppid, .pgid = p->pgid, .sid = p->sid, .starting = p->conn == -2,
 		                     .state = p->zombie ? 'Z' : p->stopped ? 'T' : p->conn == -2 ? 'R' : 0, .start_ns = p->start_ns};
 		memcpy(o.comm, p->comm, sizeof o.comm);
+		o.nice = p->nice;
 		o.ngroups = p->ngroups;
 		memcpy(o.u, p->u, sizeof o.u);
 		memcpy(o.g, p->g, sizeof o.g);
@@ -896,6 +921,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		}
 		pthread_mutex_unlock(&sl);
 		m->b = atomic_load(&lx_ro_mounts);
+		if (p) m->c = p->nice;  // (set in a vfork child before its exec)
 		return p ? 0 : -3;
 	}
 	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
@@ -939,6 +965,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		memcpy(m->d, &opts, sizeof opts);
 		return r;
 	}
+	case K_NICE: return srv_nice(caller, (int)m->a, (int)m->b, m->d[0], (int8_t)m->d[1], m->d[2]);
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
 	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
 	case K_RLIMITS: {
@@ -1159,6 +1186,7 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 		if (m.type == K_PTOFF) { lx_pt_off((int)m.a); continue; }
 		if (m.type == K_PTINTR) { lx_pt_interrupt((int)m.a); continue; }
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c, m.d[0]); continue; }
+		if (m.type == K_NICED) { if (m.b == lx_pid) lx_nice_set((int)m.a); continue; }
 		if (m.type == K_ROMNT) { atomic_store(&lx_ro_mounts, (int)m.a); continue; }
 		if (m.type == K_PPID) {
 			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
@@ -1237,7 +1265,7 @@ void lx_kernel_client_init(int fd, int pid) {
 	pthread_create(&th, &at, reader, (void *)(intptr_t)fd);
 	pthread_attr_destroy(&at);
 	struct kmsg m = {.type = K_HELLO, .a = pid, .b = getpid()};
-	if (request(&m, NULL) >= 0) atomic_store(&lx_ro_mounts, (int)m.b);
+	if (request(&m, NULL) >= 0) atomic_store(&lx_ro_mounts, (int)m.b), lx_nice_set((int)m.c);
 }
 
 // ---- API (local in the server, a round trip elsewhere) ----
@@ -1323,6 +1351,10 @@ long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts) {
 	if (op == LX_PT_GET && !r) return fd >= 0 ? fd : -3;
 	if (fd >= 0) close(fd);
 	return r;
+}
+long lk_nice(int which, int who, int set, int nice) {
+	struct kmsg m = {.type = K_NICE, .a = which, .b = who, .d = {set != 0, (uint8_t)(int8_t)nice, lx_capable(CAP_SYS_NICE)}};
+	return request(&m, NULL);
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }

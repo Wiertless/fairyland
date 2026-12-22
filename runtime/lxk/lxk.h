@@ -347,6 +347,7 @@ long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe
 struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[2]; };  // of a reaped child
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
+long lk_nice(int which, int who, int set, int nice);  // setpriority; get: getpriority (20 - nice)
 long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER
 void lk_uts(char names[2][65]);  // the guest's host and domain name (the server's)
 void lk_uts_set(int which, const char *s, size_t n);  // 0 host, 1 domain; n <= 64
@@ -571,7 +572,7 @@ void lx_fd_fini(void);
 void lx_fd_vfork_copy(struct lx_file *out);  // out: dups of the calling thread's table (a vfork child's own)
 void lx_fd_vfork_drop(struct lx_file *in);   // closes a vfork child's table
 void lx_signal_process(int sig);
-int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it
+int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it, the kernel server knows everyone's
 void lx_nice_set(int v);
 void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reused host process)
 void lx_cpu_limit(void);     // misc.c: the calling process's RLIMIT_CPU is to be enforced
@@ -671,6 +672,7 @@ enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384
 struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
 	int32_t pid, ppid, pgid, sid, starting, state;  // state: 'Z', 'T', 'R', 'S', 0 not known
+	int32_t nice, pad_;
 	uint64_t start_ns, utime_ns, stime_ns, rss;  // start: CLOCK_MONOTONIC; utime..rss: 0 if the host would not say
 	char comm[16];
 	uint32_t len[4];

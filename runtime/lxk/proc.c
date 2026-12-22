@@ -682,9 +682,9 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	for (int k = 0; k < ng; k++) gl += snprintf(groups + gl, sizeof groups - (size_t)gl, "%s%u", k ? " " : "", gv[k]);
 	strcat(groups, " ");
 	if (!strcmp(what, "stat"))
-		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu "
+		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 %d %d %d 0 %llu %llu %llu "
 		           "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, p.threads, start, vsz, rss);
+		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, 20 + i->nice, i->nice, p.threads, start, vsz, rss);
 	else if (!strcmp(what, "status"))
 		fprintf(f, "Name:\t%s\nUmask:\t0022\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
 		           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"

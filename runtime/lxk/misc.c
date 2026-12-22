@@ -364,13 +364,12 @@ void lx_itimer_reset(void) {  // a reused host process: the next guest starts di
 
 // Nice value: the host takes what it can (an app may only raise it); nice_ is what the guest set. Linux keeps it
 // across fork and exec; pre-started host processes don't inherit the host value, so fork carries it (process.c).
-static int nice_, nice_set;
-int lx_nice_get(void) { return nice_set ? nice_ : getpriority(PRIO_PROCESS, 0); }
+static int nice_;
+int lx_nice_get(void) { return nice_; }
 void lx_nice_set(int v) {
 	v = v < -20 ? -20 : v > 19 ? 19 : v;
-	setpriority(PRIO_PROCESS, 0, v);
+	if (v != nice_) setpriority(PRIO_PROCESS, 0, v);
 	nice_ = v;
-	nice_set = 1;
 }
 
 
@@ -616,11 +615,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return n;
 	}
 	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
-		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
-		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
-		if (nr == 141) return 20 - lx_nice_get();
-		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) lx_nice_set((int)r->x[2]);
-		return 0;
+		// (an app may only raise its nice value); the guest sees the value it set
+		int which = (int)a[0], who = (int)a[1], v = (int)a[2];
+		if (which < 0 || which > 2) return -22;
+		if (!which && (!who || lx_find_thread(who))) {  // shortcut: a thread's is its process's
+			if (nr == 141) return 20 - lx_nice_get();
+			who = lx_getpid();
+		}
+		return lk_nice(which, who, nr == 140, v < -20 ? -20 : v > 19 ? 19 : v);
 	}
 	// set*id with Linux's rules (euid 0 stands for CAP_SETUID/CAP_SETGID). Only the ids the guest sees change:
 	// file access stays the app's (shortcut: a dropped process can still open what root could).

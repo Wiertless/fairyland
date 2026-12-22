@@ -154,7 +154,7 @@ static long sys_sched(long nr, struct lx_regs *r) {
 		const uint32_t *at = (const uint32_t *)A(1);
 		if (!at || A(2) || (at[0] && at[0] < 48)) return -22;
 		long e = set_policy(t, (int)at[1], (int)at[5]);
-		if (!e && t && (at[1] == 0 || at[1] == 3)) lx_nice_set((int)at[4]);
+		if (!e && t && (at[1] == 0 || at[1] == 3)) e = lk_nice(0, lx_getpid(), 1, (int)at[4] < -20 ? -20 : (int)at[4] > 19 ? 19 : (int)at[4]);
 		return e;
 	}
 	case 275: {  // getattr(pid, attr, size, flags)

@@ -16,6 +16,8 @@
 #include <sys/timex.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <signal.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -135,6 +137,20 @@ int main(void) {
 	void *head = NULL;
 	size_t len = 0;
 	CHECK(syscall(SYS_get_robust_list, 0, &head, &len) == 0 && len == 24);
+	// the nice value of another process (renice), seen in /proc
+	pid_t kid = fork();
+	if (!kid) { pause(); _exit(0); }
+	char pst[64], line[512];
+	int ni = 99, base = getpriority(PRIO_PROCESS, 0);
+	CHECK(!setpriority(PRIO_PROCESS, (id_t)kid, 19) && getpriority(PRIO_PROCESS, (id_t)kid) == 19 && getpriority(PRIO_PROCESS, 0) == base);
+	snprintf(pst, sizeof pst, "/proc/%d/stat", kid);
+	FILE *f = fopen(pst, "r");
+	CHECK(f && fgets(line, sizeof line, f) && sscanf(strrchr(line, ')'), ") %*c %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %d", &ni) == 1 && ni == 19);
+	fclose(f);
+	kill(kid, 9), waitpid(kid, NULL, 0);
+	errno = 0;
+	CHECK(getpriority(PRIO_PROCESS, (id_t)kid) == -1 && errno == ESRCH);
+	CHECK(setpriority(PRIO_PROCESS, (id_t)kid, 3) == -1 && errno == ESRCH && setpriority(7, 0, 0) == -1 && errno == EINVAL);
 	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
 	puts("syscalls ok");
 	return 0;
