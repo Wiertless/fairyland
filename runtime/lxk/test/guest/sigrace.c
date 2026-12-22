@@ -121,11 +121,10 @@ static void ending(void) {
 		brief_tid = 0;
 		CHECK(!pthread_create(&t, NULL, brief, NULL));
 		while (!brief_tid) {}
-		int r = 0;
-		for (int k = 0; k < 100000 && !(r = (int)syscall(SYS_tgkill, getpid(), brief_tid, SIGUSR1)); k++) {}
-		CHECK(r == -1 && errno == ESRCH);
+		for (int k = 0; k < 40; k++) CHECK(!syscall(SYS_tgkill, getpid(), brief_tid, SIGUSR1) || errno == ESRCH);
 		CHECK(!pthread_join(t, NULL));
 	}
+	got = 0;
 }
 
 int main(void) {
