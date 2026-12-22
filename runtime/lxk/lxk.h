@@ -224,6 +224,9 @@ long lk_getpgid(int pid);
 long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
+#define LX_PIDFD_MAGIC 434
+long lk_pidfd(int pid, int *fd_out);  // a socket that reads EOF once pid is gone, or -ESRCH
+long lx_pidfd_pair(int pid, int sv[2]);  // extra2.c: sv[0] is the pidfd, closing sv[1] marks the exit
 void lk_exit(int pid);
 void lk_setcred(uint32_t euid, uint32_t egid);  // this process's effective ids, for others (SO_PEERCRED, /proc)
 long lk_getcred(int pid);                       // -> euid << 32 | egid, or -3
@@ -397,6 +400,11 @@ const char *lx_guest_of_host(const char *host_path);
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
 long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
+long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
+#define LX_DEV_PIDFD 107     // lx_file.tty of a pidfd; a pidfd received over a socket is a plain fd (see lx_pidfd_pid)
+#define LX_DEV_PIDFD_NB 108  // opened with PIDFD_NONBLOCK
+int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
+int lx_child_exists(int pid);  // process.c: pid is a child of this process that was not reaped yet
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children (reported at exit)

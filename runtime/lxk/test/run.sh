@@ -29,6 +29,7 @@ t '^signals ok$'           /opt/lxtest/signals
 t '^mem ok$'             /opt/lxtest/mem
 t '^signals2 ok$'          /opt/lxtest/signals2
 t '^extra ok$'           /opt/lxtest/extra
+t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm
