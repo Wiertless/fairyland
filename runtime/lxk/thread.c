@@ -1,4 +1,4 @@
-// Threads (clone with CLONE_VM|CLONE_THREAD on a host pthread), futex, thread exit, in-process execve.
+// Threads (clone with CLONE_VM|CLONE_THREAD on a host pthread), futex, thread exit, thread names (execve: exec.c).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -8,10 +8,10 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -23,19 +23,24 @@
 #define CLONE_CHILD_CLEARTID 0x200000
 #define CLONE_CHILD_SETTID 0x1000000
 
-_Atomic int lx_exiting;  // the guest is ending: every thread leaves at its next syscall
+_Atomic int lx_exiting;  // 1: the guest is ending, LX_EXECING: execve; threads leave at their next syscall
 _Atomic int lx_main_leaving;
+static _Atomic int leaving;   // threads past unregister that still touch guest memory (thread_main)
+static _Atomic int last_exit; // exit(2) status of the last thread that called it: the process's, if all exit so
 
 struct lx_thread *lx_self(void) { return pthread_getspecific(LX_IOS_TSD_SLOT); }
 
 // Registry of live threads (for tgkill). Main thread is first.
 static pthread_mutex_t reg = PTHREAD_MUTEX_INITIALIZER;
 static struct lx_thread *threads;
+static pthread_cond_t gone = PTHREAD_COND_INITIALIZER;  // a thread unregistered
 
 void lx_thread_init(struct lx_thread *t) {
 	t->tid = lx_pid;
 	atomic_store(&lx_exiting, 0);
 	atomic_store(&lx_main_leaving, 0);
+	atomic_store(&leaving, 0);
+	atomic_store(&last_exit, 0);
 	pthread_mutex_lock(&reg);
 	threads = t;
 	t->next = NULL;
@@ -56,65 +61,6 @@ struct lx_thread *lx_find_thread(int tid) {
 	while (t && t->tid != tid) t = t->next;
 	pthread_mutex_unlock(&reg);
 	return t;
-}
-
-// Copies a NULL-terminated string vector into one host allocation (execve args live in the old image).
-static char **dupvec(char *const *v) {
-	size_t n = 0, bytes = 0;
-	while (v && v[n]) bytes += strlen(v[n++]) + 1;
-	char **out = malloc(sizeof *out * (n + 1) + bytes), *s = (char *)(out + n + 1);
-	for (size_t i = 0; i < n; i++) { out[i] = s; s = stpcpy(s, v[i]) + 1; }
-	out[n] = NULL;
-	return out;
-}
-
-// execve's checks before the point of no return: path, permission, format. A "#!interp [arg]" script becomes
-// interp [arg] script argv[1..] (Linux drops the script's argv[0]), up to 4 levels deep like Linux.
-static int exec_prepare(char **path, char ***av, char *hp, size_t cap) {
-	for (int depth = 0;; depth++) {
-		int e = lx_path(-100, *path, hp, cap);
-		if (e) return e;
-		struct stat st;  // not access(X_OK): EPERM inside the iOS sandbox. Guest is root: any x bit will do.
-		if (stat(hp, &st)) return (int)lx_err(errno);
-		if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
-		if ((e = lx_conv_maybe(hp))) return e;
-		char head[256] = {0};
-		int fd = open(hp, O_RDONLY | O_CLOEXEC);
-		if (fd < 0) return (int)lx_err(errno);
-		ssize_t k = read(fd, head, sizeof head - 1);
-		close(fd);
-		if (k >= 4 && !memcmp(head, "\x7f" "ELF", 4)) return 0;
-		if (k < 2 || head[0] != '#' || head[1] != '!' || depth == 4) return -8;  // ENOEXEC (ELOOP past 4 on Linux)
-		char *p = head + 2, *nl = strchr(p, '\n');
-		if (!nl) return -8;  // first line longer than we read
-		*nl = 0;
-		while (*p == ' ' || *p == '\t') p++;
-		char *interp = p;
-		while (*p && *p != ' ' && *p != '\t') p++;
-		char *arg = NULL;
-		if (*p) {  // Linux passes the rest of the line (trailing blanks trimmed) as one argument
-			*p++ = 0;
-			while (*p == ' ' || *p == '\t') p++;
-			char *end = p + strlen(p);
-			while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
-			if (*p) arg = p;
-		}
-		if (!*interp) return -8;
-		size_t n = 0;
-		while ((*av)[n]) n++;
-		char **v = malloc(sizeof *v * (n + 3)), **o = v;
-		*o++ = interp;
-		if (arg) *o++ = arg;
-		*o++ = *path;
-		for (size_t i = 1; i < n; i++) *o++ = (*av)[i];
-		*o = NULL;
-		char **nv = dupvec(v);
-		free(v);
-		free(*av);
-		*av = nv;
-		free(*path);
-		*path = strdup(interp);
-	}
 }
 
 int lx_thread_count(void) {
@@ -162,6 +108,7 @@ static void unregister(struct lx_thread *t) {
 	pthread_mutex_lock(&reg);
 	for (struct lx_thread **p = &threads; *p; p = &(*p)->next)
 		if (*p == t) { *p = t->next; break; }
+	pthread_cond_broadcast(&gone);
 	pthread_mutex_unlock(&reg);
 }
 
@@ -325,6 +272,63 @@ static long sys_futex(struct lx_regs *r) {
 	return -38;
 }
 
+// A thread that goes away (exit, execve) while it holds robust futexes: each is marked FUTEX_OWNER_DIED and a
+// waiter woken. head: {next, long futex_offset, pending}; bit 0 of an entry marks a PI futex.
+static void robust_one(uint64_t a, int tid) {
+	if (a & 3 || !(lx_vm_prot(a) > 0 && lx_vm_prot(a) & 2)) return;
+	_Atomic uint32_t *f = (_Atomic uint32_t *)a;
+	uint32_t v = atomic_load(f);
+	while ((v & 0x3fffffff) == (uint32_t)tid)
+		if (atomic_compare_exchange_weak(f, &v, (v & 0x80000000u) | 0x40000000u)) {
+			if (v & 0x80000000u) futex_wake(a, 1, 0, 0, 1);
+			break;
+		}
+}
+
+void lx_robust_release(struct lx_thread *t) {
+	uint64_t head = t->robust;
+	t->robust = 0;
+	if (!head || head & 7 || lx_vm_prot(head) < 0 || lx_vm_prot(head + 16) < 0) return;
+	const uint64_t *h = (const uint64_t *)head;
+	uint64_t off = h[1], pending = h[2] & ~1ull, e = h[0] & ~1ull;
+	for (int n = 0; e && e != head && n < 2048; n++) {
+		if (e & 7 || lx_vm_prot(e) < 0) break;
+		uint64_t next = *(const uint64_t *)e & ~1ull;
+		if (e != pending) robust_one(e + off, t->tid);
+		e = next;
+	}
+	if (pending) robust_one(pending + off, t->tid);
+}
+
+// The thread's end as joiners see it: CLONE_CHILD_CLEARTID (musl's pthread_join waits on it).
+static void clear_tid(struct lx_thread *t) {
+	if (!t->clear_child_tid || !(lx_vm_prot(t->clear_child_tid) > 0 && lx_vm_prot(t->clear_child_tid) & 2)) return;
+	atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
+	futex_wake(t->clear_child_tid, 1, 0, 0, 0);
+}
+
+// ---- thread names: the main thread's is the process's (proc.c), others keep their own ----
+int lx_thread_comm(int tid, char out[16]) {
+	struct lx_thread *m = lx_main_thread;
+	if (tid == m->tid) { snprintf(out, 16, "%s", lx_proc_comm()); return 0; }
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && t->tid != tid) t = t->next;
+	if (t) memcpy(out, t->comm, 16);
+	pthread_mutex_unlock(&reg);
+	return t ? 0 : -3;
+}
+
+int lx_thread_set_comm(int tid, const char *name) {
+	if (tid == lx_main_thread->tid) { lx_proc_set_comm(name); return 0; }
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && t->tid != tid) t = t->next;
+	if (t) snprintf(t->comm, sizeof t->comm, "%.15s", name);
+	pthread_mutex_unlock(&reg);
+	return t ? 0 : -3;
+}
+
 // ---- clone ----
 struct start { struct lx_regs regs; struct lx_thread *thr; };
 
@@ -346,11 +350,9 @@ static void *thread_main(void *p) {
 	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
 	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
-	if (t->clear_child_tid) {
-		atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
-		futex_wake(t->clear_child_tid, 1, 0, 0, 0);
-	}
+	clear_tid(t);
 	free(t);
+	atomic_fetch_sub(&leaving, 1);
 	return NULL;
 }
 
@@ -359,8 +361,9 @@ static long sys_clone(struct lx_regs *r) {
 	// CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}: no namespaces, EPERM as for an unprivileged process. Ignoring them
 	// made bubblewrap believe it had a sandbox and hang (glycin's bwrap probe, gtk3-demo never mapped a window)
 	if (flags & 0x7e020000) return -1;
-	if (!(flags & CLONE_VM)) return lx_fork(r);  // shortcut: fork flags (SETTID, CLEARTID...) are not applied
-	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, newsp);
+	// shortcut: CLONE_PARENT is ignored (the child's parent is the caller), as is CLONE_PIDFD
+	if (!(flags & CLONE_VM)) return lx_fork(r, flags, ptid, ctid);
+	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, newsp, flags & CLONE_PARENT_SETTID ? ptid : 0);
 	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // vfork/posix_spawn: next
 	struct lx_thread *parent = lx_self(), *t = calloc(1, sizeof *t);
 	struct start *s = malloc(sizeof *s);
@@ -370,6 +373,8 @@ static long sys_clone(struct lx_regs *r) {
 	t->tp = flags & CLONE_SETTLS ? tls : parent->tp;
 	t->tid = lk_alloc_pid(1);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
+	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
+	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
 	if (flags & CLONE_PARENT_SETTID) *(int32_t *)ptid = t->tid;
 	if (flags & CLONE_CHILD_SETTID) *(int32_t *)ctid = t->tid;
@@ -386,67 +391,125 @@ static long sys_clone(struct lx_regs *r) {
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	int e = pthread_create(&th, &at, thread_main, s);
-	pthread_attr_destroy(&at);
-	if (e) { free(s); free(t); return -11; }
-	pthread_mutex_lock(&reg);
+	int tid = t->tid;
+	pthread_mutex_lock(&reg);  // registered before it runs: a short thread unregisters and frees t at once
 	t->next = threads->next;  // after main
 	threads->next = t;
 	pthread_mutex_unlock(&reg);
-	return t->tid;
+	int e = pthread_create(&th, &at, thread_main, s);
+	pthread_attr_destroy(&at);
+	if (e) { unregister(t); free(s); free(t); return -11; }
+	return tid;
 }
 
-// Thread exit: CLONE_CHILD_CLEARTID handshake (musl's pthread_join waits on it), then end the host thread.
+// Ends a thread other than the main one: off the guest stack, then thread_main finishes.
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
+	lx_robust_release(t);
+	atomic_fetch_add(&leaving, 1);
 	unregister(t);
-	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main, off the guest stack
+	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main
 }
 
 void lxk_exit_main(int status) __attribute__((noreturn));
 void lxk_set_status(int);
 
+// Brings the main thread to its next lx_check_exiting: futex waiters and blocking host calls wake up, guest code
+// is left (signal.c).
+void lx_kick_main(void) {
+	lx_futex_kick();
+	if (lx_main_thread->host) pthread_kill((pthread_t)lx_main_thread->host, SIGUSR2);
+}
+
 // Ends the whole guest. From the main thread: unwind to lxk_run. From another thread: record the status, make
-// every thread leave at its next syscall (futex waiters are woken), end this one.
-// shortcut: threads spinning in guest code without syscalls keep running until the host process ends.
+// every thread leave (at its next syscall, or out of guest code on a KICK), end this one.
 void lx_exit_group(int status) {
 	struct lx_thread *t = lx_self();
 	if (t->vfork) lx_vfork_exit(t, status);  // a vfork child's exit ends only the child
 	if (t == lx_main_thread) lxk_exit_main(status);
-	if (!atomic_exchange(&lx_exiting, 1)) lxk_set_status(status);  // the first exit_group's status wins, as on Linux
+	int running = 0;
+	if (atomic_compare_exchange_strong(&lx_exiting, &running, 1)) lxk_set_status(status);  // the first wins, as on Linux
 	// Kick the main thread out of blocking calls until it is leaving: one KICK is lost if it lands between the main
 	// thread's last lx_exiting check and its blocking host call (Go's os.Exit on another thread while m0 sleeps
 	// in epoll_pwait: the process never ended and its parent waited forever).
-	while (!atomic_load(&lx_main_leaving)) {
-		lx_futex_kick();
-		if (lx_main_thread->host) pthread_kill((pthread_t)lx_main_thread->host, SIGUSR2);
+	while (atomic_load(&lx_exiting) == 1 && !atomic_load(&lx_main_leaving)) {
+		lx_kick_main();
 		usleep(5000);
 	}
 	thread_exit(t);
 }
 
-// The guest is ending on the main thread (exit_group / exit there, or after another thread's exit_group): make
-// every other thread leave before the caller tears the process down. Linux kills them at once; here a thread that
-// kept running would see its fds closed under it (Go: epoll_pwait EBADF, "netpoll failed") and the process half
-// gone (kernel connection, status already reported). Futex waiters are woken, blocking host calls get KICK (EINTR).
-// shortcut: a thread spinning in guest code without syscalls for > 0.5 s is left running into the teardown.
-void lx_threads_stop(void) {
-	atomic_store(&lx_exiting, 1);
-	for (int i = 0; i < 50 && lx_thread_others(); i++) {
+// Waits until the main thread is the only one (the others saw lx_exiting), rounds of 10 ms at most. Linux kills
+// them at once; here each leaves at a syscall or on a KICK: futex waiters are woken, blocking host calls get EINTR.
+int lx_threads_join(int rounds) {
+	for (int i = 0; lx_thread_others() || atomic_load(&leaving); i++) {
+		if (i == rounds) return -1;
 		lx_futex_kick();
 		pthread_mutex_lock(&reg);  // registered = not past thread_exit's unregister, so its host thread is alive
 		for (struct lx_thread *t = threads; t; t = t->next)
 			if (t != lx_main_thread && t->host) pthread_kill((pthread_t)t->host, SIGUSR2);
 		pthread_mutex_unlock(&reg);
-		usleep(10000);
+		usleep(i < 10 ? 1000 : 10000);
 	}
+	return 0;
 }
 
-// Every syscall checks this first: after exit_group from another thread, threads leave as they come in.
+// The guest is ending on the main thread (exit_group / exit there, or after another thread's exit_group): make
+// every other thread leave before the caller tears the process down. A thread that kept running would see its fds
+// closed under it (Go: epoll_pwait EBADF, "netpoll failed") and the process half gone (kernel connection, status
+// already reported).
+// shortcut: a thread stuck in a host call that a KICK does not end for 0.5 s is left running into the teardown.
+void lx_threads_stop(void) {
+	atomic_store(&lx_exiting, 1);
+	lx_threads_join(60);
+}
+
+// Every syscall checks this first: after exit_group or execve on another thread, threads leave as they come in.
+// (A vfork child is another process to the guest: it goes on until its own exec or exit.)
 void lx_check_exiting(struct lx_thread *t) {
-	if (!atomic_load(&lx_exiting)) return;
-	if (t == lx_main_thread) lxk_exit_main(INT_MIN);  // status already recorded
-	thread_exit(t);
+	int x = atomic_load(&lx_exiting);
+	if (!x || t->vfork) return;
+	if (t != lx_main_thread) thread_exit(t);
+	if (x == LX_EXECING) lx_exec_take(t);
+	lxk_exit_main(INT_MIN);  // status already recorded
+}
+
+// Where a KICK sends a thread it finds in guest code while the guest ends or execs: a loop without syscalls would
+// not get to lx_check_exiting by itself. Runs on the thread's lxk stack.
+void lx_thread_leave(void) {
+	struct lx_thread *t = lx_self();
+	t->in_sys = 1;
+	lx_check_exiting(t);
+	abort();
+}
+
+// exit(2) of the main thread while others go on: only the thread ends. The host thread stays (it carries the
+// process: exit, or another thread's execve) and takes no more signals; the last thread's status is the process's.
+static void main_thread_exit(struct lx_thread *t, int status) __attribute__((noreturn));
+static void main_thread_exit(struct lx_thread *t, int status) {
+	atomic_store(&last_exit, status);
+	if (lx_thread_others()) {
+		lx_robust_release(t);
+		clear_tid(t);
+		t->clear_child_tid = 0;
+		t->blocked = ~0ull;
+		for (;;) {
+			lx_check_exiting(t);
+			pthread_mutex_lock(&reg);
+			int alone = !threads->next;
+			if (!alone) {
+				struct timespec ts;
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_nsec += 20000000;
+				if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+				pthread_cond_timedwait(&gone, &reg, &ts);
+			}
+			pthread_mutex_unlock(&reg);
+			if (alone) break;
+		}
+		lx_check_exiting(t);
+	}
+	lxk_exit_main(atomic_load(&last_exit));
 }
 
 long sys_thread(long nr, struct lx_regs *r, int *handled) {
@@ -457,41 +520,19 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 	case 220: return sys_clone(r);
 	case 178: return t->vfork ? lx_getpid() : t->tid;
 	case 96: t->clear_child_tid = r->x[0]; return t->tid;
+	case 99:  // set_robust_list(head, len)
+		if (r->x[1] != 24) return -22;
+		if (!t->vfork) t->robust = r->x[0];
+		return 0;
 	case 93:
 		if (t->vfork) lx_vfork_exit(t, (int)r->x[0] & 0xff);
-		if (t == lx_main_thread) lxk_exit_main((int)r->x[0] & 0xff);  // shortcut: main-thread exit ends the guest
+		if (t == lx_main_thread) main_thread_exit(t, (int)r->x[0] & 0xff);
+		atomic_store(&last_exit, (int)r->x[0] & 0xff);
 		thread_exit(t);
 	case 94: lx_exit_group((int)r->x[0] & 0xff);
-	case 221: {  // execve in this process: load the new image and jump to it
-		// shortcut: other threads are not killed; with more than one thread the old image is left mapped
-		uint64_t entry, sp;
-		extern char lx_exe_path[];
-		char hp[1200], *path = strdup((const char *)r->x[0]);
-		char **av = dupvec((char *const *)r->x[1]), **ev = dupvec((char *const *)r->x[2]);
-		int e = exec_prepare(&path, &av, hp, sizeof hp);
-		if (!e && t->vfork) {  // vfork child: the new image starts in a fresh process, the parent resumes
-			e = (int)lx_vfork_exec(t, path, av, ev);
-			free(av); free(ev); free(path);
-			return e;
-		}
-		if (!e) {
-			// past the point of no return: the old image goes, except the stack lxk is running on right now
-			const struct lx_vma *stk = lx_vm_find(r->sp);
-			if (lx_thread_count() == 1) lx_vm_reset(stk ? stk->start : 0, stk ? stk->end : 0);
-			e = lx_load(path, av, ev, &entry, &sp);
-			if (e) { LOG("[lxk] execve %s: load failed %d after teardown", path, e); lx_exit_group(-1000 - 11); }
-		}
-		free(av); free(ev);
-		if (e) { free(path); return e; }
-		strncpy(lx_exe_path, path, 1023);
-		free(path);
-		lx_fd_exec();
-		lx_signal_exec();
-		lx_timers_exec();
-		t->tp = 0;
-		t->in_sys = 0;
-		lxk_enter(sp, entry);
-	}
+	case 221:  // execve
+		if (!r->x[0]) return -14;
+		return lx_execve((const char *)r->x[0], (const char *)r->x[0], (char *const *)r->x[1], (char *const *)r->x[2], 0);
 	}
 	*handled = 0;
 	return 0;

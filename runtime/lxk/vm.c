@@ -22,6 +22,11 @@ int lx_nvma;
 int lx_img_fd = -1;
 static int cap;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int dirty[64], ndirty;  // System V segments whose attachments changed (under lock): the server's counts
+static void shm_touched(int shm) {
+	for (int i = 0; i < ndirty; i++) if (dirty[i] == shm - 1) return;
+	if (ndirty < 64) dirty[ndirty++] = shm - 1;  // shortcut: more than 64 at once (execve) keeps a stale shm_nattch
+}
 
 // Reserves the arena. want != 0: exactly there (fork child). [VERIFY] how much VA an iOS app/extension may
 // reserve without the extended-virtual-addressing entitlement: we try 16 GiB, then halve down to 1 GiB.
@@ -75,6 +80,7 @@ static int carve(uint64_t s, uint64_t e) {
 	for (int i = 0; i < lx_nvma; i++) {
 		struct lx_vma *v = &lx_vmas[i];
 		if (v->end <= s || v->start >= e) continue;
+		if (v->shm) shm_touched(v->shm);
 		if (v->start < s && v->end > e) {  // split in two
 			if (lx_nvma == cap) {
 				int nc = cap ? cap * 2 : 256;
@@ -206,8 +212,51 @@ static uint64_t find(uint64_t len) {
 	return 0;
 }
 
-long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
-               const char *path) {
+// Attachments of segment id here: distinct places its offset 0 was mapped at. Caller holds lock.
+static int shm_count(int id) {
+	int n = 0;
+	for (int i = 0; i < lx_nvma; i++) {
+		if (lx_vmas[i].shm != id + 1) continue;
+		int j = 0;
+		while (j < i && !(lx_vmas[j].shm == id + 1 && lx_vmas[j].start - (uint64_t)lx_vmas[j].off == lx_vmas[i].start - (uint64_t)lx_vmas[i].off)) j++;
+		n += j == i;
+	}
+	return n;
+}
+
+static void shm_sync(void) {  // without lock (it makes a request to the kernel server)
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		if (!ndirty) { pthread_mutex_unlock(&lock); return; }
+		int id = dirty[--ndirty], n = shm_count(id);
+		pthread_mutex_unlock(&lock);
+		lx_sysv_count(id, n);
+	}
+}
+
+int lx_vm_has_shm(void) {
+	pthread_mutex_lock(&lock);
+	int r = 0;
+	for (int i = 0; i < lx_nvma && !r; i++) r = lx_vmas[i].shm != 0;
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+long lx_vm_shmdt(uint64_t addr) {  // every piece of the segment attached at addr
+	for (int found = 0;; found = 1) {
+		uint64_t s = 0, len = 0;
+		pthread_mutex_lock(&lock);
+		for (int i = 0; i < lx_nvma && !len; i++)
+			if (lx_vmas[i].shm && lx_vmas[i].start - (uint64_t)lx_vmas[i].off == addr) s = lx_vmas[i].start, len = lx_vmas[i].end - s;
+		pthread_mutex_unlock(&lock);
+		if (!len) return found ? 0 : -22;
+		long r = lx_vm_unmap(s, len);
+		if (r) return r;
+	}
+}
+
+static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
+                const char *path, int shm) {
 	if (!len) return -22;
 	if (len > lx_arena_hi - lx_arena_lo) return -12;  // also keeps ROUND() from wrapping
 	len = ROUND(len);
@@ -231,26 +280,37 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 		}
 		adopted = !mprotect((void *)addr, len, prot);
 	}
+	int keep = -1;  // shared memory: its file, for mremap and for fork children to map
+	if (kind == LX_VMA_SHARED && fd >= 0 && (keep = fcntl(fd, F_DUPFD_CLOEXEC, 3)) < 0) { pthread_mutex_unlock(&lock); return -12; }
 	int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
 	void *p = adopted ? (void *)addr : mmap((void *)addr, len, prot, flags, fd, (off_t)off);
 	if (p == MAP_FAILED) {
 		int e = errno;
 		LOG("[lxk] vm: mmap %#llx+%#llx prot %d fd %d: %s", (unsigned long long)addr, (unsigned long long)len, prot, fd,
 		    strerror(e));
+		if (keep >= 0) close(keep);
 		pthread_mutex_unlock(&lock);
 		return lx_err(e);
 	}
-	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = -1, .ino = ino,
-	                   .sparse = fd < 0 ? LX_SPARSE_ZERO : 0};
-	if (kind == LX_VMA_SHARED) {
-		if (fd >= 0) v.fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-	}
+	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = keep, .ino = ino,
+	                   .sparse = fd < 0 ? LX_SPARSE_ZERO : 0, .shm = shm};
 	if (path) v.path = strdup(path);
 	int e = carve(v.start, v.end);
 	if (!e) e = insert(&v);
+	if (shm) shm_touched(shm);
 	note('m', addr, len, prot, e ? e : (long)addr);
 	pthread_mutex_unlock(&lock);
+	shm_sync();  // MAP_FIXED over an attachment
 	return e ? e : (long)addr;
+}
+
+long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
+               const char *path) {
+	return map(addr, len, prot, shared, fd, off, fixed, kind, path, 0);
+}
+
+long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id) {
+	return map(addr, len, prot, 1, fd, 0, fixed, LX_VMA_SHARED, NULL, id + 1);
 }
 
 // Could lx_vm_map(s, e - s, ..., fixed, kind, path) with this file's inode succeed here (code ranges)?
@@ -272,6 +332,7 @@ long lx_vm_unmap(uint64_t addr, uint64_t len) {
 	int r = unmap_range(addr, e);
 	note('u', addr, e - addr, 0, r);
 	pthread_mutex_unlock(&lock);
+	shm_sync();
 	return r;
 }
 
@@ -301,7 +362,11 @@ int lx_vm_overlaps(uint64_t s, uint64_t e) {
 	return r;
 }
 
-// mremap (Linux flags: MAYMOVE 1, FIXED 2, DONTUNMAP 4). Only private anonymous, non-code mappings can move.
+static long remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr, int prot, int fd, int64_t off,
+                  int shm);
+
+// mremap (Linux flags: MAYMOVE 1, FIXED 2, DONTUNMAP 4). Code cannot move. Shared memory is mapped again from its
+// file (no copy): past the file's end it faults, as on Linux.
 // shortcut: not atomic against other threads' mmap/munmap; file-backed private tails read as zero.
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
 	if ((old & (PG - 1)) || !nlen || !olen || (flags & ~7) || ((flags & 2) && !(flags & 1)) ||
@@ -313,9 +378,20 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 	const struct lx_vma *v = NULL;
 	for (int i = 0; i < lx_nvma; i++) if (old >= lx_vmas[i].start && old < lx_vmas[i].end) v = &lx_vmas[i];
 	if (!v || old + olen > v->end) { pthread_mutex_unlock(&lock); return -14; }  // EFAULT
-	int prot = v->prot, kind = v->kind;
+	int prot = v->prot, kind = v->kind, shm = v->shm, fd = -1;
+	int64_t off = v->off + (int64_t)(old - v->start);
+	if (kind == LX_VMA_SHARED && v->fd >= 0) fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 3);
 	pthread_mutex_unlock(&lock);
-	if (kind != LX_VMA_ANON) return -12;
+	if (kind != LX_VMA_ANON && fd < 0) return -12;
+	long res = remap(old, olen, nlen, flags, naddr, prot, fd, off, shm);
+	if (fd >= 0) close(fd);
+	return res;
+}
+
+// fd >= 0: shared memory, at offset off of that file (shm: lx_vma.shm)
+static long remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr, int prot, int fd, int64_t off,
+                  int shm) {
+	int shared = fd >= 0, kind = shared ? LX_VMA_SHARED : LX_VMA_ANON;
 	if (!(flags & 6)) {
 		if (nlen == olen) return (long)old;
 		if (nlen < olen) { long r = lx_vm_unmap(old + nlen, olen - nlen); return r ? r : (long)old; }
@@ -324,7 +400,9 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 		int fr = old + nlen <= lx_arena_hi && range_free(old + olen, old + nlen);
 		pthread_mutex_unlock(&lock);
 		if (fr) {
-			long r = lx_vm_map(old + olen, nlen - olen, prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
+			// shared: the whole range again in one record (the same pages), so that it can be remapped again
+			long r = shared ? map(old, nlen, prot, 1, fd, off, 1, kind, NULL, shm)
+			                : lx_vm_map(old + olen, nlen - olen, prot, 0, -1, 0, 1, kind, NULL);
 			return r < 0 ? r : (long)old;
 		}
 		if (!(flags & 1)) return -12;
@@ -339,12 +417,15 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 		pthread_mutex_unlock(&lock);
 		if (!dst) return -12;
 	}
-	long r = lx_vm_map(dst, nlen, prot | PROT_READ | PROT_WRITE, 0, -1, 0, 1, LX_VMA_ANON, NULL);
+	long r = shared ? map(dst, nlen, prot, 1, fd, off, 1, kind, NULL, shm)
+	                : lx_vm_map(dst, nlen, prot | PROT_READ | PROT_WRITE, 0, -1, 0, 1, kind, NULL);
 	if (r < 0) return r;
-	memcpy((void *)dst, (void *)old, olen < nlen ? olen : nlen);
-	if (prot != (prot | PROT_READ | PROT_WRITE)) lx_vm_protect(dst, nlen, prot);
-	if (flags & 4) mmap((void *)old, olen, prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
-	else lx_vm_unmap(old, olen);
+	if (!shared) {
+		memcpy((void *)dst, (void *)old, olen < nlen ? olen : nlen);
+		if (prot != (prot | PROT_READ | PROT_WRITE)) lx_vm_protect(dst, nlen, prot);
+	}
+	if (!(flags & 4)) lx_vm_unmap(old, olen);
+	else if (!shared) mmap((void *)old, olen, prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);  // shared stays mapped
 	return (long)dst;
 }
 
@@ -390,6 +471,7 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 	} else unmap_range(lx_arena_lo, lx_arena_hi);
 	pthread_mutex_unlock(&lock);
 	lx_jit_reset();
+	shm_sync();  // execve detaches
 }
 
 void lx_vm_add_dead(uint64_t s, uint64_t e) {

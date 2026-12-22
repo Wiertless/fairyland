@@ -1,18 +1,25 @@
-// Event fds for event loops (libwayland, glib, libuv): epoll on a kqueue, timerfd, signalfd and inotify on datagram
-// socketpairs, memfd as an unlinked file. Per process: none of these survive fork into the child (shortcut: a
-// kqueue cannot be passed between processes; timer/signal registrations live in this process's tables).
+// Event fds for event loops (libwayland, glib, libuv): epoll on a kqueue, eventfd / timerfd / signalfd / inotify on
+// socketpairs, memfd as an unlinked file.
+// On Linux eventfd, timerfd and inotify are one object however many processes hold them (dup, fork, exec,
+// SCM_RIGHTS), so their state lives in the kernel server and the guest's fd is just a socket that names it (in
+// SO_SNDTIMEO, which travels with the socket, as for pidfds) and is readable while there is something to read. A
+// signalfd reads the reading process's signals: it stays here, and a new process makes its own. A kqueue cannot
+// be passed at all: a fork child rebuilds its epoll sets.
 #include "lxk.h"
 #include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -171,104 +178,258 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 	return m;
 }
 
-// ---- timerfd ----
-#define NTIMER 64
-static struct timer { ino_t ino; int w, clock; dispatch_source_t src; uint64_t interval_ns, due_ns; } timers[NTIMER];
+// ---- what a socket stands for ----
+enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
+
+static int tag(int fd, int id, int magic) {
+	struct timeval tv = {.tv_sec = id, .tv_usec = magic};
+	return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
+static int tag_of(int host, int *id) {  // -> magic, or 0
+	struct timeval tv = {0};
+	socklen_t n = sizeof tv;
+	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_SIGNAL) return 0;
+	*id = (int)tv.tv_sec;
+	return (int)tv.tv_usec;
+}
+static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magic ? id : -1; }
+
+int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
+	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD};
+	int id, m = tag_of(host, &id);
+	return m ? ty[m - TAG_EVENT] : 0;
+}
+
+// ---- eventfd and timerfd: the server side ----
+// The guest holds one end of a stream socketpair that has a byte queued exactly while a read would return
+// something. Requests carry that end along, so that the server can empty it under its lock. The object goes once
+// every copy of the end is closed (EOF on the server's end).
+enum { EV_NEW, EV_READ, EV_WRITE, EV_SETTIME, EV_GETTIME, EV_ADDWATCH, EV_RMWATCH };
+struct obj {
+	int id, kind, w;  // w: the server's end
+	uint64_t count;   // eventfd
+	int sema, clock;
+	uint64_t interval, due;  // timerfd: period; uptime of the first expiration not read yet, 0 = disarmed
+	dispatch_source_t eof, timer;
+	struct obj *next;
+};
+static struct obj *objs;
+static int next_id = 1;
 static dispatch_queue_t tq;
 
-static uint64_t mono_ns(void) {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+// The clock dispatch timers run on (stops while the machine sleeps, as Linux's CLOCK_MONOTONIC does)
+static uint64_t up_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static struct obj *obj_by(int id) {
+	struct obj *o = objs;
+	while (o && o->id != id) o = o->next;
+	return o;
 }
 
-static struct timer *timer_of(int host) {  // caller holds lock
-	struct stat st;
-	if (fstat(host, &st)) return NULL;
-	for (int i = 0; i < NTIMER; i++) if (timers[i].src && timers[i].ino == st.st_ino) return &timers[i];
-	return NULL;
+static void drain(int fd) {
+	char b[256];
+	while (fd >= 0 && recv(fd, b, sizeof b, MSG_DONTWAIT) > 0) {}
+}
+static void signal_(struct obj *o) { (void)!send(o->w, "", 1, MSG_DONTWAIT); }  // new data: an edge for EPOLLET
+
+static void obj_free(struct obj *o) {  // caller holds lock
+	for (struct obj **p = &objs; *p; p = &(*p)->next)
+		if (*p == o) { *p = o->next; break; }
+	if (o->timer) { dispatch_source_cancel(o->timer); dispatch_release(o->timer); }
+	dispatch_source_cancel(o->eof);  // its cancel handler closes w
+	dispatch_release(o->eof);
+	free(o);
 }
 
-static long timerfd_create_(int clock, int flags) {
-	int sv[2];
-	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
-	int one = 1;
+static void arm(struct obj *o, uint64_t ns) {
+	uint64_t iv = o->interval < 1000000 ? 1000000 : o->interval;  // wakeups only (the count comes from the clock)
+	dispatch_source_set_timer(o->timer, ns ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns) : DISPATCH_TIME_FOREVER,
+	                          ns && o->interval ? iv : DISPATCH_TIME_FOREVER, 0);
+}
+
+static void expired(int id) {
+	pthread_mutex_lock(&lock);
+	struct obj *o = obj_by(id);
+	if (o && o->due) {
+		uint64_t now = up_ns();
+		if (now >= o->due) signal_(o);
+		else arm(o, o->due - now);  // early
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // eventfd, timerfd; caller holds lock
+	int sv[2], one = 1, id = next_id++;
+	struct obj *o = calloc(1, sizeof *o);
+	if (!o || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { free(o); return -24; }
+	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
-	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-	struct stat st;
-	fstat(sv[0], &st);
-	pthread_mutex_lock(&lock);
-	if (!tq) tq = dispatch_queue_create("lxk.timerfd", DISPATCH_QUEUE_SERIAL);
-	int i = 0;
-	while (i < NTIMER && timers[i].src) i++;
-	if (i == NTIMER) { pthread_mutex_unlock(&lock); close(sv[0]); close(sv[1]); return -24; }
-	struct timer *t = &timers[i];
-	t->ino = st.st_ino; t->w = sv[1]; t->clock = clock;
-	t->interval_ns = t->due_ns = 0;
-	t->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
-	dispatch_source_set_event_handler(t->src, ^{
-		uint64_t one_ = dispatch_source_get_data(t->src);  // expirations since the last handler run (overruns)
+	if (tag(sv[0], id, magic)) { long e = lx_err(errno); close(sv[0]); close(sv[1]); free(o); return e; }
+	if (!tq) tq = dispatch_queue_create("lxk.events", DISPATCH_QUEUE_SERIAL);
+	o->id = id; o->kind = magic; o->w = sv[1]; o->sema = sema;
+	if (magic == TAG_EVENT) o->count = init;
+	else {
+		o->clock = (int)init;
+		o->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
+		dispatch_source_set_event_handler(o->timer, ^{ expired(id); });
+		arm(o, 0);
+		dispatch_resume(o->timer);
+	}
+	int w = sv[1];
+	o->eof = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)w, 0, tq);
+	dispatch_source_set_event_handler(o->eof, ^{
+		char b[64];
+		ssize_t k = recv(w, b, sizeof b, MSG_DONTWAIT);
+		if (k > 0 || (k < 0 && errno == EAGAIN)) return;
 		pthread_mutex_lock(&lock);
-		(void)!send(t->w, &one_, sizeof one_, 0);
-		t->due_ns = t->interval_ns ? mono_ns() + t->interval_ns : 0;
+		struct obj *g = obj_by(id);
+		if (g) obj_free(g);
 		pthread_mutex_unlock(&lock);
 	});
-	dispatch_source_set_timer(t->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
-	dispatch_resume(t->src);
-	pthread_mutex_unlock(&lock);
-	if (flags & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
-	return lx_fd_install(sv[0], 0, -1, (flags & 02000000) != 0, LX_DEV_TIMERFD);
+	dispatch_source_set_cancel_handler(o->eof, ^{ close(w); });
+	o->next = objs;
+	objs = o;
+	if (o->count) signal_(o);
+	dispatch_resume(o->eof);
+	*fd_out = sv[0];
+	return 0;
+}
+
+struct times { uint64_t value, interval; };  // ns
+
+static struct times times_of(const struct obj *o) {
+	uint64_t now = up_ns(), v = 0;
+	if (o->due > now) v = o->due - now;
+	else if (o->due && o->interval) v = o->interval - (now - o->due) % o->interval;
+	return (struct times){v, o->interval};
+}
+
+// EV_READ / WRITE / SETTIME / GETTIME; fd: the caller's end. Caller holds lock.
+static long obj_op(struct lx_ipc *q, int fd) {
+	struct obj *o = obj_by(q->id);
+	if (!o) return -22;
+	switch (q->op) {
+	case EV_READ: {
+		uint64_t v = 0;
+		if (o->kind == TAG_EVENT) {
+			v = o->sema && o->count ? 1 : o->count;
+			o->count -= v;
+			if (!o->count) drain(fd);
+		} else {
+			uint64_t now = up_ns();
+			if (o->due && now >= o->due) {
+				v = 1 + (o->interval ? (now - o->due) / o->interval : 0);
+				o->due = o->interval ? o->due + v * o->interval : 0;
+			}
+			drain(fd);
+		}
+		memcpy(q->d, &v, sizeof v);
+		return v ? 0 : -11;
+	}
+	case EV_WRITE: {
+		uint64_t v = (uint64_t)q->a;
+		if (o->kind != TAG_EVENT) return -22;
+		if (v > UINT64_MAX - 1 - o->count) return -11;
+		o->count += v;
+		if (o->count) { drain(fd); signal_(o); }
+		return 0;
+	}
+	case EV_SETTIME: case EV_GETTIME: {
+		if (o->kind != TAG_TIMER) return -22;
+		struct times old = times_of(o);
+		memcpy(q->d, &old, sizeof old);
+		if (q->op == EV_GETTIME) return 0;
+		uint64_t v = (uint64_t)q->b;
+		if (v && (q->a & 1)) {  // TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic)
+			uint64_t c = clock_gettime_nsec_np(o->clock == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+			v = v > c ? v - c : 1;
+		}
+		drain(fd);  // settime resets the expiration count
+		o->interval = (uint64_t)q->c;
+		o->due = v ? up_ns() + v : 0;
+		arm(o, v);
+		return 0;
+	}
+	}
+	return -22;
+}
+
+// ---- eventfd and timerfd: the caller's side ----
+static long ev_new(int magic, uint64_t init, int sema, int flags, int tty) {
+	struct lx_ipc q = {.op = EV_NEW, .a = magic, .b = (int64_t)init, .c = sema};
+	int fd = -1;
+	long r = lk_events(&q, -1, &fd);
+	if (r < 0) return r;
+	if (fd < 0) return -24;
+	if (flags & 04000) fcntl(fd, F_SETFL, O_NONBLOCK);
+	return lx_fd_install(fd, 0, -1, (flags & 02000000) != 0, tty);
+}
+
+// Sleeps up to ms or until host is readable; -EINTR if a signal or the guest's end wants the thread.
+static long nap(int host, int ms) {
+	if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+	struct pollfd p = {.fd = host, .events = host < 0 ? 0 : POLLIN};
+	return poll(&p, 1, ms) < 0 ? lx_err(errno) : 0;
+}
+
+// read(eventfd / timerfd): the counter, or the number of expirations since the last read (u64).
+long lx_counter_read(int host, void *buf, size_t n) {
+	if (n < 8) return -22;
+	for (;;) {
+		struct lx_ipc q = {.op = EV_READ};
+		int id;
+		if (!tag_of(host, &id)) return -22;
+		q.id = id;
+		long r = lk_events(&q, host, NULL);
+		if (!r) { memcpy(buf, q.d, 8); return 8; }
+		if (r != -11 || (fcntl(host, F_GETFL) & O_NONBLOCK)) return r;
+		if ((r = nap(host, 100))) return r;  // slices: a signal sent just before poll is not missed
+	}
+}
+
+long lx_eventfd_write(int host, const void *buf, size_t n) {
+	uint64_t v;
+	if (n < 8) return -22;
+	memcpy(&v, buf, 8);
+	if (v == UINT64_MAX) return -22;
+	for (;;) {
+		struct lx_ipc q = {.op = EV_WRITE, .id = id_of(host, TAG_EVENT), .a = (int64_t)v};
+		long r = lk_events(&q, host, NULL);
+		if (!r) return 8;
+		if (r != -11 || (fcntl(host, F_GETFL) & O_NONBLOCK)) return r;
+		if ((r = nap(-1, 10))) return r;  // shortcut: a writer blocked on a full counter polls
+	}
 }
 
 struct l_itimerspec { struct timespec interval, value; };
-static uint64_t ns_of(const struct timespec *t) { return (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec; }
+static uint64_t ns_of(const struct timespec *t) {  // saturating: a far deadline must not wrap
+	return t->tv_sec >= 1000000000 * 4ll ? 4000000000000000000ull : (uint64_t)t->tv_sec * 1000000000ull + (uint64_t)t->tv_nsec;
+}
 static struct timespec ts_of(uint64_t ns) { return (struct timespec){(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)}; }
 
-static void get_(struct timer *t, struct l_itimerspec *o) {
-	uint64_t now = mono_ns();
-	o->interval = ts_of(t->interval_ns);
-	o->value = ts_of(t->due_ns > now ? t->due_ns - now : t->due_ns ? 1 : 0);
+static void put_times(struct l_itimerspec *o, const uint8_t *d) {
+	struct times t;
+	memcpy(&t, d, sizeof t);
+	o->interval = ts_of(t.interval);
+	o->value = ts_of(t.value);
 }
 
 static long timerfd_settime_(int host, int flags, const struct l_itimerspec *in, struct l_itimerspec *old) {
 	if ((flags & ~3) || in->value.tv_nsec < 0 || in->value.tv_nsec >= 1000000000 || in->interval.tv_nsec < 0 ||
 	    in->interval.tv_nsec >= 1000000000 || in->value.tv_sec < 0 || in->interval.tv_sec < 0) return -22;
-	pthread_mutex_lock(&lock);
-	struct timer *t = timer_of(host);
-	if (!t) { pthread_mutex_unlock(&lock); return -22; }
-	if (old) get_(t, old);
-	uint64_t v = ns_of(&in->value), iv = ns_of(&in->interval), now = mono_ns();
-	if (v && (flags & 1)) {  // TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic)
-		struct timespec c;
-		clock_gettime(t->clock == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &c);
-		v = v > ns_of(&c) ? v - ns_of(&c) : 1;
-	}
-	char drain[64];
-	while (recv(host, drain, sizeof drain, MSG_DONTWAIT) > 0) {}  // settime resets the expiration count
-	t->interval_ns = iv;
-	t->due_ns = v ? now + v : 0;
-	dispatch_source_set_timer(t->src, v ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)v) : DISPATCH_TIME_FOREVER,
-	                          iv ? iv : DISPATCH_TIME_FOREVER, 0);
-	pthread_mutex_unlock(&lock);
-	return 0;
-}
-
-// read(timerfd): the number of expirations since the last read (u64).
-long lx_timerfd_read(int host, void *buf, size_t n) {
-	if (n < 8) return -22;
-	uint64_t c, sum = 0;
-	ssize_t k = recv(host, &c, sizeof c, 0);  // blocks unless O_NONBLOCK
-	if (k < 0) return lx_err(errno);
-	sum += c;
-	while (recv(host, &c, sizeof c, MSG_DONTWAIT) == (ssize_t)sizeof c) sum += c;
-	memcpy(buf, &sum, 8);
-	return 8;
+	struct lx_ipc q = {.op = EV_SETTIME, .id = id_of(host, TAG_TIMER), .a = flags,
+	                   .b = (int64_t)ns_of(&in->value), .c = (int64_t)ns_of(&in->interval)};
+	long r = lk_events(&q, host, NULL);
+	if (!r && old) put_times(old, q.d);
+	return r;
 }
 
 // ---- signalfd ----
 #define NSIGFD 16
-static struct sigfd { ino_t ino; int w; uint64_t mask; } sigfds[NSIGFD];
+static struct sigfd { int id, w; uint64_t mask; } sigfds[NSIGFD];  // w: our end, 0 = free
 
 // The latest child exit, for SIGCHLD's ssi_pid/ssi_code/ssi_status (util-linux script/expect act on those).
 // shortcut: one slot; two children exiting at once can pair a record with the other one's info (waitpid still sees both)
@@ -294,38 +455,84 @@ int lx_signalfd_take(int sig) {
 			memcpy(rec + 12, &pid, 4);
 		}
 		if (send(sigfds[i].w, rec, sizeof rec, 0) == (ssize_t)sizeof rec) done = 1;
+		else if (errno != EAGAIN && errno != ENOBUFS) { close(sigfds[i].w); sigfds[i].w = 0; }  // every copy was closed
 	}
 	pthread_mutex_unlock(&lock);
 	return done;
 }
 
-static long signalfd_(int g, const uint64_t *mask, int flags) {
+// A datagram socketpair has no EOF: its closed peer shows as ENOTCONN. [VERIFY] on iOS.
+static int peer_gone(int s) {
+	struct sockaddr_storage a;
+	socklen_t n = sizeof a;
+	return getpeername(s, (struct sockaddr *)&a, &n) != 0;
+}
+
+// -> the end to install, or -errno
+static long sigfd_new(uint64_t mask) {
+	static int next = 1;
 	pthread_mutex_lock(&lock);
-	if (g >= 0) {  // update the mask of an existing one
-		struct stat st;
-		int h = lx_fd_host(g), ok = 0;
-		if (h >= 0 && !fstat(h, &st))
-			for (int i = 0; i < NSIGFD; i++) if (sigfds[i].w > 0 && sigfds[i].ino == st.st_ino) { sigfds[i].mask = *mask; ok = 1; }
-		pthread_mutex_unlock(&lock);
-		return ok ? g : -22;
-	}
-	int i = 0;
+	for (int k = 0; k < NSIGFD; k++)
+		if (sigfds[k].w > 0 && peer_gone(sigfds[k].w)) { close(sigfds[k].w); sigfds[k].w = 0; }
+	int i = 0, one = 1, sv[2];
 	while (i < NSIGFD && sigfds[i].w > 0) i++;
-	int sv[2];
 	if (i == NSIGFD || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) { pthread_mutex_unlock(&lock); return -24; }
-	int one = 1;
 	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-	struct stat st;
-	fstat(sv[0], &st);
-	sigfds[i] = (struct sigfd){st.st_ino, sv[1], *mask};
+	sigfds[i] = (struct sigfd){next++, sv[1], mask};
+	tag(sv[0], sigfds[i].id, TAG_SIGNAL);
 	pthread_mutex_unlock(&lock);
-	if (flags & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
-	return lx_fd_install(sv[0], 0, -1, (flags & 02000000) != 0, LX_DEV_SIGNALFD);
+	return sv[0];
 }
 
-// ---- inotify ----
+static struct sigfd *sigfd_of(int host) {  // caller holds lock
+	int id = id_of(host, TAG_SIGNAL);
+	for (int i = 0; id > 0 && i < NSIGFD; i++) if (sigfds[i].w > 0 && sigfds[i].id == id) return &sigfds[i];
+	return NULL;
+}
+
+static long signalfd_(int g, const uint64_t *mask, int flags) {
+	if (g >= 0) {  // update the mask of an existing one
+		pthread_mutex_lock(&lock);
+		struct sigfd *s = sigfd_of(lx_fd_host(g));
+		if (s) s->mask = *mask;
+		pthread_mutex_unlock(&lock);
+		return s ? g : -22;
+	}
+	long h = sigfd_new(*mask);
+	if (h < 0) return h;
+	if (flags & 04000) fcntl((int)h, F_SETFL, O_NONBLOCK);
+	return lx_fd_install((int)h, 0, -1, (flags & 02000000) != 0, LX_DEV_SIGNALFD);
+}
+
+int lx_signalfd_save(struct lx_sfsave *out, int max) {  // by guest fd
+	int n = 0;
+	for (int g = 0; g < LX_MAXFD && n < max; g++) {
+		if (lx_fd_tty(g) != LX_DEV_SIGNALFD) continue;
+		pthread_mutex_lock(&lock);
+		struct sigfd *s = sigfd_of(lx_fd_host(g));
+		if (s) out[n++] = (struct lx_sfsave){.fd = g, .id = s->id, .mask = s->mask};
+		pthread_mutex_unlock(&lock);
+	}
+	return n;
+}
+
+// A new process reads its own signals: replaces the inherited ends by ones of this process (one per instance).
+void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl) {
+	for (int i = 0; i < n; i++) {
+		int k = 0;
+		while (in[k].id != in[i].id) k++;
+		if (k < i) { lx_fd_dup(in[k].fd, 0, in[i].fd, fdfl[in[i].fd] & 1); continue; }
+		int old = lx_fd_host(in[i].fd), fl = old < 0 ? -1 : fcntl(old, F_GETFL);
+		long h = fl < 0 ? -9 : sigfd_new(in[i].mask);
+		if (h < 0) { LOG("[lxk] signalfd %d: %ld", in[i].fd, h); continue; }
+		fcntl((int)h, F_SETFL, fl & O_NONBLOCK);
+		lx_fd_install((int)h, 0, in[i].fd, fdfl[in[i].fd] & 1, LX_DEV_SIGNALFD);
+	}
+}
+
+// ---- inotify (instances and watches: in the server; reads: straight from the socket) ----
 // An instance is a dgram socketpair (one datagram per struct inotify_event); each watch is a dispatch VNODE source
 // on the path opened O_EVTONLY. Directories keep a listing snapshot, diffed on NOTE_WRITE/NOTE_LINK to make
 // IN_CREATE/IN_DELETE/IN_MOVED_FROM+TO (an inode that moved names); regular children get their own sources for
@@ -345,10 +552,10 @@ static long signalfd_(int g, const uint64_t *mask, int flags) {
 #define IN_MASK_ADD 0x20000000
 #define IN_ISDIR 0x40000000
 #define IN_ONESHOT 0x80000000u
-#define NINO 32
-#define NWATCH 256
+#define NINO 64
+#define NWATCH 512
 #define NOTE_ALL (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_LINK)
-static struct ino_inst { ino_t ino; int w, nextwd; } inos[NINO];
+static struct ino_inst { int id, w, nextwd; } inos[NINO];
 struct child { ino_t ino; int dir; dispatch_source_t src; char name[256]; };
 static struct watch {
 	int inst, wd, dir, gen; uint32_t mask; dev_t dev; ino_t ino; dispatch_source_t src;
@@ -479,35 +686,95 @@ static dispatch_source_t vnode_src(const char *path, int wi, ino_t child) {  // 
 	return s;
 }
 
-static int inst_of(int host) {  // caller holds lock
-	struct stat st;
-	if (host < 0 || fstat(host, &st)) return -1;
-	for (int i = 0; i < NINO; i++) if (inos[i].w > 0 && inos[i].ino == st.st_ino) return i;
+static int inst_of(int id) {  // caller holds lock
+	for (int i = 0; i < NINO; i++) if (inos[i].w > 0 && inos[i].id == id) return i;
 	return -1;
 }
 
-static long inotify_init_(int flags) {
-	if (flags & ~(04000 | 02000000)) return -22;
-	int sv[2], one = 1, big = 256 << 10;
-	pthread_mutex_lock(&lock);
-	int i = 0;
+static void inotify_gc(void) {  // instances nothing holds any more; caller holds lock
+	for (int i = 0; i < NINO; i++) {
+		if (inos[i].w <= 0 || !peer_gone(inos[i].w)) continue;
+		for (int j = 0; j < NWATCH; j++) if (watches[j].src && watches[j].inst == i) in_free(&watches[j]);
+		int w = inos[i].w;
+		inos[i].w = 0;
+		dispatch_async(iq, ^{ close(w); });  // after a handler that may be sending on it
+	}
+}
+
+static long inotify_new(int *fd_out) {  // caller holds lock
+	int sv[2], one = 1, big = 256 << 10, i = 0;
+	inotify_gc();
 	while (i < NINO && inos[i].w > 0) i++;
-	if (i == NINO || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) { pthread_mutex_unlock(&lock); return -24; }
+	if (i == NINO || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -24;
 	if (!iq) iq = dispatch_queue_create("lxk.inotify", DISPATCH_QUEUE_SERIAL);
 	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
 	setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
+	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-	struct stat st;
-	fstat(sv[0], &st);
-	inos[i] = (struct ino_inst){st.st_ino, sv[1], 0};
-	pthread_mutex_unlock(&lock);
-	if (flags & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
-	return lx_fd_install(sv[0], 0, -1, (flags & 02000000) != 0, LX_DEV_INOTIFY);
+	int id = next_id++;
+	tag(sv[0], id, TAG_INOTIFY);
+	inos[i] = (struct ino_inst){id, sv[1], 0};
+	*fd_out = sv[0];
+	return 0;
 }
 
-static long inotify_add_(int host, const char *gpath, uint32_t mask) {
+// hp: the host path, resolved and checked by the caller
+static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller holds lock
+	struct stat st;
+	if (stat(hp, &st)) return lx_err(errno);
+	int in = inst_of(id), free_ = -1;
+	if (in < 0) return -22;
+	for (int pass = 0; pass < 2 && free_ < 0; pass++) {
+		if (pass) inotify_gc();
+		for (int i = 0; i < NWATCH; i++) {
+			struct watch *w = &watches[i];
+			if (!w->src) { if (free_ < 0) free_ = i; continue; }
+			if (w->inst != in || w->dev != st.st_dev || w->ino != st.st_ino) continue;
+			if (mask & IN_MASK_CREATE) return -17;
+			w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | (mask & ~(uint32_t)IN_MASK_ADD);
+			return w->wd;
+		}
+	}
+	if (free_ < 0) return -28;  // ENOSPC: out of watches, as Linux at max_user_watches
+	struct watch *w = &watches[free_];
+	w->inst = in; w->dir = S_ISDIR(st.st_mode); w->mask = mask; w->dev = st.st_dev; w->ino = st.st_ino;
+	snprintf(w->path, sizeof w->path, "%s", hp);
+	w->c = NULL; w->nc = 0;
+	if (w->dir) { int n = scan(hp, &w->c); w->nc = n < 0 ? 0 : n; }
+	if (!(w->src = vnode_src(hp, free_, 0))) { long e = lx_err(errno); free(w->c); w->c = NULL; w->nc = 0; return e; }
+	for (int j = 0; j < w->nc; j++) child_watch(w, &w->c[j]);
+	return w->wd = ++inos[in].nextwd;
+}
+
+static long inotify_rm_(int id, int wd) {  // caller holds lock
+	int in = inst_of(id);
+	for (int i = 0; in >= 0 && i < NWATCH; i++)
+		if (watches[i].src && watches[i].inst == in && watches[i].wd == wd) { in_remove(&watches[i]); return 0; }
+	return -22;
+}
+
+// K_EVENTS, in the server
+long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out) {
+	long r = -22;
+	char path[1024];
+	pthread_mutex_lock(&lock);
+	switch (q->op) {
+	case EV_NEW: r = q->a == TAG_INOTIFY ? inotify_new(fd_out) : obj_new((int)q->a, (uint64_t)q->b, (int)q->c, fd_out); break;
+	case EV_ADDWATCH: {  // the path comes in a file
+		ssize_t k = pread(fd_in, path, sizeof path - 1, 0);
+		if (k > 0) { path[k] = 0; r = inotify_add_(q->id, path, (uint32_t)q->a); }
+		break;
+	}
+	case EV_RMWATCH: r = inotify_rm_(q->id, (int)q->a); break;
+	default: r = obj_op(q, fd_in);
+	}
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+static long inotify_add_call(int host, const char *gpath, uint32_t mask) {
 	char hp[1024];
 	struct stat st;
 	// shortcut: IN_DONT_FOLLOW / IN_EXCL_UNLINK are ignored (symlinks are followed)
@@ -516,43 +783,14 @@ static long inotify_add_(int host, const char *gpath, uint32_t mask) {
 	if (stat(hp, &st)) return lx_err(errno);
 	if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;
 	if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -22;
-	if (!(mask & 0xfff)) return -22;
-	pthread_mutex_lock(&lock);
-	int in = inst_of(host), free_ = -1;
-	long rc = -22;
-	if (in < 0) goto out;
-	for (int i = 0; i < NWATCH; i++) {
-		struct watch *w = &watches[i];
-		if (!w->src) { if (free_ < 0) free_ = i; continue; }
-		if (w->inst != in || w->dev != st.st_dev || w->ino != st.st_ino) continue;
-		if (mask & IN_MASK_CREATE) { rc = -17; goto out; }
-		w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | (mask & ~(uint32_t)IN_MASK_ADD);
-		rc = w->wd;
-		goto out;
-	}
-	rc = -28;  // ENOSPC: out of watches, as Linux at max_user_watches
-	if (free_ < 0) goto out;
-	struct watch *w = &watches[free_];
-	w->inst = in; w->dir = S_ISDIR(st.st_mode); w->mask = mask; w->dev = st.st_dev; w->ino = st.st_ino;
-	snprintf(w->path, sizeof w->path, "%s", hp);
-	w->c = NULL; w->nc = 0;
-	if (w->dir) { int n = scan(hp, &w->c); w->nc = n < 0 ? 0 : n; }
-	if (!(w->src = vnode_src(hp, free_, 0))) { rc = lx_err(errno); free(w->c); w->c = NULL; w->nc = 0; goto out; }
-	for (int j = 0; j < w->nc; j++) child_watch(w, &w->c[j]);
-	rc = w->wd = ++inos[in].nextwd;
-out:
-	pthread_mutex_unlock(&lock);
-	return rc;
-}
-
-static long inotify_rm_(int host, int wd) {
-	pthread_mutex_lock(&lock);
-	int in = inst_of(host);
-	long rc = -22;
-	for (int i = 0; in >= 0 && i < NWATCH; i++)
-		if (watches[i].src && watches[i].inst == in && watches[i].wd == wd) { in_remove(&watches[i]); rc = 0; break; }
-	pthread_mutex_unlock(&lock);
-	return rc;
+	int id = id_of(host, TAG_INOTIFY);
+	if (!(mask & 0xfff) || id < 0) return -22;
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	struct lx_ipc q = {.op = EV_ADDWATCH, .id = id, .a = mask};
+	e = pwrite(fd, hp, strlen(hp), 0) == (ssize_t)strlen(hp) ? lk_events(&q, fd, NULL) : -28;
+	close(fd);
+	return e;
 }
 
 // read(inotify): whole events, as many as fit; EINVAL if the first one does not.
@@ -567,32 +805,6 @@ long lx_inotify_read(int host, void *buf, size_t n) {
 		k = recv(host, e, sizeof e, MSG_PEEK | MSG_DONTWAIT);
 	}
 	return (long)got;
-}
-
-// A timerfd / signalfd / inotify guest fd is being closed: free its slot.
-// shortcut: the slot goes with the first close, so a dup'd timerfd/signalfd stops when either copy closes.
-void lx_events_closed(int host) {
-	struct stat st;
-	if (host < 0 || fstat(host, &st)) return;
-	pthread_mutex_lock(&lock);
-	for (int i = 0; i < NTIMER; i++)
-		if (timers[i].src && timers[i].ino == st.st_ino) {
-			dispatch_source_cancel(timers[i].src);
-			dispatch_release(timers[i].src);
-			timers[i].src = NULL;
-			int w = timers[i].w;
-			dispatch_async(tq, ^{ close(w); });  // after a handler that may be sending on it
-		}
-	for (int i = 0; i < NSIGFD; i++)
-		if (sigfds[i].w > 0 && sigfds[i].ino == st.st_ino) { close(sigfds[i].w); sigfds[i].w = 0; }
-	for (int i = 0; i < NINO; i++)
-		if (inos[i].w > 0 && inos[i].ino == st.st_ino) {
-			for (int j = 0; j < NWATCH; j++) if (watches[j].src && watches[j].inst == i) in_free(&watches[j]);
-			int w = inos[i].w;
-			inos[i].w = 0;
-			dispatch_async(iq, ^{ close(w); });  // after a handler that may be sending on it
-		}
-	pthread_mutex_unlock(&lock);
 }
 
 // ---- syscalls ----
@@ -625,19 +837,25 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (!v) v = epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);
 		return lx_sigmask_end(mask, v);
 	}
-	case 85: return timerfd_create_((int)A(0), (int)A(1));  // timerfd_create(clockid, flags)
-	case 86: {                                   // timerfd_settime(fd, flags, new, old)
+	case 19: {  // eventfd2(initval, flags): EFD_SEMAPHORE 1, EFD_NONBLOCK, EFD_CLOEXEC
+		if (A(1) & ~(1ul | 04000 | 02000000)) return -22;
+		return ev_new(TAG_EVENT, (uint32_t)A(0), A(1) & 1, (int)A(1), LX_DEV_EVENTFD);
+	}
+	case 85:  // timerfd_create(clockid, flags)
+		if (A(1) & ~(04000ul | 02000000)) return -22;
+		return ev_new(TAG_TIMER, (uint32_t)A(0), 0, (int)A(1), LX_DEV_TIMERFD);
+	case 86: {  // timerfd_settime(fd, flags, new, old)
 		int h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
 		return timerfd_settime_(h, (int)A(1), (const struct l_itimerspec *)A(2), (struct l_itimerspec *)A(3));
 	}
 	case 87: {  // timerfd_gettime
 		int h = lx_fd_host((int)A(0));
-		pthread_mutex_lock(&lock);
-		struct timer *t = h >= 0 ? timer_of(h) : NULL;
-		if (t) get_(t, (struct l_itimerspec *)A(1));
-		pthread_mutex_unlock(&lock);
-		return t ? 0 : -22;
+		if (h < 0) return -9;
+		struct lx_ipc q = {.op = EV_GETTIME, .id = id_of(h, TAG_TIMER)};
+		long v = lk_events(&q, h, NULL);
+		if (!v) put_times((struct l_itimerspec *)A(1), q.d);
+		return v;
 	}
 	case 74: return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
 	case 279: {  // memfd_create(name, flags): an unlinked file (sealing calls are accepted: F_ADD_SEALS)
@@ -651,16 +869,19 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 223: return 0;   // fadvise64: advice only
 	case 47: return -95;  // fallocate: EOPNOTSUPP (posix_fallocate callers fall back to ftruncate)
-	case 26: return inotify_init_((int)A(0));  // inotify_init1(flags)
+	case 26:  // inotify_init1(flags)
+		if (A(0) & ~(04000ul | 02000000)) return -22;
+		return ev_new(TAG_INOTIFY, 0, 0, (int)A(0), LX_DEV_INOTIFY);
 	case 27: {  // inotify_add_watch(fd, path, mask)
 		int h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
-		return inotify_add_(h, (const char *)A(1), (uint32_t)A(2));
+		return inotify_add_call(h, (const char *)A(1), (uint32_t)A(2));
 	}
 	case 28: {  // inotify_rm_watch(fd, wd)
 		int h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
-		return inotify_rm_(h, (int)A(1));
+		struct lx_ipc q = {.op = EV_RMWATCH, .id = id_of(h, TAG_INOTIFY), .a = (int32_t)A(1)};
+		return lk_events(&q, -1, NULL);
 	}
 	}
 	*handled = 0;

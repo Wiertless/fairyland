@@ -14,6 +14,7 @@
 #include <unistd.h>
 #ifndef BENCH_NATIVE
 #include <spawn.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 extern char **environ;
 #endif
@@ -179,6 +180,16 @@ static void b_sys(void) {
 	t = now() - t;
 	close(p[0]); close(p[1]);
 	out("pipe-1B-rt", t / m * 1e9, "ns");
+#ifndef BENCH_NATIVE
+	int e = eventfd(0, EFD_NONBLOCK);  // event loops (glib, libuv) wake themselves with one per posted callback
+	const long me = 20000;
+	uint64_t v = 1;
+	t = now();
+	for (long i = 0; i < me; i++) if (write(e, &v, 8) != 8 || read(e, &v, 8) != 8) { puts("bench: eventfd failed"); break; }
+	t = now() - t;
+	close(e);
+	out("eventfd-rt", t / me * 1e9, "ns");
+#endif
 }
 
 // threads: create+join, and a mutex/condvar ping-pong (futex wake + context switch each way)

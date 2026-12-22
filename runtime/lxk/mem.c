@@ -52,6 +52,15 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			return lx_map_exec(fd, addr, len, off, fixed);
 		}
 		int sh = (fl & L_MAP_SHARED) != 0;  // 3 = SHARED_VALIDATE
+		if (sh && (fl & L_MAP_ANON)) {  // backed by an unlinked file, so that fork children can map the same memory
+			if (len > lx_arena_hi - lx_arena_lo) return -12;
+			int f = lx_proc_tmp();
+			if (f < 0) return f;
+			long a = ftruncate(f, (off_t)((len + PG - 1) & ~(PG - 1))) ? lx_err(errno)
+			         : lx_vm_map(addr, len, prot, 1, f, 0, fixed, LX_VMA_SHARED, NULL);
+			close(f);
+			return a;
+		}
 		return lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
 		                 sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
 	}

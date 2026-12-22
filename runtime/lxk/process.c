@@ -1,8 +1,9 @@
 // Processes: fork into a fresh host process (cfg->spawn: posix_spawn on macOS, an extension process on iOS),
 // wait4, exit status. fork writes an image file: lxk state + mapping records + the contents of private readable
-// memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same addresses (no eager copy), maps code from the same
-// signed wrappers, and resumes at the fork syscall's return with x0 = 0. Exit status goes over a pipe to the kernel
-// server, which keeps the process tree (kernel.c).
+// memory (only pages that would not read as zero: see write_mem); the child maps that data copy-on-write at the same
+// addresses (no eager copy), maps code from the same signed wrappers and shared memory from the same files (their
+// fds travel in slots of the fd table that no guest fd uses), and resumes at the fork syscall's return with x0 = 0.
+// Exit status goes over a pipe to the kernel server, which keeps the process tree (kernel.c).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -21,12 +22,16 @@
 #define MAGIC 0x31676d696b786cull  // "lxkimg1"
 
 _Atomic int lx_ppid = 1;
+int lx_xsig = 17;  // lxk.h
 
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
 	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, nice_;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
-	char cwd[1024], exe[1024];
+	char cwd[1024], exe[1024], execfn[1024];
+	char comm[16];                 // fork from a thread with its own name: the child's
+	int32_t xsig;                  // fork: clone's exit signal
+	uint64_t settid, cleartid;     // fork: CLONE_CHILD_SETTID / CLEARTID addresses
 	int16_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..LX_DEV_DRM)
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
@@ -34,8 +39,10 @@ struct img_hdr {
 	struct lx_cred cred;
 	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
+	int32_t nsfd, pad3_;
+	struct lx_sfsave sfd[64];   // signalfds: the new process makes its own
 };
-struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, pad; };
+struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, pad; };  // slot: in fds
 
 static int write_all(int fd, const void *p, size_t n, off_t off) {
 	const uint8_t *b = p;
@@ -62,7 +69,7 @@ static int read_all(int fd, void *p, size_t n, off_t off) {
 // resident, not compressed) and, for memory mapped from this process's own fork image, not data in that file
 // either. A sparse heap or a thread stack costs what was touched, not its size.
 // [VERIFY] on iOS: mincore reports compressed anonymous pages (MINCORE_PAGED_OUT), APFS keeps holes (SEEK_DATA).
-// A run of guest memory into the fork image. Pages the host can't read (EFAULT: e.g. a shared mapping past its
+// A run of guest memory into the fork image. Pages the host can't read (EFAULT: e.g. a file mapping past its
 // file's end, which faults on Linux too) are left as holes, read as zero by the child, instead of failing the fork.
 static int write_run(int img, const struct lx_vma *m, uint64_t a, uint64_t n, off_t off) {
 	if (!write_all(img, (const void *)a, n, off)) return 0;
@@ -112,18 +119,19 @@ static _Atomic unsigned chld_gen;  // bumped by every child event
 static pthread_mutex_t cl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cc = PTHREAD_COND_INITIALIZER;
 
-void lx_child_event(int pid, int code, int status) {  // from the server (in the root process: with its lock held)
-	lx_sigchld_note(pid, code, status);
+void lx_child_event(int pid, int code, int status, int xsig) {  // from the server (root process: with its lock held)
+	if (xsig == 17) lx_sigchld_note(pid, code, status);
 	pthread_mutex_lock(&cl);
 	atomic_fetch_add(&chld_gen, 1);  // before the signal: a waiter that sees SIGCHLD also sees this
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
-	if (code <= 2 || !lx_signal_nocldstop()) {
-		lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
-		lx_signal_process(17);  // SIGCHLD
+	int sig = code >= 5 ? 17 : xsig;  // stops and continues are always SIGCHLD
+	if (sig >= 1 && sig <= 64 && (code <= 2 || !lx_signal_nocldstop())) {
+		if (sig == 17) lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
+		lx_signal_process(sig);
 	}
 	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
-	if (code <= 2 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
+	if (code <= 2 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
 }
 
 // options: Linux's; exited children only count with WEXITED (4), stops with WUNTRACED (2), continues with
@@ -159,8 +167,10 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 
 // ---- fork / exec images (parent side) ----
 // Writes an image to a new unlinked file and starts a process from it. r: fork (memory + registers); else exec of
-// path/argv/envp. Uses the current fd table, cwd, signal actions, mask. Returns the child's pid or -errno.
-static long spawn_image(struct lx_regs *r, const char *path, char *const argv[], char *const envp[], int gpid) {
+// path/argv/envp. Uses the current fd table (exec: without O_CLOEXEC fds), cwd, signal actions, mask. flags, ctid:
+// fork's clone. Returns the child's pid or -errno.
+static long spawn_image(struct lx_regs *r, const char *path, const char *execfn, char *const argv[], char *const envp[],
+                        int gpid, uint64_t flags, uint64_t ctid) {
 	const struct lxk_config *cfg = lxk_cfg;
 	if (!cfg->spawn) return -38;
 	struct lx_thread *t = lx_self();
@@ -192,6 +202,11 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	h->cred = lx_cred;
 	h->strace = lx_strace;
 	h->ss_sp = t->ss_sp; h->ss_size = t->ss_size; h->ss_flags = t->ss_flags;
+	h->xsig = r ? (int32_t)(flags & 0xff) : 17;
+	if (flags & 0x1000000) h->settid = ctid;    // CLONE_CHILD_SETTID
+	if (flags & 0x200000) h->cleartid = ctid;   // CLONE_CHILD_CLEARTID
+	if (r && t != lx_main_thread && !t->vfork) memcpy(h->comm, t->comm, sizeof h->comm);
+	snprintf(h->execfn, sizeof h->execfn, "%s", execfn ? execfn : "");
 	snprintf(h->cwd, sizeof h->cwd, "%s", lx_fs_cwd());
 	extern char lx_exe_path[];
 	snprintf(h->exe, sizeof h->exe, "%s", r ? lx_exe_path : path);
@@ -206,7 +221,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	int hfd[LX_MAXFD];
 	struct timespec z = {0, 0};
 	for (int i = 0; i < LX_MAXFD; i++) {
-		hfd[i] = lx_fd_host(i);
+		hfd[i] = !r && lx_files[i].host >= 0 && lx_files[i].cloexec ? -1 : lx_fd_host(i);
 		// epoll fds are kqueues, which XNU will not pass to another process (posix_spawn dup2 -> EBADF): a fork
 		// child rebuilds them from h->eps (dbus-daemon --fork polls the epoll fd it made before forking)
 		if (hfd[i] >= 0 && kevent(hfd[i], NULL, 0, NULL, 0, &z) == 0) {
@@ -219,6 +234,25 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		}
 	}
 	if (r) h->neps = lx_epoll_save(h->eps, 512);
+	h->nsfd = lx_signalfd_save(h->sfd, 64);
+	// one slot per distinct shared file (and access mode): records split by mprotect or munmap share it
+	struct { dev_t dev; ino_t ino; int acc, slot; } sh[256];
+	int nsh = 0, slot = 0;
+	for (int i = 0; i < nv; i++) {
+		if (lx_vmas[i].kind != LX_VMA_SHARED) continue;
+		struct stat st;
+		int fd = lx_vmas[i].fd, acc = fcntl(fd, F_GETFL) & O_ACCMODE, k = 0;
+		if (fstat(fd, &st)) goto toomany;
+		while (k < nsh && (sh[k].dev != st.st_dev || sh[k].ino != st.st_ino || sh[k].acc != acc)) k++;
+		if (k == nsh) {
+			while (slot < LX_MAXFD && (lx_fd_host(slot) >= 0)) slot++;
+			if (slot == LX_MAXFD || nsh == 256) goto toomany;
+			hfd[slot] = fd;
+			if (slot >= h->nfd) h->nfd = slot + 1;
+			sh[nsh].dev = st.st_dev; sh[nsh].ino = st.st_ino; sh[nsh].acc = acc; sh[nsh++].slot = slot++;
+		}
+		v[i].slot = sh[k].slot;
+	}
 	int e = 0;
 	uint64_t off = sizeof *h + sizeof *v * (uint64_t)nv;
 	if (!r) {  // argv/envp blob: int32 argc, envc, then NUL-terminated strings
@@ -240,15 +274,13 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	for (int i = 0; i < nv && !e; i++) {
 		const struct lx_vma *m = &lx_vmas[i];
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
-		                        .prot = m->prot, .kind = m->kind};
+		                        .prot = m->prot, .kind = m->kind, .slot = v[i].slot, .shm = m->shm};
 		if (m->path) {
 			v[i].pathlen = (int32_t)strlen(m->path) + 1;
 			e = write_all(img, m->path, (size_t)v[i].pathlen, (off_t)off);
 			off += (uint64_t)v[i].pathlen;
 		}
-		// shortcut: MAP_SHARED memory is copied, not shared, into the child (needs a shared backing file)
-		if ((m->kind == LX_VMA_ANON || m->kind == LX_VMA_SHARED) && (m->prot & PROT_READ)) {
-			v[i].kind = LX_VMA_ANON;
+		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ)) {
 			v[i].data = data;
 			e = e || write_mem(img, m, data);
 			data += m->end - m->start;
@@ -256,7 +288,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	}
 	if (r) e = e || ftruncate(img, (off_t)data);  // trailing holes: mapped by the child, so inside the file
 	e = e || write_all(img, h, sizeof *h, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
-	int nfd = h->nfd;
+	int nfd = h->nfd, xsig = h->xsig;
 	free(h);
 	free(v);
 	if (e) { close(img); return -28; }  // ENOSPC
@@ -271,16 +303,24 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 	if (kfd >= 0) close(kfd);
 	close(sp[1]);
 	close(img);
-	if (hp >= 0) lk_watch(gpid, sp[0]);
+	if (hp >= 0) lk_watch(gpid, xsig, sp[0]);
 	close(sp[0]);
 	return hp < 0 ? hp : gpid;
+toomany:
+	LOG("[lxk] fork: too many shared mappings and fds");
+	free(h);
+	free(v);
+	close(img);
+	return -12;
 }
 
-long lx_fork(struct lx_regs *r) {
+long lx_fork(struct lx_regs *r, uint64_t flags, uint64_t ptid, uint64_t ctid) {
 	int pid = lk_alloc_pid(0);
 	if (pid < 0) return pid;
-	long e = spawn_image(r, NULL, NULL, NULL, pid);
+	if (lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
+	long e = spawn_image(r, NULL, NULL, NULL, NULL, pid, flags, ctid);
 	if (e < 0) { LOG("[lxk] fork failed: %ld", e); lk_exit(pid); }
+	else if (flags & 0x100000) *(int32_t *)ptid = pid;  // CLONE_PARENT_SETTID: after the copy, the parent's only
 	return e;
 }
 
@@ -294,6 +334,7 @@ struct vsave {
 	uint8_t regs[784], child[784];
 	mode_t um;
 	uint64_t blocked;
+	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	struct vsave *prev;
 };
@@ -303,7 +344,7 @@ int lx_getpid(void) {
 	return t && t->vfork ? ((struct vsave *)t->vfork)->pid : lx_pid;
 }
 
-long lx_vfork(struct lx_regs *r, uint64_t newsp) {
+long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid) {
 	struct lx_thread *t = lx_self();
 	free(t->vfork_done);
 	t->vfork_done = NULL;
@@ -318,6 +359,8 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp) {
 	s->um = umask(0);
 	umask(s->um);
 	s->blocked = t->blocked;
+	s->cred = lx_cred;  // shortcut: process-wide, the parent's other threads see the child's ids until it execs
+	if (ptid) *(int32_t *)ptid = s->pid;
 	s->prev = t->vfork;
 	t->vfork = s;
 	struct lx_regs *c = (struct lx_regs *)s->child;
@@ -340,6 +383,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	// shortcut: umask is the host's, process-wide: a child's umask() is seen by the parent's other threads until here
 	umask(s->um);
 	t->blocked = s->blocked;
+	lx_cred = s->cred;
 	if (died) lk_die(pid, ws);  // now: SIGCHLD must meet the parent's signal actions, not the child's
 	struct lx_regs *p = (struct lx_regs *)s->regs;
 	p->x[0] = (uint64_t)pid;
@@ -352,17 +396,13 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	lxk_resume_q(p);
 }
 
-long lx_vfork_exec(struct lx_thread *t, const char *path, char *const argv[], char *const envp[]) {
-	char hp[1200];
-	struct stat st;
-	int e = lx_path(-100, path, hp, sizeof hp);
-	if (e) return e;
-	if (stat(hp, &st)) return lx_err(errno);
-	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
-	lx_fd_exec();  // the child's own table: O_CLOEXEC fds do not reach the new image
+long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, char *const argv[], char *const envp[]) {
+	// the child's own table and actions: handlers go; a failed exec leaves them (the child reports the error)
+	uint8_t acts[LX_SIGACTS_SIZE];
+	lx_signal_save(acts);
 	lx_signal_exec();
-	long pid = spawn_image(NULL, path, argv, envp, ((struct vsave *)t->vfork)->pid);
-	if (pid < 0) return pid;
+	long pid = spawn_image(NULL, path, execfn, argv, envp, ((struct vsave *)t->vfork)->pid, 0, 0);
+	if (pid < 0) { lx_signal_load(acts); return pid; }
 	vfork_finish(t, (int)pid, 0, 0);
 }
 
@@ -380,6 +420,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	umask((mode_t)h->umask_);
 	lx_nice_set(h->nice_);
 	lx_signal_load(h->acts);
+	lx_signalfd_restore(h->sfd, h->nsfd, h->fdfl);  // before epoll entries are made again
 	extern char lx_exe_path[];
 	snprintf(lx_exe_path, 1024, "%s", h->exe);
 	lx_ppid = h->ppid;
@@ -387,6 +428,8 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	t->tid = h->pid;
 	t->blocked = h->blocked;
 	lx_cred = h->cred;
+	lx_xsig = h->xsig;
+	lx_proc_forget();
 	if (h->strace > lx_strace) lx_strace = h->strace;
 }
 
@@ -413,7 +456,7 @@ static int exec_restore(int img, struct img_hdr *h, const int *fds, int nfds, st
 	common_restore(h, fds, nfds, t);
 	struct lx_regs *rr = regs;
 	uint64_t entry, sp;
-	int e = lx_load(h->exe, vec, vec + n[0] + 1, &entry, &sp);
+	int e = lx_load(h->exe, h->execfn, vec, vec + n[0] + 1, &entry, &sp);
 	if (e) { LOG("[lxk] exec %s: %d", h->exe, e); goto out; }
 	rr->sp = sp;
 	rr->pad = entry;
@@ -471,7 +514,8 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 	struct img_vma *v = calloc((size_t)h->nvma + 1, sizeof *v);
 	if (!v || read_all(img, v, sizeof *v * (size_t)h->nvma, sizeof *h)) { free(v); free(h); return -1; }
 	uint64_t off = sizeof *h + sizeof *v * (uint64_t)h->nvma;
-	int e = 0;
+	int e = 0, gfd[LX_MAXFD];  // the guest's fds: fds without the shared memory slots
+	for (int i = 0; i < LX_MAXFD; i++) gfd[i] = i < nfds ? fds[i] : -1;
 	for (int i = 0; i < h->nvma && !e; i++) {
 		char path[1200] = "";
 		if (v[i].pathlen) {
@@ -492,6 +536,12 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			break;
 		}
 		case LX_VMA_DEAD: lx_vm_add_dead(v[i].start, v[i].end); break;
+		case LX_VMA_SHARED:
+			a = v[i].slot >= LX_MAXFD || gfd[v[i].slot] < 0  // never anonymous memory in its place
+			        ? -9 : lx_vm_map(v[i].start, len, v[i].prot, 1, gfd[v[i].slot], (int64_t)v[i].off, 1, LX_VMA_SHARED, NULL);
+			if (a < 0) e = -1;
+			else ((struct lx_vma *)lx_vm_find((uint64_t)a))->shm = v[i].shm;  // the server counted it at fork
+			break;
 		default:
 			if (v[i].data) a = lx_vm_map(v[i].start, len, v[i].prot, 0, img, (int64_t)v[i].data, 1, LX_VMA_ANON, NULL);
 			else a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
@@ -499,15 +549,22 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			else if (v[i].data) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sparse = LX_SPARSE_IMG;
 		}
 	}
+	for (int i = 0; i < h->nvma; i++) {  // the records hold their own dups
+		int k = v[i].slot;
+		if (v[i].kind == LX_VMA_SHARED && k < nfds && gfd[k] >= 0) { close(gfd[k]); gfd[k] = -1; }
+	}
 	free(v);
 	if (e) { free(h); LOG("[lxk] fork child: mapping failed"); return -1; }
 	lx_img_fd = fcntl(img, F_DUPFD_CLOEXEC, 3);  // this process's forks skip its holes (write_mem)
 	if (lx_img_fd < 0) for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].sparse == LX_SPARSE_IMG) lx_vmas[i].sparse = 0;
 
-	common_restore(h, fds, nfds, t);
+	common_restore(h, gfd, nfds, t);
 	lx_epoll_restore(h->eps, h->neps, h->fdfl);
 	t->tp = h->tp;
 	t->x18 = h->x18;
+	memcpy(t->comm, h->comm, sizeof t->comm);
+	if (h->settid && lx_vm_prot(h->settid) > 0 && lx_vm_prot(h->settid) & 2) *(int32_t *)h->settid = h->pid;
+	t->clear_child_tid = h->cleartid;
 	t->ss_sp = h->ss_sp; t->ss_size = h->ss_size; t->ss_flags = h->ss_flags;
 	memcpy(regs, h->regs, sizeof h->regs);
 	free(h);

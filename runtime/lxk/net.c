@@ -537,7 +537,7 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				int32_t hf;
 				memcpy(&hf, hfds + i, 4);
 				if (i >= fit) { close(hf); continue; }
-				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), 0);
+				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), lx_events_kind(hf));
 				int32_t gi = (int32_t)g;
 				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
 			}
@@ -607,17 +607,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
 		if (s < 0) return lx_err(errno);
 		return install(s, (long)A(1));
-	}
-	case 19: {  // eventfd2(initval, flags): EFD_NONBLOCK/EFD_CLOEXEC have the SOCK_* values
-		// Darwin has no eventfd: a unix datagram socket connected to itself. write queues an 8-byte message, read
-		// takes one, poll sees POLLIN while any is queued.
-		// shortcut: values are not summed into one counter (a read returns one write's value, not the total) and
-		// EFD_SEMAPHORE is ignored; enough for wakeup use (curl, glib, libuv). Real counter if a guest needs it.
-		int sk = lx_self_dgram();
-		if (sk < 0) return sk;
-		uint64_t v = A(0);
-		if (v && write(sk, &v, 8) != 8) { long e = lx_err(errno); close(sk); return e; }
-		return install(sk, (long)A(1));
 	}
 	case 199: {  // socketpair(domain, type, protocol, sv)
 		if (A(0) != L_AF_UNIX) return -97;

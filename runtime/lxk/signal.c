@@ -537,6 +537,12 @@ static int sp_align_fixup(ucontext_t *uc) {
 #undef XW
 }
 
+// Returns from the host signal into lx_thread_leave on the lxk stack instead of guest code
+static void leave_guest(struct lx_thread *t, ucontext_t *uc) {
+	uc->uc_mcontext->__ss.__sp = t->pad[0];
+	uc->uc_mcontext->__ss.__pc = (uint64_t)lx_thread_leave;
+}
+
 static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	ucontext_t *uc = ucv;
 	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
@@ -552,19 +558,23 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		return;
 	}
 	if (hs == KICK) {
-		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
 		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
 		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
 		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
-		if (!guest_pc || !in_guest_code(t, pc)) return;  // inside lxk: syscall return delivers
-		if (atomic_load(&stop_sig)) park(t);
-		if (!lx_signal_deliverable(t)) return;
+		int guest = guest_pc && in_guest_code(t, pc);
+		if (guest && atomic_load(&stop_sig)) park(t);
+		if (atomic_load(&lx_exiting)) {  // the guest is ending or execs: the EINTR, or out of guest code
+			if (guest && !t->vfork) leave_guest(t, uc);
+			return;
+		}
+		if (!guest || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
 		while ((sig = take_signal(t))) {
 			if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 		}
-		if (ran) to_darwin(uc, &out);
+		if (atomic_load(&lx_exiting) && !t->vfork) leave_guest(t, uc);  // ended while a stop parked us here
+		else if (ran) to_darwin(uc, &out);
 		return;
 	}
 	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
