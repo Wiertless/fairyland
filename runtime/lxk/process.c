@@ -123,10 +123,16 @@ static void *watch(void *p) {  // one per child: its status pipe gets {ws, pad, 
 	c->ws = ws;
 	if (n == sizeof m) memcpy(c->cpu, m.cpu, sizeof c->cpu);
 	c->done = 1;
+	int pid = c->pid, reap = lx_signal_nocldwait();
+	if (reap) {  // SA_NOCLDWAIT / SIG_IGN: no zombie; a wait4 blocked on it sees ECHILD
+		for (struct child **pp = &children; *pp; pp = &(*pp)->next)
+			if (*pp == c) { *pp = c->next; break; }
+	}
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
+	if (reap) { uint64_t cpu[2] = {c->cpu[0], c->cpu[1]}; free(c); lk_exit(pid); lx_cpu_reaped(cpu); }
 	int sig = ws & 0x7f;  // Linux wait status: low 7 bits = terminating signal, else exit code in bits 8-15
-	lx_sigchld_note(c->pid, sig ? 2 : 1, sig ? sig : (ws >> 8) & 0xff);  // CLD_KILLED / CLD_EXITED
+	lx_sigchld_note(pid, sig ? 2 : 1, sig ? sig : (ws >> 8) & 0xff);  // CLD_KILLED / CLD_EXITED
 	lx_signal_process(17);  // SIGCHLD
 	return NULL;
 }

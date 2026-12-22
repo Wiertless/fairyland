@@ -208,7 +208,7 @@ static long timerfd_create_(int clock, int flags) {
 	t->interval_ns = t->due_ns = 0;
 	t->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
 	dispatch_source_set_event_handler(t->src, ^{
-		uint64_t one_ = 1;
+		uint64_t one_ = dispatch_source_get_data(t->src);  // expirations since the last handler run (overruns)
 		pthread_mutex_lock(&lock);
 		(void)!send(t->w, &one_, sizeof one_, 0);
 		t->due_ns = t->interval_ns ? mono_ns() + t->interval_ns : 0;
@@ -232,6 +232,8 @@ static void get_(struct timer *t, struct l_itimerspec *o) {
 }
 
 static long timerfd_settime_(int host, int flags, const struct l_itimerspec *in, struct l_itimerspec *old) {
+	if ((flags & ~3) || in->value.tv_nsec < 0 || in->value.tv_nsec >= 1000000000 || in->interval.tv_nsec < 0 ||
+	    in->interval.tv_nsec >= 1000000000 || in->value.tv_sec < 0 || in->interval.tv_sec < 0) return -22;
 	pthread_mutex_lock(&lock);
 	struct timer *t = timer_of(host);
 	if (!t) { pthread_mutex_unlock(&lock); return -22; }
@@ -287,6 +289,9 @@ int lx_signalfd_take(int sig) {
 			int32_t code = (int32_t)(cs >> 32), st = (int32_t)cs;
 			uint32_t pid = (uint32_t)chld_pid;
 			memcpy(rec + 8, &code, 4); memcpy(rec + 12, &pid, 4); memcpy(rec + 40, &st, 4);
+		} else {  // SI_USER (0) from this process, as fill_info does for the handler's siginfo
+			uint32_t pid = (uint32_t)lx_getpid();
+			memcpy(rec + 12, &pid, 4);
 		}
 		if (send(sigfds[i].w, rec, sizeof rec, 0) == (ssize_t)sizeof rec) done = 1;
 	}

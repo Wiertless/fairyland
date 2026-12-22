@@ -421,6 +421,7 @@ long lx_sigmask_begin(const uint64_t *mask, uint64_t size);
 long lx_sigmask_end(const uint64_t *mask, long rc);
 void lx_signal_thread(struct lx_thread *t, int sig);
 // siginfo for the next delivery of sig (si_code, the 8 bytes at offset 16 and at 24); call before lx_signal_*
+int lx_signal_nocldwait(void);
 void lx_signal_info(int sig, int code, uint64_t a, uint64_t b);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // Bytes the svc stub that made syscall r pushed below the guest sp: LX_STUB_SP, or 16 for binaries converted before
