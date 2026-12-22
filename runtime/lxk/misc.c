@@ -53,6 +53,43 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 	if (pr > 0 && pr & 2) *(struct timespec *)g = expired ? (struct timespec){0, 0} : mono_left(*dl);
 }
 
+static int ms_of(struct timespec t) {  // for poll; rounded up: 0.5 ms must not poll once
+	return t.tv_sec > 2000000 ? 2000000000 : (int)(t.tv_sec * 1000 + (t.tv_nsec + 999999) / 1000000);
+}
+// poll() until there is something Linux would report. hp[i] is guest fd gfd[i * step]'s; until: the deadline that ms
+// stands for, NULL: none. -> how many have events, or -errno
+static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until) {
+	for (int rounds = 0;; rounds++) {
+		int v;
+		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
+			while ((v = poll(hp, n, 2000)) == 0) {
+				char d[512]; size_t o = 0;
+				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
+					int q = -1, ty = 0; socklen_t tl = sizeof ty;
+					ioctl(hp[i].fd, FIONREAD, &q);
+					getsockopt(hp[i].fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
+					o += (size_t)snprintf(d + o, sizeof d - o, " %d:nread=%d,sotype=%d", hp[i].fd, q, ty);
+				}
+				LOG("[lxk %d] poll still waiting:%s", lx_getpid(), d);
+			}
+		} else {
+			v = poll(hp, n, ms);
+		}
+		if (v <= 0) return v ? lx_err(errno) : 0;
+		for (nfds_t i = 0; i < n; i++) {
+			if (hp[i].fd < 0 || !hp[i].revents) continue;
+			int g = gfd[i * (nfds_t)step], kind = lx_fd_tty(g);
+			hp[i].revents = lx_poll_fix(hp[i].fd, kind, hp[i].events, hp[i].revents);
+			if (kind == LX_DEV_EPOLL && hp[i].revents & POLLIN && !lx_epoll_ready(g)) hp[i].revents &= ~POLLIN;
+			v -= !hp[i].revents;
+		}
+		if (v || !ms) return v;
+		if (until && !(ms = ms_of(mono_left(*until)))) return 0;
+		if (lx_signal_deliverable(lx_self())) return -4;
+		if (rounds) usleep(1000);
+	}
+}
+
 // ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
 // reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
 // In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
@@ -745,13 +782,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		const struct timespec *t = (const struct timespec *)a[4];
 		if (t && !ts_valid(t)) return -22;
-		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
+		int ms = t ? ms_of(*t) : -1;
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		const uint64_t *sm = a[5] ? *(const uint64_t **)a[5] : NULL;
 		long rc = lx_sigmask_begin(sm, a[5] ? ((const uint64_t *)a[5])[1] : 8);
-		int v = rc ? -1 : poll(hp, (nfds_t)k, ms);
-		long err = rc ? rc : v < 0 ? lx_err(errno) : 0;
+		long v = rc ? rc : poll_(hp, (nfds_t)k, gfd, 1, ms, dl), err = v < 0 ? v : 0;
 		put_left(a[4], dl, !err && !v);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
@@ -775,7 +811,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		if (t && !ts_valid(t)) return -22;
-		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
+		int ms = t ? ms_of(*t) : -1;
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // LX_MAXFD
@@ -799,41 +835,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			put_left(a[2], dl, 0);
 			return lx_sigmask_end(sm, rc);
 		}
-		int v, rounds = 0;
-		long err = 0;
-	again:
-		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
-			while ((v = poll(hp, n, 2000)) == 0) {
-				char d[512]; size_t o = 0;
-				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
-					int q = -1, ty = 0; socklen_t tl = sizeof ty;
-					ioctl(hp[i].fd, FIONREAD, &q);
-					getsockopt(hp[i].fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
-					o += (size_t)snprintf(d + o, sizeof d - o, " %d:nread=%d,sotype=%d", hp[i].fd, q, ty);
-				}
-				LOG("[lxk %d] ppoll still waiting:%s", lx_getpid(), d);
-			}
-		} else {
-			v = poll(hp, n, ms);
-		}
-		if (v < 0) err = lx_err(errno);
-		if (v > 0) {
-			for (nfds_t i = 0; i < n; i++) {
-				if (hp[i].fd < 0 || !hp[i].revents) continue;
-				int kind = lx_fd_tty(g[i].fd);
-				hp[i].revents = lx_poll_fix(hp[i].fd, kind, hp[i].events, hp[i].revents);
-				if (kind == LX_DEV_EPOLL && hp[i].revents & POLLIN && !lx_epoll_ready(g[i].fd)) hp[i].revents &= ~POLLIN;
-				v -= !hp[i].revents;
-			}
-			if (!v && ms) {  // all of it was nothing Linux would report: go on waiting
-				if (dl) {
-					struct timespec l = mono_left(dls);
-					ms = l.tv_sec > 2000000 ? 2000000000 : (int)(l.tv_sec * 1000 + (l.tv_nsec + 999999) / 1000000);
-				}
-				if (lx_signal_deliverable(lx_self())) err = -4;
-				else if (ms) { if (rounds++) usleep(1000); goto again; }
-			}
-		}
+		long v = poll_(hp, n, (const int *)g, 2, ms, dl), err = v < 0 ? v : 0;
 		put_left(a[2], dl, !err && !v && !shut);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
