@@ -1605,7 +1605,10 @@ void lx_snd_sysfs(void) {
 	lx_sysfs_put(DEV "/uevent", "DRIVER=lxksnd\nMODALIAS=platform:lxksnd\n");
 	lx_sysfs_put(DEV "/modalias", "platform:lxksnd\n");
 	lx_sysfs_link(DEV "/subsystem", "../../../bus/platform");
-	lx_sysfs_put(CARD "/uevent", "");
+	// for libudev-zero, which has no udev database and lists only what /sys/dev has: the properties PipeWire wants in
+	// the card's uevent, and a number (of no node) for it
+	lx_sysfs_put(CARD "/uevent", "SOUND_INITIALIZED=1\nSOUND_FORM_FACTOR=internal\n");
+	lx_sysfs_link("/sys/dev/char/116:255", "../../devices/platform/lxksnd/sound/card0");
 	lx_sysfs_put(CARD "/id", CARD_ID "\n");
 	lx_sysfs_put(CARD "/number", "0\n");
 	lx_sysfs_link(CARD "/subsystem", "../../../../../class/sound");
