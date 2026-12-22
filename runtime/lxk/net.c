@@ -433,7 +433,12 @@ static int take_refused(int h) {
 	return 0;
 }
 
-void lx_dgram_reset(int h) { set_refused(h); }
+void lx_dgram_reset(int h) {
+	int e;
+	socklen_t l = sizeof e;
+	getsockopt(h, SOL_SOCKET, SO_ERROR, &e, &l);  // a MSG_PEEK leaves the error there
+	set_refused(h);
+}
 
 // sendmsg on a unix datagram socket. On Linux a full receiver takes nothing more, however small, and a blocking sender
 // waits; Darwin takes what still fits and says ENOBUFS to the rest. So "full" is what poll says (dgram_setup).
