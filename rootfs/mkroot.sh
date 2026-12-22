@@ -5,6 +5,7 @@
 # Usage: sh rootfs/mkroot.sh OUT.tar   (needs tools/lxconv/lxconv built, clang, ld.lld, python3; work dir $FAIRY_WORK
 # or ~/.cache/fairyland)
 set -eu
+umask 022  # what this script makes is readable by every guest user
 VER=3.25.0
 SHA=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
 here=$(cd "$(dirname "$0")" && pwd); lx=$here/../tools/lxconv/lxconv
