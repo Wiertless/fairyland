@@ -5,7 +5,7 @@ CAPSTONE ?= ../../spikes/app/Vendor/capstone/include
 CFLAGS = -std=c17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../include -I../../tools/lxconv -I../../tools/lxconv/darwin
 SDKS = $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms
 
-test/lxkrun: $(SRCS) test/lxkrun.c lxk.h jitemu.h
+test/lxkrun: $(SRCS) test/lxkrun.c test/sndsink.h lxk.h jitemu.h
 	b=$$(brew --prefix 2>/dev/null || echo /usr/local); \
 	$(CC) $(CFLAGS) -I$$b/include -L$$b/lib -fobjc-arc -o $@ $(SRCS) test/lxkrun.c -lresolv -lcapstone -framework Metal -framework Foundation
 

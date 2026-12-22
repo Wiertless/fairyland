@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <dlfcn.h>
+#include "sndsink.h"
 
 extern char **environ;
 static char self[1024];
@@ -182,7 +183,8 @@ int main(int argc, char **argv) {
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
 	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
-	                         .spawn = spawn_child, .present = present, .gl_proc = angle_init()};
+	                         .spawn = spawn_child, .present = present, .gl_proc = angle_init(),
+	                         .audio_start = sink_start, .audio_stop = sink_stop};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];
 	if (script) {
