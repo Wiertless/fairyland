@@ -100,6 +100,7 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
+t '^eventfork ok$'   /opt/lxtest/eventfork
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^sysfs ok$'           /opt/lxtest/sysfs
 # /run is emptied at start (files; directories stay)

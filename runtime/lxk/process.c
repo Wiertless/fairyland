@@ -35,6 +35,8 @@ struct img_hdr {
 	struct lx_cred cred;
 	int32_t strace, pad2_;
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
+	int32_t nsfd, pad3_;
+	struct lx_sfsave sfd[64];   // signalfds: the new process makes its own
 };
 struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, pad; };  // slot: in fds
 
@@ -287,6 +289,7 @@ static long spawn_image(struct lx_regs *r, const char *path, char *const argv[],
 		}
 	}
 	if (r) h->neps = lx_epoll_save(h->eps, 512);
+	h->nsfd = lx_signalfd_save(h->sfd, 64);
 	// one slot per distinct shared file (and access mode): records split by mprotect or munmap share it
 	struct { dev_t dev; ino_t ino; int acc, slot; } sh[256];
 	int nsh = 0, slot = 0;
@@ -472,6 +475,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	umask((mode_t)h->umask_);
 	lx_nice_set(h->nice_);
 	lx_signal_load(h->acts);
+	lx_signalfd_restore(h->sfd, h->nsfd, h->fdfl);  // before epoll entries are made again
 	extern char lx_exe_path[];
 	snprintf(lx_exe_path, 1024, "%s", h->exe);
 	lx_ppid = h->ppid;

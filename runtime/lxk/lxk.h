@@ -334,11 +334,18 @@ struct lx_epsave { int32_t ep, fd; uint32_t events; uint32_t pad; uint64_t data;
 int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their entries, by guest fd
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
-long lx_timerfd_read(int host, void *buf, size_t n);
+#define LX_DEV_EVENTFD 110
+long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
+long lx_eventfd_write(int host, const void *buf, size_t n);
+int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
 long lx_inotify_read(int host, void *buf, size_t n);
 int lx_signalfd_take(int sig);
 void lx_sigchld_note(int pid, int code, int status);  // child exit info for the next SIGCHLD record  // 1: a signalfd took the (blocked) signal
-void lx_events_closed(int host);
+struct lx_sfsave { int32_t fd, id; uint64_t mask; };
+int lx_signalfd_save(struct lx_sfsave *out, int max);  // fork, exec images: signalfds, by guest fd
+void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl);
+long lk_events(struct lx_ipc *q, int fd_in, int *fd_out);
+long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out);
 void lx_input_sysfs(void);
 int lx_input_path(const char *g);
 // Feeds an evdev event to /dev/input/eventN readers (host UI; the process that runs lxk_run). n: 0 keyboard,

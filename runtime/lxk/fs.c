@@ -205,7 +205,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
-	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
+	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && host_dev(hp)) snprintf(g, cap, "%s", hp);
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
@@ -258,12 +258,14 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD) return lx_timerfd_read(H(0), (void *)A(1), A(2));
+	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
+			return lx_counter_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
 		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -276,6 +278,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			}
 			return tot;
 		}
+		if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)  // shortcut: first iovec only
+			return (int)A(2) < 1 ? -22 : lx_counter_read(H(0), ((const struct iovec *)A(1))->iov_base, ((const struct iovec *)A(1))->iov_len);
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {
@@ -295,6 +299,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			for (int i = 0; i < cnt; i++) all += (long)iv[i].iov_len;
 			return all;
 		}
+		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)  // shortcut: first iovec only
+			return (int)A(2) < 1 ? -22 : lx_eventfd_write(H(0), ((const struct iovec *)A(1))->iov_base, ((const struct iovec *)A(1))->iov_len);
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));

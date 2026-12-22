@@ -23,7 +23,7 @@ static int is_server, kfd = -1;
 enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, K_GETPGID, K_SETSID, K_GETSID,
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
-       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV };
+       K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS };
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -38,7 +38,8 @@ static int ksend(int s, const struct kmsg *m, int fd) {
 		memcpy(CMSG_DATA(cm), &fd, sizeof fd);
 	}
 	ssize_t k;
-	do k = sendmsg(s, &msg, 0); while (k < 0 && errno == EINTR);
+	int full = 0;  // many threads at once fill a datagram queue (ENOBUFS): wait for it to drain, 0.1 s at most
+	do k = sendmsg(s, &msg, 0); while (k < 0 && (errno == EINTR || (errno == ENOBUFS && full++ < 1000 && !usleep(100))));
 	return k == (ssize_t)sizeof *m ? 0 : -1;
 }
 
@@ -337,6 +338,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_INPUT: return lx_input_local((int)m->a, fd_out);
 	case K_UEVENT: return lx_uevent_local(fd_out);
 	case K_SYSV: return lx_sysv_server(caller, (struct lx_ipc *)m->d, fd_in, fd_out);
+	case K_EVENTS: return lx_events_server((struct lx_ipc *)m->d, fd_in, fd_out);
 	case K_DRMSIZE: return lx_drm_size_local();
 	case K_PEERPID: {  // host pid -> guest pid of the process running there (newest if several)
 		pthread_mutex_lock(&sl);
@@ -616,13 +618,15 @@ long lk_drm_present(int fd, const uint32_t geo[5]) {
 
 long lk_drm_size(void) { struct kmsg m = {.type = K_DRMSIZE}; return request(&m, NULL); }
 
-long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) {
-	struct kmsg m = {.type = K_SYSV};
+static long call_ipc(int type, struct lx_ipc *q, int fd_in, int *fd_out) {
+	struct kmsg m = {.type = (uint32_t)type};
 	memcpy(m.d, q, sizeof *q);
 	long r = request_fd(&m, fd_in, fd_out);
 	memcpy(q, m.d, sizeof *q);
 	return r;
 }
+long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SYSV, q, fd_in, fd_out); }
+long lk_events(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_EVENTS, q, fd_in, fd_out); }
 
 long lk_uevent(int *fd_out) { struct kmsg m = {.type = K_UEVENT}; return request(&m, fd_out); }
 
