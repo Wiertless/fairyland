@@ -47,6 +47,7 @@ struct lx_thread {
 	struct timespec deadline;   // of the relative sleep or epoll wait (monotonic) or futex wait (realtime) in flight: kept over that
 	struct lx_filter *_Atomic filter;  // seccomp.c: the newest one; new threads, forks and execs inherit them
 	uint8_t seccomp;            // 0 none, 1 strict, 2 filters
+	uint8_t gone;               // it has left: takes no more signals (signal.c, under the queue's lock)
 	struct lx_sched {           // what the thread was told (extra.c); new threads and processes inherit it
 		uint64_t affinity;      // 0: every CPU
 		int32_t policy, rtprio, ioprio;
@@ -590,6 +591,7 @@ void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reu
 void lx_cpu_limit(void);     // misc.c: the calling process's RLIMIT_CPU is to be enforced
 void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
+void lx_thread_poke(struct lx_thread *t);  // thread.c: the host signal behind it, if t is still there
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
 // perm.c: ownership and permissions. Host paths are resolved ones; "may" functions -> 0 or -errno
 struct stat;

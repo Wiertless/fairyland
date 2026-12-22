@@ -80,6 +80,28 @@ long lx_thread_port(int tid) {
 	return p;
 }
 
+// A thread leaves the list before its host thread ends, so while it is in there pthread_kill may name it (libpthread
+// aborts the process over one that is gone)
+void lx_thread_poke(struct lx_thread *t) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *i = threads;
+	while (i && i != t) i = i->next;
+	if (i && i->host) pthread_kill((pthread_t)i->host, SIGUSR2);
+	pthread_mutex_unlock(&reg);
+}
+
+// Who looked a thread up (tgkill, a timer) may still hold its struct when it ends: that is kept until this many more
+// threads have ended
+static void retire(struct lx_thread *t) {
+	static struct lx_thread *old[128];
+	static unsigned n;
+	pthread_mutex_lock(&reg);
+	struct lx_thread *out = old[n % 128];
+	old[n++ % 128] = t;
+	pthread_mutex_unlock(&reg);
+	free(out);
+}
+
 int lx_thread_count(void) {
 	pthread_mutex_lock(&reg);
 	int n = 0;
@@ -405,7 +427,7 @@ static void *thread_main(void *p) {
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
 	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
 	clear_tid(t);
-	free(t);
+	retire(t);
 	atomic_fetch_sub(&leaving, 1);
 	return NULL;
 }
