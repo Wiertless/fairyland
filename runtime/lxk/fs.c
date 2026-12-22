@@ -184,6 +184,15 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	return 0;
 }
 
+// The sound nodes are placeholder files: a listing must call them character devices (PipeWire counts a card's
+// PCMs by d_type)
+static int snd_node(int dir, const char *name) {
+	char hp[1024], p[280];
+	const char *g;
+	snprintf(p, sizeof p, "/dev/snd/%s", name);
+	return lx_snd_path(p) >= 0 && !fcntl(dir, F_GETPATH, hp) && (g = lx_guest_of_host(hp)) && !strcmp(g, "/dev/snd");
+}
+
 // ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
 static long getdents64(int g, uint8_t *buf, size_t cap) {
 	int h = lx_fd_host(g);
@@ -205,7 +214,7 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 		uint8_t *d = buf + used;
 		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
-		d[18] = e->d_type;  // DT_* values match
+		d[18] = e->d_type == DT_REG && snd_node(h, e->d_name) ? DT_CHR : e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
 		memset(d + 19 + nl + 1, 0, rl - 19 - nl - 1);
 		used += rl;

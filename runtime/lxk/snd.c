@@ -1625,6 +1625,10 @@ void lx_snd_sysfs(void) {
 		snprintf(p, sizeof p, "%s/dev", dir);
 		snprintf(t, sizeof t, "116:%d\n", minors[i]);
 		lx_sysfs_put(p, t);
+		if (i == LX_SND_PLAYBACK || i == LX_SND_CAPTURE) {
+			snprintf(p, sizeof p, "%s/pcm_class", dir);
+			lx_sysfs_put(p, "generic\n");
+		}
 		snprintf(p, sizeof p, "%s/subsystem", dir);
 		lx_sysfs_link(p, timer ? "../../../../class/sound" : "../../../../../../class/sound");
 		if (!timer) { snprintf(p, sizeof p, "%s/device", dir); lx_sysfs_link(p, ".."); }
