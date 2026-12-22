@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_SND,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -777,6 +777,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_SYSV: return lx_sysv_server(caller, (struct lx_ipc *)m->d, fd_in, fd_out);
 	case K_PLK: return lx_plk_server(caller, (struct lx_ipc *)m->d, fd_in);
 	case K_EVENTS: return lx_events_server((struct lx_ipc *)m->d, fd_in, fd_out);
+	case K_SND: return lx_snd_server((struct lx_ipc *)m->d, fd_in, fd_out);
 	case K_DRMSIZE: return lx_drm_size_local();
 	case K_PEERPID: {  // host pid -> guest pid of the process running there (newest if several)
 		pthread_mutex_lock(&sl);
@@ -1189,6 +1190,7 @@ static long call_ipc(int type, struct lx_ipc *q, int fd_in, int *fd_out) {
 long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SYSV, q, fd_in, fd_out); }
 long lk_plk(struct lx_ipc *q, int fd_in) { return call_ipc(K_PLK, q, fd_in, NULL); }
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_EVENTS, q, fd_in, fd_out); }
+long lk_snd(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SND, q, fd_in, fd_out); }
 
 long lk_uevent(int route, int *fd_out) { struct kmsg m = {.type = K_UEVENT, .a = route}; return request(&m, fd_out); }
 void lk_nl_kick(void) { struct kmsg m = {.type = K_NLKICK}; request(&m, NULL); }
