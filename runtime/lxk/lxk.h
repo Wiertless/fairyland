@@ -428,6 +428,8 @@ struct lx_sfsave { int32_t fd, id; uint64_t mask; };
 int lx_signalfd_save(struct lx_sfsave *out, int max);  // fork, exec images: signalfds, by guest fd
 void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl);
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out);
+void lk_events_post(const struct lx_ipc *q);
+void lx_inotify_closed(int host);  // fd.c: the last descriptor of an open file goes
 long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out);
 void lx_input_sysfs(void);
 int lx_input_path(const char *g);
@@ -440,7 +442,8 @@ void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+                 int anon, pipesz, wrote; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
+  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)

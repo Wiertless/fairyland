@@ -55,7 +55,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 |---|---|---|---|---|
 | 19-22 | eventfd, epoll | registration ends when the registered fd closes, though a dup is open | event loops | low |
 | 25 | fcntl | record and OFD locks do not see each other; F_SETLEASE and F_NOTIFY are EINVAL; F_ADD_SEALS sees only the caller's mappings; F_SETPIPE_SZ is told, not set, and stops at 64 KiB | databases, Samba (leases), Wayland | low |
-| 26-28 | inotify | IN_DONT_FOLLOW and IN_EXCL_UNLINK ignored; IN_CLOSE_WRITE with every IN_MODIFY; no IN_Q_OVERFLOW; 256 watched children; path not followed after IN_MOVE_SELF | file managers, GLib, editors | mid |
+| 26-28 | inotify | no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE; IN_CLOSE_WRITE at each process's last close of an inherited file; the queue holds what 512 KiB do, not 16384 events; 8192 watches, 4096 watched files (beyond: modifications show at their close) | file managers, GLib, editors | low |
 | 29 | ioctl | the tty, socket, fd and DRM/evdev ones; others ENOTTY | various | low |
 | 33 | mknodat | FIFOs and files; device nodes EPERM | apk scripts | low |
 | 40 | mount | the kinds in `mount.c`; no real filesystems | init scripts, elogind | mid |

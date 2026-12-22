@@ -48,6 +48,7 @@ t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^events ok$'            /opt/lxtest/events
 t '^inotify ok$'           /opt/lxtest/inotify
+t '^inotify2 ok$'          /opt/lxtest/inotify2
 t '^spalign ok$'           /opt/lxtest/spalign
 t '^redzone ok$'           /opt/lxtest/redzone
 t '^oldstub ok$'           /opt/lxtest/oldstub

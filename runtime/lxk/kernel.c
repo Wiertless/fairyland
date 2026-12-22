@@ -1189,6 +1189,12 @@ static long call_ipc(int type, struct lx_ipc *q, int fd_in, int *fd_out) {
 long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SYSV, q, fd_in, fd_out); }
 long lk_plk(struct lx_ipc *q, int fd_in) { return call_ipc(K_PLK, q, fd_in, NULL); }
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_EVENTS, q, fd_in, fd_out); }
+void lk_events_post(const struct lx_ipc *q) {  // no reply wanted (the reader thread drops it)
+	struct kmsg m = {.type = K_EVENTS, .c = lx_getpid()};
+	memcpy(m.d, q, sizeof *q);
+	if (is_server) lx_events_server((struct lx_ipc *)m.d, -1, NULL);
+	else if (kfd >= 0) ksend(kfd, &m, -1);
+}
 
 long lk_uevent(int route, int *fd_out) { struct kmsg m = {.type = K_UEVENT, .a = route}; return request(&m, fd_out); }
 void lk_nl_kick(void) { struct kmsg m = {.type = K_NLKICK}; request(&m, NULL); }
