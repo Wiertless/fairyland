@@ -22,6 +22,12 @@
 #define CLONE_PARENT_SETTID 0x100000
 #define CLONE_CHILD_CLEARTID 0x200000
 #define CLONE_CHILD_SETTID 0x1000000
+#define CLONE_PIDFD 0x1000
+#define CLONE_SIGHAND 0x800
+#define CLONE_PARENT 0x8000
+#define CLONE_DETACHED 0x400000
+#define CLONE_CLEAR_SIGHAND 0x100000000ull
+#define CLONE_NEW 0x7e020000  // NS, CGROUP, UTS, IPC, USER, PID, NET
 
 _Atomic int lx_exiting;  // 1: the guest is ending, LX_EXECING: execve; threads leave at their next syscall
 _Atomic int lx_main_leaving;
@@ -102,6 +108,16 @@ void lx_threads_kick(void) {  // every other thread comes out of guest code or i
 	for (struct lx_thread *t = threads; t; t = t->next)
 		if (t != lx_self() && t->host) pthread_kill((pthread_t)t->host, SIGUSR2);
 	pthread_mutex_unlock(&reg);
+}
+
+// KICK again for threads that have a signal to take (stops: or a stop to park for). Returns how many there were.
+int lx_threads_rekick(int stops) {
+	int n = 0;
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t; t = t->next)
+		if (t->host && lx_signal_untaken(t, stops)) { pthread_kill((pthread_t)t->host, SIGUSR2); n++; }
+	pthread_mutex_unlock(&reg);
+	return n;
 }
 
 static void unregister(struct lx_thread *t) {
@@ -362,23 +378,27 @@ static void *thread_main(void *p) {
 	return NULL;
 }
 
-static long sys_clone(struct lx_regs *r) {
-	uint64_t flags = r->x[0], newsp = r->x[1], ptid = r->x[2], tls = r->x[3], ctid = r->x[4];
-	// CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}: no namespaces, EPERM as for an unprivileged process. Ignoring them
-	// made bubblewrap believe it had a sandbox and hang (glycin's bwrap probe, gtk3-demo never mapped a window)
-	if (flags & 0x7e020000) return -1;
-	// shortcut: CLONE_PARENT is ignored (the child's parent is the caller), as is CLONE_PIDFD
-	if (!(flags & CLONE_VM)) return lx_fork(r, flags, ptid, ctid);
-	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, newsp, flags & CLONE_PARENT_SETTID ? ptid : 0);
-	if ((flags & (CLONE_VM | CLONE_THREAD)) != (CLONE_VM | CLONE_THREAD) || !newsp) return -38;  // vfork/posix_spawn: next
+static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
+	uint64_t flags = c->flags, newsp = c->stack, ptid = c->ptid, tls = c->tls, ctid = c->ctid;
+	// no namespaces: EPERM as for an unprivileged process. Ignoring them made bubblewrap believe it had a sandbox and
+	// hang (glycin's bwrap probe, gtk3-demo never mapped a window)
+	if (flags & CLONE_NEW) return -1;
+	if ((flags & CLONE_THREAD && !(flags & CLONE_SIGHAND)) || (flags & CLONE_SIGHAND && !(flags & CLONE_VM)) ||
+	    (flags & CLONE_PIDFD && flags & (CLONE_THREAD | CLONE_DETACHED)) ||
+	    (flags & CLONE_SIGHAND && flags & CLONE_CLEAR_SIGHAND)) return -22;
+	if (!(flags & CLONE_VM)) return lx_fork(r, c);
+	if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) return lx_vfork(r, c);
+	if (!(flags & CLONE_THREAD)) return -22;  // shortcut: no processes that share memory but do not wait (vfork)
+	if (!newsp) return -38;
 	struct lx_thread *parent = lx_self(), *t = calloc(1, sizeof *t);
 	struct start *s = malloc(sizeof *s);
 	if (!t || !s) { free(t); free(s); return -12; }
 	lx_thread_entries(t);
 	t->x18 = parent->x18;
 	t->tp = flags & CLONE_SETTLS ? tls : parent->tp;
-	t->tid = lk_alloc_pid(1);  // tids share the pid space (kernel server)
+	t->tid = lk_alloc_pid(1, 0);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
+	t->sched = parent->sched;
 	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
 	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
@@ -408,12 +428,38 @@ static long sys_clone(struct lx_regs *r) {
 	return tid;
 }
 
+static long sys_clone(struct lx_regs *r) {  // clone(flags, newsp, parent_tid, tls, child_tid)
+	uint64_t f = (uint32_t)r->x[0];
+	struct lx_clone c = {f & ~0xffull, r->x[1], r->x[2], r->x[4], r->x[3], r->x[2], (int)(f & 0xff)};
+	if (f & CLONE_PIDFD && f & CLONE_PARENT_SETTID) return -22;  // the pidfd goes where the parent tid would
+	return do_clone(r, &c);
+}
+
+static long sys_clone3(struct lx_regs *r) {  // clone3(struct clone_args *, size)
+	struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } a = {0};
+	const uint8_t *g = (const uint8_t *)r->x[0];
+	uint64_t size = r->x[1];
+	if (size < 64) return -22;
+	if (size > 4096) return -7;
+	if (!g) return -14;
+	for (uint64_t i = sizeof a; i < size; i++) if (g[i]) return -7;  // E2BIG: fields we do not know
+	memcpy(&a, g, size < sizeof a ? size : sizeof a);
+	// CLONE_INTO_CGROUP and newer flags: as a kernel without them
+	if (a.flags & ~(0xffffff00ull | CLONE_CLEAR_SIGHAND) || a.flags & CLONE_DETACHED || a.exit_signal > 64 ||
+	    !a.stack != !a.stack_size || (a.flags & (CLONE_THREAD | CLONE_PARENT) && a.exit_signal)) return -22;
+	if (a.set_tid || a.set_tid_size) return -1;
+	struct lx_clone c = {a.flags, a.stack ? a.stack + a.stack_size : 0, a.parent_tid, a.child_tid, a.tls, a.pidfd,
+	                     (int)a.exit_signal};
+	return do_clone(r, &c);
+}
+
 // Ends a thread other than the main one: off the guest stack, then thread_main finishes.
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
 	lx_robust_release(t);
 	atomic_fetch_add(&leaving, 1);
 	unregister(t);
+	lx_signal_thread_gone(t);
 	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main
 }
 
@@ -499,6 +545,7 @@ static void main_thread_exit(struct lx_thread *t, int status) {
 		clear_tid(t);
 		t->clear_child_tid = 0;
 		t->blocked = ~0ull;
+		lx_signal_retarget(t, ~0ull);
 		for (;;) {
 			lx_check_exiting(t);
 			pthread_mutex_lock(&reg);
@@ -524,6 +571,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 98: return sys_futex(r);
 	case 220: return sys_clone(r);
+	case 435: return sys_clone3(r);
 	case 178: return t->vfork ? lx_getpid() : t->tid;
 	case 96: t->clear_child_tid = r->x[0]; return t->tid;
 	case 99:  // set_robust_list(head, len)

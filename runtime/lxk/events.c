@@ -17,9 +17,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -431,34 +433,24 @@ static long timerfd_settime_(int host, int flags, const struct l_itimerspec *in,
 #define NSIGFD 16
 static struct sigfd { int id, w; uint64_t mask; } sigfds[NSIGFD];  // w: our end, 0 = free
 
-// The latest child exit, for SIGCHLD's ssi_pid/ssi_code/ssi_status (util-linux script/expect act on those).
-// shortcut: one slot; two children exiting at once can pair a record with the other one's info (waitpid still sees both)
-static _Atomic int64_t chld_pid, chld_code_status;
-void lx_sigchld_note(int pid, int code, int status) { chld_code_status = (int64_t)code << 32 | (uint32_t)status; chld_pid = pid; }
+static _Atomic uint64_t watched;  // the union of the signalfds' masks: cheap when no signal is read this way
 
-// A signal sent to a thread that blocks it: if a signalfd watches it, it becomes a record there (consumed).
-int lx_signalfd_take(int sig) {
+static void wake_one(struct sigfd *s) {  // readable: a byte per signal that came; caller holds lock
+	if (send(s->w, "", 1, 0) < 0 && errno != EAGAIN && errno != ENOBUFS) { close(s->w); s->w = 0; }  // every copy closed
+}
+
+void lx_signalfd_wake(int sig) {  // sig just became pending
+	if (!(atomic_load(&watched) >> (sig - 1) & 1)) return;
 	pthread_mutex_lock(&lock);
-	int done = 0;
-	for (int i = 0; i < NSIGFD && !done; i++) {
-		if (sigfds[i].w <= 0 || !(sigfds[i].mask >> (sig - 1) & 1)) continue;
-		uint8_t rec[128] = {0};  // struct signalfd_siginfo: ssi_signo first
-		uint32_t s = (uint32_t)sig;
-		memcpy(rec, &s, 4);
-		if (sig == 17) {  // ssi_code @8, ssi_pid @12, ssi_status @40
-			int64_t cs = chld_code_status;
-			int32_t code = (int32_t)(cs >> 32), st = (int32_t)cs;
-			uint32_t pid = (uint32_t)chld_pid;
-			memcpy(rec + 8, &code, 4); memcpy(rec + 12, &pid, 4); memcpy(rec + 40, &st, 4);
-		} else {  // SI_USER (0) from this process, as fill_info does for the handler's siginfo
-			uint32_t pid = (uint32_t)lx_getpid();
-			memcpy(rec + 12, &pid, 4);
-		}
-		if (send(sigfds[i].w, rec, sizeof rec, 0) == (ssize_t)sizeof rec) done = 1;
-		else if (errno != EAGAIN && errno != ENOBUFS) { close(sigfds[i].w); sigfds[i].w = 0; }  // every copy was closed
-	}
+	for (int i = 0; i < NSIGFD; i++)
+		if (sigfds[i].w > 0 && sigfds[i].mask >> (sig - 1) & 1) wake_one(&sigfds[i]);
 	pthread_mutex_unlock(&lock);
-	return done;
+}
+
+static void watch(struct sigfd *s) {  // a new mask; caller holds lock
+	s->mask &= ~(1ull << 8 | 1ull << 18);  // SIGKILL, SIGSTOP
+	atomic_fetch_or(&watched, s->mask);
+	if (lx_signal_pending() & s->mask) wake_one(s);
 }
 
 // A datagram socketpair has no EOF: its closed peer shows as ENOTCONN. [VERIFY] on iOS.
@@ -482,6 +474,7 @@ static long sigfd_new(uint64_t mask) {
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	sigfds[i] = (struct sigfd){next++, sv[1], mask};
 	tag(sv[0], sigfds[i].id, TAG_SIGNAL);
+	watch(&sigfds[i]);
 	pthread_mutex_unlock(&lock);
 	return sv[0];
 }
@@ -496,7 +489,7 @@ static long signalfd_(int g, const uint64_t *mask, int flags) {
 	if (g >= 0) {  // update the mask of an existing one
 		pthread_mutex_lock(&lock);
 		struct sigfd *s = sigfd_of(lx_fd_host(g));
-		if (s) s->mask = *mask;
+		if (s) s->mask = *mask, watch(s);
 		pthread_mutex_unlock(&lock);
 		return s ? g : -22;
 	}
@@ -530,6 +523,43 @@ void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl)
 		if (h < 0) { LOG("[lxk] signalfd %d: %ld", in[i].fd, h); continue; }
 		fcntl((int)h, F_SETFL, fl & O_NONBLOCK);
 		lx_fd_install((int)h, 0, in[i].fd, fdfl[in[i].fd] & 1, LX_DEV_SIGNALFD);
+	}
+}
+
+// read(signalfd): pending signals of the mask, a struct signalfd_siginfo each, taken from the reading thread
+long lx_signalfd_read(int host, void *buf, size_t n) {
+	if (n < 128) return -22;
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		struct sigfd *s = sigfd_of(host);
+		uint64_t mask = s ? s->mask : 0;
+		pthread_mutex_unlock(&lock);
+		if (!s) return -22;
+		size_t got = 0;
+		struct lk_sinfo si;
+		for (int sig; got + 128 <= n && (sig = lx_signal_take(mask, &si)); got += 128) {
+			uint8_t *o = (uint8_t *)buf + got;
+			memset(o, 0, 128);
+			uint32_t v[2] = {(uint32_t)si.a, (uint32_t)(si.a >> 32)}, num = (uint32_t)sig, st = (uint32_t)si.b;
+			memcpy(o, &num, 4);
+			memcpy(o + 8, &si.code, 4);
+			if (si.code == -2) {  // SI_TIMER: ssi_tid, ssi_overrun, ssi_int, ssi_ptr
+				memcpy(o + 24, &v[0], 4); memcpy(o + 32, &v[1], 4); memcpy(o + 44, &st, 4); memcpy(o + 48, &si.b, 8);
+			} else if (sig == 29 && si.code > 0 && si.code < 0x80) {  // SIGIO: ssi_band, ssi_fd
+				memcpy(o + 28, &v[0], 4); memcpy(o + 20, &st, 4);
+			} else {  // ssi_pid, ssi_uid, then SIGCHLD's ssi_status or the queued value
+				memcpy(o + 12, &v[0], 4); memcpy(o + 16, &v[1], 4);
+				if (sig == 17 && si.code > 0 && si.code < 0x80) memcpy(o + 40, &st, 4);
+				else { memcpy(o + 44, &st, 4); memcpy(o + 48, &si.b, 8); }
+			}
+		}
+		// nothing left: not readable any more. A signal that came meanwhile brought its own byte or shows here.
+		if (!(lx_signal_pending() & mask)) drain(host);
+		if (got) return (long)got;
+		if (lx_signal_pending() & mask) continue;
+		if (fcntl(host, F_GETFL) & O_NONBLOCK) return -11;
+		long r = nap(host, 100);
+		if (r) return r;
 	}
 }
 
@@ -782,6 +812,7 @@ static long inotify_add_call(int host, const char *gpath, uint32_t mask) {
 	long e = lx_path(-100, gpath, hp, sizeof hp);
 	if (e) return e;
 	if (stat(hp, &st)) return lx_err(errno);
+	if ((e = lx_may_path(hp, 4))) return e;
 	if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;
 	if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -22;
 	int id = id_of(host, TAG_INOTIFY);
@@ -808,6 +839,187 @@ long lx_inotify_read(int host, void *buf, size_t n) {
 	return (long)got;
 }
 
+// ---- O_ASYNC (SIGIO) ----
+// The owner, signal and flag belong to the open file: an entry here that dups of the fd point to. The process that
+// set them watches its fd with a kqueue on one thread and sends the signals; nothing exists until one asks.
+// shortcut: the watching process's copy only: once it has closed the file (or exited), others that share it get no
+// signals, unless they are the owner (fork and exec images of the owner watch for themselves).
+enum { OWN_TID, OWN_PID, OWN_PGRP };
+#define NAIO 32
+static struct aio { int on, type, pid, sig, skip; } aios[NAIO];  // skip: bytes there when watching began, -1: none
+static int akq = -1;
+static pthread_mutex_t aiolock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct aio *aio_of(int g) { int i = g >= 0 && g < LX_MAXFD ? lx_files[g].aio : 0; return i ? &aios[i - 1] : NULL; }
+
+static struct aio *aio_new(int g) {
+	struct aio *a = aio_of(g);
+	if (a) return a;
+	for (int i = 0; i < NAIO; i++) {
+		int used = 0;
+		for (int f = 0; f < LX_MAXFD && !used; f++) used = lx_files[f].host >= 0 && lx_files[f].aio == i + 1;
+		if (used) continue;
+		aios[i] = (struct aio){.skip = -1, .type = OWN_PID};
+		lx_files[g].aio = i + 1;
+		return &aios[i];
+	}
+	return NULL;  // shortcut: 32 such files per process
+}
+
+static void aio_send(struct aio a, int fd, int code, int band) {
+	int sig = a.sig ? a.sig : 29;  // SIGIO; only with F_SETSIG does the siginfo name the fd
+	struct lk_sinfo si = {.code = a.sig ? code : 0x80, .a = a.sig ? (uint32_t)band : 0, .b = a.sig ? (uint32_t)fd : 0};
+	struct lx_thread *t = a.type == OWN_TID ? lx_find_thread(a.pid) : NULL;
+	if (t) lx_signal_send(t, sig, &si);
+	else if (a.type != OWN_PGRP && a.pid == lx_pid) lx_signal_send(NULL, sig, &si);
+	else lk_sigqueue(a.type == OWN_PGRP ? -a.pid : a.pid, sig, &si);
+}
+
+static void *aio_main(void *arg) {
+	(void)arg;
+	for (;;) {
+		struct kevent ev;
+		if (kevent(akq, NULL, 0, &ev, 1, NULL) < 1) continue;
+		int i = (int)(intptr_t)ev.udata, fd = -1;
+		for (int f = 0; f < LX_MAXFD && fd < 0; f++)
+			if (lx_files[f].host == (int)ev.ident && lx_files[f].aio == i + 1) fd = f;
+		if (fd < 0) continue;
+		pthread_mutex_lock(&aiolock);
+		struct aio a = aios[i];
+		if (ev.filter == EVFILT_READ) aios[i].skip = -1;
+		pthread_mutex_unlock(&aiolock);
+		if (!a.on || !a.pid) continue;
+		if (ev.filter == EVFILT_WRITE) aio_send(a, fd, 2 /* POLL_OUT */, 0x304);
+		else if (ev.flags & EV_EOF) aio_send(a, fd, 6 /* POLL_HUP */, 0x18);
+		else if (a.skip < 0 || ev.data > a.skip) aio_send(a, fd, 1 /* POLL_IN */, 0x41);
+	}
+	return NULL;
+}
+
+// Watches guest fd g for input, if its entry wants signals.
+static void aio_arm(int g) {
+	struct aio *a = aio_of(g);
+	int h = lx_fd_host(g);
+	if (!a || h < 0 || !a->on || !a->pid) return;
+	pthread_mutex_lock(&aiolock);
+	if (akq < 0 && (akq = kqueue()) >= 0) {
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&th, &at, aio_main, NULL)) close(akq), akq = -1;
+		pthread_attr_destroy(&at);
+	}
+	int n = 0;
+	a->skip = ioctl(h, FIONREAD, &n) || !n ? -1 : n;  // what is there already is no news
+	struct kevent ev;
+	EV_SET(&ev, h, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(intptr_t)(a - aios));
+	kevent(akq, &ev, 1, NULL, 0, NULL);
+	pthread_mutex_unlock(&aiolock);
+}
+
+static void aio_disarm(int g) {
+	int i = lx_files[g].aio;
+	for (int f = 0; akq >= 0 && i && f < LX_MAXFD; f++) {
+		if (lx_files[f].host < 0 || lx_files[f].aio != i) continue;
+		struct kevent ev;
+		EV_SET(&ev, lx_files[f].host, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+		kevent(akq, &ev, 1, NULL, 0, NULL);
+		EV_SET(&ev, lx_files[f].host, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+		kevent(akq, &ev, 1, NULL, 0, NULL);
+	}
+}
+
+void lx_aio_full(int g) {
+	struct aio *a = aio_of(g);
+	if (!a || akq < 0 || !a->on || !a->pid) return;
+	struct kevent ev;
+	EV_SET(&ev, lx_fd_host(g), EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, (void *)(intptr_t)(a - aios));
+	kevent(akq, &ev, 1, NULL, 0, NULL);
+}
+
+void lx_aio_closing(struct lx_file *f) {  // its knotes go with the fd; watch a dup of it instead
+	int g = (int)(f - lx_files), i = f->aio;
+	for (int k = 0; k < LX_MAXFD; k++)
+		if (k != g && lx_files[k].host >= 0 && lx_files[k].aio == i) { aio_arm(k); return; }
+}
+
+int lx_aio_on(int g) { struct aio *a = aio_of(g); return a && a->on; }
+
+long lx_aio_set(int g, int on) {
+	struct stat st;
+	int h = lx_fd_host(g);
+	if (h < 0) return -9;
+	if (fstat(h, &st) || !(S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) return -25;
+	struct aio *a = on ? aio_new(g) : aio_of(g);
+	if (!a) return on ? -12 : 0;
+	if (a->on == !!on) return 0;
+	a->on = !!on;
+	if (on) aio_arm(g);
+	else aio_disarm(g);
+	return 0;
+}
+
+static long aio_owner(int g, int type, int pid) {
+	if (pid && type != OWN_PGRP && !lx_find_thread(pid) && lk_getpgid(pid) < 0) return -3;
+	struct aio *a = aio_new(g);
+	if (!a) return -12;
+	pthread_mutex_lock(&aiolock);
+	int had = a->pid;
+	a->type = type, a->pid = pid;
+	pthread_mutex_unlock(&aiolock);
+	if (!had) aio_arm(g);
+	return 0;
+}
+
+long lx_aio_fcntl(int g, int cmd, uint64_t arg) {
+	struct aio *a = aio_of(g);
+	switch (cmd) {
+	case 8: {  // F_SETOWN: a pid, or -pgrp
+		int v = (int)arg;
+		if (v == INT32_MIN) return -22;
+		return aio_owner(g, v < 0 ? OWN_PGRP : OWN_PID, v < 0 ? -v : v);
+	}
+	case 9: return !a ? 0 : a->type == OWN_PGRP ? -a->pid : a->pid;  // F_GETOWN
+	case 10: {  // F_SETSIG
+		if (arg > 64) return -22;
+		if (!(a = aio_new(g))) return -12;
+		a->sig = (int)arg;
+		return 0;
+	}
+	case 11: return a ? a->sig : 0;
+	case 15: case 16: {  // F_SETOWN_EX, F_GETOWN_EX: struct f_owner_ex {type, pid}
+		int32_t *o = (int32_t *)arg;
+		if (!o) return -14;
+		if (cmd == 16) { o[0] = a ? a->type : OWN_TID; o[1] = a ? a->pid : 0; return 0; }
+		if (o[0] < OWN_TID || o[0] > OWN_PGRP || o[1] < 0) return -22;
+		return aio_owner(g, o[0], o[1]);
+	}
+	}
+	return -22;
+}
+
+int lx_aio_save(struct lx_aiosave *out, int max) {
+	int n = 0;
+	for (int g = 0; g < LX_MAXFD && n < max; g++) {
+		struct aio *a = lx_fd_host(g) >= 0 ? aio_of(g) : NULL;
+		if (a) out[n++] = (struct lx_aiosave){g, lx_files[g].aio, a->type, a->pid, a->sig, a->on};
+	}
+	return n;
+}
+
+// A new process: it keeps what F_GETOWN and F_GETFL show, and watches only the files it owns itself.
+void lx_aio_restore(const struct lx_aiosave *in, int n) {
+	// a reused host process keeps the kqueue and its thread: the last guest's knotes went with its fds
+	memset(aios, 0, sizeof aios);
+	for (int i = 0; i < n; i++) {
+		if (lx_fd_host(in[i].fd) < 0 || in[i].id < 1 || in[i].id > NAIO) continue;
+		lx_files[in[i].fd].aio = in[i].id;
+		aios[in[i].id - 1] = (struct aio){in[i].on, in[i].type, in[i].pid, in[i].sig, -1};
+		if (in[i].pid == lx_pid && in[i].type != OWN_PGRP) aio_arm(in[i].fd);
+	}
+}
+
 // ---- syscalls ----
 long sys_events(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
@@ -832,7 +1044,10 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) != LX_DEV_EPOLL || (int)A(2) <= 0) return -22;
 		struct timespec ts, *tp = NULL;
 		if (nr == 22 && (int)A(3) >= 0) { ts = (struct timespec){(int)A(3) / 1000, (long)((int)A(3) % 1000) * 1000000}; tp = &ts; }
-		if (nr == 441 && A(3)) { ts = *(const struct timespec *)A(3); tp = &ts; }
+		if (nr == 441 && A(3)) {
+			ts = *(const struct timespec *)A(3); tp = &ts;
+			if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -22;
+		}
 		const uint64_t *mask = (const uint64_t *)A(4);
 		long v = lx_sigmask_begin(mask, A(5));
 		if (!v) v = epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);
@@ -859,13 +1074,16 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		return v;
 	}
 	case 74: return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
-	case 279: {  // memfd_create(name, flags): an unlinked file (sealing calls are accepted: F_ADD_SEALS)
+	case 279: {  // memfd_create(name, flags): an unlinked file, its seals in an attribute
 		// CLOEXEC 1, ALLOW_SEALING 2, NOEXEC_SEAL 8, EXEC 0x10 (not both). shortcut: no huge pages (HUGETLB 4)
 		if ((A(1) & ~0x1bull) || (A(1) & 0x18) == 0x18) return -22;
 		if (!A(0)) return -14;
 		if (strnlen((const char *)A(0), 250) == 250) return -22;
 		int fd = lx_proc_tmp();
 		if (fd < 0) return fd;
+		uint32_t seals = (A(1) & 2 ? 0 : 1) | (A(1) & 8 ? 0x20 : 0);  // F_SEAL_SEAL unless ALLOW_SEALING; EXEC
+		fchmod(fd, 0600);  // a new file is 0444, and setting an attribute wants write access
+		if (fsetxattr(fd, LX_SEALS, &seals, sizeof seals, 0, 0)) LOG("[lxk] memfd: no seals (errno %d)", errno);
 		fchmod(fd, A(1) & 8 ? 0666 : 0777);  // as fstat shows it on Linux
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}

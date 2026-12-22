@@ -41,8 +41,14 @@ struct lx_thread {
 	uint64_t sc[9];             // syscall in flight (valid while in_sys): nr, x0-x5, sp, pc. /proc/PID/syscall
 	uint64_t robust;            // set_robust_list head (guest)
 	char comm[16];              // name; the main thread's is the process's (proc.c)
+	_Atomic int parked;         // waits out a stop (signal.c)
 	int restarted;              // number of the syscall being made again after a stop, else 0 (signal.c)
 	struct timespec deadline;   // of the relative sleep (monotonic) or futex wait (realtime) in flight: kept over that
+	struct lx_sched {           // what the thread was told (extra.c); new threads and processes inherit it
+		uint64_t affinity;      // 0: every CPU
+		int32_t policy, rtprio, ioprio;
+		uint32_t persona;
+	} sched;
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
 _Static_assert(offsetof(struct lx_thread, tp) == LX_THREAD_TP, "abi");
@@ -102,6 +108,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, i
 int lxk_child_recycle(void);
 int lxk_image_is_exec(int image_fd);
 // In a recycled process: can it restore this image (its memory layout clear of the dead code ranges)?
+int lxk_image_place(int image_fd);  // the same for a new process: 0 = its address space has no room, use another
 int lxk_image_fits(int image_fd);
 int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino);
 
@@ -121,6 +128,8 @@ void lx_stat_out(const struct stat *st, void *linux_stat);  // -> struct stat (a
 
 // fs.c: guest paths -> host paths (root prefix). Returns 0 or -ENAMETOOLONG.
 int lx_path(long dirfd, const char *guest, char *host, size_t cap);
+int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap);  // a symlink at the end stays
+long lx_sys_xattr(long nr, struct lx_regs *r);  // xattr.c
 long sys_fs(long nr, struct lx_regs *r, int *handled);
 
 // mem.c / load.c
@@ -165,6 +174,8 @@ int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too)
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
 int lx_vm_has_shm(void);
+void lx_vm_set_nowrite(uint64_t addr);  // the record mapped at addr may not become writable
+int lx_vm_shared_writable(uint64_t dev, uint64_t ino);  // is that file mapped shared through a writable fd?
 long lx_vm_shmdt(uint64_t addr);
 // sysv.c: System V shared memory, semaphores and message queues, held by the kernel server
 long sys_sysv(long nr, struct lx_regs *r, int *handled);
@@ -259,8 +270,12 @@ extern _Atomic int lx_main_leaving;  // the main thread is past lxk_exit_main (t
 void lx_kernel_client_fini(void);
 void lx_tty_recycle(void);
 void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
-long lx_fork(struct lx_regs *r, uint64_t flags, uint64_t ptid, uint64_t ctid);  // fork-type clone
-long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid);  // returns 0 in the child (does not return)
+// What clone or clone3 asked for. stack: the child's sp (0: the parent's). pidfd, ptid: guest addresses.
+struct lx_clone { uint64_t flags, stack, ptid, ctid, tls, pidfd; int xsig; };
+long lx_fork(struct lx_regs *r, const struct lx_clone *c);   // fork-type clone
+long lx_vfork(struct lx_regs *r, const struct lx_clone *c);  // returns 0 in the child (does not return)
+int lx_getppid(void);
+void lx_signal_clear_handlers(void *acts);  // handled signals back to SIG_DFL in a table of LX_SIGACTS_SIZE
 long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, char *const argv[],
                    char *const envp[]);  // -errno
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
@@ -299,7 +314,7 @@ extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
 void lx_kernel_server_init(void);
 void lx_kernel_client_init(int fd, int pid);
-int lk_alloc_pid(int kind);  // 0 a process (fork), 1 a thread id, 2 a vfork child
+int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
 void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
 long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe (read end, not consumed)
 struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child
@@ -322,7 +337,7 @@ long lk_getpgid(int pid);
 long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
-struct lk_sinfo { int32_t code, pad; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24
+struct lk_sinfo { int32_t code, set; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24; set: sent
 long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si);  // kill carrying that
 #define LX_PIDFD_MAGIC 434
 long lk_pidfd(int pid, int *fd_out);  // a socket that reads EOF once pid is gone, or -ESRCH
@@ -394,7 +409,6 @@ struct lx_cred { uint32_t u[4], g[4]; int32_t ngroups; uint32_t groups[LX_NGROUP
 extern struct lx_cred lx_cred;
 extern int lx_strace;  // syscall log level (1 all, 2 memory calls); `LXK_STRACE=N cmd` in the guest sets it from execve on
 void lx_cred_exec(const char *hp);  // execve of host file hp: set-user/group-ID bits
-void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 struct lx_epsave { int32_t ep, fd; uint32_t events; uint32_t pad; uint64_t data; };
 int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their entries, by guest fd
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
@@ -404,8 +418,7 @@ long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
 long lx_inotify_read(int host, void *buf, size_t n);
-int lx_signalfd_take(int sig);
-void lx_sigchld_note(int pid, int code, int status);  // child exit info for the next SIGCHLD record  // 1: a signalfd took the (blocked) signal
+long lx_signalfd_read(int host, void *buf, size_t n);
 struct lx_sfsave { int32_t fd, id; uint64_t mask; };
 int lx_signalfd_save(struct lx_sfsave *out, int max);  // fork, exec images: signalfds, by guest fd
 void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl);
@@ -421,13 +434,44 @@ void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
+                 int anon, pipesz, wrote; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+#define LX_NAIOSAVE 16
+struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
+// events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
+long lx_aio_fcntl(int g, int cmd, uint64_t arg);  // F_SETOWN, GETOWN, SETSIG, GETSIG, SETOWN_EX, GETOWN_EX
+long lx_aio_set(int g, int on);                   // O_ASYNC / FIOASYNC
+int lx_aio_on(int g);
+void lx_aio_full(int g);                // a write to it found no room: tell its owner when there is
+void lx_aio_closing(struct lx_file *f);  // fd.c: an fd of the process's table goes away
+int lx_aio_save(struct lx_aiosave *out, int max);
+void lx_aio_restore(const struct lx_aiosave *in, int n);
 // tty: 0 a plain fd; 1..63 a tty (id + 1: 0 console, 1.. ptys); -(id + 1) a pty master; LX_DEV_DRM /dev/dri/card0
 #define LX_DEV_DRM 64
 // A vfork child runs on its parent's thread (process.c) but has its own fd table, signal actions and cwd. They
 // live in the thread's vfork save (which starts with this), so the parent's other threads keep seeing the parent's.
-struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024], jail[1024]; };
+#define LX_RLIM_N 16
+struct lx_rlim { uint64_t cur, max; };  // ~0: unlimited
+struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024], jail[1024];
+                  struct lx_rlim rl[LX_RLIM_N]; };
 struct lx_vview *lx_vview(void);  // the calling thread's vfork child view, or NULL
+// rlimit.c
+struct lx_rlim *lx_rlimits(void);  // the calling thread's table
+uint64_t lx_rlim_cur(int res);
+void lx_rlimit_defaults(struct lx_rlim *l);
+void lx_rlimit_remote(int res, const struct lx_rlim *v);
+long lx_sys_rlimit(long nr, struct lx_regs *r);
+void lx_rlimit_proc(FILE *f, int pid);
+int lx_write_limited(int g);  // then writes go through the checks below (RLIMIT_FSIZE, memfd seals)
+#define LX_SEALS "com.fairyland.seals"  // uint32 on a memfd's host file: every holder of it sees them ([VERIFY] unlinked files keep it)
+int lx_seals(int host);  // F_SEAL_*, or -1: a file without seals
+long lx_write_check(int g, int64_t pos, size_t *n);
+long lx_size_check(int host, int64_t size);
+struct iovec;
+long lx_writev_checked(int g, const struct iovec *iv, int cnt, int64_t pos);
+long lk_rlimit(int pid, int res, const struct lx_rlim *nw, struct lx_rlim *old);  // kernel.c
+long lk_rlimits(int pid, struct lx_rlim *out);
+int lx_fd_room(int n);  // fd.c: are n more fds allowed?
 struct lx_file *lx_ftab(void);    // the calling thread's fd table
 #define lx_files (lx_ftab())
 void lx_fd_init(const int stdio[3], int tty_mask);
@@ -448,6 +492,33 @@ void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reu
 void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
+// perm.c: ownership and permissions. Host paths are resolved ones; "may" functions -> 0 or -errno
+struct stat;
+struct timespec;
+struct lx_newown { uint32_t uid, gid; int sgid; };
+int lx_privileged(void);             // fsuid 0: no checks
+void lx_perm_real_ids(int on);       // access(): check with the real ids
+void lx_perm_off(int on);            // lxk's own path lookups
+void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow);  // host stat -> the guest's
+void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
+long lx_may(const struct stat *st, int want);  // rwx bits; st as the guest sees it
+long lx_may_path(const char *hp, int want);    // a missing file passes
+long lx_may_search(const char *hp);           // a directory on the way
+long lx_may_create(const char *hp);
+long lx_may_delete(const char *hp);
+long lx_may_rename(const char *from, const char *to, int exchange);
+long lx_may_link(const char *hp);
+long lx_may_utime(const struct stat *st, const struct timespec *tp);
+long lx_chmod(int fd, const char *hp, mode_t mode);  // fd >= 0, else hp
+long lx_chown(int fd, const char *hp, int nofollow, uint32_t uid, uint32_t gid);
+void lx_drop_setid(int fd, const char *hp);
+void lx_perm_write(long nr, const uint64_t *a);
+int lx_new_owner(const char *hp, struct lx_newown *n);
+void lx_pty_new(int n);              // /dev/pts/n: opened, its owner is the caller
+void lx_pty_stat(int n, struct stat *st);
+long lx_pty_chown(int n, uint32_t uid, uint32_t gid);
+long lx_pty_chmod(int n, mode_t mode);
+void lx_new_record(int fd, const char *hp, long mode, const struct lx_newown *n);
 // proc.c
 long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -errno, or 1 = not a /proc path.
                                                                        // *dir: 1 the fd is a /proc directory, 2 a LX_DEV_COMM
@@ -548,7 +619,17 @@ long sys_signal(long nr, struct lx_regs *r, int *handled);
 void lx_signal_init(void);
 void lx_signal_reset(void);
 void lx_signal_unblock_host(void);
-void lx_signal_remote(int sig);
+struct lk_sinfo;
+void lx_signal_remote(int sig, const struct lk_sinfo *si);
+long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si);  // t NULL: to the process
+int lx_signal_take(uint64_t want, struct lk_sinfo *si);  // consumes a pending signal of the calling thread
+uint64_t lx_signal_pending(void);
+void lx_signal_discard(uint64_t sigs);
+void lx_signal_retarget(struct lx_thread *t, uint64_t sigs);
+void lx_signal_thread_gone(struct lx_thread *t);
+void lx_signal_move(struct lx_thread *from, struct lx_thread *to);
+void lx_timer_taken(int id, int overrun);  // misc.c: a timer's signal was delivered
+void lx_signalfd_wake(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
@@ -557,15 +638,15 @@ int lx_signal_nocldstop(void);
 int lx_signal_shielded(int sig);
 void lx_threads_discard(uint64_t sigs);
 void lx_threads_kick(void);
+int lx_signal_untaken(struct lx_thread *t, int stops);
+int lx_threads_rekick(int stops);
 void lx_park_wake(void);  // after a change that may end a stop (SIGCONT, SIGKILL, lx_exiting)
 // Temporary sigmask of ppoll / pselect6 / epoll_pwait: begin returns 0 to go on waiting, else the result
 // (-EINTR: a signal it unblocks is pending); end(mask, result of the wait) returns the syscall result.
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size);
 long lx_sigmask_end(const uint64_t *mask, long rc);
 void lx_signal_thread(struct lx_thread *t, int sig);
-// siginfo for the next delivery of sig (si_code, the 8 bytes at offset 16 and at 24); call before lx_signal_*
 int lx_signal_nocldwait(void);
-void lx_signal_info(int sig, int code, uint64_t a, uint64_t b);
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v);  // may not return (runs a handler)
 // Bytes the svc stub that made syscall r pushed below the guest sp: LX_STUB_SP, or 16 for binaries converted before
 // lxconv format v6 (on-device conversion leaves converted files alone). Decoded from the stub's ldp at r->pad.

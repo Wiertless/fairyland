@@ -16,7 +16,7 @@ else
   if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 12g -type SPARSE -fs "Case-sensitive APFS" -volname lxapps "$w/disk" &&
      mkdir "$w/mnt" && hdiutil attach -quiet -nobrowse -mountpoint "$w/mnt" "$w/disk.sparseimage"; then root=$w/mnt/root
   else echo "apps: no case-sensitive volume, using $w"; fi
-  mkdir "$root"; tar -xpf "$arg" -C "$root" || exit 1
+  mkdir "$root"; "$run" --untar "$arg" "$root" || exit 1  # the app's importer: owners, set-id
   mkdir -p "$root/opt" && cp -R "$here/apps" "$root/opt/apps"
   cache=$w/cache
 fi
@@ -87,6 +87,7 @@ t nginx    90 nginx.sh
 t redis    120 redis.sh
 t dbus     120 dbus.sh
 t svc      90 svc.sh
+t users    180 users.sh
 t apk      240 apk.sh  # last: upgrades busybox in the shared rootfs
 echo "apps: $npass passed, $nfail failed in $(($(date +%s) - start))s${failed:+:$failed}"
 [ "$arg" = --native ] || { hdiutil detach -quiet -force "$w/mnt" 2>/dev/null; }

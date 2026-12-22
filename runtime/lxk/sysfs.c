@@ -27,6 +27,12 @@ static void mkdirs(const char *g) {  // guest path, parents too
 	mkdir(p, 0755);
 }
 
+static void chmod_guest(const char *g, mode_t mode) {
+	char p[1300];
+	snprintf(p, sizeof p, "%s%s", base, g);
+	if (chmod(p, mode)) LOG("[lxk] sysfs %s: %s", g, strerror(errno));
+}
+
 void lx_sysfs_put(const char *g, const char *text) {
 	char p[1300], d[1300];
 	snprintf(p, sizeof p, "%s%s", base, g);
@@ -98,6 +104,7 @@ void lx_sysfs_init(const char *root) {
 	lx_sysfs_link("/dev/stdout", "/proc/self/fd/1");
 	lx_sysfs_link("/dev/stderr", "/proc/self/fd/2");
 	mkdirs("/dev/shm");        // shm_open (musl: plain files here); wlroots keymaps, wl_shm pools
+	chmod_guest("/dev/shm", 01777);  // every user's, as Linux mounts it
 	mkdirs("/dev/pts");        // pty nodes themselves are lxk's (opened by name), the directory is for scans
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
 	mkdirs("/sys/fs/cgroup");  // unified cgroup v2 mount point (mount.c)

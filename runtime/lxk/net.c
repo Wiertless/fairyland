@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <resolv.h>
@@ -96,6 +97,8 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 			memcpy(gp, p, n);
 			gp[n] = 0;
 			long e = lx_path(-100, gp, host, sizeof host);
+			// binding makes a file, connecting and sending need write permission on it
+			if (!e) e = for_bind ? lx_may_create(host) : lx_may_path(host, 2);
 			if (e < 0) return e;
 		}
 		size_t hl = strlen(host), off = offsetof(struct sockaddr_un, sun_path);
@@ -107,6 +110,13 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
 	}
+}
+
+// A bound socket's file is its maker's (abstract names are no files: nothing looks at theirs)
+static void own_socket(const struct haddr *a) {
+	const char *p = (const char *)a->big + offsetof(struct sockaddr_un, sun_path);
+	struct lx_newown own;
+	if (lx_guest_of_host(p) && lx_new_owner(p, &own)) lx_new_record(-1, p, -1, &own);
 }
 
 // Host sockaddr -> guest buffer; *glen in: capacity, out: full Linux length (truncating like Linux).
@@ -557,6 +567,7 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				memcpy(&hf, hfds + i, 4);
 				if (i >= fit) { close(hf); continue; }
 				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), lx_events_kind(hf));
+				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped
 				int32_t gi = (int32_t)g;
 				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
 			}
@@ -570,6 +581,40 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 	lm->controllen = used;
 	lm->flags = fl;
 	return v;
+}
+
+// recvmmsg / sendmmsg: one recvmsg / sendmsg per element (through sys_net: netlink sockets too)
+struct l_mmsghdr { struct l_msghdr hdr; uint32_t len; };
+#define L_MSG_WAITFORONE 0x10000
+
+static uint64_t mono(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+
+static long mmsg(int recv_, struct lx_regs *r) {
+	struct l_mmsghdr *v = (struct l_mmsghdr *)A(1);
+	uint32_t vlen = (uint32_t)A(2) > 1024 ? 1024 : (uint32_t)A(2), flags = (uint32_t)A(3), n = 0;
+	struct timespec *to = recv_ ? (struct timespec *)A(4) : NULL;
+	uint64_t end = 0;
+	if (to) {
+		if (to->tv_sec < 0 || to->tv_nsec < 0 || to->tv_nsec >= 1000000000) return -22;
+		end = mono() + (to->tv_sec > 1000000000 ? 1000000000ull : (uint64_t)to->tv_sec) * 1000000000u + (uint64_t)to->tv_nsec;
+	}
+	long e = 0;
+	while (n < vlen) {
+		struct lx_regs q = {.x = {A(0), (uint64_t)&v[n].hdr, flags & ~L_MSG_WAITFORONE}};
+		int h;
+		e = sys_net(recv_ ? 212 : 211, &q, &h);
+		if (e < 0) break;
+		v[n++].len = (uint32_t)e;
+		if (flags & L_MSG_WAITFORONE) flags |= 0x40;  // MSG_DONTWAIT
+		if (to) {  // as Linux: looked at only after a datagram, and what is left is written back
+			uint64_t now = mono(), left = end > now ? end - now : 0;
+			to->tv_sec = (time_t)(left / 1000000000u);
+			to->tv_nsec = (long)(left % 1000000000u);
+			if (!left) break;
+		}
+	}
+	// shortcut: an error after the first message is dropped (Linux reports it at the socket's next call)
+	return n ? (long)n : e;
 }
 
 // ---- syscalls ----
@@ -608,11 +653,12 @@ int lx_self_dgram(void) {
 long sys_net(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	int h = -1;
-	if ((nr >= 200 && nr <= 212) || nr == 242) {
+	if ((nr >= 200 && nr <= 212) || nr == 242 || nr == 243 || nr == 269) {
 		h = lx_fd_host((int)A(0));
 		if (h < 0) return -9;
 	}
 	int ty = h >= 0 ? lx_fd_tty((int)A(0)) : 0;
+	if (nr == 243 || nr == 269) return mmsg(nr == 243, r);
 	if (ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON) {
 		long v = lx_nl_call(nr, r, h, ty == LX_DEV_NLMON ? 2 : ty == LX_DEV_NLROUTE, handled);
 		if (*handled) return v;
@@ -649,9 +695,16 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
 			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
 			if (!r2 && nr == 203) sock_register(h);
+			if (!r2 && nr == 200) {  // and with its own umask: the caller's, which decides who may connect
+				mode_t um = umask(0);
+				umask(um);
+				chmod((const char *)a.big + offsetof(struct sockaddr_un, sun_path), 0777 & ~um);
+				own_socket(&a);
+			}
 			return r2;
 		}
 		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
+		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
 		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
 		    (v ? errno == EINVAL || errno == EISCONN : fcntl(h, F_GETFL) & O_NONBLOCK)) {
@@ -666,6 +719,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
 		union hsa ss;
 		socklen_t sl = sizeof ss;
+		if (!lx_fd_room(1)) return -24;  // the connection stays queued
 		int c = accept(h, (struct sockaddr *)&ss, &sl);
 		if (c < 0) return lx_err(errno);
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
@@ -697,7 +751,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 210: return shutdown(h, (int)A(1)) ? lx_err(errno) : 0;
 	case 211: return sendmsg_(h, (const struct l_msghdr *)A(1), (long)A(2));
 	case 212: return recvmsg_(h, (struct l_msghdr *)A(1), (long)A(2));
-	case 243: case 269: return -38;  // recvmmsg, sendmmsg: callers fall back to the single-message calls
 	}
 	*handled = 0;
 	return 0;

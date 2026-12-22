@@ -86,14 +86,20 @@ static int exec_path(char **file, char *hp, size_t cap) {
 	if (*t != '/') return -13;  // shortcut: a memfd or another file without a path cannot be run
 	free(*file);
 	*file = strdup(t);
-	return lx_path(-100, *file, hp, cap);
+	lx_perm_off(1);  // a magic link: no walk along the file's path
+	int r = lx_path(-100, *file, hp, cap);
+	lx_perm_off(0);
+	return r;
 }
 
-// Guest is root: any x bit will do (not access(X_OK): EPERM inside the iOS sandbox).
+// Not access(X_OK): EPERM inside the iOS sandbox.
 int lx_exec_stat(const char *hp) {
 	struct stat st;
 	if (stat(hp, &st)) return (int)lx_err(errno);
-	return !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ? -13 : 0;
+	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
+	if (lx_privileged()) return 0;
+	lx_meta_apply(&st, -1, hp, 0);
+	return (int)lx_may(&st, 1);
 }
 
 // Checks the file to run and turns a script into interp [arg] name argv[1..] (Linux drops the script's argv[0]),
@@ -134,7 +140,7 @@ static int prepare(char **file, const char *name, char ***av, int inaccessible) 
 }
 
 // The execve the main thread is to carry out (filled before lx_exiting becomes LX_EXECING).
-static struct { char *file, *execfn, **av, **ev; uint64_t blocked, pending; } req;
+static struct { char *file, *execfn, **av, **ev; uint64_t blocked; } req;
 static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void drop(char *file, char *execfn, char **av, char **ev) { free(file); free(execfn); free(av); free(ev); }
@@ -149,7 +155,6 @@ void lx_exec_take(struct lx_thread *t) {
 	}
 	lx_robust_release(t);
 	t->blocked = req.blocked;
-	atomic_fetch_or(&t->pending, req.pending);
 	t->saved_mask_valid = 0;
 	atomic_store(&lx_main_leaving, 0);
 	atomic_store(&lx_exiting, 0);
@@ -194,8 +199,8 @@ long lx_execve(const char *path, const char *execfn, char *const argv[], char *c
 	if (!atomic_load(&lx_exiting)) {
 		req.file = file; req.execfn = name; req.av = av; req.ev = ev;
 		req.blocked = t->blocked;
-		req.pending = t == lx_main_thread ? 0 : atomic_load(&t->pending);
 		won = atomic_compare_exchange_strong(&lx_exiting, &none, LX_EXECING);
+		if (won && t != lx_main_thread) lx_signal_move(t, lx_main_thread);
 	}
 	pthread_mutex_unlock(&req_lock);
 	if (!won) {  // the guest is already ending, or another thread's execve got in first: this thread just goes

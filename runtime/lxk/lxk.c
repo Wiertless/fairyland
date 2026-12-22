@@ -170,6 +170,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (lx_strace == 1 && (nr == 22 || nr == 63 || nr == 72 || nr == 73 || nr == 98 || nr == 260 || nr == 207 || nr == 212))
 		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
+	if (lx_cred.u[3]) lx_perm_write(nr, r->x);  // set-id bits go when others write
 	if (lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
 	else switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
 	case 63: case 64: v = sys_fs(nr, r, &h); break;                                        // read, write
@@ -189,6 +190,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_extra(nr, r, &h);
 	if (!h) v = sys_extra2(nr, r, &h);
 	if (!h) v = -38;
+	if (v == -11 && (nr == 64 || nr == 66 || nr == 206 || nr == 211)) lx_aio_full((int)r->x[0]);  // O_ASYNC: POLL_OUT
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
 	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||
 	                                        nr == 46 || nr == 279
@@ -217,6 +219,8 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_cpu_start();
+	lx_rlimit_defaults(lx_rlimits());
+	memset(&lx_cred, 0, sizeof lx_cred);  // root, whatever an earlier guest in this host process had become
 	if (cfg->jit_mib) lx_jit_init(cfg->jit_mib);  // logs why if JIT mode stays off
 	lx_fs_init();
 	lx_net_resolv_conf();

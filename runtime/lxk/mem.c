@@ -52,6 +52,12 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			return lx_map_exec(fd, addr, len, off, fixed);
 		}
 		int sh = (fl & L_MAP_SHARED) != 0;  // 3 = SHARED_VALIDATE
+		int sealed = 0;  // a memfd with F_SEAL_WRITE: read-only shared mappings only
+		if (sh && !(fl & L_MAP_ANON) && lx_files[(int)r->x[4]].anon) {
+			int s = lx_seals(fd);
+			sealed = s > 0 && s & (8 | 0x10);
+			if (sealed && prot & PROT_WRITE) return -1;
+		}
 		if (sh && (fl & L_MAP_ANON)) {  // backed by an unlinked file, so that fork children can map the same memory
 			if (len > lx_arena_hi - lx_arena_lo) return -12;
 			int f = lx_proc_tmp();
@@ -61,8 +67,10 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			close(f);
 			return a;
 		}
-		return lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
-		                 sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
+		long a = lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
+		                   sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
+		if (a >= 0 && sealed) lx_vm_set_nowrite((uint64_t)a);
+		return a;
 	}
 	case 215: {
 		// musl's __unmapself unmaps the running thread's stack, then exits: the svc stub still needs that stack.

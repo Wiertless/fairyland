@@ -124,8 +124,10 @@ int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, 
 // shortcut: a vfork child shares this state with its parent until it execs (its exec image starts disarmed, as a
 // Linux vfork child that set no timer); alarm() between vfork and exec (not allowed by POSIX) arms the parent's timer.
 #define NTIMERS 33  // [0] ITIMER_REAL; [1 + id] the POSIX timer `id`
-struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, overrun, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
+struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, miss, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
 static struct ptimer tm[NTIMERS];
+static _Atomic int overrun[NTIMERS];  // of each timer's last delivered signal (timer_getoverrun)
+void lx_timer_taken(int id, int n) { if (id >= 0 && id < NTIMERS - 1) overrun[id + 1] = n; }
 static pthread_mutex_t itl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t itc = PTHREAD_COND_INITIALIZER;
 static int it_thread;
@@ -156,16 +158,15 @@ static void *itimer_main(void *arg) {
 		}
 		struct ptimer *p = &tm[fire];
 		uint64_t miss = p->every ? (n - p->due) / p->every : 0;  // periods that went by unsignalled
-		p->overrun = miss > 0x7fffffff ? 0x7fffffff : (int)miss;
+		p->miss = miss > 0x7fffffff ? 0x7fffffff : (int)miss;
 		p->due = p->every ? p->due + (miss + 1) * p->every : 0;
 		struct ptimer f = *p;
 		pthread_mutex_unlock(&itl);
 		if (!fire) lx_signal_process(14);  // SIGALRM
 		else if (f.notify != 1) {          // not SIGEV_NONE: SI_TIMER with si_timerid, si_overrun, si_value
-			lx_signal_info(f.sig, -2, (uint64_t)(uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.overrun << 32, f.val);
+			struct lk_sinfo si = {.code = -2, .a = (uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.miss << 32, .b = f.val};
 			struct lx_thread *t = f.notify == 4 ? lx_find_thread(f.tid) : NULL;  // SIGEV_THREAD_ID
-			if (t) lx_signal_thread(t, f.sig);
-			else lx_signal_process(f.sig);
+			if (t || f.notify != 4) lx_signal_send(t, f.sig, &si);
 		}
 		pthread_mutex_lock(&itl);
 	}
@@ -221,7 +222,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 		pthread_mutex_lock(&itl);
 		int i = 1;
 		while (i < NTIMERS && tm[i].used) i++;
-		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; }
+		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; overrun[i] = 0; }
 		pthread_mutex_unlock(&itl);
 		if (i == NTIMERS) return -11;  // EAGAIN. shortcut: 32 timers per process, raise NTIMERS if a guest needs more
 		*(int32_t *)a[2] = i - 1;
@@ -233,7 +234,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 	pthread_mutex_lock(&itl);
 	if (!tm[i].used) r = -22;
 	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
-	else if (nr == 109) r = tm[i].overrun;
+	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
 		const uint64_t *nv = (const uint64_t *)a[2];
@@ -342,11 +343,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (d) memset(d, 0, hd[0] == 0x19980330 ? 12 : 24);  // v1: one {eff, perm, inh}; v2/v3: two
 		return 0;
 	}
-	case 91: return -1;  // capset: EPERM
-	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
-	// recognise it and fall back to running unsandboxed
-	case 97: return -1;   // unshare
-	case 268: return -1;  // setns
+	case 91: {  // capset(hdr, data): giving up is always allowed (setpriv applies its empty sets), none can be gained
+		const uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
+		if (!hd || !d) return -14;
+		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) return -22;
+		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
+		return 0;
+	}
 	case 167:                  // prctl: process name; a full capability bounding set
 		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
 			char name[16] = {0};
@@ -496,22 +499,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 124: sched_yield(); return 0;
 	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
-	case 261: {  // prlimit64(pid, res, new, old)
-		if (a[3]) {
-			uint64_t *o = (uint64_t *)a[3];
-			o[0] = o[1] = ~0ull;
-			if (a[1] == 3) o[0] = o[1] = 8 << 20;  // RLIMIT_STACK
-			if (a[1] == 7) o[0] = o[1] = 1024;     // RLIMIT_NOFILE
-		}
-		return 0;
-	}
-	case 123: {  // sched_getaffinity: report one CPU per core
-		long n = sysconf(_SC_NPROCESSORS_ONLN), sz = (long)a[1] < 8 ? (long)a[1] : 8;
-		uint64_t m = n >= 64 ? ~0ull : (1ull << n) - 1;
-		memset((void *)a[2], 0, a[1]);
-		memcpy((void *)a[2], &m, (size_t)sz);
-		return sz;
-	}
+	case 163: case 164: case 261: return lx_sys_rlimit(nr, r);  // getrlimit, setrlimit, prlimit64
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];
@@ -577,9 +565,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
-		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // RLIMIT_NOFILE as reported
+		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // LX_MAXFD
 		nfds_t n = (nfds_t)a[1];
-		if (n > 1024) return -22;
+		if (n > 1024 || n > lx_rlim_cur(7)) return -22;
 		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
 		if (lx_strace) {
 			char d[512]; size_t o = 0;
@@ -615,7 +603,6 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
 		return v;
 	}
-	case 435: return -38;  // clone3: musl falls back to clone
 	case 283: case 293: return -38;  // membarrier, rseq
 	}
 	*handled = 0;

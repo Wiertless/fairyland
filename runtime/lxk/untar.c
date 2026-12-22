@@ -1,6 +1,7 @@
 // Minimal tar extractor for rootfs import: ustar + GNU long names ('L'/'K'); files, dirs, symlinks, hard links.
-// Owners are ignored (lxk reports everything as root). Paths with ".." are rejected.
+// Numeric owners and set-id/sticky bits go into lxk's records (meta.h). Paths with ".." are rejected.
 #include "untar.h"
+#include "meta.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,6 +15,22 @@ static unsigned long long oct(const char *p, size_t n) {
 	for (size_t i = 0; i < n && p[i]; i++)
 		if (p[i] >= '0' && p[i] <= '7') v = v * 8 + (unsigned)(p[i] - '0');
 	return v;
+}
+
+// uid / gid field: octal, or GNU's binary form for big values
+static uint32_t num(const char *p, size_t n) {
+	if (!(p[0] & 0x80)) return (uint32_t)oct(p, n);
+	uint32_t v = 0;
+	for (size_t i = 1; i < n; i++) v = v << 8 | (uint8_t)p[i];
+	return v;
+}
+
+// The entry's owner and mode on what was made at path (a file or directory; lxk keeps access to it, meta.h)
+static int record(const char *path, int isdir, int mode, uint32_t uid, uint32_t gid) {
+	struct lx_meta m = {uid, gid, 0};
+	lx_meta_mode(&m, (mode_t)mode, isdir);
+	if (chmod(path, lx_host_mode((mode_t)mode, isdir))) return 0;  // not the umask's
+	return (!m.uid && !m.gid && !m.extra) || !lx_meta_write(-1, path, 0, &m);
 }
 
 static int unsafe(const char *p) {
@@ -46,6 +63,7 @@ int lx_untar(int fd, const char *dest, char *err, size_t errlen) {
 		if (!h[0]) break;  // end-of-archive block
 		unsigned long long size = oct(h + 124, 12), pad = (512 - size % 512) % 512;
 		int mode = (int)oct(h + 100, 8) & 07777;
+		uint32_t uid = num(h + 108, 8), gid = num(h + 116, 8);
 		char type = h[156];
 		if (type == 'L' || type == 'K') {  // GNU long name/link: the data is the next entry's name
 			char *s = malloc(size + 1);
@@ -69,10 +87,18 @@ int lx_untar(int fd, const char *dest, char *err, size_t errlen) {
 		snprintf(full, sizeof full, "%s/%s", dest, n);
 		if (*n) mkparents(full);
 		int ok = 1;
-		if (!*n) ;  // "./" itself
-		else if (type == '5') ok = !mkdir(full, (mode_t)(mode | 0700)) || errno == EEXIST;
-		else if (type == '2') { unlink(full); ok = !symlink(lnk, full); }
-		else if (type == '1') {
+		if (!*n && type != '5') ;
+		else if (type == '5') {  // "./" too: the guest's "/"
+			struct stat st;
+			ok = !mkdir(full, 0700) || (errno == EEXIST && !lstat(full, &st) && S_ISDIR(st.st_mode));
+			ok = ok && record(full, 1, mode, uid, gid);
+		} else if (type == '2') {
+			unlink(full);
+			ok = !symlink(lnk, full);
+			struct lx_meta m = {uid, gid, 0};
+			// shortcut: stays root's where the host refuses xattrs on links [VERIFY iOS]
+			if (ok && (uid || gid)) lx_meta_write(-1, full, 1, &m);
+		} else if (type == '1') {  // one inode, one record
 			char *l = lnk;
 			while (!strncmp(l, "./", 2)) l += 2;
 			snprintf(full2, sizeof full2, "%s/%s", dest, l);
@@ -88,7 +114,7 @@ int lx_untar(int fd, const char *dest, char *err, size_t errlen) {
 				if (o >= 0 && write(o, buf, k) != (ssize_t)k) ok = 0;
 				left -= k;
 			}
-			if (o >= 0) { fchmod(o, (mode_t)mode); close(o); }
+			if (o >= 0) { close(o); ok = ok && record(full, 0, mode, uid, gid); }
 			size = 0;  // consumed
 			nfiles++;
 		}

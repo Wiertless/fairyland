@@ -3,7 +3,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
 tar=${1:?usage: run.sh ROOT.tar}
-w=$(mktemp -d); mkdir "$w/root"; tar -xf "$tar" -C "$w/root"
+w=$(mktemp -d); mkdir "$w/root"; "$run" --untar "$tar" "$w/root" || exit 1  # the app's importer: owners, set-id
 fail=0
 # limited CMD...: CMD with stdout in $got, stderr in $w/err; after 60 s its whole process group is killed (macOS has
 # no timeout(1)) and rc is 124. Output goes to a file: with $(...) a leftover guest process would hold the pipe open.
@@ -37,6 +37,7 @@ t '^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$' /opt/lxtest/threads
 t '^signals ok$'           /opt/lxtest/signals
 t '^mem ok$'             /opt/lxtest/mem
 t '^signals2 ok$'          /opt/lxtest/signals2
+t '^sigrace ok$'           /opt/lxtest/sigrace
 t '^extra ok$'           /opt/lxtest/extra
 t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net
@@ -99,6 +100,9 @@ t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
+t '^perms ok$'       /opt/lxtest/perms
+# owners and set-id bits of the image survive the import
+t '^0 42 640 0 0 1777$' /bin/sh -c 'echo $(stat -c "%u %g %a" /etc/shadow /tmp)'
 t '^chroot ok$'      /opt/lxtest/chroot
 t '^fasync ok$'      /opt/lxtest/fasync
 t '^keepcaps ok$'    /opt/lxtest/keepcaps
@@ -116,6 +120,14 @@ t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^locks ok$'       /opt/lxtest/locks
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
+t '^mmsg ok$'        /opt/lxtest/mmsg
+t '^rlimits ok$'     /opt/lxtest/rlimits
+t '^clone3 ok$'      /opt/lxtest/clone3
+t '^sigqueue ok$'    /opt/lxtest/sigqueue
+t '^sigio ok$'       /opt/lxtest/sigio
+t '^xattr ok$'       /opt/lxtest/xattr
+t '^seals ok$'       /opt/lxtest/seals
+t '^syscalls ok$'    /opt/lxtest/syscalls
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
 t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec
