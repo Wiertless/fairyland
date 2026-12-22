@@ -93,11 +93,12 @@ static int guest_stat(const char *hp, int nofollow, struct stat *st) {
 
 // execve: the Linux owner and set-id bits of the image (lx_cred_exec). As Linux, setgid counts only with group x.
 void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid) {
+	struct lx_meta m;
 	struct stat st;
-	*uid = *gid = *setid = 0;
-	if (guest_stat(hp, 0, &st)) return;
-	*uid = st.st_uid; *gid = st.st_gid;
-	*setid = st.st_mode & (st.st_mode & 010 ? 06000 : 04000);
+	lx_meta_read(-1, hp, 0, &m);
+	*uid = m.uid; *gid = m.gid;
+	*setid = m.extra & 06000;
+	if (*setid & 02000 && (stat(hp, &st) || !(st.st_mode & 010))) *setid &= ~02000u;
 }
 
 // ---- checks ----

@@ -543,13 +543,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((fl & 0x1000) && !*S(1)) {  // AT_EMPTY_PATH
 			int h = lx_fd_host((int)A(0));
 			if (h < 0 || fstat(h, &st)) e = -9;
-			else lx_meta_apply(&st, h, NULL, 0);
+			else if (!lx_privileged()) lx_meta_apply(&st, h, NULL, 0);
 		} else if (!(e = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) {
 			const char *g = lx_guest_of_host(hp);
 			long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
 			if (pv < 0) e = pv;
 			else if (pv == 1 && ((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) e = lx_err(errno);
-			else if (pv == 1) lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);
+			else if (pv == 1 && !lx_privileged()) lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);  // root: the x bits are the host's
 		}
 		if (!e && want) e = lx_may(&st, want);
 		lx_perm_real_ids(0);
