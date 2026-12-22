@@ -1,0 +1,2 @@
+# Tests that are not run, names or shell patterns, each group with its reason. (Whole directories: nobuild.)
+# Tests that fail or skip on the reference Linux need no entry here: they do not count.
