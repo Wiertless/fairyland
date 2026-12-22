@@ -114,18 +114,23 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	case 228: case 229: case 284: {  // mlock, munlock, mlock2: pages are never evicted from our side; just check the range
 		if (nr == 284 && r->x[2] & ~1ull) return -22;
 		if (!len) return 0;
+		// shortcut: RLIMIT_MEMLOCK holds for each call, not their sum
+		if (nr != 229 && !lx_capable(14 /* CAP_IPC_LOCK */) && len > lx_rlim_cur(8)) return lx_rlim_cur(8) ? -12 : -1;
 		if (addr + len < addr || addr + len > -PG) return -12;
 		uint64_t a = addr & ~(PG - 1);
 		return lx_vm_covered(a, (addr + len + PG - 1) & ~(PG - 1)) ? 0 : -12;
 	}
-	case 230: return (addr & ~7ull) || !(addr & 3) ? -22 : 0;  // mlockall: MCL_CURRENT 1, MCL_FUTURE 2, MCL_ONFAULT 4
+	case 230: return (addr & ~7ull) || !(addr & 3) ? -22 : lx_capable(14) || lx_rlim_cur(8) == ~0ull ? 0 : lx_rlim_cur(8) ? -12 : -1;  // mlockall: MCL_CURRENT 1, MCL_FUTURE 2, MCL_ONFAULT 4
 	case 231: return 0;  // munlockall
 	case 232: {  // mincore(addr, len, vec): one byte per 16K page
 		if (addr & (PG - 1)) return -22;
 		if (addr + len < addr || addr + len > -PG) return -12;
 		uint64_t e = (addr + len + PG - 1) & ~(PG - 1);
 		if (!lx_vm_covered(addr, e)) return -12;
-		memset((void *)r->x[2], 1, (e - addr) / PG);  // shortcut: reports everything resident
+		if (!len) return 0;
+		uint8_t *v = (uint8_t *)r->x[2];
+		if (mincore((void *)addr, e - addr, (void *)v)) return lx_err(errno);
+		for (uint64_t i = 0; i < (e - addr) / PG; i++) v[i] &= 1;  // Darwin says more (referenced, anonymous...)
 		return 0;
 	}
 	case 214:  // brk: a fixed fake break that can never grow; Linux semantics for a refused request are "return the

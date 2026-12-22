@@ -56,7 +56,7 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 // ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
 // reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
 // In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
-static uint64_t cpu_base[2], cpu_kids[2];  // ns: user, system
+static uint64_t cpu_base[2], cpu_kids[3];  // ns: user, system; KiB: the largest child
 static uint64_t tv_ns(struct timeval t) { return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_usec * 1000u; }
 static void cpu_host(uint64_t *us, struct rusage *ru) {
 	getrusage(RUSAGE_SELF, ru);
@@ -66,7 +66,7 @@ static void cpu_host(uint64_t *us, struct rusage *ru) {
 void lx_cpu_start(void) {
 	struct rusage ru;
 	cpu_host(cpu_base, &ru);
-	cpu_kids[0] = cpu_kids[1] = 0;
+	cpu_kids[0] = cpu_kids[1] = cpu_kids[2] = 0;
 }
 void lx_cpu_self(uint64_t *us) {
 	struct rusage ru;
@@ -78,10 +78,15 @@ void lx_cpu_total(uint64_t *us) {  // self + reaped children: what this process 
 	lx_cpu_self(us);
 	us[0] += __atomic_load_n(&cpu_kids[0], __ATOMIC_RELAXED);
 	us[1] += __atomic_load_n(&cpu_kids[1], __ATOMIC_RELAXED);
+	struct rusage ru;
+	getrusage(RUSAGE_SELF, &ru);  // shortcut: of the host process, which an earlier guest may have made large
+	uint64_t kid = __atomic_load_n(&cpu_kids[2], __ATOMIC_RELAXED), own = (uint64_t)ru.ru_maxrss / 1024;  // Darwin: bytes
+	us[2] = own > kid ? own : kid;
 }
 void lx_cpu_reaped(const uint64_t *us) {
 	__atomic_add_fetch(&cpu_kids[0], us[0], __ATOMIC_RELAXED);
 	__atomic_add_fetch(&cpu_kids[1], us[1], __ATOMIC_RELAXED);
+	if (us[2] > __atomic_load_n(&cpu_kids[2], __ATOMIC_RELAXED)) __atomic_store_n(&cpu_kids[2], us[2], __ATOMIC_RELAXED);
 }
 // Linux struct rusage: two timevals of 8-byte fields, then 14 longs (maxrss in KiB)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
@@ -708,6 +713,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			lx_rusage_put((uint64_t *)a[1], us, &ru);
 		} else if (who == -1) {
 			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
+			if (a[1]) ((uint64_t *)a[1])[4] = cpu_kids[2];
 		} else if (who == 1) {
 			if (thread_cpu(lx_self(), us)) return -22;
 			lx_rusage_put((uint64_t *)a[1], us, NULL);

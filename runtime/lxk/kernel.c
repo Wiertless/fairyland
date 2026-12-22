@@ -87,7 +87,7 @@ struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; struct ksig *q; int 
                int8_t nice;
                uint8_t xsig;     // signal its parent gets at its exit (SIGCHLD but for some clones)
                int ws;           // zombie: Linux wait status
-               uint64_t cpu[2]; };  // zombie: its lx_cpu_total, ns
+               uint64_t cpu[3]; };  // zombie: its lx_cpu_total
 static struct kproc *procs;
 static char uts[2][65];         // host and domain name, the guest's own (under sl)
 static struct kproc init_proc;  // pid 1: not in procs[], so nothing that walks processes counts or signals it
@@ -540,12 +540,12 @@ static void srv_gone(int conn) {
 	}
 }
 
-// One thread for every process's status pipe: it gets {ws, xsig, cpu[2]} at exit, or EOF if the host process died
+// One thread for every process's status pipe: it gets {ws, xsig, cpu[3]} at exit, or EOF if the host process died
 static void *watcher(void *arg) {
 	for (;;) {
 		struct kevent ev;
 		if (kevent(wkq, NULL, 0, &ev, 1, NULL) < 1) continue;  // EINTR
-		struct { int32_t ws, xsig; uint64_t cpu[2]; } m = {0};
+		struct { int32_t ws, xsig; uint64_t cpu[3]; } m = {0};
 		ssize_t n = read((int)ev.ident, &m, sizeof m);
 		if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
 		close((int)ev.ident);  // also removes the event
@@ -609,7 +609,7 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 			if (!(options & 4)) continue;  // no child to wait for without WEXITED
 			if (discard && p->xsig == 17) { reap(p); i--; continue; }
 			r = p->pid;
-			*w = (struct lk_wstat){.ws = p->ws, .uid = p->u[0], .cpu = {p->cpu[0], p->cpu[1]}};
+			*w = (struct lk_wstat){.ws = p->ws, .uid = p->u[0], .cpu = {p->cpu[0], p->cpu[1], p->cpu[2]}};
 			if (!(options & 0x1000000)) reap(p);
 			break;
 		}

@@ -157,6 +157,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, uint32_
 			if (wstatus) *wstatus = w.ws;
 			if (uid) *uid = w.uid;
 			lx_rusage_put(rusage, w.cpu, NULL);
+			if (rusage) ((uint64_t *)rusage)[4] = w.cpu[2];  // ru_maxrss
 		}
 		if (r || (options & 1)) return r;  // or WNOHANG
 		if (sig) return -4;  // EINTR: pending before the server said there is nothing to report

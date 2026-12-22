@@ -147,10 +147,17 @@ int main(void) {
 	FILE *f = fopen(pst, "r");
 	CHECK(f && fgets(line, sizeof line, f) && sscanf(strrchr(line, ')'), ") %*c %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %d", &ni) == 1 && ni == 19);
 	fclose(f);
-	kill(kid, 9), waitpid(kid, NULL, 0);
+	struct rusage ru = {0};
+	kill(kid, 9), wait4(kid, NULL, 0, &ru);
+	CHECK(ru.ru_maxrss > 0 && !getrusage(RUSAGE_CHILDREN, &ru) && ru.ru_maxrss > 0);
 	errno = 0;
 	CHECK(getpriority(PRIO_PROCESS, (id_t)kid) == -1 && errno == ESRCH);
 	CHECK(setpriority(PRIO_PROCESS, (id_t)kid, 3) == -1 && errno == ESRCH && setpriority(7, 0, 0) == -1 && errno == EINVAL);
+	// mincore: only what was touched
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	unsigned char in[4], *mem = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	mem[pg] = 1;
+	CHECK(!mincore(mem, 4 * pg, in) && !(in[0] & 1) && in[1] & 1 && !(in[2] & 1) && !(in[3] & 1));
 	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
 	puts("syscalls ok");
 	return 0;

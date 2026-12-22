@@ -344,7 +344,7 @@ void lx_kernel_client_init(int fd, int pid);
 int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
 void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
 long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe (read end, not consumed)
-struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[2]; };  // of a reaped child
+struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[3]; };  // of a reaped child; cpu: its lx_cpu_total
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
 long lk_nice(int which, int who, int set, int nice);  // setpriority; get: getpriority (20 - nice)
@@ -698,7 +698,7 @@ _Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_SEQPACKET &
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
-void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children (reported at exit)
+void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children; largest rss, KiB (reported at exit)
 void lx_cpu_reaped(const uint64_t *us);      // wait reaped a child that used this much (its lx_cpu_total)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage);  // Linux struct rusage, 144 bytes
 int lx_vdso_clock_gettime(long id, void *ts);  // runs on the guest thread and stack, outside lxk_entry

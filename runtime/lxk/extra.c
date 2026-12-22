@@ -288,9 +288,10 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
 		return lx_sys_xattr(nr, r);
 	// privileged or unsupported-by-design calls: EPERM (settimeofday, clock_settime, reboot,
-	// swapon/off, vhangup, acct, module/kexec loading)
+	// swapon/off, acct, module/kexec loading)
 	case 170: case 112: case 142: case 224: case 225:
-	case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
+	case 58: return lx_capable(26 /* CAP_SYS_TTY_CONFIG */) ? 0 : -1;  // vhangup. shortcut: nothing is hung up
+	case 89: case 104: case 105: case 106: case 273: case 294: return -1;
 	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
 	// recognise it and fall back to running unsandboxed
 	case 97: {  // unshare: FS, FILES, SYSVSEM of a process are already its own (shortcut: not of one thread of many)

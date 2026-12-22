@@ -23,7 +23,7 @@ static int status_wfd = -1;
 // Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
 static void report_status(void) {
 	if (status_wfd < 0) return;
-	struct { int32_t ws, xsig; uint64_t cpu[2]; } m = {lx_wait_status(status), lx_xsig, {0, 0}};
+	struct { int32_t ws, xsig; uint64_t cpu[3]; } m = {lx_wait_status(status), lx_xsig, {0}};
 	lx_cpu_total(m.cpu);
 	(void)!write(status_wfd, &m, sizeof m);
 	close(status_wfd);
