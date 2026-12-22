@@ -263,25 +263,25 @@ static void b_proc(void) {
 	sink = (uint64_t)(uintptr_t)h;  // escapes: malloc + memset + free would otherwise be optimized away
 	out("fork-64M-heap", forks(n), "ms");
 	free(h);
-	char *argv[] = {"/bin/true", NULL};
+	char *argv[] = {access("/bin/true", X_OK) ? "/usr/bin/true" : "/bin/true", NULL};  // macOS: the latter
 	double t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid = fork();
-		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		if (pid == 0) { execve(argv[0], argv, environ); _exit(127); }
 		waitpid(pid, NULL, 0);
 	}
 	out("fork+exec true", (now() - t) / n * 1e3, "ms");
 	t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid = vfork();
-		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		if (pid == 0) { execve(argv[0], argv, environ); _exit(127); }
 		waitpid(pid, NULL, 0);
 	}
 	out("vfork+exec true", (now() - t) / n * 1e3, "ms");
 	t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid;
-		if (posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
+		if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
 	}
 	out("spawn /bin/true", (now() - t) / n * 1e3, "ms");
 	size_t sp = 1ull << 30;  // last (freeing its images may slow what follows); a big reservation with one touched page per MiB (sparse heap, thread stacks)
@@ -435,6 +435,20 @@ static void b_ipc(void) {
 		close(sv[0]);
 		waitpid(pid, NULL, 0);
 	}
+	fflush(stdout);
+	pid_t rq = fork();  // a request to the kernel server, from a process that is not the server's
+	if (!rq) {
+		T("getpgid-child", 20000, "us", 1e6, sink += (uint64_t)getpgid(0));
+		T("kill-0-child", 20000, "us", 1e6, sink += (uint64_t)kill(getpid(), 0));
+#ifdef __linux__
+		int ev = eventfd(0, EFD_NONBLOCK);
+		uint64_t v = 1;
+		T("eventfd-rt-child", 10000, "us", 1e6, if (write(ev, &v, 8) != 8 || read(ev, &v, 8) != 8) break);
+#endif
+		fflush(stdout);
+		_exit(0);
+	}
+	waitpid(rq, NULL, 0);
 	struct sockaddr_un sa = {.sun_family = AF_UNIX};
 	snprintf(sa.sun_path, sizeof sa.sun_path, "/tmp/lxbench.sock");
 	unlink(sa.sun_path);

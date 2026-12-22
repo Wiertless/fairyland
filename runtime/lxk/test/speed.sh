@@ -4,11 +4,12 @@
 set -u
 tar=${1:?usage: speed.sh ROOT.tar BASE NEW}; base=$2; new=$3
 w=$(mktemp -d)
+fail=0
 limited() {  # limited CMD...: its process group is killed after 300 s
   perl -e '$p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
     $SIG{ALRM} = sub { kill "KILL", -$p; waitpid($p, 0); exit 124 };
     alarm 300; waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@" >"$w/out" 2>"$w/err"
-  rc=$?; [ $rc = 0 ] || { echo "FAILED ($rc): $*"; tail -20 "$w/err"; }
+  rc=$?; [ $rc = 0 ] || { echo "FAILED ($rc): $*"; tail -20 "$w/err"; fail=1; }
   pkill -9 -f lxkrun 2>/dev/null
 }
 for b in base new; do
@@ -28,7 +29,8 @@ python3 -I - "$w/all" <<'PY'
 import statistics, sys
 v, order = {}, []
 for line in open(sys.argv[1]):
-    b, _, name, value, unit = line.split()
+    b, _, *name, value, unit = line.split()  # names may hold spaces
+    name = " ".join(name)
     if (name, unit) not in order:
         order.append((name, unit))
     v.setdefault((b, name, unit), []).append(float(value))
@@ -53,3 +55,4 @@ for key, rows in groups.items():
     print(f"{len(rows):3}x " + re.sub("#", lambda m: str(next(med)), key))
 PY
 rm -rf "$w"
+exit $fail

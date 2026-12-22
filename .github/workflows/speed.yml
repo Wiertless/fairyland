@@ -40,8 +40,9 @@ jobs:
       - run: make -C runtime/lxk test/lxkrun
       - run: sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
       - name: benchmarks, native macOS
+        if: always()
         run: |
-          clang -O2 -o bench-mac runtime/lxk/test/guest/bench.c && ./bench-mac fs ipc
+          clang -O2 -o bench-mac runtime/lxk/test/guest/bench.c && ./bench-mac fs ipc cmd proc
       - name: benchmarks, base and new
         if: always()
         run: |
