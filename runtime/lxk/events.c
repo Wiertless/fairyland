@@ -946,6 +946,12 @@ struct watch {
 static struct watch **watches;  // NWATCH slots, NULL = free
 static int ik = -1, nwatches, nchildfd, nover, wtop;  // wtop: the slots from here on are free
 static uint32_t cookie;
+// A change in a large directory costs a listing of it, and every new file is two of them (made, closed). While one is
+// being filled (an archive unpacked into a folder that a file manager shows) that must not take the server's time from
+// everybody: after a costly look the next waits four times as long, and the closes meanwhile are kept for it.
+static uint64_t in_rest;  // no look before this (mono ns)
+static struct late { dev_t dev; ino_t ino; } *late;
+static int nlate, caplate;
 
 // -> 1 if delivered
 static int in_send(struct ino_inst *i, int wd, uint32_t mask, uint32_t ck, const char *name) {
@@ -1107,6 +1113,7 @@ static void in_report(struct deltas *l) {
 // Takes every pending kqueue event and reports it. Caller holds lock.
 static void in_process(void) {
 	static const struct timespec zero;
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	struct kevent ev[64];
 	struct deltas l = {0};
 	int n;
@@ -1157,6 +1164,13 @@ static void in_process(void) {
 		}
 		if (w->mask & IN_IGNORED) in_free(i);  // IN_ONESHOT
 	}
+	uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), took = t - t0;
+	if (took > 500000) in_rest = t + (took < 50000000 ? took * 4 : 200000000);
+}
+static void in_wrote(dev_t dev, ino_t ino);
+static void in_late(void) {  // the closes kept, after a look
+	for (int i = 0; i < nlate; i++) in_wrote(late[i].dev, late[i].ino);
+	nlate = 0;
 }
 
 static void *in_main(void *arg) {
@@ -1166,7 +1180,16 @@ static void *in_main(void *arg) {
 		int v = poll(&p, 1, __atomic_load_n(&nover, __ATOMIC_RELAXED) ? 10 : -1);
 		if (v > 0) usleep(1000);  // the other half of a rename, a burst of writes
 		pthread_mutex_lock(&lock);
-		if (v > 0) in_process();
+		for (uint64_t now; v > 0 && (now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) < in_rest;) {
+			useconds_t us = (useconds_t)((in_rest - now) / 1000) + 1;
+			pthread_mutex_unlock(&lock);
+			usleep(us);
+			pthread_mutex_lock(&lock);
+		}
+		if (v > 0) {
+			in_process();
+			in_late();
+		}
 		for (int i = 0; i < NINO; i++) if (inos[i].w > 0) in_overflow(&inos[i]);
 		pthread_mutex_unlock(&lock);
 	}
@@ -1176,7 +1199,23 @@ static void *in_main(void *arg) {
 // A writable file was closed. Caller holds lock.
 static void in_closed(dev_t dev, ino_t ino) {
 	if (!nwatches) return;
+	if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < in_rest) {  // for in_main, which the write or the new name wakes
+		if (nlate == caplate) {
+			struct late *n = realloc(late, (size_t)(caplate + 256) * sizeof *n);
+			if (!n) return;
+			late = n, caplate += 256;
+		}
+		late[nlate++] = (struct late){dev, ino};
+		struct kevent wake;  // ... or not (opened for writing and closed as it was)
+		EV_SET(&wake, 1, EVFILT_USER, EV_ADD | EV_ONESHOT, NOTE_TRIGGER, 0, (void *)(intptr_t)-1);
+		kevent(ik, &wake, 1, NULL, 0, NULL);
+		return;
+	}
 	in_process();  // what was written comes before its close
+	in_late();
+	in_wrote(dev, ino);
+}
+static void in_wrote(dev_t dev, ino_t ino) {
 	for (int i = 0; i < wtop; i++) {
 		struct watch *w = watches[i];
 		if (!w || w->dev != dev) continue;
