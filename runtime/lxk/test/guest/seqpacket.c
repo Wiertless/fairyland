@@ -330,6 +330,14 @@ static void names(void) {
 	CHECK(recvfrom(s, buf, sizeof buf, 0, (void *)&from, &fl) == 2 && fl == 0);
 	gl = sizeof got;
 	CHECK(!getsockname(c, (void *)&got, &gl) && gl == sizeof(sa_family_t));
+	// a name nobody ever had
+	struct sockaddr_un nobody;
+	socklen_t nbl = abstract(&nobody, "seqpacket-test/nobody");
+	ERR(sendto(c, "x", 1, 0, (void *)&nobody, nbl), ECONNREFUSED);
+	ERR(connect(c, (void *)&nobody, nbl), ECONNREFUSED);
+	int v = socket(AF_UNIX, SOCK_STREAM, 0);
+	ERR(connect(v, (void *)&nobody, nbl), ECONNREFUSED);
+	close(v);
 	// the name goes with the socket
 	close(s);
 	ERR(sendto(c, "x", 1, 0, (void *)&a, len), ECONNREFUSED);

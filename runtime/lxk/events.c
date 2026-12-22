@@ -1346,15 +1346,13 @@ void lx_inotify_closed(int host) {
 // read(inotify): whole events, as many as fit; EINVAL if the first one does not.
 long lx_inotify_read(int host, void *buf, size_t n) {
 	char e[16 + 256 + 16];
-	ssize_t k = recv(host, e, sizeof e, MSG_PEEK);  // blocks unless O_NONBLOCK
-	if (k < 0) return lx_err(errno);
-	if ((size_t)k > n) return -22;
-	size_t got = 0;
-	while (k > 0 && got + (size_t)k <= n) {
-		got += (size_t)recv(host, (char *)buf + got, (size_t)k, MSG_DONTWAIT);
-		k = recv(host, e, sizeof e, MSG_PEEK | MSG_DONTWAIT);
+	for (size_t got = 0;;) {
+		ssize_t k = recv(host, e, sizeof e, MSG_PEEK | (got ? MSG_DONTWAIT : 0));  // the first blocks unless O_NONBLOCK
+		if (k <= 0) return got ? (long)got : k ? lx_err(errno) : 0;
+		if ((size_t)k > n - got) return got ? (long)got : -22;
+		k = recv(host, (char *)buf + got, n - got, MSG_DONTWAIT);
+		if (k > 0) got += (size_t)k;  // (else another thread took it)
 	}
-	return (long)got;
 }
 
 // ---- O_ASYNC (SIGIO) ----

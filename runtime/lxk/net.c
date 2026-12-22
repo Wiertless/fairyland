@@ -48,16 +48,13 @@ union hsa { struct sockaddr_storage ss; uint8_t big[256]; };  // room for a long
 struct haddr {
 	union { struct sockaddr_storage ss; uint8_t big[256]; };
 	socklen_t len;
+	int abs;  // an abstract name
 };
 
 // Linux abstract unix names (leading NUL) have no Darwin equivalent: they become socket files in one directory,
 // named after the name so that it can be told back ('A' + escaped name; 'H' + hash where that is too long for a
 // path, then reported as unnamed). A file whose socket is gone is stale: the next bind of the name removes it.
-static int abstract_dir(char *out, size_t cap) {
-	snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache);
-	mkdir(out, 0700);
-	return 0;
-}
+static void abstract_dir(char *out, size_t cap) { snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache); }
 
 // Case-preserving on a case-insensitive host (macOS): capitals are '^' + small letter.
 static void abstract_path(const char *name, size_t n, char *host, size_t cap) {
@@ -166,7 +163,12 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		memcpy(h->big + off, host, hl + 1);
 		s->sun_len = (unsigned char)(off + hl + 1);
 		h->len = s->sun_len;
-		if (abs_ && for_bind && unix_dead(h)) unlink((const char *)h->big + off);  // a name nobody holds any more
+		h->abs = abs_;
+		if (abs_ && for_bind) {
+			abstract_dir(host, sizeof host);
+			mkdir(host, 0700);
+			if (unix_dead(h)) unlink((const char *)h->big + off);  // a name nobody holds any more
+		}
 		return 0;
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
@@ -1125,7 +1127,10 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	}
 	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
 	if (kind == LX_DEV_SEQPACKET) return seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
-	if (kind == LX_DEV_DGRAM) return dgram_send(h, &m, lflags);
+	if (kind == LX_DEV_DGRAM) {
+		long e = dgram_send(h, &m, lflags);
+		return e == -2 && m.msg_name && a.abs ? -111 : e;  // a name nobody has bound yet: refused, not ENOENT
+	}
 	ssize_t v = sendmsg(h, &m, send_in(lflags));
 	return pipe_check(v < 0 ? lx_err(errno) : v, lflags);
 }
@@ -1418,7 +1423,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 				v = unix_connect(h, &a);
 			}
 			if (!v) sock_register(h);
-			return v;
+			return v == -2 && a.abs ? -111 : v;  // (as sendmsg_)
 		}
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
 		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {  // as unix_connect

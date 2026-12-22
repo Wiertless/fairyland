@@ -411,7 +411,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int out = H(0), in = H(1);
 		// as Linux: a tty is no sendfile source (EINVAL; callers fall back to read/write). Reading the tty's host
 		// socket here would also skip the line discipline's EOF (busybox cat > f, then ^D, never ended)
-		if (lx_fd_is_tty((int)A(1))) return -22;
+		if (lx_fd_is_tty((int)A(1)) || lx_fd_tty((int)A(0)) == LX_DEV_SEQPACKET) return -22;  // (its messages are framed by write)
 		int64_t *offp = (int64_t *)A(2);
 		size_t left = A(3), done = 0;
 		if (lx_write_limited((int)A(0))) {

@@ -32,7 +32,8 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
-static int ksend(int s, const struct kmsg *m, int fd) {
+// tries: how often to look again, 0.1 ms apart, at a queue that is full (many threads at once fill one)
+static int ksend_(int s, const struct kmsg *m, int fd, int tries) {
 	struct iovec iov = {(void *)m, sizeof *m};
 	union { struct cmsghdr h; char buf[CMSG_SPACE(sizeof(int))]; } u;
 	struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
@@ -44,9 +45,17 @@ static int ksend(int s, const struct kmsg *m, int fd) {
 		memcpy(CMSG_DATA(cm), &fd, sizeof fd);
 	}
 	ssize_t k;
-	int full = 0;  // many threads at once fill a datagram queue (ENOBUFS): wait for it to drain, 0.1 s at most
-	do k = sendmsg(s, &msg, 0); while (k < 0 && (errno == EINTR || (errno == ENOBUFS && full++ < 1000 && !usleep(100))));
+	do k = sendmsg(s, &msg, 0); while (k < 0 && (errno == EINTR || (errno == ENOBUFS && tries-- > 0 && !usleep(100))));
 	return k == (ssize_t)sizeof *m ? 0 : -1;
+}
+static int ksend(int s, const struct kmsg *m, int fd) { return ksend_(s, m, fd, 1000); }
+// From the server to a process, under sl: one that has stopped reading (a suspended extension) must not hold up the
+// others. It has a KQUEUE full of messages to read by then.
+#define KQUEUE (64 << 10)
+static int kpush(int s, const struct kmsg *m, int fd) {
+	int e = ksend_(s, m, fd, 10);
+	if (e) LOG("[lxk] server: message %u to connection %d dropped: %s", m->type, s, strerror(errno));
+	return e;
 }
 
 static _Thread_local int kerr;
@@ -180,7 +189,7 @@ static void notify(struct kproc *p, const struct kproc *child, int code, int sta
 	if (p->conn == -1) lx_child_event(child->pid, code, status, child->xsig);
 	else if (p->conn >= 0) {
 		struct kmsg m = {.type = K_CHLD, .a = child->pid, .b = code, .c = status, .d = {child->xsig}};
-		ksend(p->conn, &m, -1);
+		kpush(p->conn, &m, -1);
 	}
 }
 
@@ -217,7 +226,7 @@ static void pt_tell(const struct tracee *e, int code, int status) {
 	if (p->conn == -1) lx_child_event(e->tid, code, status, 17);
 	else if (p->conn >= 0) {
 		struct kmsg m = {.type = K_CHLD, .a = e->tid, .b = code, .c = status, .d = {17}};
-		ksend(p->conn, &m, -1);
+		kpush(p->conn, &m, -1);
 	}
 }
 // To the tracee's process: K_PTON, K_PTOFF, K_PTINTR
@@ -228,7 +237,7 @@ static void pt_post(const struct kproc *p, int type, int tid, int flags, uint32_
 		else lx_pt_interrupt(tid);
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = tid, .b = flags, .c = opts};
-		ksend(p->conn, &m, -1);
+		kpush(p->conn, &m, -1);
 	}
 }
 
@@ -385,7 +394,7 @@ static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *s
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid, .c = p->contgen};
 		memcpy(m.d, si, sizeof *si);
-		ksend(p->conn, &m, -1);
+		kpush(p->conn, &m, -1);
 	}
 }
 
@@ -443,7 +452,7 @@ static void push_ppid(struct kproc *p) {
 	if (p->conn < 0 || p->vfork) return;  // the root's parent is always 1; starting ones hear it with their hello
 	// with the SIGCONT count, which a new image has not heard (lk_stopped)
 	struct kmsg m = {.type = K_PPID, .a = p->ppid, .b = p->pid, .c = p->contgen};
-	ksend(p->conn, &m, -1);
+	kpush(p->conn, &m, -1);
 }
 
 // Zombie p goes to its parent, or is reaped at once if that is init (or ignores SIGCHLD). Returns 1 if reaped.
@@ -654,7 +663,7 @@ static long srv_rlimit(int caller, int pid, int res, uint64_t *d) {
 			else if (p != c && p->conn >= 0) {
 				struct kmsg m = {.type = K_RLSET, .a = res, .b = p->pid};
 				memcpy(m.d, &nw, sizeof nw);
-				ksend(p->conn, &m, -1);
+				kpush(p->conn, &m, -1);
 			}
 		}
 		memcpy(d, &old, sizeof old);
@@ -856,7 +865,7 @@ static long srv_procdbg(int pid, int *fd_out) {
 		fcntl(pp[0], F_SETFD, FD_CLOEXEC);
 		fcntl(pp[1], F_SETFD, FD_CLOEXEC);
 		struct kmsg q = {.type = K_PROCDBG, .a = pid};
-		if (ksend(conn, &q, pp[1])) r = -3;
+		if (kpush(conn, &q, pp[1])) r = -3;
 	}
 	pthread_mutex_unlock(&sl);
 	if (pp[1] >= 0) close(pp[1]);
@@ -870,6 +879,9 @@ static int srv_newconn(void) {
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -1;
 	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+	int room = KQUEUE;  // the host's 4 KiB are 13 messages
+	setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+	setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
 	pthread_t th;
 	pthread_attr_t at;
 	pthread_attr_init(&at);
