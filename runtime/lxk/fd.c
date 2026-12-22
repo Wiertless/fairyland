@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,6 +20,12 @@ struct lx_file *lx_ftab(void) { struct lx_vview *v = lx_vview(); return v ? v->f
 static _Atomic uint32_t next_ofd;
 
 void lx_fd_init(const int stdio[3], int tty_mask) {
+	static int raised;
+	struct rlimit rl;  // the host's 256 would be the guest's limit; more than its table for lxk's own and a vfork child's dups
+	if (!raised++ && !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4 * LX_MAXFD) {
+		rl.rlim_cur = rl.rlim_max < 4 * LX_MAXFD ? rl.rlim_max : 4 * LX_MAXFD;
+		setrlimit(RLIMIT_NOFILE, &rl);
+	}
 	for (int i = 0; i < LX_MAXFD; i++) files_[i] = (struct lx_file){.host = -1};
 	for (int i = 0; i < 3; i++) {
 		if (stdio[i] < 0) continue;
