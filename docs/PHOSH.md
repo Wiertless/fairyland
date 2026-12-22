@@ -210,7 +210,7 @@ in by hand. The app needs a rebuild for the touchscreen.
 1. Build and install the app from this branch: `xtool dev run`, as usual.
 2. In the guest terminal, install the packages. This is the long step; watch free space, it needs about 1 GiB:
    ```
-   apk add phosh squeekboard libudev-zero font-dejavu gnome-console
+   apk add phosh squeekboard libudev-zero font-dejavu gnome-console elogind
    ```
 3. Check that libudev-zero won the library name:
    ```

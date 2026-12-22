@@ -114,7 +114,7 @@ app() {
 	else
 		g 10 "tail -30 /tmp/$name.log; wlrctl toplevel list; pgrep -af $proc"; fail $name "no window after ${lim}s: $out"
 		# again with debug output and lxk's syscall log (in the session's lxkrun.log)
-		g 40 "pkill -9 -x $proc; G_MESSAGES_DEBUG=all LXK_STRACE=1 timeout 25 $5 > /tmp/$name.debug 2>&1; echo rc=\$?"; echo "$out"
+		g 40 "pkill -9 -x $proc; G_MESSAGES_DEBUG=all LXK_STRACE=1 timeout 25 env $5 > /tmp/$name.debug 2>&1; echo rc=\$?"; echo "$out"
 		cp "$root/tmp/$name.debug" "$logs/$name.debug" 2>/dev/null
 	fi
 }
@@ -149,27 +149,35 @@ g 20 'dbus-send --session --print-reply --dest=sm.puri.OSK0 /sm/puri/OSK0 org.fr
 echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard says it is visible ($(echo "$out" | tail -1))"
 p=$(png diff "$logs/text-editor.png" "$logs/osk.png" 0 0.65 1 0.95); ge "$p" 10; check $? osk-drawn "the keyboard covers the bottom of the editor ($p%)"
 close text-editor gnome-text-editor org.gnome.TextEditor
-app nautilus nautilus Nautilus 90 nautilus
-close nautilus nautilus org.gnome.Nautilus
+# a large app. Not nautilus: it exits at once for uid 0 (ENOTSUP), and the session runs as root
+app settings gnome-control-center org.gnome.Settings 90 gnome-control-center
+close settings gnome-control-center org.gnome.Settings
 
 # Firefox without its JITs (no writable+executable memory) on a local page
 g 20 'mkdir -p /tmp/ff && for p in baselinejit ion blinterp native_regexp asmjs wasm_baselinejit wasm_optimizingjit; do echo "user_pref(\"javascript.options.$p\", false);"; done > /tmp/ff/user.js
 printf "user_pref(\"%s\", %s);\n" browser.aboutwelcome.enabled false browser.startup.homepage_override.mstone "\"ignore\"" datareporting.policy.dataSubmissionEnabled false browser.shell.checkDefaultBrowser false >> /tmp/ff/user.js'
-app firefox firefox firefox 150 'MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 firefox --no-remote --profile /tmp/ff file:///opt/phosh/page.html'
+app firefox firefox firefox 150 'MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 firefox --no-remote --profile /tmp/ff file:///opt/phosh/page.html'
 fi=0; p=0; while [ $fi -lt 8 ]; do shot firefox && p=$(png color "$logs/firefox.png" ff8800); ge "$p" 20 && break; sleep 5; fi=$((fi+1)); done
 ge "$p" 20; check $? firefox-page "the local page's orange covers the window ($p%)"
 close firefox firefox firefox
 
 sleep 15; g 20 "$procs"; echo "$out" > "$logs/ps-after.txt"
-left=$(echo "$out" | awk '{print $3}' | grep -E 'kgx|gnome-calc|gnome-text|nautilus|firefox|Web Content|Isolated|^bash|^ash')
+left=$(echo "$out" | awk '{print $3}' | grep -E 'kgx|gnome-calc|gnome-text|gnome-contro|firefox|Web Content|Isolated|^bash|^ash')
 zombies=$(echo "$out" | awk '$2 ~ /^Z/ {print $3}')
 [ -n "$before" ] && [ -z "$left$zombies" ]; check $? leftovers "no app processes or zombies left (${left:-none} / ${zombies:-none})"
 new=$(printf '%s\n' "$before" | awk '{print $1}' > "$w/pids"; echo "$out" | awk 'NR==FNR {old[$1]=1; next} !($1 in old) {print $3}' "$w/pids" - | tr '\n' ' ')
 echo "info: processes started since (services stay): ${new:-none}"
 
 # TLS as GNOME apps do it (glib-networking: GnuTLS)
-g 30 'gnutls-cli --verify-cert -p 443 example.com </dev/null 2>&1 | tail -20'
-echo "$out" | grep -q 'Handshake was completed'; check $? tls "a GnuTLS handshake completes ($(echo "$out" | grep -iE 'fatal|error' | head -2))"
+tls='timeout 20 gnutls-cli -p 443 example.com </dev/null >/tmp/tls.log 2>&1; echo rc=$?; grep -iE "handshake|fatal|error|description" /tmp/tls.log | head -5'
+g 30 "$tls"
+echo "$out" | grep -q 'Handshake was completed'; check $? tls "a GnuTLS handshake completes ($(echo $out))"
+if ! echo "$out" | grep -q 'Handshake was completed'; then
+	# which part: CPU acceleration (GnuTLS's, nettle's), the protocol version
+	for v in GNUTLS_CPUID_OVERRIDE=1 NETTLE_FAT_OVERRIDE=none; do g 30 "export $v; $tls"; echo "  $v: $(echo $out)"; done
+	g 30 'timeout 20 gnutls-cli --priority NORMAL:-VERS-ALL:+VERS-TLS1.2 -p 443 example.com </dev/null 2>&1 | grep -iE "handshake|fatal|error" | head -5'; echo "  TLS 1.2: $(echo $out)"
+	g 40 'timeout 30 gnutls-cli -d 5 -p 443 example.com </dev/null >/tmp/tls.debug 2>&1'; cp "$root/tmp/tls.debug" "$logs/tls.debug" 2>/dev/null
+fi
 g 20 'gsettings set org.gnome.desktop.interface clock-format 12h && gsettings get org.gnome.desktop.interface clock-format'
 echo "$out" | grep -q 12h; check $? settings-set "gsettings writes through dconf ($out)"
 g 30 'free -m; df -h /; ps -eo pid,ppid,stat,rss,comm,args'; echo "$out" > "$logs/ps-full.txt"
