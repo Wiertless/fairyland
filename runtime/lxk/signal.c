@@ -992,9 +992,11 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (a[0]) {
 			const uint64_t *n = (const uint64_t *)a[0];
 			if (t->ss_size && r->sp > t->ss_sp && r->sp <= t->ss_sp + t->ss_size) return -1;  // EPERM: on the stack
-			int fl = ((const int32_t *)n)[2];
-			if (fl & 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; }
-			else { if (n[2] < 2048) return -12; t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0; }
+			int fl = ((const int32_t *)n)[2] & 0x7fffffff;  // SS_AUTODISARM. shortcut: no difference is made
+			if (fl > 2) return -22;
+			if (fl == 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; return 0; }
+			if (n[2] < 5120) return -12;  // arm64's MINSIGSTKSZ
+			t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0;
 		}
 		return 0;
 	}

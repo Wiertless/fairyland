@@ -134,6 +134,12 @@ static void reap(struct kproc *p) {  // forget it (moves the last record into it
 // kind: 0 a process (fork), 1 a thread id only, 2 a vfork child
 static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 	pthread_mutex_lock(&sl);
+	struct kproc *up = kind == 1 || ppid == 1 ? NULL : find(ppid);
+	if (up && up->u[0] && up->rl[6].cur < 32768) {  // RLIMIT_NPROC, once lowered. shortcut: threads are not counted
+		uint64_t n = 0;
+		for (int i = 0; i < nprocs; i++) n += procs[i].u[0] == up->u[0];
+		if (n >= up->rl[6].cur) { pthread_mutex_unlock(&sl); return -11; }
+	}
 	int pid = next_pid++, cg_id = 0;
 	if (kind == 1) tids[ntids % 4096].tid = pid, tids[ntids % 4096].pid = ppid, ntids++;
 	if (kind != 1) {
