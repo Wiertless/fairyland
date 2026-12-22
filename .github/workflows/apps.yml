@@ -6,12 +6,10 @@ on:
   workflow_dispatch:
 jobs:
   rootfs:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm  # package scripts run aarch64 code; under qemu apk's unshare fails (EINVAL)
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake pkg-config clang lld
-      - uses: docker/setup-qemu-action@v3  # FAIRY_SCRIPTS: package scripts run aarch64 code
-        with: {platforms: arm64}
       - name: capstone 5
         run: |
           git clone --depth 1 --branch 5.0.6 https://github.com/capstone-engine/capstone /tmp/capstone

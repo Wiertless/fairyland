@@ -18,7 +18,7 @@ sh "$here/../gfx/build.sh" "$work/root"  # GL/EGL thunks -> /usr/lib/fairyland (
 [ "${FAIRY_TESTS:-}" = 1 ] && sh "$here/../runtime/lxk/test/guest/build.sh" "$work/root"
 # FAIRY_PKGS="pkg ...": install aarch64 packages from the pinned release's repositories with an x86_64 Alpine apk
 # (docker; package scripts are skipped: they would run aarch64 code). FAIRY_SCRIPTS=1: with an aarch64 Alpine instead,
-# running the scripts (users, groups, applet links); needs qemu binfmt for aarch64. Converted below like everything else.
+# running the scripts (users, groups, applet links); needs an aarch64 host. Converted below like everything else.
 if [ -n "${FAIRY_PKGS:-}" ]; then
   apk_opts="--arch aarch64 --no-scripts"; platform=
   [ "${FAIRY_SCRIPTS:-}" = 1 ] && { apk_opts=; platform="--platform linux/arm64 --privileged"; }  # apk runs scripts in a mount namespace
