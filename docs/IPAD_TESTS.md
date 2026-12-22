@@ -29,6 +29,9 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 19 | Record locks in the kernel server, chroot, real packages | merge of real-apps + locks.c | guest tests `locks`, `chroot`; `sqlite3`, `ssh localhost`, nginx, postgres, redis in the guest | |
 | 20 | Syscall audit (docs/SYSCALLS.md): queued signals, limits, clone3, SIGIO, xattrs, memfd seals | merge of syscalls | guest tests `sigrace`, `sigqueue`, `sigio`, `rlimits`, `clone3`, `mmsg`, `seals`, `xattr`, `syscalls` (seals: do unlinked files keep attributes on the device?) | |
 | 21 | Owners, set-id bits, permission checks for users other than root | merge of perms-suid | import a NEWLY built rootfs (older tars have no owners); guest test `perms`; `su`, `sudo`, `doas`, `passwd`, `login`; Phosh as a normal user | |
+| 22 | Sound card: `/dev/snd`, Audio Queue output | branch `sound` | guest test `snd`; `apk add alsa-utils`, `speaker-test -c 2 -t sine -l 1` is heard cleanly on the speaker and on Bluetooth; `aplay` two files at once; `amixer sset Master 30%`; with `mpv` on a video, picture and sound stay together; app log has no `[sound]` errors | |
+| 23 | Sound: interruptions, routes, background | branch `sound` | while `speaker-test` runs: a phone call or Siri, unplug headphones, connect Bluetooth, go to the home screen and back: sound returns each time, the program keeps running | |
+| 24 | Sound: microphone | branch `sound` | `arecord -d 5 -f cd r.wav; aplay r.wav`: iOS asks for the microphone only at the first `arecord`, the recording is heard; with the permission refused, `arecord` records silence | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).
