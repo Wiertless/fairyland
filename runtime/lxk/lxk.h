@@ -111,6 +111,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, i
 int lxk_child_recycle(void);
 int lxk_image_is_exec(int image_fd);
 // In a recycled process: can it restore this image (its memory layout clear of the dead code ranges)?
+int lxk_image_place(int image_fd);  // the same for a new process: 0 = its address space has no room, use another
 int lxk_image_fits(int image_fd);
 int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino);
 
