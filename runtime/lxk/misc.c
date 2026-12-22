@@ -13,14 +13,13 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <mach/mach.h>
 
 static clockid_t clock_of(long id) {
 	switch (id) {
 	case 0: case 5: case 8: return CLOCK_REALTIME;      // REALTIME, REALTIME_COARSE, REALTIME_ALARM
 	case 1: case 6: case 7: case 9: return CLOCK_MONOTONIC;  // MONOTONIC, _COARSE, BOOTTIME, BOOTTIME_ALARM
 	case 4: return CLOCK_MONOTONIC_RAW;
-	case 2: return CLOCK_PROCESS_CPUTIME_ID;
-	case 3: return CLOCK_THREAD_CPUTIME_ID;
 	default: return (clockid_t)-1;
 	}
 }
@@ -98,15 +97,59 @@ void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
 	o[17] = (uint64_t)ru->ru_nvcsw; o[18] = (uint64_t)ru->ru_nivcsw;
 }
 
+// ---- CPU clocks: a process's or thread's own, and another's (clock_getcpuclockid, pthread_getcpuclockid) ----
+// Linux clock ids: 2, 3 the caller's process and thread; negative: ~pid << 3, | 4 a thread, | 0 PROF 1 VIRT 2 SCHED.
+static int thread_cpu(const struct lx_thread *t, uint64_t us[2]) {
+	thread_basic_info_data_t i;
+	mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+	if (thread_info(pthread_mach_thread_np((pthread_t)t->host), THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return -22;
+	us[0] = (uint64_t)i.user_time.seconds * 1000000000u + (uint64_t)i.user_time.microseconds * 1000u;
+	us[1] = (uint64_t)i.system_time.seconds * 1000000000u + (uint64_t)i.system_time.microseconds * 1000u;
+	return 0;
+}
+
+static long cpu_clock(long id, uint64_t *ns) {
+	uint64_t us[2] = {0, 0};
+	int type = 2;
+	if (id == 2) lx_cpu_self(us);
+	else if (id == 3) {
+		struct timespec t;
+		if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return lx_err(errno);
+		us[0] = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+	} else {
+		int pid = (int)~((int)id >> 3);
+		type = (int)id & 3;
+		if (type == 3) return -22;
+		if (id & 4) {  // a thread of this process
+			struct lx_thread *t = pid ? lx_find_thread(pid) : lx_self();
+			if (!t || !t->host || thread_cpu(t, us)) return -22;
+		} else if (!pid || pid == lx_getpid()) lx_cpu_self(us);
+		else {
+			// [VERIFY] iOS may refuse another extension's numbers (proc_pidinfo): the clock stands still then
+			int fd = -1;
+			struct lk_pinfo o;
+			long n = lk_procinfo(pid, 1, &fd);
+			int ok = n > 0 && fd >= 0 && pread(fd, &o, sizeof o, 0) == (ssize_t)sizeof o;
+			if (fd >= 0) close(fd);
+			if (!ok) return -22;
+			us[0] = o.utime_ns, us[1] = o.stime_ns;
+		}
+	}
+	*ns = type == 1 ? us[0] : us[0] + us[1];
+	return 0;
+}
+static int is_cpu_clock(long id) { return id == 2 || id == 3 || id < 0; }
+
 long lx_clock_gettime(long id, void *ts) {
+	id = (int)id;
+	if (is_cpu_clock(id)) {
+		uint64_t ns;
+		long e = cpu_clock(id, &ns);
+		if (!e) ts_put((uint64_t *)ts, ns);
+		return e;
+	}
 	clockid_t c = clock_of(id);
 	if (c == (clockid_t)-1) return -22;
-	if (id == 2) {  // CLOCK_PROCESS_CPUTIME_ID: this guest only, as times() and getrusage
-		uint64_t us[2];
-		lx_cpu_self(us);
-		ts_put((uint64_t *)ts, us[0] + us[1]);
-		return 0;
-	}
 	return clock_gettime(c, (struct timespec *)ts) ? lx_err(errno) : 0;
 }
 
@@ -114,45 +157,64 @@ long lx_clock_gettime(long id, void *ts) {
 // x18 is virtual so the real one is free; a signal here is delivered as in guest code). Same clocks as syscall 113.
 int lx_vdso_clock_gettime(long id, void *ts) { return (int)lx_clock_gettime(id, ts); }
 
-// ---- Timers: ITIMER_REAL (alarm, setitimer) and POSIX timers (timer_create). One host thread sleeps until the
-// earliest deadline, raises the signals that are due and rearms periodic timers by their interval.
-// Linux semantics kept: fork does not inherit timers (a child host process starts disarmed); execve keeps
-// ITIMER_REAL with its remaining time (in-process exec: the state below just stays) and deletes POSIX timers.
-// shortcut: CLOCK_REALTIME timers run on the monotonic clock from the moment they are set (a wall-clock jump does
-// not move them); CPU-time clocks are refused. Upgrade if a guest needs either.
-// shortcut: ITIMER_VIRTUAL/PROF never fire (sys_misc); no CPU-time accounting to drive them.
+// ---- Timers: ITIMER_REAL, VIRTUAL, PROF (alarm, setitimer), RLIMIT_CPU and POSIX timers (timer_create). One host
+// thread sleeps until the earliest may be due, raises the signals and rearms periodic timers by their interval. A
+// CPU-time timer is looked at as often as its process could use up what is left.
+// Linux semantics kept: fork does not inherit timers (a child host process starts disarmed, but for its RLIMIT_CPU);
+// execve keeps the itimers with their remaining time (in-process exec: the state below just stays) and deletes POSIX
+// timers. Absolute CLOCK_REALTIME timers follow the wall clock.
 // shortcut: a vfork child shares this state with its parent until it execs (its exec image starts disarmed, as a
 // Linux vfork child that set no timer); alarm() between vfork and exec (not allowed by POSIX) arms the parent's timer.
-#define NTIMERS 33  // [0] ITIMER_REAL; [1 + id] the POSIX timer `id`
-struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, miss, rt; };  // due: CLOCK_MONOTONIC ns, 0 = off
+// shortcut: timer_create refuses another process's CPU clock. A CPU timer's signal goes to the process, not to the
+// thread that used the time.
+enum { T_REAL, T_VIRT, T_PROF, T_XCPU, T_POSIX };
+#define NTIMERS (T_POSIX + 1024)  // [T_POSIX + id]: the POSIX timer `id`
+enum { CLK_MONO = 0, CLK_WALL = 1 };  // else a CPU clock id (2 or negative)
+struct ptimer { uint64_t due, every, val; int used, sig, notify, tid, miss, rt; long clk; };  // due: ns on clk, 0 = off
 static struct ptimer tm[NTIMERS];
 static _Atomic int overrun[NTIMERS];  // of each timer's last delivered signal (timer_getoverrun)
-void lx_timer_taken(int id, int n) { if (id >= 0 && id < NTIMERS - 1) overrun[id + 1] = n; }
+void lx_timer_taken(int id, int n) { if (id >= 0 && id < NTIMERS - T_POSIX) overrun[id + T_POSIX] = n; }
 static pthread_mutex_t itl = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t itc = PTHREAD_COND_INITIALIZER;
 static int it_thread;
+static uint64_t cpu_hard = ~0ull;  // RLIMIT_CPU's hard limit, ns
 
 static uint64_t now_ns(void) {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
+static uint64_t timer_now(long clk) {
+	if (clk == CLK_MONO) return now_ns();
+	if (clk == CLK_WALL) return clock_gettime_nsec_np(CLOCK_REALTIME);
+	uint64_t ns = 0;
+	cpu_clock(clk, &ns);  // a thread that went: stands still
+	return ns;
+}
 
 static void *itimer_main(void *arg) {
 	(void)arg;
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	if (ncpu < 1) ncpu = 1;
 	pthread_mutex_lock(&itl);
 	for (;;) {
-		uint64_t n = now_ns(), next = 0;
+		uint64_t wait = ~0ull, n = 0;
 		int fire = -1;
 		for (int i = 0; i < NTIMERS && fire < 0; i++) {
 			if (!tm[i].due) continue;
-			if (tm[i].due <= n) fire = i;
-			else if (!next || tm[i].due < next) next = tm[i].due;
+			n = timer_now(tm[i].clk);
+			if (tm[i].due <= n) { fire = i; break; }
+			uint64_t d = tm[i].due - n;
+			if (tm[i].clk == CLK_WALL && d > 100000000) d = 100000000;  // the clock may be set
+			else if (tm[i].clk != CLK_MONO && tm[i].clk != CLK_WALL) {
+				d /= (uint64_t)ncpu;
+				d = d < 1000000 ? 1000000 : d > 100000000 ? 100000000 : d;
+			}
+			if (d < wait) wait = d;
 		}
 		if (fire < 0) {
-			if (!next) { pthread_cond_wait(&itc, &itl); continue; }
-			uint64_t d = next - n;
-			struct timespec rel = {(time_t)(d / 1000000000u), (long)(d % 1000000000u)};
+			if (wait == ~0ull) { pthread_cond_wait(&itc, &itl); continue; }
+			struct timespec rel = {(time_t)(wait / 1000000000u), (long)(wait % 1000000000u)};
 			pthread_cond_timedwait_relative_np(&itc, &itl, &rel);
 			continue;
 		}
@@ -162,9 +224,12 @@ static void *itimer_main(void *arg) {
 		p->due = p->every ? p->due + (miss + 1) * p->every : 0;
 		struct ptimer f = *p;
 		pthread_mutex_unlock(&itl);
-		if (!fire) lx_signal_process(14);  // SIGALRM
-		else if (f.notify != 1) {          // not SIGEV_NONE: SI_TIMER with si_timerid, si_overrun, si_value
-			struct lk_sinfo si = {.code = -2, .a = (uint32_t)(fire - 1) | (uint64_t)(uint32_t)f.miss << 32, .b = f.val};
+		if (fire == T_REAL) lx_signal_process(14);       // SIGALRM
+		else if (fire == T_VIRT) lx_signal_process(26);  // SIGVTALRM
+		else if (fire == T_PROF) lx_signal_process(27);  // SIGPROF
+		else if (fire == T_XCPU) lx_signal_process(n >= cpu_hard ? 9 : 24);  // SIGKILL, SIGXCPU
+		else if (f.notify != 1) {  // not SIGEV_NONE: SI_TIMER with si_timerid, si_overrun, si_value
+			struct lk_sinfo si = {.code = -2, .a = (uint32_t)(fire - T_POSIX) | (uint64_t)(uint32_t)f.miss << 32, .b = f.val};
 			struct lx_thread *t = f.notify == 4 ? lx_find_thread(f.tid) : NULL;  // SIGEV_THREAD_ID
 			if (t || f.notify != 4) lx_signal_send(t, f.sig, &si);
 		}
@@ -173,11 +238,11 @@ static void *itimer_main(void *arg) {
 	return NULL;
 }
 
-// Arms (v ns from now, then every `every` ns) or disarms (v == 0) timer i. Caller holds itl.
-static void arm(int i, uint64_t v, uint64_t every) {
-	tm[i].every = v ? every : 0;
-	tm[i].due = v ? now_ns() + v : 0;
-	if (v && !it_thread) {
+// Arms timer i to be due at `due` on its clock (0: off), then every `every` ns. Caller holds itl.
+static void arm(int i, uint64_t due, uint64_t every) {
+	tm[i].every = due ? every : 0;
+	tm[i].due = due;
+	if (due && !it_thread) {
 		pthread_t th;
 		pthread_attr_t at;
 		pthread_attr_init(&at);
@@ -187,17 +252,37 @@ static void arm(int i, uint64_t v, uint64_t every) {
 	}
 	pthread_cond_signal(&itc);
 }
-static uint64_t left(int i, uint64_t n) { return tm[i].due > n ? tm[i].due - n : tm[i].due ? 1000 : 0; }
+static uint64_t left(int i) {
+	if (!tm[i].due) return 0;
+	uint64_t n = timer_now(tm[i].clk);
+	return tm[i].due > n ? tm[i].due - n : 1000;
+}
+
+// The caller's RLIMIT_CPU changed, or a process starts with one (a vfork child's waits for its exec image)
+void lx_cpu_limit(void) {
+	if (lx_vview()) return;
+	struct lx_rlim l = lx_rlimits()[0];
+	pthread_mutex_lock(&itl);
+	uint64_t at = l.cur < l.max ? l.cur : l.max;
+	cpu_hard = l.max < ~0ull / 1000000000u ? l.max * 1000000000u : ~0ull;
+	tm[T_XCPU].clk = 2;
+	if (at >= ~0ull / 1000000000u) tm[T_XCPU].due = 0;
+	else arm(T_XCPU, at ? at * 1000000000u : 1, 1000000000u);
+	pthread_mutex_unlock(&itl);
+}
 
 static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
 static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
-static long itimer_real(const uint64_t *nv, uint64_t *old) {
+static long itimer(int which, const uint64_t *nv, uint64_t *old) {
+	if (which < 0 || which > 2) return -22;
 	if (nv && (nv[1] >= 1000000 || nv[3] >= 1000000)) return -22;
 	pthread_mutex_lock(&itl);
-	if (old) { tv_put(old, tm[0].every); tv_put(old + 2, left(0, now_ns())); }
-	if (nv) arm(0, tv_get(nv + 2), tv_get(nv));
+	// VIRT: this process's user time (the clock id of pid 0, type VIRT)
+	tm[which].clk = which == T_REAL ? CLK_MONO : which == T_VIRT ? (long)(int)((~0u << 3) | 1) : 2;
+	if (old) { tv_put(old, tm[which].every); tv_put(old + 2, left(which)); }
+	if (nv) arm(which, tv_get(nv + 2) ? timer_now(tm[which].clk) + tv_get(nv + 2) : 0, tv_get(nv));
 	pthread_mutex_unlock(&itl);
 	return 0;
 }
@@ -207,9 +292,16 @@ static long itimer_real(const uint64_t *nv, uint64_t *old) {
 static long posix_timer(long nr, const uint64_t *a) {
 	if (nr == 107) {
 		long c = (long)(int)a[0];
-		if (c != 0 && c != 1 && c != 7 && c != 8 && c != 9) return -22;  // REALTIME, MONOTONIC, BOOTTIME(_ALARM)
+		if (c != 0 && c != 1 && c != 7 && c != 8 && c != 9 && !is_cpu_clock(c)) return -22;  // REALTIME, MONOTONIC, BOOTTIME(_ALARM)
+		if (c == 3) c = (long)(int)((~(uint32_t)lx_self()->tid << 3) | 6);  // this thread's, whoever looks
+		uint64_t ns;
+		if (c < 0) {
+			int pid = (int)~((int)c >> 3);
+			if ((!(c & 4) && pid && pid != lx_getpid()) || cpu_clock(c, &ns)) return -22;
+		}
 		const uint8_t *ev = (const uint8_t *)a[1];
 		struct ptimer p = {.used = 1, .sig = 14, .rt = c == 0 || c == 8};
+		p.clk = is_cpu_clock(c) ? c : CLK_MONO;
 		if (ev) {
 			memcpy(&p.val, ev, 8);
 			memcpy(&p.sig, ev + 8, 4);
@@ -220,20 +312,20 @@ static long posix_timer(long nr, const uint64_t *a) {
 			if (p.notify == 4 && !lx_find_thread(p.tid)) return -22;
 		}
 		pthread_mutex_lock(&itl);
-		int i = 1;
+		int i = T_POSIX;
 		while (i < NTIMERS && tm[i].used) i++;
-		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - 1); tm[i] = p; overrun[i] = 0; }
+		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - T_POSIX); tm[i] = p; overrun[i] = 0; }
 		pthread_mutex_unlock(&itl);
-		if (i == NTIMERS) return -11;  // EAGAIN. shortcut: 32 timers per process, raise NTIMERS if a guest needs more
-		*(int32_t *)a[2] = i - 1;
+		if (i == NTIMERS) return -11;  // EAGAIN, as past RLIMIT_SIGPENDING
+		*(int32_t *)a[2] = i - T_POSIX;
 		return 0;
 	}
-	int i = (int)a[0] + 1;
-	if (i < 1 || i >= NTIMERS) return -22;
+	if (a[0] >= NTIMERS - T_POSIX) return -22;
+	int i = (int)a[0] + T_POSIX;
 	long r = 0;
 	pthread_mutex_lock(&itl);
 	if (!tm[i].used) r = -22;
-	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
+	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
 	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
@@ -241,14 +333,10 @@ static long posix_timer(long nr, const uint64_t *a) {
 		uint64_t *o = (uint64_t *)a[3];
 		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
 		else {
-			if (o) { ts_put(o, tm[i].every); ts_put(o + 2, left(i, now_ns())); }
+			if (o) { ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
 			uint64_t v = nv[2] * 1000000000u + nv[3];
-			if (v && (a[1] & 1)) {  // TIMER_ABSTIME: on the timer's own clock; already past = fire now
-				struct timespec c;
-				clock_gettime(tm[i].rt ? CLOCK_REALTIME : CLOCK_MONOTONIC, &c);
-				uint64_t cn = (uint64_t)c.tv_sec * 1000000000u + (uint64_t)c.tv_nsec;
-				v = v > cn ? v - cn : 1;
-			}
+			if (tm[i].clk == CLK_MONO || tm[i].clk == CLK_WALL) tm[i].clk = tm[i].rt && (a[1] & 1) ? CLK_WALL : CLK_MONO;
+			if (v && !(a[1] & 1)) v += timer_now(tm[i].clk);  // TIMER_ABSTIME is on the timer's own clock already
 			arm(i, v, nv[0] * 1000000000u + nv[1]);
 		}
 	}
@@ -256,9 +344,9 @@ static long posix_timer(long nr, const uint64_t *a) {
 	return r;
 }
 
-void lx_timers_exec(void) {  // execve: POSIX timers go, ITIMER_REAL stays
+void lx_timers_exec(void) {  // execve: POSIX timers go, the itimers stay
 	pthread_mutex_lock(&itl);
-	for (int i = 1; i < NTIMERS; i++) tm[i] = (struct ptimer){0};
+	for (int i = T_POSIX; i < NTIMERS; i++) tm[i] = (struct ptimer){0};
 	pthread_cond_signal(&itc);
 	pthread_mutex_unlock(&itl);
 }
@@ -283,6 +371,8 @@ void lx_nice_set(int v) {
 
 
 struct lx_cred lx_cred;  // all 0: root
+
+enum { P_NODUMP = 1, P_KEEPCAPS = 2, P_NNP = 4, P_THP = 8, P_MCE = 4 };  // lx_sched.prctl (P_MCE: 2 bits there)
 
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
@@ -327,9 +417,123 @@ void lx_cred_exec(const char *hp) {
 	struct lx_cred was = lx_cred;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
+	struct lx_thread *t = lx_self();
+	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS);  // execve resets both
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
+}
+
+// The kernel log (dmesg, klogd): the boot lines, the same for every process. shortcut: nothing is added later, and
+// clearing is this process's.
+#define LOG_BUF 16384
+static long syslog_(int op, char *buf, int len) {
+	static int cleared, read_done;
+	if (lx_cred.u[1] && op != 3 && op != 10) return -1;
+	char log[1024];
+	uint64_t total = 0, avail = 0;
+	lx_meminfo(&total, &avail);
+	int n = snprintf(log, sizeof log, "<5>[    0.000000] Linux version 6.6.0-fairyland (lxk) #1 SMP\n"
+	                 "<6>[    0.000000] CPU: %ld processors\n<6>[    0.000000] Memory: %lluK\n<6>[    0.000000] Run /sbin/init as init process\n",
+	                 sysconf(_SC_NPROCESSORS_ONLN), (unsigned long long)(total >> 10));
+	switch (op) {
+	case 0: case 1: case 6: case 7: return 0;
+	case 8: return len < 1 || len > 8 ? -22 : 0;
+	case 10: return LOG_BUF;
+	case 5: cleared = 1; return 0;
+	case 9: return read_done ? 0 : n;
+	case 2: case 3: case 4: {
+		if (!buf || len < 0) return -22;
+		if (!len) return 0;
+		if (op == 2 && read_done) {  // waits for more, which does not come
+			for (;;) {
+				if (lx_signal_deliverable(lx_self())) return -4;
+				usleep(10000);
+			}
+		}
+		if (cleared && op != 2) return 0;
+		int k = len < n ? len : n;
+		memcpy(buf, log + n - k, (size_t)k);
+		if (op == 2) read_done = 1;
+		if (op == 4) cleared = 1;
+		return k;
+	}
+	}
+	return -22;
+}
+
+// prctl. What only the process itself asks about is kept in its (first) thread's lx_sched, which new threads and
+// processes inherit; what a kernel without the feature (or arm64) does not have is EINVAL.
+static long prctl_(const uint64_t *a) {
+	struct lx_thread *t = lx_self();
+	struct lx_sched *s = &t->sched;
+	int op = (int)a[0];
+	uint64_t a2 = a[1];
+	switch (op) {
+	case 1: return a2 > 64 ? -22 : lk_prctl(1, (int)a2);  // SET_PDEATHSIG
+	case 36: return lk_prctl(36, a2 != 0);                // SET_CHILD_SUBREAPER
+	case 2: case 37: {  // the gets: into *arg2
+		long v = lk_prctl(op, 0);
+		if (v >= 0) *(int32_t *)a2 = (int32_t)v;
+		return v < 0 ? v : 0;
+	}
+	case 3: return !(s->prctl & P_NODUMP);
+	case 4: if (a2 > 1) return -22; s->prctl = a2 ? s->prctl & ~P_NODUMP : s->prctl | P_NODUMP; return 0;
+	case 7: return !!(s->prctl & P_KEEPCAPS);
+	case 8: if (a2 > 1) return -22; s->prctl = a2 ? s->prctl | P_KEEPCAPS : s->prctl & ~P_KEEPCAPS; return 0;
+	case 13: return 0;                      // GET_TIMING: statistical
+	case 14: return a2 ? -22 : 0;
+	case 15: {  // SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
+		char name[16] = {0};
+		snprintf(name, sizeof name, "%.15s", (const char *)a2);
+		if (!t->vfork) lx_thread_set_comm(t->tid, name);
+		return 0;
+	}
+	case 16: {
+		char name[16] = {0};
+		lx_thread_comm(t->tid, name);
+		memcpy((char *)a2, name, 16);
+		return 0;
+	}
+	case 21: return 0;  // GET_SECCOMP: none (SET_SECCOMP: EINVAL, as without CONFIG_SECCOMP)
+	case 23: return a2 > 40 ? -22 : !(s->capdrop >> a2 & 1);  // CAPBSET_READ
+	case 24: if (a2 > 40) return -22; if (lx_cred.u[1]) return -1; s->capdrop |= 1ull << a2; return 0;
+	case 27: return s->securebits;
+	case 28: if (lx_cred.u[1]) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
+	case 29: s->slack = a2; return 0;                            // SET_TIMERSLACK, 0: the default
+	case 30: return s->slack ? (long)s->slack : 50000;
+	case 31: case 32: return 0;                                  // TASK_PERF_EVENTS_*: none
+	case 33:  // MCE_KILL: kept
+		if (a2 > 1 || (a2 == 1 && a[2] > 2) || a[3] || a[4] || (!a2 && a[2])) return -22;
+		s->prctl = (s->prctl & ~(3u << P_MCE)) | (uint32_t)(a2 ? (a[2] + 1) % 3 : 0) << P_MCE;
+		return 0;
+	case 34: return a2 || a[2] || a[3] || a[4] ? -22 : (long)(((s->prctl >> P_MCE & 3) + 2) % 3);  // LATE 0, EARLY 1, DEFAULT 2
+	case 38: if (a2 != 1 || a[2] || a[3] || a[4]) return -22; s->prctl |= P_NNP; return 0;
+	case 39: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_NNP);
+	case 40: *(uint64_t *)a2 = t->clear_child_tid; return 0;     // GET_TID_ADDRESS
+	case 41: if (a[2] || a[3] || a[4]) return -22; s->prctl = a2 ? s->prctl | P_THP : s->prctl & ~P_THP; return 0;
+	case 42: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_THP);
+	case 47:  // CAP_AMBIENT: there is nothing to raise
+		if (a2 == 4) return a[2] || a[3] || a[4] ? -22 : 0;
+		if (a2 < 1 || a2 > 3 || a[2] > 40 || a[3] || a[4]) return -22;
+		return a2 == 2 ? -1 : 0;
+	case 0x53564d41: {  // SET_VMA_ANON_NAME (arg2 0), shown in /proc/PID/maps
+		uint64_t addr = a[2], len = a[3];
+		const char *name = (const char *)a[4];
+		if (a2 || (addr & 0x3fff) || addr + len < addr) return -22;
+		if (name) {
+			size_t n = strnlen(name, 80);
+			if (n == 80) return -22;
+			for (size_t i = 0; i < n; i++) if (name[i] < 32 || name[i] > 126 || strchr("\\`$[]", name[i])) return -22;
+		}
+		len = (len + 0x3fff) & ~0x3fffull;
+		if (!len) return 0;
+		if (!lx_vm_covered(addr, addr + len)) return -12;
+		lx_vma_name(addr, len, name);
+		return 0;
+	}
+	}
+	return -22;
 }
 
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
@@ -350,32 +554,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
 		return 0;
 	}
-	case 167:                  // prctl: process name; a full capability bounding set
-		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
-			char name[16] = {0};
-			snprintf(name, sizeof name, "%.15s", (const char *)a[1]);
-			if (!lx_self()->vfork) lx_thread_set_comm(lx_self()->tid, name);
-			return 0;
-		}
-		if (a[0] == 4 || a[0] == 38) return 0;  // DUMPABLE, NO_NEW_PRIVS
-		// KEEPCAPS: daemons that drop root ask for it (libcap-ng fails the drop otherwise); there are no capabilities
-		if (a[0] == 8) return a[1] > 1 ? -22 : 0;
-		if (a[0] == 7) return 0;
-		if (a[0] == 1) return a[1] > 64 ? -22 : lk_prctl(1, (int)a[1]);  // PR_SET_PDEATHSIG
-		if (a[0] == 36) return lk_prctl(36, a[1] != 0);                  // PR_SET_CHILD_SUBREAPER
-		if (a[0] == 2 || a[0] == 37) {  // the gets: into *arg2
-			long v = lk_prctl((int)a[0], 0);
-			if (v >= 0) *(int32_t *)a[1] = (int32_t)v;
-			return v < 0 ? v : 0;
-		}
-		if (a[0] == 16) {  // PR_GET_NAME
-			char name[16] = {0};
-			lx_thread_comm(lx_self()->tid, name);
-			memcpy((char *)a[1], name, 16);
-			return 0;
-		}
-		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
-		return -22;
+	case 167: return prctl_(a);
 	case 172: return lx_getpid();
 	case 174: return lx_cred.u[0];  // getuid
 	case 175: return lx_cred.u[1];  // geteuid
@@ -447,7 +626,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	case 113: return lx_clock_gettime((long)a[0], (void *)a[1]);
 	case 114: {  // clock_getres
-		clockid_t c = clock_of((long)a[0]);
+		long id = (int)a[0];
+		if (is_cpu_clock(id)) {
+			uint64_t ns;
+			long e = cpu_clock(id, &ns);
+			if (!e && a[1]) ts_put((uint64_t *)a[1], 1);
+			return e;
+		}
+		clockid_t c = clock_of(id);
 		if (c == (clockid_t)-1) return -22;
 		return a[1] && clock_getres(c, (struct timespec *)a[1]) ? lx_err(errno) : 0;
 	}
@@ -470,10 +656,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			lx_rusage_put((uint64_t *)a[1], us, &ru);
 		} else if (who == -1) {
 			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
-		} else if (who == 1) {  // shortcut: the thread's CPU time is all reported as user time
-			struct timespec t;
-			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-			us[0] = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; us[1] = 0;
+		} else if (who == 1) {
+			if (thread_cpu(lx_self(), us)) return -22;
 			lx_rusage_put((uint64_t *)a[1], us, NULL);
 		} else return -22;
 		return 0;
@@ -482,6 +666,31 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 101: case 115: {  // nanosleep(req, rem), clock_nanosleep(clock, flags, req, rem)
 		int absolute = nr == 115 && (a[1] & 1);
 		struct timespec t = *(const struct timespec *)a[nr == 101 ? 0 : 2];
+		long clk = nr == 115 ? (long)(int)a[0] : 1;
+		if (is_cpu_clock(clk)) {  // until the clock gets there; shortcut: looks every 1-10 ms
+			uint64_t now, end;
+			if (clk == 3) return -22;
+			long e = cpu_clock(clk, &now);
+			if (e) return e;
+			if (!ts_valid(&t)) return -22;
+			end = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec + (absolute ? 0 : now);
+			while (!cpu_clock(clk, &now) && now < end) {
+				if (lx_signal_deliverable(lx_self())) return -4;
+				uint64_t d = end - now;
+				struct timespec nap = {0, d > 10000000 ? 10000000 : d < 1000000 ? 1000000 : (long)d};
+				nanosleep(&nap, NULL);
+			}
+			return 0;
+		}
+		if (absolute && (clk == 0 || clk == 8) && ts_valid(&t)) {  // the wall clock, which may be set meanwhile
+			for (;;) {
+				uint64_t now = clock_gettime_nsec_np(CLOCK_REALTIME), end = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+				if (now >= end) return 0;
+				uint64_t d = end - now > 100000000 ? 100000000 : end - now;
+				struct timespec nap = {0, (long)d};
+				if (nanosleep(&nap, NULL)) return lx_err(errno);
+			}
+		}
 		if (!absolute && ts_valid(&t)) {  // made again after a stop: until the same deadline, whatever req holds now
 			struct lx_thread *th = lx_self();
 			if (th->restarted == nr) t = mono_left(th->deadline);
@@ -504,10 +713,18 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];
 		s[0] = now_ns() / 1000000000u;  // uptime, the /proc/uptime clock (busybox ps ELAPSED = uptime - starttime)
+		double load[3] = {0};
+		getloadavg(load, 3);
+		for (int i = 0; i < 3; i++) s[1 + i] = (uint64_t)(load[i] * 65536);
 		lx_meminfo(&s[4], &s[5]);  // totalram, freeram
-		((uint32_t *)a[0])[26] = 1;            // mem_unit
+		int fd = -1;
+		long n = lk_procinfo(0, 0, &fd);  // guest processes (threads aside)
+		if (fd >= 0) close(fd);
+		((uint16_t *)a[0])[40] = (uint16_t)(n > 0 ? n : 1);
+		((uint32_t *)a[0])[26] = 1;       // mem_unit
 		return 0;
 	}
+	case 116: return syslog_((int)a[0], (char *)a[1], (int)a[2]);
 	case 72: {  // pselect6(n, rd, wr, ex, timeout, sigmask): as ppoll over the set bits (guest fds -> host fds)
 		// a[5]: {const sigset_t *, size_t} (lx_sigmask_begin)
 		int n = (int)a[0];
@@ -552,11 +769,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 103: case 102: {  // setitimer(which, new, old), getitimer(which, cur)
 		uint64_t *out = (uint64_t *)a[nr == 103 ? 2 : 1];
-		if (a[0] != 0) {  // shortcut: ITIMER_VIRTUAL/PROF never fire; they read as disarmed
-			if (out) memset(out, 0, 32);
-			return a[0] <= 2 ? 0 : -22;
-		}
-		return itimer_real(nr == 103 ? (const uint64_t *)a[1] : NULL, out);
+		return itimer((int)a[0], nr == 103 ? (const uint64_t *)a[1] : NULL, out);
 	}
 	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
@@ -600,7 +813,11 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		put_left(a[2], dl, !v);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
-		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
+		for (nfds_t i = 0; i < n; i++) {
+			short re = hp[i].fd >= 0 && hp[i].revents ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
+			if (!re && hp[i].revents) v--;
+			g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : re;
+		}
 		return v;
 	}
 	case 283: case 293: return -38;  // membarrier, rseq

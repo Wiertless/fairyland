@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -32,37 +33,130 @@
 #define EPOLLERR 0x8
 #define EPOLLHUP 0x10
 #define EPOLLRDHUP 0x2000
+#define EPOLLEXCLUSIVE (1u << 28)
+#define EPOLLWAKEUP (1u << 29)
 #define EPOLLONESHOT (1u << 30)
 #define EPOLLET (1u << 31)
 struct l_epoll_event { uint32_t events, pad; uint64_t data; };  // arm64: not packed
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Which directions of socket h are over: 1 reading (the peer shut or closed), 2 writing
+int lx_sock_shut(int h) {
+	int kq = kqueue(), r = 0;
+	if (kq < 0) return 0;
+	struct kevent ch[2], out[2];
+	EV_SET(&ch[0], h, EVFILT_READ, EV_ADD, 0, 0, NULL);
+	EV_SET(&ch[1], h, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+	static const struct timespec zero;
+	int n = kevent(kq, ch, 2, out, 2, &zero);
+	for (int i = 0; i < n; i++) if (out[i].flags & EV_EOF) r |= out[i].filter == EVFILT_READ ? 1 : 2;
+	close(kq);
+	return r;
+}
+
+// Darwin's poll says HUP when either direction is over, Linux only when both are (a half-closed connection reads
+// the end, POLLRDHUP, and still writes). Also drops the news of a unix datagram peer's end, which Linux has not.
+short lx_poll_fix(int h, short events, short re) {
+	if (!(re & (POLLIN | POLLHUP | POLLERR))) return re;
+	int n = 0, ty = 0;
+	socklen_t tl = sizeof ty;
+	if (!(re & POLLHUP)) {
+		if (ioctl(h, FIONREAD, &n) || n || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_DGRAM) return re;
+		int err = 0;
+		tl = sizeof err;
+		struct sockaddr_storage ss;
+		socklen_t sl = sizeof ss;
+		if (getsockname(h, (struct sockaddr *)&ss, &sl) || ss.ss_family != AF_UNIX) return re;
+		if (getsockopt(h, SOL_SOCKET, SO_ERROR, &err, &tl) || err != ECONNRESET) return re;
+		lx_dgram_reset(h);
+		return (short)(re & ~(POLLIN | POLLERR));
+	}
+	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM) return re;  // pipes and ttys: as they are
+	int shut = lx_sock_shut(h);
+	if (shut != 3) re = (short)(re & ~POLLHUP);
+	if (shut & 1) re |= (short)(events & (POLLIN | 0x2000 /* POLLRDHUP */));
+	if (!(shut & 2) && (events & POLLOUT)) {
+		struct pollfd p = {.fd = h, .events = POLLOUT};
+		if (poll(&p, 1, 0) > 0) re |= (short)(p.revents & POLLOUT);  // Darwin's HUP had taken it
+	}
+	return re;
+}
+
 // ---- epoll ----
-// Registrations per epoll instance (kqueue fd): EEXIST/ENOENT, the requested events (results are filtered by
-// them), the data, and which filters to remove. EPOLLIN/PRI/RDHUP -> EVFILT_READ, EPOLLOUT -> EVFILT_WRITE.
+// Registrations per epoll instance: EEXIST/ENOENT, the requested events (results are filtered by them), the data,
+// and which filters to remove. EPOLLIN/PRI/RDHUP -> EVFILT_READ, EPOLLOUT -> EVFILT_WRITE. Both sides are known by
+// their open file (lx_file.ofd), so a dup of the epoll fd is the same instance and a registration lasts as long as
+// the file: when the registered fd closes and a dup stays open, it moves to a private copy of the descriptor.
+// shortcut: other processes holding the file (fork) do not keep it.
 // Own lock: fd.c calls lx_epoll_closed with its lock held.
-#define NREG 4096
-static struct reg { int kq, fd; uint32_t events; uint64_t data; } regs[NREG];
-static int nregs;
+static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan; uint64_t data; } *regs;
+static int nregs, capregs;
 static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
 #define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
 
-static struct reg *find_reg(int kq, int fd) {  // caller holds eplock
-	for (int i = 0; i < nregs; i++) if (regs[i].kq == kq && regs[i].fd == fd) return &regs[i];
+static struct reg *find_reg(uint32_t ep, int fd) {  // caller holds eplock
+	for (int i = 0; i < nregs; i++) if (regs[i].ep == ep && regs[i].fd == fd) return &regs[i];
 	return NULL;
 }
 
-// A host fd is being closed (fd.c): kqueue drops its knotes, so drop our entries too (and an epoll fd's own).
-// shortcut: Linux keeps a registration until the last dup of the file closes; here closing the registered guest
-// fd ends it even if a dup is still open (each guest fd has its own host fd). Upgrade if a loop relies on it.
-void lx_epoll_closed(int host) {
+// Adds or removes r's filters on r->fd. -> 0 / -errno of an add
+static long filters(const struct reg *r, int add) {
+	// shortcut: a registration wanting neither IN nor OUT watches for the end with a low-water mark no data reaches
+	int idle = !RD(r->events) && !(r->events & EPOLLOUT);
+	uint16_t fl = (uint16_t)((r->events & EPOLLET ? EV_CLEAR : 0) | (r->events & EPOLLONESHOT ? EV_DISPATCH : 0));
+	long rc = 0;
+	for (int f = 0; f < 2; f++) {  // one at a time: a failed delete must not drop the add
+		if (!(r->flt & 1 << f)) continue;
+		struct kevent ch;
+		EV_SET(&ch, r->fd, f ? EVFILT_WRITE : EVFILT_READ, add ? EV_ADD | EV_ENABLE | fl | (idle && f ? EV_CLEAR : 0) : EV_DELETE,
+		       add && idle ? NOTE_LOWAT : 0, add && idle ? INT32_MAX : 0, NULL);
+		if (kevent(r->kq, &ch, 1, NULL, 0, NULL) < 0 && add) rc = lx_err(errno);
+	}
+	return rc;
+}
+
+static void reg_drop(struct reg *g) {  // caller holds eplock
+	filters(g, 0);
+	if (g->orphan) close(g->fd);
+	*g = regs[--nregs];
+}
+
+// A guest fd is going (fd.c, before the host close, which drops the knotes of its number)
+void lx_epoll_closed(const struct lx_file *f) {
+	if (lx_vview() || !__atomic_load_n(&nregs, __ATOMIC_RELAXED)) return;  // a vfork child's copies hold no registrations
+	int other = -1;          // another fd of the same open file
+	struct lx_file *t = lx_files;
+	for (int i = 0; i < LX_MAXFD && other < 0; i++) if (&t[i] != f && t[i].host >= 0 && t[i].ofd == f->ofd) other = t[i].host;
 	pthread_mutex_lock(&eplock);
-	for (int i = 0; i < nregs; i++) if (regs[i].kq == host || regs[i].fd == host) regs[i--] = regs[--nregs];
+	for (int i = 0; i < nregs; i++) {
+		struct reg *g = &regs[i];
+		if (f->tty == LX_DEV_EPOLL && g->ep == f->ofd) {
+			if (other < 0) reg_drop(g), i--;
+			else if (g->kq == f->host) g->kq = other;
+		} else if (g->ofd == f->ofd) {
+			if (other < 0) reg_drop(g), i--;
+			else if (g->fd == f->host && !g->orphan) {
+				int h = fcntl(f->host, F_DUPFD_CLOEXEC, 3);
+				filters(g, 0);
+				if (h < 0) { *g = regs[--nregs], i--; continue; }
+				g->fd = h, g->orphan = 1;
+				filters(g, 1);
+			}
+		}
+	}
 	pthread_mutex_unlock(&eplock);
 }
 
-static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev);
+// Does instance `from` watch instance `to`, directly or through others? (depth: Linux nests 5)
+static int ep_reaches(uint32_t from, uint32_t to, int depth) {
+	if (from == to || depth > 4) return 1;
+	for (int i = 0; i < nregs; i++)
+		if (regs[i].ep == from && ep_reaches(regs[i].ofd, to, depth + 1)) return 1;
+	return 0;
+}
+
+static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev);
 
 // fork: kqueues do not cross processes, so the child rebuilds each epoll set from its guest-numbered entries
 // (an entry with fd -1 only marks an epoll fd). Entries whose fd the child lacks are dropped.
@@ -70,11 +164,11 @@ int lx_epoll_save(struct lx_epsave *out, int max) {
 	int n = 0;
 	for (int g = 0; g < LX_MAXFD && n < max; g++) {
 		if (lx_fd_tty(g) != LX_DEV_EPOLL) continue;
-		int kq = lx_fd_host(g);
+		uint32_t ep = lx_files[g].ofd;
 		out[n++] = (struct lx_epsave){.ep = g, .fd = -1};
 		pthread_mutex_lock(&eplock);
 		for (int i = 0; i < nregs && n < max; i++) {
-			if (regs[i].kq != kq) continue;
+			if (regs[i].ep != ep) continue;
 			for (int f = 0; f < LX_MAXFD; f++)
 				if (lx_fd_host(f) == regs[i].fd) { out[n++] = (struct lx_epsave){.ep = g, .fd = f, .events = regs[i].events, .data = regs[i].data}; break; }
 		}
@@ -90,49 +184,63 @@ void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl) {
 			if (kq >= 0) lx_fd_install(kq, 0, in[i].ep, fdfl[in[i].ep] & 1, LX_DEV_EPOLL);
 			continue;
 		}
-		int kq = lx_fd_host(in[i].ep), h = lx_fd_host(in[i].fd);
-		struct l_epoll_event ev = {in[i].events, 0, in[i].data};
-		if (kq >= 0 && h >= 0) epoll_ctl_(kq, 1, h, &ev);
+		struct l_epoll_event ev = {in[i].events & ~EPOLLEXCLUSIVE, 0, in[i].data};
+		if (lx_fd_host(in[i].ep) >= 0 && lx_fd_host(in[i].fd) >= 0) epoll_ctl_(in[i].ep, 1, in[i].fd, &ev);
 	}
 }
 
-static long epoll_ctl_(int kq, int op, int fd, const struct l_epoll_event *ev) {
+static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev) {
+	int kq = lx_fd_host(epg), fd = lx_fd_host(fdg);
+	uint32_t ep = lx_files[epg].ofd, ofd = lx_files[fdg].ofd;
 	struct stat st;
 	if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;  // EPERM: not pollable
 	uint32_t want = op == 2 ? 0 : ev->events;
+	int nest = lx_fd_tty(fdg) == LX_DEV_EPOLL;
+	if (want & EPOLLEXCLUSIVE && (op != 1 || nest || want & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLWAKEUP | EPOLLEXCLUSIVE))) return -22;
 	pthread_mutex_lock(&eplock);
-	struct reg *g = find_reg(kq, fd);
-	long rc = op == 1 ? (g ? -17 : nregs == NREG ? -28 : 0) : g ? 0 : -2;  // EEXIST, ENOSPC, ENOENT
+	struct reg *g = find_reg(ep, fd);
+	long rc = op == 1 ? (g ? -17 : 0) : !g ? -2 : op == 3 && g->events & EPOLLEXCLUSIVE ? -22 : 0;  // EEXIST, ENOENT
+	if (!rc && op == 1 && nest && ep_reaches(ofd, ep, 0)) rc = -40;  // ELOOP
+	if (!rc && !g && nregs == capregs) {
+		struct reg *more = realloc(regs, (size_t)(capregs ? capregs * 2 : 64) * sizeof *regs);
+		if (more) regs = more, capregs = capregs ? capregs * 2 : 64;
+		else rc = -12;
+	}
 	if (rc) { pthread_mutex_unlock(&eplock); return rc; }
 	// MOD drops and re-adds the filters: EV_CLEAR / EV_DISPATCH cannot be changed on an existing knote.
-	// shortcut: events without IN/PRI/RDHUP/OUT (only HUP/ERR wanted) add no filter, so they report nothing.
-	uint16_t fl = (want & EPOLLET ? EV_CLEAR : 0) | (want & EPOLLONESHOT ? EV_DISPATCH : 0);
-	struct kevent ch[4];
-	int n = 0;
-	if (g && RD(g->events)) EV_SET(&ch[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-	if (g && (g->events & EPOLLOUT)) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-	if (RD(want)) EV_SET(&ch[n++], fd, EVFILT_READ, EV_ADD | EV_ENABLE | fl, 0, 0, NULL);
-	if (want & EPOLLOUT) EV_SET(&ch[n++], fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | fl, 0, 0, NULL);
-	for (int i = 0; i < n; i++)  // one at a time: a failed delete must not drop the add
-		if (kevent(kq, &ch[i], 1, NULL, 0, NULL) < 0 && !(ch[i].flags & EV_DELETE)) rc = lx_err(errno);
-	if (op == 2 || (rc && g)) *g = regs[--nregs];
-	else if (!rc) {
-		if (!g) g = &regs[nregs++];
-		*g = (struct reg){kq, fd, want, ev->data};
+	if (g) filters(g, 0);
+	if (op == 2) *g = regs[--nregs];
+	else {
+		uint8_t flt = (uint8_t)((RD(want) ? 1 : 0) | (want & EPOLLOUT ? 2 : 0));
+		if (!flt) flt = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY ? 2 : 1;
+		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, ev->data};
+		if ((rc = filters(&nr_, 1))) { if (g) *g = regs[--nregs]; }
+		else if (g) *g = nr_;
+		else regs[nregs++] = nr_;
 	}
 	pthread_mutex_unlock(&eplock);
 	return rc;
 }
 
 // One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
-static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct timespec *ts) {
+static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
+	int kq = lx_fd_host(epg);
+	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
+	struct timespec left, end = {0, 0};
+	if (ts) {
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		end.tv_sec += ts->tv_sec < 1000000000 ? ts->tv_sec : 1000000000;
+		end.tv_nsec += ts->tv_nsec;
+		if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
+	}
 	struct kevent kev[64];
 	int m = 0;
-	for (int first = 1;; first = 0) {  // after the first batch, poll for the rest without blocking
+	for (int block = 1;;) {  // after the first batch, poll for the rest without blocking
 		int want = max - m < 64 ? max - m : 64;
-		int n = kevent(kq, NULL, 0, kev, want, first ? ts : &zero);
+		int n = kevent(kq, NULL, 0, kev, want, block ? ts : &zero);
+		block = 0;
 		if (n < 0) {
 			if (lx_strace) {
 				int er = errno;
@@ -141,24 +249,24 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 				LOG("[lxk] epoll: kevent(kq host %d) errno %d; fstat %d mode %o", kq, er, fs, fs ? 0 : (unsigned)st.st_mode);
 				errno = er;
 			}
-			if (!first) break;
+			if (m) break;
 			return lx_err(errno);
 		}
 		pthread_mutex_lock(&eplock);
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident, eof = (kev[i].flags & EV_EOF) != 0;
-			struct reg *g = find_reg(kq, fd);
+			struct reg *g = find_reg(ep, fd);
 			if (!g) continue;  // deleted or closed since the event was queued
 			struct stat st;
 			int sock = eof && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
 			uint32_t e;
 			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
-			// OUT|ERR; a socket whose peer closed is IN|RDHUP|HUP (shortcut: also after a mere shutdown(SHUT_WR),
-			// where Linux gives no HUP: kqueue's EV_EOF does not tell the two apart).
+			// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
+			uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
 			if (kev[i].filter == EVFILT_READ)
 				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
-				    (eof ? EPOLLHUP | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
-			else e = EPOLLOUT | (eof ? (sock ? EPOLLHUP : EPOLLERR) : 0);
+				    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
+			else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
 			e &= g->events | EPOLLHUP | EPOLLERR;  // HUP and ERR are always reported
 			if (!e) continue;
 			int j = 0;
@@ -166,22 +274,38 @@ static long epoll_wait_(int kq, struct l_epoll_event *out, int max, const struct
 			if (j == m) out[m++] = (struct l_epoll_event){0, (uint32_t)fd, g->data};
 			out[j].events |= e;
 			if (g->events & EPOLLONESHOT) {  // disarm the whole registration, not only the filter that fired
-				struct kevent d[2];
-				int k = 0;
-				if (RD(g->events)) EV_SET(&d[k++], fd, EVFILT_READ, EV_DISABLE, 0, 0, NULL);
-				if (g->events & EPOLLOUT) EV_SET(&d[k++], fd, EVFILT_WRITE, EV_DISABLE, 0, 0, NULL);
-				for (int x = 0; x < k; x++) kevent(kq, &d[x], 1, NULL, 0, NULL);
+				for (int f = 0; f < 2; f++) {
+					if (!(g->flt & 1 << f)) continue;
+					struct kevent d;
+					EV_SET(&d, fd, f ? EVFILT_WRITE : EVFILT_READ, EV_DISABLE, 0, 0, NULL);
+					kevent(kq, &d, 1, NULL, 0, NULL);
+				}
 			}
 		}
 		pthread_mutex_unlock(&eplock);
-		if (n < want || m == max) break;
+		if (m == max) break;
+		if (n < want) {
+			if (m || !n || (ts && !ts->tv_sec && !ts->tv_nsec)) break;
+			// everything that fired was filtered away: go on waiting for what is left of the timeout
+			usleep(1000);
+			if (ts) {
+				struct timespec now;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				left = (struct timespec){end.tv_sec - now.tv_sec, end.tv_nsec - now.tv_nsec};
+				if (left.tv_nsec < 0) left.tv_sec--, left.tv_nsec += 1000000000;
+				if (left.tv_sec < 0) break;
+				ts = &left;
+			}
+			if (lx_signal_deliverable(lx_self()) || atomic_load(&lx_exiting)) return -4;
+			block = 1;
+		}
 	}
 	for (int j = 0; j < m; j++) out[j].pad = 0;
 	return m;
 }
 
 // ---- what a socket stands for ----
-enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
+enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL, TAG_MQ };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
 
 static int tag(int fd, int id, int magic) {
 	struct timeval tv = {.tv_sec = id, .tv_usec = magic};
@@ -191,14 +315,14 @@ static int tag(int fd, int id, int magic) {
 static int tag_of(int host, int *id) {  // -> magic, or 0
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
-	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_SIGNAL) return 0;
+	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_MQ) return 0;
 	*id = (int)tv.tv_sec;
 	return (int)tv.tv_usec;
 }
 static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magic ? id : -1; }
 
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
-	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD};
+	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
 	return m ? ty[m - TAG_EVENT] : 0;
 }
@@ -207,13 +331,23 @@ int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 // The guest holds one end of a stream socketpair that has a byte queued exactly while a read would return
 // something. Requests carry that end along, so that the server can empty it under its lock. The object goes once
 // every copy of the end is closed (EOF on the server's end).
-enum { EV_NEW, EV_READ, EV_WRITE, EV_SETTIME, EV_GETTIME, EV_ADDWATCH, EV_RMWATCH };
+enum { EV_NEW, EV_READ, EV_WRITE, EV_SETTIME, EV_GETTIME, EV_ADDWATCH, EV_RMWATCH, EV_CLOSEW,
+       EV_MQOPEN, EV_MQUNLINK, EV_MQSEND, EV_MQRECV, EV_MQNOTIFY, EV_MQATTR };
+struct mqmsg { struct mqmsg *next; uint32_t prio; size_t len; uint8_t d[]; };
 struct obj {
 	int id, kind, w;  // w: the server's end
 	uint64_t count;   // eventfd
 	int sema, clock;
-	uint64_t interval, due;  // timerfd: period; uptime of the first expiration not read yet, 0 = disarmed
+	uint64_t interval, due;  // timerfd: period; the first expiration not read yet on its clock, 0 = disarmed
+	int wall, cancel, cancelled;  // due is wall-clock time; TFD_TIMER_CANCEL_ON_SET, and it was set
+	int64_t offset;               // wall clock minus monotonic when armed
 	dispatch_source_t eof, timer;
+	// message queue: count is its messages
+	char name[256];
+	int rfd, mode, notify_pid, notify_sig;  // rfd: the end to copy for mq_open, -1 once unlinked
+	uint32_t uid, gid;
+	int64_t maxmsg, msgsize, notify_value;
+	struct mqmsg *msgs;
 	struct obj *next;
 };
 static struct obj *objs;
@@ -222,6 +356,13 @@ static dispatch_queue_t tq;
 
 // The clock dispatch timers run on (stops while the machine sleeps, as Linux's CLOCK_MONOTONIC does)
 static uint64_t up_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static uint64_t now_of(const struct obj *o) { return o->wall ? clock_gettime_nsec_np(CLOCK_REALTIME) : up_ns(); }
+static int64_t wall_offset(void) { return (int64_t)(clock_gettime_nsec_np(CLOCK_REALTIME) - clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)); }
+static int clock_was_set(const struct obj *o) {
+	int64_t d = wall_offset() - o->offset;
+	return o->cancel && (d > 500000000 || d < -500000000);
+}
 
 static struct obj *obj_by(int id) {
 	struct obj *o = objs;
@@ -241,12 +382,15 @@ static void obj_free(struct obj *o) {  // caller holds lock
 	if (o->timer) { dispatch_source_cancel(o->timer); dispatch_release(o->timer); }
 	dispatch_source_cancel(o->eof);  // its cancel handler closes w
 	dispatch_release(o->eof);
+	for (struct mqmsg *m; (m = o->msgs);) o->msgs = m->next, free(m);
 	free(o);
 }
 
 static void arm(struct obj *o, uint64_t ns) {
 	uint64_t iv = o->interval < 1000000 ? 1000000 : o->interval;  // wakeups only (the count comes from the clock)
-	dispatch_source_set_timer(o->timer, ns ? dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns) : DISPATCH_TIME_FOREVER,
+	if (o->cancel && ns > 1000000000) ns = 1000000000;                // look for a set clock
+	dispatch_source_set_timer(o->timer, !ns ? DISPATCH_TIME_FOREVER : o->wall ? dispatch_walltime(NULL, (int64_t)ns)
+	                                    : dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
 	                          ns && o->interval ? iv : DISPATCH_TIME_FOREVER, 0);
 }
 
@@ -254,7 +398,8 @@ static void expired(int id) {
 	pthread_mutex_lock(&lock);
 	struct obj *o = obj_by(id);
 	if (o && o->due) {
-		uint64_t now = up_ns();
+		uint64_t now = now_of(o);
+		if (clock_was_set(o)) o->cancelled = 1, o->offset = wall_offset(), signal_(o);
 		if (now >= o->due) signal_(o);
 		else arm(o, o->due - now);  // early
 	}
@@ -272,8 +417,9 @@ static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // event
 	if (tag(sv[0], id, magic)) { long e = lx_err(errno); close(sv[0]); close(sv[1]); free(o); return e; }
 	if (!tq) tq = dispatch_queue_create("lxk.events", DISPATCH_QUEUE_SERIAL);
 	o->id = id; o->kind = magic; o->w = sv[1]; o->sema = sema;
+	o->rfd = -1;
 	if (magic == TAG_EVENT) o->count = init;
-	else {
+	else if (magic == TAG_TIMER) {
 		o->clock = (int)init;
 		o->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
 		dispatch_source_set_event_handler(o->timer, ^{ expired(id); });
@@ -303,7 +449,7 @@ static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // event
 struct times { uint64_t value, interval; };  // ns
 
 static struct times times_of(const struct obj *o) {
-	uint64_t now = up_ns(), v = 0;
+	uint64_t now = now_of(o), v = 0;
 	if (o->due > now) v = o->due - now;
 	else if (o->due && o->interval) v = o->interval - (now - o->due) % o->interval;
 	return (struct times){v, o->interval};
@@ -321,7 +467,12 @@ static long obj_op(struct lx_ipc *q, int fd) {
 			o->count -= v;
 			if (!o->count) drain(fd);
 		} else {
-			uint64_t now = up_ns();
+			uint64_t now = now_of(o);
+			if (o->cancelled || (o->due && clock_was_set(o))) {
+				o->cancelled = 0, o->offset = wall_offset();
+				drain(fd);
+				return -125;  // ECANCELED
+			}
 			if (o->due && now >= o->due) {
 				v = 1 + (o->interval ? (now - o->due) / o->interval : 0);
 				o->due = o->interval ? o->due + v * o->interval : 0;
@@ -345,14 +496,136 @@ static long obj_op(struct lx_ipc *q, int fd) {
 		memcpy(q->d, &old, sizeof old);
 		if (q->op == EV_GETTIME) return 0;
 		uint64_t v = (uint64_t)q->b;
-		if (v && (q->a & 1)) {  // TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic)
-			uint64_t c = clock_gettime_nsec_np(o->clock == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+		// TFD_TIMER_ABSTIME: a deadline on the timer's clock (0 REALTIME, else monotonic); a wall-clock one stays one
+		o->wall = (q->a & 1) && (o->clock == 0 || o->clock == 8);
+		o->cancel = o->wall && (q->a & 2);
+		o->cancelled = 0;
+		o->offset = wall_offset();
+		if (v && (q->a & 1) && !o->wall) {
+			uint64_t c = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 			v = v > c ? v - c : 1;
 		}
 		drain(fd);  // settime resets the expiration count
 		o->interval = (uint64_t)q->c;
-		o->due = v ? up_ns() + v : 0;
-		arm(o, v);
+		uint64_t now = now_of(o);
+		o->due = !v ? 0 : o->wall ? v : now + v;
+		arm(o, !v ? 0 : !o->wall ? v : v > now ? v - now : 1);
+		return 0;
+	}
+	}
+	return -22;
+}
+
+// ---- POSIX message queues ----
+// A queue is one of the server's objects (below eventfd's): its socketpair end, of which every mq_open gets a copy,
+// is readable while there are messages. The server keeps one copy to hand out until mq_unlink, and drops the queue
+// once all copies are closed. A descriptor's access mode and O_NONBLOCK are its lx_file.tty.
+// shortcut: poll always says writable; a waiting receiver does not hold back mq_notify; no SIGEV_THREAD (musl wants
+// the kernel to write to a netlink socket); no /dev/mqueue.
+#define MQ_MAXMSG 10  // unprivileged limits and defaults (fs.mqueue.*)
+#define MQ_MSGSIZE 8192
+struct mqinfo { int64_t maxmsg, msgsize, cur; uint32_t prio, pid, sig, uid; int64_t value; };
+_Static_assert(sizeof(struct mqinfo) <= sizeof ((struct lx_ipc *)0)->d, "kmsg");
+
+// caller holds lock. name: from the caller's file
+static long mq_open_(struct lx_ipc *q, const char *name, int *fd_out) {
+	struct mqinfo in;
+	memcpy(&in, q->d, sizeof in);
+	int oflag = (int)q->a, acc = oflag & 3, n = 0;
+	struct obj *o = NULL;
+	for (struct obj *p = objs; p; p = p->next) {
+		if (p->kind != TAG_MQ || p->rfd < 0) continue;
+		n++;
+		if (!strcmp(p->name, name)) o = p;
+	}
+	if (o) {
+		if ((oflag & 0100) && (oflag & 0200)) return -17;  // O_CREAT | O_EXCL
+		int bits = q->uid == o->uid ? o->mode >> 6 : q->gid == o->gid ? o->mode >> 3 : o->mode;
+		if (q->uid && (((acc != 1) && !(bits & 4)) || (acc && !(bits & 2)))) return -13;
+	} else {
+		if (!(oflag & 0100)) return -2;
+		if (!q->c) in.maxmsg = MQ_MAXMSG, in.msgsize = MQ_MSGSIZE;
+		if (in.maxmsg <= 0 || in.msgsize <= 0 || in.maxmsg > (q->uid ? MQ_MAXMSG : 65536) || in.msgsize > (q->uid ? MQ_MSGSIZE : 1 << 24)) return -22;
+		if (n >= 256) return -28;
+		int fd;
+		long e = obj_new(TAG_MQ, 0, 0, &fd);
+		if (e) return e;
+		o = objs;  // the newest
+		o->rfd = fd;
+		snprintf(o->name, sizeof o->name, "%s", name);
+		o->uid = q->uid, o->gid = q->gid, o->mode = (int)q->b & 0777;
+		o->maxmsg = in.maxmsg, o->msgsize = in.msgsize;
+	}
+	if ((*fd_out = fcntl(o->rfd, F_DUPFD_CLOEXEC, 3)) < 0) return lx_err(errno);
+	return 0;
+}
+
+static long mq_unlink_(uint32_t uid, const char *name) {  // caller holds lock
+	for (struct obj *o = objs; o; o = o->next)
+		if (o->kind == TAG_MQ && o->rfd >= 0 && !strcmp(o->name, name)) {
+			if (uid && uid != o->uid) return -13;
+			close(o->rfd);
+			o->rfd = -1;
+			return 0;
+		}
+	return -2;
+}
+
+// EV_MQSEND / RECV / NOTIFY / ATTR on object o; fd: the message (send) or the caller's end (receive). *wake: a
+// notification to send once the lock is dropped. Caller holds lock.
+static long mq_op(struct lx_ipc *q, int fd, int *fd_out, struct mqinfo *wake) {
+	struct obj *o = obj_by(q->id);
+	if (!o || o->kind != TAG_MQ) return -9;
+	struct mqinfo in;
+	memcpy(&in, q->d, sizeof in);
+	switch (q->op) {
+	case EV_MQSEND: {
+		size_t len = (size_t)q->b;
+		if ((int64_t)len > o->msgsize) return -90;  // EMSGSIZE
+		if (o->count >= (uint64_t)o->maxmsg) return -11;
+		struct mqmsg *m = malloc(sizeof *m + len), **pp = &o->msgs;
+		if (!m) return -12;
+		if (len && pread(fd, m->d, len, 0) != (ssize_t)len) { free(m); return -5; }
+		m->prio = (uint32_t)q->a, m->len = len;
+		while (*pp && (*pp)->prio >= m->prio) pp = &(*pp)->next;  // highest first, in order within one
+		m->next = *pp;
+		*pp = m;
+		if (!o->count++) {
+			signal_(o);
+			if (o->notify_pid) {  // once
+				*wake = (struct mqinfo){.pid = (uint32_t)o->notify_pid, .sig = (uint32_t)o->notify_sig, .value = o->notify_value,
+				                        .prio = in.pid, .uid = q->uid};
+				o->notify_pid = 0;
+			}
+		}
+		return 0;
+	}
+	case EV_MQRECV: {
+		if (q->a < o->msgsize) return -90;
+		struct mqmsg *m = o->msgs;
+		if (!m) return -11;
+		int f = lx_proc_tmp();
+		if (f < 0) return f;
+		if (m->len && pwrite(f, m->d, m->len, 0) != (ssize_t)m->len) { close(f); return -5; }
+		in = (struct mqinfo){.prio = m->prio, .cur = (int64_t)m->len};
+		memcpy(q->d, &in, sizeof in);
+		o->msgs = m->next;
+		free(m);
+		if (!--o->count) drain(fd);
+		*fd_out = f;
+		return 0;
+	}
+	case EV_MQNOTIFY:
+		if (!q->c) {  // NULL sigevent: unregister one's own
+			if (o->notify_pid == (int)in.pid) o->notify_pid = 0;
+			return 0;
+		}
+		if (o->notify_pid && o->notify_pid != (int)q->b) return -16;  // EBUSY (b: a registrant found gone)
+		o->notify_pid = (int)in.pid, o->notify_sig = (int)in.sig, o->notify_value = in.value;
+		return 0;
+	case EV_MQATTR: {
+		struct mqinfo out = {o->maxmsg, o->msgsize, (int64_t)o->count, 0, 0, 0, 0, 0};
+		memcpy(q->d, &out, sizeof out);
 		return 0;
 	}
 	}
@@ -564,10 +837,13 @@ long lx_signalfd_read(int host, void *buf, size_t n) {
 }
 
 // ---- inotify (instances and watches: in the server; reads: straight from the socket) ----
-// An instance is a dgram socketpair (one datagram per struct inotify_event); each watch is a dispatch VNODE source
-// on the path opened O_EVTONLY. Directories keep a listing snapshot, diffed on NOTE_WRITE/NOTE_LINK to make
-// IN_CREATE/IN_DELETE/IN_MOVED_FROM+TO (an inode that moved names); regular children get their own sources for
-// IN_MODIFY/IN_ATTRIB with a name.
+// An instance is a dgram socketpair (one datagram per struct inotify_event). A watch holds its file open O_EVTONLY
+// on one kqueue; directories keep a listing, diffed when the directory changes to make IN_CREATE / IN_DELETE /
+// IN_MOVED_FROM+TO (an inode that changed names, in any watched directory), and their files get descriptors of their
+// own for IN_MODIFY / IN_ATTRIB. All pending changes are taken together under the lock, so a rename is seen whole.
+// IN_CLOSE_WRITE is not a kqueue event: fd.c reports the close of a writable file (lx_inotify_closed). Without any
+// watch that costs one message per such close and nothing else.
+// shortcut: no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE (every open would have to be reported).
 #define IN_MODIFY 0x2
 #define IN_ATTRIB 0x4
 #define IN_CLOSE_WRITE 0x8
@@ -577,64 +853,96 @@ long lx_signalfd_read(int host, void *buf, size_t n) {
 #define IN_DELETE 0x200
 #define IN_DELETE_SELF 0x400
 #define IN_MOVE_SELF 0x800
+#define IN_Q_OVERFLOW 0x4000
 #define IN_IGNORED 0x8000
 #define IN_ONLYDIR 0x1000000
+#define IN_DONT_FOLLOW 0x2000000
 #define IN_MASK_CREATE 0x10000000
 #define IN_MASK_ADD 0x20000000
 #define IN_ISDIR 0x40000000
 #define IN_ONESHOT 0x80000000u
-#define NINO 64
-#define NWATCH 512
+#define NINO 128          // fs.inotify.max_user_instances
+#define NWATCH 8192       // fs.inotify.max_user_watches
+#define NCHILDFD 4096     // files in watched directories with a descriptor; the rest report changes at their close
 #define NOTE_ALL (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_LINK)
-static struct ino_inst { int id, w, nextwd; } inos[NINO];
-struct child { ino_t ino; int dir; dispatch_source_t src; char name[256]; };
-static struct watch {
-	int inst, wd, dir, gen; uint32_t mask; dev_t dev; ino_t ino; dispatch_source_t src;
-	char path[1024]; struct child *c; int nc;
-} watches[NWATCH];
-static dispatch_queue_t iq;
-static int nchild_src;  // open child sources (each holds an fd)
+static struct ino_inst { int id, w, nextwd, over; } inos[NINO];
+struct child { ino_t ino; int dir, fd, seen; off_t size; struct timespec mt; char name[256]; };
+struct watch {
+	int inst, wd, dir, fd; uint32_t mask; dev_t dev; ino_t ino; struct timespec mt;
+	struct child *c; int nc;
+	unsigned long pending;  // NOTE_* of the batch being worked on
+};
+static struct watch **watches;  // NWATCH slots, NULL = free
+static int ik = -1, nwatches, nchildfd, nover;
 static uint32_t cookie;
 
-static void in_emit(struct watch *w, uint32_t mask, uint32_t ck, const char *name) {  // caller holds lock
-	if (!(mask & (w->mask | IN_IGNORED))) return;
-	struct { int32_t wd; uint32_t mask, cookie, len; char name[256 + 16]; } e = {w->wd, mask, ck, 0, {0}};
+// -> 1 if delivered
+static int in_send(struct ino_inst *i, int wd, uint32_t mask, uint32_t ck, const char *name) {
+	struct { int32_t wd; uint32_t mask, cookie, len; char name[256 + 16]; } e = {wd, mask, ck, 0, {0}};
 	if (name) { size_t n = strlen(name); e.len = (uint32_t)((n + 16) & ~15ul); memcpy(e.name, name, n); }
-	// shortcut: a full queue drops events (no IN_Q_OVERFLOW); the buffer is sized for a few thousand
-	(void)!send(inos[w->inst].w, &e, 16 + e.len, 0);
+	return send(i->w, &e, 16 + e.len, 0) >= 0;
+}
+static void in_overflow(struct ino_inst *i) {  // tell, once there is room again
+	if (i->over && in_send(i, -1, IN_Q_OVERFLOW, 0, NULL)) i->over = 0, nover--;
+}
+static void in_emit(struct watch *w, uint32_t mask, uint32_t ck, const char *name) {  // caller holds lock
+	if (!(mask & (w->mask | IN_IGNORED)) || (w->mask & IN_IGNORED)) return;
+	struct ino_inst *i = &inos[w->inst];
+	in_overflow(i);
+	if (!i->over && !in_send(i, w->wd, mask, ck, name) && (errno == ENOBUFS || errno == EAGAIN)) i->over = 1, nover++;
+	if (w->mask & IN_ONESHOT && !(mask & IN_IGNORED)) {  // one event, then gone
+		in_send(i, w->wd, IN_IGNORED, 0, NULL);
+		w->mask = IN_IGNORED;  // nothing more; freed after the batch
+	}
 }
 
-static dispatch_source_t vnode_src(const char *path, int wi, ino_t child);
-static void child_watch(struct watch *w, struct child *c) {  // caller holds lock
-	c->src = NULL;
-	// shortcut: at most 256 children (all watches) get IN_MODIFY/IN_ATTRIB; raise if config dirs get missed
-	if (c->dir || !(w->mask & (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE)) || nchild_src >= 256) return;
-	char p[1300];
-	snprintf(p, sizeof p, "%s/%s", w->path, c->name);
-	if ((c->src = vnode_src(p, (int)(w - watches), c->ino))) nchild_src++;
+static int in_watch_fd(int fd, int wi) {
+	struct kevent ev;
+	EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_ALL, 0, (void *)(intptr_t)wi);
+	return kevent(ik, &ev, 1, NULL, 0, NULL);
 }
 
-static void unsrc(dispatch_source_t *s) { if (*s) { dispatch_source_cancel(*s); dispatch_release(*s); *s = NULL; } }
+static void child_open(struct watch *w, int wi, struct child *c) {  // caller holds lock
+	c->fd = -1;
+	if (c->dir || !(w->mask & (IN_MODIFY | IN_ATTRIB)) || nchildfd >= NCHILDFD) return;
+	int fd = openat(w->fd, c->name, O_EVTONLY | O_CLOEXEC | O_SYMLINK);
+	if (fd < 0) return;
+	if (in_watch_fd(fd, wi)) { close(fd); return; }
+	c->fd = fd;
+	nchildfd++;
+}
+static void child_close(struct child *c) { if (c->fd >= 0) { close(c->fd); c->fd = -1; nchildfd--; } }
+static void child_look(int dirfd, struct child *c) {  // what a later close compares with
+	struct stat st;
+	if (fstatat(dirfd, c->name, &st, AT_SYMLINK_NOFOLLOW)) return;
+	c->size = st.st_size;
+	c->mt = st.st_mtimespec;
+}
 
-static void in_free(struct watch *w) {  // caller holds lock
-	for (int i = 0; i < w->nc; i++) if (w->c[i].src) { unsrc(&w->c[i].src); nchild_src--; }
+static void in_free(int wi) {  // caller holds lock
+	struct watch *w = watches[wi];
+	for (int i = 0; i < w->nc; i++) child_close(&w->c[i]);
 	free(w->c);
-	unsrc(&w->src);
-	w->c = NULL; w->nc = 0; w->gen++;
+	close(w->fd);
+	free(w);
+	watches[wi] = NULL;
+	nwatches--;
 }
+static void in_remove(int wi) { in_emit(watches[wi], IN_IGNORED, 0, NULL); in_free(wi); }
 
-static void in_remove(struct watch *w) { in_emit(w, IN_IGNORED, 0, NULL); in_free(w); }
-
-static int scan(const char *path, struct child **out) {  // -> count, or -1
-	DIR *d = opendir(path);
-	if (!d) return -1;
+// The names in directory fd (none once it is deleted) -> count
+static int scan(int dirfd, struct child **out) {
+	int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	DIR *d = fd < 0 ? NULL : fdopendir(fd);
+	*out = NULL;
+	if (!d) { if (fd >= 0) close(fd); return 0; }
 	int n = 0, cap = 0;
 	struct child *c = NULL;
 	struct dirent *de;
 	while ((de = readdir(d))) {
 		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
 		if (n == cap) c = realloc(c, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *c);
-		c[n] = (struct child){de->d_ino, de->d_type == DT_DIR, NULL, {0}};
+		c[n] = (struct child){.ino = de->d_ino, .dir = de->d_type == DT_DIR, .fd = -1};
 		snprintf(c[n++].name, sizeof c->name, "%s", de->d_name);
 	}
 	closedir(d);
@@ -642,79 +950,178 @@ static int scan(const char *path, struct child **out) {  // -> count, or -1
 	return n;
 }
 
-static struct child *by_name(struct child *c, int n, const char *name) {
-	for (int i = 0; i < n; i++) if (!strcmp(c[i].name, name)) return &c[i];
-	return NULL;
+static int by_name_cmp(const void *a, const void *b) { return strcmp(((const struct child *)a)->name, ((const struct child *)b)->name); }
+
+// What a batch found gone from and new in directories
+struct delta { int wi, isdir, added, done; ino_t ino; char name[256]; };
+struct deltas { struct delta *d; int n, cap; };
+static void delta_add(struct deltas *l, int wi, int added, const struct child *c) {
+	if (l->n == l->cap) l->d = realloc(l->d, (size_t)(l->cap = l->cap ? l->cap * 2 : 16) * sizeof *l->d);
+	struct delta *d = &l->d[l->n++];
+	*d = (struct delta){.wi = wi, .isdir = c->dir, .added = added, .ino = c->ino};
+	memcpy(d->name, c->name, sizeof d->name);
 }
 
-static void rescan(struct watch *w) {  // caller holds lock
+static void rescan(int wi, struct deltas *l) {  // caller holds lock
+	struct watch *w = watches[wi];
+	struct stat st;
+	if (!fstat(w->fd, &st)) w->mt = st.st_mtimespec;
 	struct child *nc;
-	int n = scan(w->path, &nc);
-	if (n < 0) return;
-	int *seen = calloc((size_t)n + 1, sizeof *seen);  // new entries already accounted for
-	for (int i = 0; i < w->nc; i++) {
-		struct child *o = &w->c[i], *m = by_name(nc, n, o->name);
-		if (m && m->ino == o->ino) { m->src = o->src; seen[m - nc] = 1; continue; }
-		struct child *to = NULL;  // the same inode under a new name: a rename within this directory
-		for (int j = 0; j < n && !to; j++) if (!seen[j] && nc[j].ino == o->ino && !by_name(w->c, w->nc, nc[j].name)) to = &nc[j];
-		uint32_t isdir = o->dir ? IN_ISDIR : 0;
-		if (to) {
-			uint32_t ck = ++cookie;
-			in_emit(w, IN_MOVED_FROM | isdir, ck, o->name);
-			in_emit(w, IN_MOVED_TO | isdir, ck, to->name);
-			to->src = o->src; seen[to - nc] = 1;
+	int n = scan(w->fd, &nc);
+	qsort(nc, (size_t)n, sizeof *nc, by_name_cmp);
+	int i = 0, j = 0;
+	while (i < w->nc || j < n) {  // both sorted by name
+		int k = i == w->nc ? 1 : j == n ? -1 : strcmp(w->c[i].name, nc[j].name);
+		if (!k && w->c[i].ino == nc[j].ino) {
+			nc[j].fd = w->c[i].fd, nc[j].size = w->c[i].size, nc[j].mt = w->c[i].mt;
+			w->c[i].fd = -1;
+			i++, j++;
 			continue;
 		}
-		if (o->src) { unsrc(&o->src); nchild_src--; }
-		// shortcut: a name replaced by another inode (rename over it, coalesced) shows as IN_CREATE only
-		if (!m) in_emit(w, IN_DELETE | isdir, 0, o->name);
+		if (k <= 0) { delta_add(l, wi, 0, &w->c[i]); child_close(&w->c[i]); i++; }
+		if (k >= 0) {
+			child_open(w, wi, &nc[j]);  // before IN_CREATE: a guest that writes right after seeing it must get IN_MODIFY
+			child_look(w->fd, &nc[j]);
+			delta_add(l, wi, 1, &nc[j]);
+			j++;
+		}
 	}
 	free(w->c);
 	w->c = nc; w->nc = n;
-	for (int j = 0; j < n; j++) if (!seen[j]) {
-		child_watch(w, &nc[j]);  // before IN_CREATE: a guest that writes right after seeing it must get IN_MODIFY
-		in_emit(w, IN_CREATE | (nc[j].dir ? IN_ISDIR : 0), 0, nc[j].name);
-	}
-	free(seen);
 }
 
-static void in_event(int wi, int gen, ino_t child, unsigned long fl) {  // caller holds lock
-	struct watch *w = &watches[wi];
-	if (!w->src || w->gen != gen) return;  // removed meanwhile
-	struct child *c = NULL;
-	if (child) {
-		for (int i = 0; i < w->nc && !c; i++) if (w->c[i].ino == child) c = &w->c[i];
-		if (!c) return;
-		// shortcut: no close tracking: IN_CLOSE_WRITE comes with every IN_MODIFY (kqueue coalesces writes)
-		if (fl & (NOTE_WRITE | NOTE_EXTEND)) { in_emit(w, IN_MODIFY, 0, c->name); in_emit(w, IN_CLOSE_WRITE, 0, c->name); }
-		if (fl & NOTE_ATTRIB) in_emit(w, IN_ATTRIB, 0, c->name);
-		if (fl & (NOTE_DELETE | NOTE_RENAME)) rescan(w);
-	} else {
+static int has_name(const struct watch *w, const char *name) {
+	struct child key;
+	snprintf(key.name, sizeof key.name, "%s", name);
+	return bsearch(&key, w->c, (size_t)w->nc, sizeof *w->c, by_name_cmp) != NULL;
+}
+
+// Removals and additions of the same inode are a move: one cookie, FROM then TO
+static void in_report(struct deltas *l) {
+	for (int i = 0; i < l->n; i++) {
+		struct delta *d = &l->d[i];
+		if (d->added || d->done) continue;
+		uint32_t ck = 0;
+		for (int j = 0; j < l->n && !ck; j++) if (l->d[j].added && !l->d[j].done && l->d[j].ino == d->ino) ck = ++cookie;
+		if (ck) {
+			for (int k = i; k < l->n; k++) {
+				struct delta *e = &l->d[k];
+				if (e->added || e->done || e->ino != d->ino || !watches[e->wi]) continue;
+				in_emit(watches[e->wi], IN_MOVED_FROM | (e->isdir ? IN_ISDIR : 0), ck, e->name);
+				e->done = 1;
+			}
+			for (int k = 0; k < l->n; k++) {
+				struct delta *e = &l->d[k];
+				if (!e->added || e->done || e->ino != d->ino || !watches[e->wi]) continue;
+				in_emit(watches[e->wi], IN_MOVED_TO | (e->isdir ? IN_ISDIR : 0), ck, e->name);
+				e->done = 1;
+			}
+		} else if (watches[d->wi] && !has_name(watches[d->wi], d->name)) {  // (a name taken over: Linux says nothing)
+			in_emit(watches[d->wi], IN_DELETE | (d->isdir ? IN_ISDIR : 0), 0, d->name);
+		}
+	}
+	for (int i = 0; i < l->n; i++) {
+		struct delta *d = &l->d[i];
+		if (!d->added || d->done || !watches[d->wi]) continue;
+		in_emit(watches[d->wi], IN_CREATE | (d->isdir ? IN_ISDIR : 0), 0, d->name);
+		struct child key;
+		snprintf(key.name, sizeof key.name, "%s", d->name);
+		struct watch *w = watches[d->wi];
+		struct child *c = bsearch(&key, w->c, (size_t)w->nc, sizeof *w->c, by_name_cmp);
+		if (c && !c->dir && c->size) in_emit(w, IN_MODIFY, 0, d->name);  // written before we looked
+	}
+}
+
+// Takes every pending kqueue event and reports it. Caller holds lock.
+static void in_process(void) {
+	static const struct timespec zero;
+	struct kevent ev[64];
+	struct deltas l = {0};
+	int n;
+	while (ik >= 0 && (n = kevent(ik, NULL, 0, ev, 64, &zero)) > 0) {
+		for (int e = 0; e < n; e++) {
+			int wi = (int)(intptr_t)ev[e].udata, fd = (int)ev[e].ident;
+			struct watch *w = wi >= 0 && wi < NWATCH ? watches[wi] : NULL;
+			if (!w) continue;
+			if (fd == w->fd) { w->pending |= ev[e].fflags; continue; }
+			for (int i = 0; i < w->nc; i++) {
+				struct child *c = &w->c[i];
+				if (c->fd != fd) continue;
+				if (ev[e].fflags & (NOTE_WRITE | NOTE_EXTEND)) { in_emit(w, IN_MODIFY, 0, c->name); child_look(w->fd, c); }
+				if (ev[e].fflags & NOTE_ATTRIB) in_emit(w, IN_ATTRIB, 0, c->name);
+				break;
+			}
+		}
+		if (n < 64) break;
+	}
+	int gone = 0;
+	for (int i = 0; i < NWATCH && ik >= 0; i++) {
+		struct watch *w = watches[i];
+		if (!w || !w->pending || !w->dir) continue;
+		if (w->pending & (NOTE_WRITE | NOTE_LINK | NOTE_DELETE)) rescan(i, &l);
+	}
+	for (int i = 0; i < l.n; i++) gone |= !l.d[i].added;
+	for (int i = 0; gone && i < NWATCH; i++) {  // something left: a directory it may have gone to, not yet looked at
+		struct watch *w = watches[i];
+		struct stat st;
+		if (!w || !w->dir || w->pending & (NOTE_WRITE | NOTE_LINK | NOTE_DELETE) || fstat(w->fd, &st)) continue;
+		if (st.st_mtimespec.tv_sec != w->mt.tv_sec || st.st_mtimespec.tv_nsec != w->mt.tv_nsec) rescan(i, &l);
+	}
+	in_report(&l);
+	free(l.d);
+	for (int i = 0; i < NWATCH && ik >= 0; i++) {
+		struct watch *w = watches[i];
+		if (!w) continue;
+		unsigned long fl = w->pending;
+		w->pending = 0;
 		uint32_t isdir = w->dir ? IN_ISDIR : 0;
-		if (w->dir && (fl & (NOTE_WRITE | NOTE_LINK))) rescan(w);
-		if (!w->dir && (fl & (NOTE_WRITE | NOTE_EXTEND))) { in_emit(w, IN_MODIFY, 0, NULL); in_emit(w, IN_CLOSE_WRITE, 0, NULL); }
+		struct stat st;
+		if (!w->dir && (fl & (NOTE_WRITE | NOTE_EXTEND))) in_emit(w, IN_MODIFY, 0, NULL);
 		if (fl & NOTE_ATTRIB) in_emit(w, IN_ATTRIB | isdir, 0, NULL);
-		// shortcut: the snapshot path is not updated after IN_MOVE_SELF (later rescans see the old path)
 		if (fl & NOTE_RENAME) in_emit(w, IN_MOVE_SELF | isdir, 0, NULL);
-		if (fl & NOTE_DELETE) { in_emit(w, IN_DELETE_SELF | isdir, 0, NULL); in_remove(w); return; }
+		if ((fl & NOTE_DELETE) && (fstat(w->fd, &st) || w->dir || !st.st_nlink)) {
+			in_emit(w, IN_DELETE_SELF | isdir, 0, NULL);
+			if (!(w->mask & IN_IGNORED)) { in_remove(i); continue; }
+		}
+		if (w->mask & IN_IGNORED) in_free(i);  // IN_ONESHOT
 	}
-	if (w->mask & IN_ONESHOT) in_remove(w);  // shortcut: removed after any change, even one the mask filtered
 }
 
-static dispatch_source_t vnode_src(const char *path, int wi, ino_t child) {  // caller holds lock
-	int fd = open(path, O_EVTONLY | O_CLOEXEC);
-	if (fd < 0) return NULL;
-	dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, NOTE_ALL, iq);
-	int gen = watches[wi].gen;
-	dispatch_source_set_event_handler(s, ^{
-		unsigned long fl = dispatch_source_get_data(s);
+static void *in_main(void *arg) {
+	(void)arg;
+	for (;;) {
+		struct pollfd p = {.fd = ik, .events = POLLIN};
+		int v = poll(&p, 1, __atomic_load_n(&nover, __ATOMIC_RELAXED) ? 10 : -1);
+		if (v > 0) usleep(1000);  // the other half of a rename, a burst of writes
 		pthread_mutex_lock(&lock);
-		in_event(wi, gen, child, fl);
+		if (v > 0) in_process();
+		for (int i = 0; i < NINO; i++) if (inos[i].w > 0) in_overflow(&inos[i]);
 		pthread_mutex_unlock(&lock);
-	});
-	dispatch_source_set_cancel_handler(s, ^{ close(fd); });
-	dispatch_resume(s);
-	return s;
+	}
+	return NULL;
+}
+
+// A writable file was closed. Caller holds lock.
+static void in_closed(dev_t dev, ino_t ino) {
+	if (!nwatches) return;
+	in_process();  // what was written comes before its close
+	for (int i = 0; i < NWATCH; i++) {
+		struct watch *w = watches[i];
+		if (!w || w->dev != dev) continue;
+		if (w->ino == ino && !w->dir) in_emit(w, IN_CLOSE_WRITE, 0, NULL);
+		for (int k = 0; w->dir && k < w->nc; k++) {
+			struct child *c = &w->c[k];
+			if (c->ino != ino) continue;
+			if (c->fd < 0) {  // no descriptor of its own: did it change?
+				off_t size = c->size;
+				struct timespec mt = c->mt;
+				child_look(w->fd, c);
+				if (c->size != size || c->mt.tv_nsec != mt.tv_nsec || c->mt.tv_sec != mt.tv_sec) in_emit(w, IN_MODIFY, 0, c->name);
+			}
+			in_emit(w, IN_CLOSE_WRITE, 0, c->name);
+		}
+		if (w->mask & IN_IGNORED) in_free(i);
+	}
 }
 
 static int inst_of(int id) {  // caller holds lock
@@ -725,19 +1132,34 @@ static int inst_of(int id) {  // caller holds lock
 static void inotify_gc(void) {  // instances nothing holds any more; caller holds lock
 	for (int i = 0; i < NINO; i++) {
 		if (inos[i].w <= 0 || !peer_gone(inos[i].w)) continue;
-		for (int j = 0; j < NWATCH; j++) if (watches[j].src && watches[j].inst == i) in_free(&watches[j]);
-		int w = inos[i].w;
-		inos[i].w = 0;
-		dispatch_async(iq, ^{ close(w); });  // after a handler that may be sending on it
+		for (int j = 0; watches && j < NWATCH; j++) if (watches[j] && watches[j]->inst == i) in_free(j);
+		close(inos[i].w);
+		if (inos[i].over) nover--;
+		inos[i] = (struct ino_inst){0};
 	}
 }
 
 static long inotify_new(int *fd_out) {  // caller holds lock
-	int sv[2], one = 1, big = 256 << 10, i = 0;
+	int sv[2], one = 1, big = 512 << 10, i = 0;
 	inotify_gc();
 	while (i < NINO && inos[i].w > 0) i++;
-	if (i == NINO || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -24;
-	if (!iq) iq = dispatch_queue_create("lxk.inotify", DISPATCH_QUEUE_SERIAL);
+	if (i == NINO) return -24;
+	if (ik < 0) {
+		struct rlimit rl;  // every watch is a descriptor of this process
+		if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < NWATCH + NCHILDFD) {
+			rl.rlim_cur = rl.rlim_max < 10240 ? rl.rlim_max : 10240;
+			setrlimit(RLIMIT_NOFILE, &rl);
+		}
+		watches = calloc(NWATCH, sizeof *watches);
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		if (watches && (ik = kqueue()) >= 0) pthread_create(&th, &at, in_main, NULL);
+		pthread_attr_destroy(&at);
+		if (ik < 0) return -12;
+	}
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return -24;
 	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
 	setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
@@ -746,43 +1168,50 @@ static long inotify_new(int *fd_out) {  // caller holds lock
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	int id = next_id++;
 	tag(sv[0], id, TAG_INOTIFY);
-	inos[i] = (struct ino_inst){id, sv[1], 0};
+	inos[i] = (struct ino_inst){id, sv[1], 0, 0};
 	*fd_out = sv[0];
 	return 0;
 }
 
 // hp: the host path, resolved and checked by the caller
 static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller holds lock
-	struct stat st;
-	if (stat(hp, &st)) return lx_err(errno);
 	int in = inst_of(id), free_ = -1;
 	if (in < 0) return -22;
+	int fd = open(hp, O_EVTONLY | O_CLOEXEC | (mask & IN_DONT_FOLLOW ? O_SYMLINK : 0));
+	if (fd < 0) return lx_err(errno);
+	struct stat st;
+	if (fstat(fd, &st)) { close(fd); return -5; }
 	for (int pass = 0; pass < 2 && free_ < 0; pass++) {
 		if (pass) inotify_gc();
 		for (int i = 0; i < NWATCH; i++) {
-			struct watch *w = &watches[i];
-			if (!w->src) { if (free_ < 0) free_ = i; continue; }
+			struct watch *w = watches[i];
+			if (!w) { if (free_ < 0) free_ = i; continue; }
 			if (w->inst != in || w->dev != st.st_dev || w->ino != st.st_ino) continue;
+			close(fd);
 			if (mask & IN_MASK_CREATE) return -17;
-			w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | (mask & ~(uint32_t)IN_MASK_ADD);
+			w->mask = (mask & IN_MASK_ADD ? w->mask : 0) | (mask & (0xfff | IN_ONESHOT));
 			return w->wd;
 		}
 	}
-	if (free_ < 0) return -28;  // ENOSPC: out of watches, as Linux at max_user_watches
-	struct watch *w = &watches[free_];
-	w->inst = in; w->dir = S_ISDIR(st.st_mode); w->mask = mask; w->dev = st.st_dev; w->ino = st.st_ino;
-	snprintf(w->path, sizeof w->path, "%s", hp);
-	w->c = NULL; w->nc = 0;
-	if (w->dir) { int n = scan(hp, &w->c); w->nc = n < 0 ? 0 : n; }
-	if (!(w->src = vnode_src(hp, free_, 0))) { long e = lx_err(errno); free(w->c); w->c = NULL; w->nc = 0; return e; }
-	for (int j = 0; j < w->nc; j++) child_watch(w, &w->c[j]);
+	struct watch *w = free_ < 0 ? NULL : calloc(1, sizeof *w);
+	if (!w) { close(fd); return -28; }  // ENOSPC: out of watches, as Linux at max_user_watches
+	*w = (struct watch){.inst = in, .dir = S_ISDIR(st.st_mode), .fd = fd, .mask = mask & (0xfff | IN_ONESHOT),
+	                    .dev = st.st_dev, .ino = st.st_ino, .mt = st.st_mtimespec};
+	if (in_watch_fd(fd, free_)) { long e = lx_err(errno); close(fd); free(w); return e == -24 ? -28 : e; }
+	watches[free_] = w;
+	nwatches++;
+	if (w->dir) {
+		w->nc = scan(fd, &w->c);
+		qsort(w->c, (size_t)w->nc, sizeof *w->c, by_name_cmp);
+		for (int j = 0; j < w->nc; j++) child_open(w, free_, &w->c[j]), child_look(fd, &w->c[j]);
+	}
 	return w->wd = ++inos[in].nextwd;
 }
 
 static long inotify_rm_(int id, int wd) {  // caller holds lock
 	int in = inst_of(id);
-	for (int i = 0; in >= 0 && i < NWATCH; i++)
-		if (watches[i].src && watches[i].inst == in && watches[i].wd == wd) { in_remove(&watches[i]); return 0; }
+	for (int i = 0; in >= 0 && watches && i < NWATCH; i++)
+		if (watches[i] && watches[i]->inst == in && watches[i]->wd == wd) { in_remove(i); return 0; }
 	return -22;
 }
 
@@ -790,6 +1219,14 @@ static long inotify_rm_(int id, int wd) {  // caller holds lock
 long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out) {
 	long r = -22;
 	char path[1024];
+	struct mqinfo wake = {0};
+	if (q->op == EV_MQNOTIFY) {  // asked outside the lock: the kernel's own comes before this one (signal delivery)
+		pthread_mutex_lock(&lock);
+		struct obj *o = obj_by(q->id);
+		int pid = o ? o->notify_pid : 0;
+		pthread_mutex_unlock(&lock);
+		q->b = pid && lk_getpgid(pid) < 0 ? pid : 0;
+	}
 	pthread_mutex_lock(&lock);
 	switch (q->op) {
 	case EV_NEW: r = q->a == TAG_INOTIFY ? inotify_new(fd_out) : obj_new((int)q->a, (uint64_t)q->b, (int)q->c, fd_out); break;
@@ -799,20 +1236,31 @@ long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out) {
 		break;
 	}
 	case EV_RMWATCH: r = inotify_rm_(q->id, (int)q->a); break;
+	case EV_CLOSEW: in_closed((dev_t)q->a, (ino_t)q->b); r = 0; break;
+	case EV_MQOPEN: case EV_MQUNLINK: {
+		char name[257] = {0};
+		if (pread(fd_in, name, 256, 0) > 0) r = q->op == EV_MQOPEN ? mq_open_(q, name, fd_out) : mq_unlink_(q->uid, name);
+		break;
+	}
+	case EV_MQSEND: case EV_MQRECV: case EV_MQNOTIFY: case EV_MQATTR: r = mq_op(q, fd_in, fd_out, &wake); break;
 	default: r = obj_op(q, fd_in);
 	}
 	pthread_mutex_unlock(&lock);
+	if (wake.pid && wake.sig) {  // mq_notify: SI_MESGQ from the sender, with the registered value
+		struct lk_sinfo si = {.code = -3, .a = wake.prio | (uint64_t)wake.uid << 32, .b = (uint64_t)wake.value};
+		lk_sigqueue((int)wake.pid, (int)wake.sig, &si);
+	}
 	return r;
 }
 
 static long inotify_add_call(int host, const char *gpath, uint32_t mask) {
 	char hp[1024];
 	struct stat st;
-	// shortcut: IN_DONT_FOLLOW / IN_EXCL_UNLINK are ignored (symlinks are followed)
-	long e = lx_path(-100, gpath, hp, sizeof hp);
+	// IN_EXCL_UNLINK needs nothing: an unlinked file is no longer watched through its directory
+	long e = mask & IN_DONT_FOLLOW ? lx_path_nofollow(-100, gpath, hp, sizeof hp) : lx_path(-100, gpath, hp, sizeof hp);
 	if (e) return e;
-	if (stat(hp, &st)) return lx_err(errno);
-	if ((e = lx_may_path(hp, 4))) return e;
+	if (mask & IN_DONT_FOLLOW ? lstat(hp, &st) : stat(hp, &st)) return lx_err(errno);
+	if (!S_ISLNK(st.st_mode) && (e = lx_may_path(hp, 4))) return e;
 	if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;
 	if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -22;
 	int id = id_of(host, TAG_INOTIFY);
@@ -823,6 +1271,15 @@ static long inotify_add_call(int host, const char *gpath, uint32_t mask) {
 	e = pwrite(fd, hp, strlen(hp), 0) == (ssize_t)strlen(hp) ? lk_events(&q, fd, NULL) : -28;
 	close(fd);
 	return e;
+}
+
+// The last descriptor of a writable regular file is going (fd.c, its lock held): tell the watches
+void lx_inotify_closed(int host) {
+	struct stat st;
+	int fl = fcntl(host, F_GETFL);
+	if (fl < 0 || (fl & O_ACCMODE) == O_RDONLY || fstat(host, &st) || !S_ISREG(st.st_mode) || !st.st_nlink) return;
+	struct lx_ipc q = {.op = EV_CLOSEW, .a = (int64_t)st.st_dev, .b = (int64_t)st.st_ino};
+	lk_events_post(&q);
 }
 
 // read(inotify): whole events, as many as fit; EINVAL if the first one does not.
@@ -1020,15 +1477,141 @@ void lx_aio_restore(const struct lx_aiosave *in, int n) {
 	}
 }
 
+// ---- message queues: the caller's side ----
+static int mq_fd(int g, int *acc, int *nb) {  // -> host fd, or -EBADF
+	int ty = lx_fd_tty(g) - LX_DEV_MQ, h = lx_fd_host(g);
+	if (h < 0 || ty < 0 || ty > 5) return -9;
+	*acc = ty % 3, *nb = ty / 3;
+	return h;
+}
+
+// A request with `n` bytes passed in a file
+static long mq_call(struct lx_ipc *q, const void *data, size_t n, int *fd_out) {
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : -28;
+	close(fd);
+	return e;
+}
+
+static long mq_name(const char *name) {  // as the kernel takes it (libc strips the leading slash)
+	if (!name) return -14;
+	if (!*name) return -2;
+	if (strnlen(name, 256) > 255) return -36;
+	return strchr(name, '/') ? -13 : 0;
+}
+
+// Waits until the request can be made again: 0, or what ends the wait
+static long mq_wait(int h, const struct timespec *abs) {
+	if (abs) {
+		if (abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000 || abs->tv_sec < 0) return -22;
+		struct timespec now;
+		clock_gettime(CLOCK_REALTIME, &now);
+		if (now.tv_sec > abs->tv_sec || (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec)) return -110;
+	}
+	return nap(h, 10);
+}
+
+static long sys_mq(long nr, struct lx_regs *r) {
+	int acc, nb, h;
+	switch (nr) {
+	case 180: case 181: {  // mq_open(name, oflag, mode, attr), mq_unlink(name)
+		const char *name = (const char *)A(0);
+		long e = mq_name(name);
+		if (e) return e;
+		struct lx_ipc q = {.op = nr == 180 ? EV_MQOPEN : EV_MQUNLINK, .uid = lx_cred.u[1], .gid = lx_cred.g[1]};
+		int fd = -1, oflag = (int)A(1);
+		if (nr == 180) {
+			q.a = oflag, q.b = A(2), q.c = (oflag & 0100) && A(3);
+			if (q.c) {
+				struct mqinfo in = {((const int64_t *)A(3))[1], ((const int64_t *)A(3))[2], 0, 0, 0, 0, 0, 0};
+				memcpy(q.d, &in, sizeof in);
+			}
+			if ((oflag & 3) == 3) return -22;
+		}
+		e = mq_call(&q, name, strlen(name) + 1, &fd);
+		if (e || nr == 181) return e;
+		return lx_fd_install(fd, 0, -1, 1, LX_DEV_MQ + (oflag & 3) + 3 * !!(oflag & 04000));
+	}
+	case 182: {  // mq_timedsend(fd, msg, len, prio, abs_timeout)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0 || !acc) return -9;
+		if (A(3) >= 32768) return -22;
+		if (A(2) > 1 << 24) return -90;
+		for (;;) {
+			struct mqinfo in = {.pid = (uint32_t)lx_getpid()};
+			struct lx_ipc q = {.op = EV_MQSEND, .id = id_of(h, TAG_MQ), .a = (int64_t)A(3), .b = (int64_t)A(2), .uid = lx_cred.u[0]};
+			memcpy(q.d, &in, sizeof in);
+			long e = mq_call(&q, (const void *)A(1), A(2), NULL);
+			if (e != -11 || nb) return e;
+			if ((e = mq_wait(-1, (const struct timespec *)A(4)))) return e;
+		}
+	}
+	case 183: {  // mq_timedreceive(fd, buf, len, &prio, abs_timeout)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0 || acc == 1) return -9;
+		for (;;) {
+			struct lx_ipc q = {.op = EV_MQRECV, .id = id_of(h, TAG_MQ), .a = A(2) > 1 << 24 ? 1 << 24 : (int64_t)A(2)};
+			int fd = -1;
+			long e = lk_events(&q, h, &fd);
+			if (!e) {
+				struct mqinfo in;
+				memcpy(&in, q.d, sizeof in);
+				if (in.cur && pread(fd, (void *)A(1), (size_t)in.cur, 0) != (ssize_t)in.cur) e = -14;
+				close(fd);
+				if (e) return e;
+				if (A(3)) *(uint32_t *)A(3) = in.prio;
+				return (long)in.cur;
+			}
+			if (e != -11 || nb) return e;
+			if ((e = mq_wait(h, (const struct timespec *)A(4)))) return e;
+		}
+	}
+	case 184: {  // mq_notify(fd, sigevent: value @0, signo @8, notify @12)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0) return -9;
+		const uint8_t *ev = (const uint8_t *)A(1);
+		struct mqinfo in = {.pid = (uint32_t)lx_getpid()};
+		int notify = 0;
+		if (ev) {
+			memcpy(&in.value, ev, 8);
+			memcpy(&in.sig, ev + 8, 4);
+			memcpy(&notify, ev + 12, 4);
+			if (notify != 0 && notify != 1) return -22;  // SIGEV_SIGNAL, NONE
+			if (notify == 0 && (in.sig < 1 || in.sig > 64)) return -22;
+			if (notify == 1) in.sig = 0;
+		}
+		struct lx_ipc q = {.op = EV_MQNOTIFY, .id = id_of(h, TAG_MQ), .c = ev != NULL};
+		memcpy(q.d, &in, sizeof in);
+		return lk_events(&q, -1, NULL);
+	}
+	case 185: {  // mq_getsetattr(fd, new, old): struct mq_attr {flags, maxmsg, msgsize, curmsgs, 4 reserved}
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0) return -9;
+		const int64_t *nw = (const int64_t *)A(1);
+		if (nw && nw[0] & ~04000ll) return -22;
+		struct lx_ipc q = {.op = EV_MQATTR, .id = id_of(h, TAG_MQ)};
+		long e = lk_events(&q, -1, NULL);
+		if (e) return e;
+		struct mqinfo in;
+		memcpy(&in, q.d, sizeof in);
+		if (A(2)) {
+			int64_t *o = (int64_t *)A(2);
+			memset(o, 0, 64);
+			o[0] = nb ? 04000 : 0, o[1] = in.maxmsg, o[2] = in.msgsize, o[3] = in.cur;
+		}
+		if (nw) lx_files[A(0)].tty = LX_DEV_MQ + acc + 3 * !!(nw[0] & 04000);  // shortcut: not its dups'
+		return 0;
+	}
+	}
+	return -38;
+}
+
 // ---- syscalls ----
 long sys_events(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
+	if (nr >= 180 && nr <= 185) return sys_mq(nr, r);
 	switch (nr) {
 	case 20: {  // epoll_create1
 		if (A(0) & ~02000000ul) return -22;
 		int kq = kqueue();
 		if (kq < 0) return lx_err(errno);
-		lx_epoll_closed(kq);  // the number may still carry entries of an fd closed outside fd.c
 		return lx_fd_install(kq, 0, -1, (A(0) & 02000000) != 0, LX_DEV_EPOLL);
 	}
 	case 21: {  // epoll_ctl(epfd, op, fd, event)
@@ -1036,7 +1619,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (kq < 0 || h < 0) return -9;
 		if (lx_fd_tty((int)A(0)) != LX_DEV_EPOLL || A(0) == A(2) || A(1) < 1 || A(1) > 3) return -22;
 		if (A(1) != 2 && !A(3)) return -14;
-		return epoll_ctl_(kq, (int)A(1), h, (const struct l_epoll_event *)A(3));
+		return epoll_ctl_((int)A(0), (int)A(1), (int)A(2), (const struct l_epoll_event *)A(3));
 	}
 	case 22: case 441: {  // epoll_pwait(epfd, events, max, timeout ms, sigmask, size), epoll_pwait2 (timespec timeout)
 		int kq = lx_fd_host((int)A(0));
@@ -1050,7 +1633,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		}
 		const uint64_t *mask = (const uint64_t *)A(4);
 		long v = lx_sigmask_begin(mask, A(5));
-		if (!v) v = epoll_wait_(kq, (struct l_epoll_event *)A(1), (int)A(2), tp);
+		if (!v) v = epoll_wait_((int)A(0), (struct l_epoll_event *)A(1), (int)A(2), tp);
 		return lx_sigmask_end(mask, v);
 	}
 	case 19: {  // eventfd2(initval, flags): EFD_SEMAPHORE 1, EFD_NONBLOCK, EFD_CLOEXEC

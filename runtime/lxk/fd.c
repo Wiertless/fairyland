@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,12 +16,14 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 struct lx_vview *lx_vview(void) { struct lx_thread *t = lx_self(); return t ? t->vfork : NULL; }
 struct lx_file *lx_ftab(void) { struct lx_vview *v = lx_vview(); return v ? v->files : files_; }
 
+static _Atomic uint32_t next_ofd;
+
 void lx_fd_init(const int stdio[3], int tty_mask) {
 	for (int i = 0; i < LX_MAXFD; i++) files_[i] = (struct lx_file){.host = -1};
 	for (int i = 0; i < 3; i++) {
 		if (stdio[i] < 0) continue;
 		int h = fcntl(stdio[i], F_DUPFD_CLOEXEC, 3);
-		files_[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1};
+		files_[i] = (struct lx_file){.host = h, .tty = (tty_mask >> i) & 1, .ofd = ++next_ofd};
 	}
 }
 
@@ -28,10 +31,19 @@ int lx_fd_host(int g) { return g >= 0 && g < LX_MAXFD ? lx_files[g].host : -1; }
 int lx_fd_tty(int g) { return g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 ? lx_files[g].tty : 0; }
 int lx_fd_is_tty(int g) { int t = lx_fd_tty(g); return t > 0 && t < LX_DEV_DRM; }
 
+static int ofd_elsewhere(const struct lx_file *f) {
+	struct lx_file *t = lx_files;
+	for (int i = 0; i < LX_MAXFD; i++) if (&t[i] != f && t[i].host >= 0 && t[i].ofd == f->ofd) return 1;
+	return 0;
+}
+
 static void release(struct lx_file *f) {  // caller holds lock
 	if (f->aio && f >= files_ && f < files_ + LX_MAXFD) lx_aio_closing(f);
+	// (shortcut: a file also open in another process, by fork or SCM_RIGHTS, is reported at each one's close; a
+	// vfork child's closes are not)
+	if (f->host >= 0 && !f->tty && !lx_vview() && !ofd_elsewhere(f)) lx_inotify_closed(f->host);
 	if (f->dir) closedir(f->dir);  // owns a dup of host
-	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f->host); close(f->host); }
+	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f); close(f->host); }
 	*f = (struct lx_file){.host = -1};
 }
 
@@ -59,7 +71,7 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 	if (lx_files[g].host >= 0) lx_plk_closed(lx_files[g].host);
 	release(&lx_files[g]);
 	struct stat st;
-	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty,
+	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty, .ofd = ++next_ofd,
 	                               .anon = !fstat(h, &st) && S_ISREG(st.st_mode) && !st.st_nlink};
 	pthread_mutex_unlock(&lock);
 	return g;
@@ -78,9 +90,10 @@ long lx_fd_dup(int g, int min, int at, int cloexec) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
 	if (at == g) return g;
-	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz;  // the open file's, so the new fd's too
+	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz;
+	uint32_t ofd = lx_files[g].ofd;  // the open file's, so the new fd's too
 	long n = lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
-	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz;
+	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz, lx_files[n].ofd = ofd;
 	return n;
 }
 
@@ -101,7 +114,7 @@ void lx_fd_vfork_copy(struct lx_file *out) {
 	for (int i = 0; i < LX_MAXFD; i++)
 		out[i] = f[i].host < 0 ? (struct lx_file){.host = -1}
 		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty, .aio = f[i].aio,
-		                                     .anon = f[i].anon, .pipesz = f[i].pipesz};
+		                                     .anon = f[i].anon, .pipesz = f[i].pipesz, .ofd = f[i].ofd};
 	pthread_mutex_unlock(&lock);
 }
 

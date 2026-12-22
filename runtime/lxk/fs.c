@@ -270,6 +270,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	char hp[1200], hp2[1200];
 	int rc;
 	*handled = 1;
+	if (nr >= 63 && nr <= 66 && lx_fd_tty((int)A(0)) == LX_DEV_SEQPACKET) return lx_sock_rw(nr, r, H(0), LX_DEV_SEQPACKET);
 	switch (nr) {
 	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
 			return lx_counter_read(H(0), (void *)A(1), A(2));
@@ -277,7 +278,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
-		RET(read(H(0), (void *)A(1), A(2)));
+		for (;;) {
+			ssize_t k = read(H(0), (void *)A(1), A(2));
+			if (k >= 0) return k;
+			if (errno != ECONNRESET || !lx_dgram_reset(H(0))) return lx_err(errno);
+		}
 	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) return lx_comm_write(H(0), (const void *)A(1), A(2));
@@ -290,7 +295,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (e) return e;
 			RET(write(H(0), (const void *)A(1), n));
 		}
-		RET(write(H(0), (const void *)A(1), A(2)));
+		{
+			ssize_t w = write(H(0), (const void *)A(1), A(2));
+			if (w >= 0) return w;
+			if (errno == ENOBUFS || errno == ECONNRESET || errno == EDESTADDRREQ || errno == ENOTCONN) return lx_sock_rw(nr, r, H(0), 0);
+			return lx_err(errno);
+		}
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
 			long tot = 0;
@@ -370,7 +380,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
 		if (lx_write_limited((int)A(0))) return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), -1);
-		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
+		{
+			ssize_t w = writev(H(0), (const struct iovec *)A(1), (int)A(2));
+			if (w >= 0) return w;
+			if (errno == ENOBUFS || errno == ECONNRESET || errno == EDESTADDRREQ || errno == ENOTCONN) return lx_sock_rw(nr, r, H(0), 0);
+			return lx_err(errno);
+		}
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: {
 		size_t n = A(2);
@@ -813,8 +828,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
-		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON))
+		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_SEQPACKET || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON))
 			return lx_if_ioctl(fd, req, (void *)A(2));  // SIOC*IF*: any socket
+		if (ty == LX_DEV_SEQPACKET && req == 0x541b) { *(int *)A(2) = lx_seq_next(fd); return 0; }
 		if (ty >= LX_DEV_INPUT) {
 			if (req == 0x5421) {  // FIONBIO
 				int fl = fcntl(fd, F_GETFL);

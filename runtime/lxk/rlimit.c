@@ -1,6 +1,7 @@
 // Resource limits (getrlimit, setrlimit, prlimit64, /proc/PID/limits), per guest process: inherited over fork, vfork
 // and exec, and kept in the kernel server too, for other processes. Never the host's: they would hit lxk's own files.
-// Enforced where programs can tell: RLIMIT_NOFILE (fd.c, poll), RLIMIT_FSIZE (here), RLIMIT_SIGPENDING (signal.c).
+// Enforced where programs can tell: RLIMIT_NOFILE (fd.c, poll), RLIMIT_FSIZE (here), RLIMIT_SIGPENDING (signal.c),
+// RLIMIT_CPU (misc.c), RLIMIT_AS and DATA (mem.c).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +31,10 @@ void lx_rlimit_defaults(struct lx_rlim *l) {
 	l[13] = l[14] = (struct lx_rlim){0, 0};          // NICE, RTPRIO
 }
 
-void lx_rlimit_remote(int res, const struct lx_rlim *v) { table[res] = *v; }  // prlimit from another process
+void lx_rlimit_remote(int res, const struct lx_rlim *v) {
+	table[res] = *v;
+	if (!res) lx_cpu_limit();
+}  // prlimit from another process
 
 static long prlimit_(int pid, int res, const struct lx_rlim *nw, struct lx_rlim *old) {
 	if ((unsigned)res >= LX_RLIM_N) return -22;
@@ -48,6 +52,7 @@ static long prlimit_(int pid, int res, const struct lx_rlim *nw, struct lx_rlim 
 			if (v.max > was.max && lx_cred.u[1]) return -1;
 			*l = v;
 			lk_rlimit(lx_getpid(), res, &v, NULL);
+			if (!res) lx_cpu_limit();
 		}
 	} else {
 		long e = lk_rlimit(pid, res, nw ? &v : NULL, &was);

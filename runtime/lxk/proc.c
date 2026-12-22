@@ -95,12 +95,37 @@ static void gen_cpuinfo(FILE *f) {
 	fprintf(f, "Model\t\t: %s%s%s%s\n", brand, *machine ? " (" : "", machine, *machine ? ")" : "");
 }
 
+// prctl(PR_SET_VMA) names of anonymous memory. shortcut: 64 of them, a line shows the first that overlaps it, and a
+// fork child does not have them
+static struct { uint64_t start, end; char name[80]; } vmnames[64];
+static pthread_mutex_t vmname_lock = PTHREAD_MUTEX_INITIALIZER;
+void lx_vma_name(uint64_t addr, uint64_t len, const char *name) {
+	static unsigned next;
+	pthread_mutex_lock(&vmname_lock);
+	int at = -1;
+	for (int i = 0; i < 64; i++) {
+		if (vmnames[i].start < addr + len && vmnames[i].end > addr) vmnames[i].end = 0;
+		if (!vmnames[i].end && at < 0) at = i;
+	}
+	if (at < 0) at = (int)(next++ % 64);
+	vmnames[at].start = addr, vmnames[at].end = name ? addr + len : 0;
+	snprintf(vmnames[at].name, sizeof vmnames[at].name, "%s", name ? name : "");
+	pthread_mutex_unlock(&vmname_lock);
+}
+
 // /proc/self/maps and smaps from the vma records (dead code ranges are not shown). Dev/inode are 0: only the path is known.
 static void gen_maps(FILE *f, int smaps) {
 	for (int i = 0; i < lx_nvma; i++) {
 		const struct lx_vma *v = &lx_vmas[i];
 		if (v->kind == LX_VMA_DEAD) continue;
 		const char *pt = v->path ? v->path : "";
+		char anon[96];
+		for (int k = 0; !v->path && k < 64; k++)
+			if (vmnames[k].end > v->start && vmnames[k].start < v->end) {
+				snprintf(anon, sizeof anon, "[anon:%s]", vmnames[k].name);
+				pt = anon;
+				break;
+			}
 		fprintf(f, "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s%s\n", (unsigned long long)v->start, (unsigned long long)v->end,
 		        v->prot & 1 ? 'r' : '-', v->prot & 2 ? 'w' : '-', v->prot & 4 ? 'x' : '-', v->kind == LX_VMA_SHARED ? 's' : 'p',
 		        (unsigned long long)(v->off < 0 ? 0 : v->off), *pt ? "                          " : "", pt);

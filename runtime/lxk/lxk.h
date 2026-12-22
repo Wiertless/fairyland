@@ -35,6 +35,7 @@ struct lx_thread {
 	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return
 	void *host;                 // pthread_t
 	struct lx_thread *next;     // registry (thread.c)
+	struct lx_pt *pt;           // traced (ptrace.c), NULL: not
 	void *exit_jb;              // jmp_buf in thread_main (host stack) that thread exit returns to
 	uint64_t unmap_addr, unmap_len;  // munmap of the thread's own stack, deferred to its exit
 	void *vfork, *vfork_done;   // process.c: vfork child running on this thread (stack of saved parents)
@@ -48,6 +49,8 @@ struct lx_thread {
 		uint64_t affinity;      // 0: every CPU
 		int32_t policy, rtprio, ioprio;
 		uint32_t persona;
+		uint32_t prctl, securebits;  // misc.c: P_*
+		uint64_t slack, capdrop;
 	} sched;
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
@@ -199,6 +202,7 @@ const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
 int lx_vm_prot(uint64_t addr);  // guest PROT_* of the mapping at addr, -1 if none (takes the vm lock)
 uint64_t lx_vm_size(void);
+uint64_t lx_vm_data(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
 int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
@@ -218,6 +222,12 @@ void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
+#define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
+long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
+int lx_seq_next(int host);
+int lx_dgram_reset(int host);
+int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing
+short lx_poll_fix(int host, short events, short revents);  // events.c: poll() results as Linux gives them
 void lx_net_resolv_conf(void);
 int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
 // netlink.c
@@ -399,7 +409,8 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
 #define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
 void lx_passcred_closed(int host);  // net.c: drop its SO_PASSCRED flag
-void lx_epoll_closed(int host);  // fd.c: host fd is being closed
+struct lx_file;
+void lx_epoll_closed(const struct lx_file *f);  // fd.c: the fd is going
 // Linux credentials of this process (misc.c): uid/gid each real, effective, saved, fs. lxk itself keeps the app's
 // host identity; these are what the guest sees and checks (dbus's activation helper, privilege drops).
 #define LX_NGROUPS 256  // shortcut: Linux allows 65536
@@ -413,6 +424,7 @@ int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_EVENTFD 110
+#define LX_DEV_MQ 121  // .. 126: a message queue: + access mode (0-2) + 3 if O_NONBLOCK
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
@@ -422,6 +434,8 @@ struct lx_sfsave { int32_t fd, id; uint64_t mask; };
 int lx_signalfd_save(struct lx_sfsave *out, int max);  // fork, exec images: signalfds, by guest fd
 void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl);
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out);
+void lk_events_post(const struct lx_ipc *q);
+void lx_inotify_closed(int host);  // fd.c: the last descriptor of an open file goes
 long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out);
 void lx_input_sysfs(void);
 int lx_input_path(const char *g);
@@ -431,10 +445,41 @@ void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
+// ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).
+enum { LX_PT_STOP = 1, LX_PT_GET, LX_PT_RESUMED, LX_PT_DETACH, LX_PT_TRACEME, LX_PT_DOATTACH, LX_PT_KILL, LX_PT_INTERRUPT,
+       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_QUERY };
+#define LX_PT_SEIZED 1
+#define LX_PT_ATTACH 2  // stops with a SIGSTOP of its own
+// LX_PT_QUERY also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
+#define LX_PT_INTR 8
+#define LX_PT_FIRST 16
+long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts);  // LX_PT_GET -> the channel's fd
+long sys_ptrace(struct lx_regs *r);
+int lx_pt_enter(struct lx_thread *t, struct lx_regs *r);
+long lx_pt_leave(struct lx_thread *t, struct lx_regs *r, long v);
+int lx_pt_signal(struct lx_thread *t, int sig, struct lk_sinfo *si, void *regs, const void *v);
+void lx_pt_interrupted(struct lx_thread *t, void *regs, const void *v);
+int lx_pt_wants(const struct lx_thread *t);
+void lx_pt_group_stop(struct lx_thread *t, int sig, void *regs, const void *v);
+void lx_pt_on(int tid, int flags, uint32_t opts);
+void lx_pt_off(int tid);
+void lx_pt_interrupt(int tid);
+void lx_pt_send_detach(int channel);
+struct lx_pt *lx_pt_child(struct lx_thread *t, int child, int ev);  // ev: 1 fork, 2 vfork, 3 clone
+void lx_pt_forked(struct lx_thread *t, struct lx_regs *r, int ev, int child);
+void lx_pt_first_stop(struct lx_thread *t, struct lx_regs *r);
+void lx_pt_exec(struct lx_thread *t, uint64_t entry, uint64_t sp);
+int lx_pt_start(struct lx_thread *t);
+void lx_pt_thread_gone(struct lx_thread *t, int status);
+struct iovec;
+long lx_pt_vm(int write_, int pid, const struct iovec *l, uint64_t nl, const struct iovec *m, uint64_t nm);
+void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
+
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; };  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+                 int anon, pipesz, wrote; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
+  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -488,6 +533,7 @@ void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it
 void lx_nice_set(int v);
 void lx_itimer_reset(void);  // misc.c: disarm ITIMER_REAL and POSIX timers (reused host process)
+void lx_cpu_limit(void);     // misc.c: the calling process's RLIMIT_CPU is to be enforced
 void lx_timers_exec(void);   // misc.c: execve deletes POSIX timers (ITIMER_REAL stays)
 void lx_kick_thread(struct lx_thread *t);
 struct lx_thread *lx_find_first_unblocked(uint64_t sigbit);
@@ -574,6 +620,7 @@ void lx_proc_push(void);  // the last exec's info again (exec image: lx_load ran
 void lx_proc_set_comm(const char *name);
 const char *lx_proc_comm(void);
 void lx_proc_cwd_changed(void);
+void lx_vma_name(uint64_t addr, uint64_t len, const char *name);  // prctl(PR_SET_VMA), NULL: unnamed
 int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd/g links to
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384

@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -92,6 +92,8 @@ static char uts[2][65];         // host and domain name, the guest's own (under 
 static struct kproc init_proc;  // pid 1: not in procs[], so nothing that walks processes counts or signals it
 static int wkq = -1;            // kqueue of the status pipes
 static int nprocs, capprocs, next_pid = 100;
+static struct { int tid, pid; } tids[4096];  // thread ids handed out, newest last (ring)
+static unsigned ntids;
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
 
 static struct kproc *find(int pid) {
@@ -132,6 +134,7 @@ static void reap(struct kproc *p) {  // forget it (moves the last record into it
 static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 	pthread_mutex_lock(&sl);
 	int pid = next_pid++, cg_id = 0;
+	if (kind == 1) tids[ntids % 4096].tid = pid, tids[ntids % 4096].pid = ppid, ntids++;
 	if (kind != 1) {
 		if (nprocs == capprocs) {
 			capprocs = capprocs ? capprocs * 2 : 64;
@@ -182,6 +185,162 @@ static void notify(struct kproc *p, const struct kproc *child, int code, int sta
 }
 
 static int is_stop(int sig) { return sig >= 19 && sig <= 22; }
+
+// ---- ptrace: who traces whom, and what the tracer has to hear (under sl) ----
+struct tracee { int tid, pid, tracer, cmd, report; uint32_t opts; uint8_t seized, attach, stopped, exited, intr, first; };
+static struct tracee *pts;
+static int npts, cappts;
+
+static struct tracee *pt_find(int tid) {
+	for (int i = 0; i < npts; i++) if (pts[i].tid == tid) return &pts[i];
+	return NULL;
+}
+static void pt_remove(struct tracee *e) {
+	if (e->cmd >= 0) close(e->cmd);
+	*e = pts[--npts];
+}
+static struct tracee *pt_add(struct tracee n) {
+	if (npts == cappts) {
+		struct tracee *more = realloc(pts, sizeof *pts * (size_t)(cappts ? cappts * 2 : 8));
+		if (!more) return NULL;
+		pts = more, cappts = cappts ? cappts * 2 : 8;
+	}
+	pts[npts] = n;
+	return &pts[npts++];
+}
+
+// The tracer's SIGCHLD and wait (code: CLD_*)
+static void pt_tell(const struct tracee *e, int code, int status) {
+	struct kproc *p = find(e->tracer);
+	if (!p || p == &init_proc || p->zombie) return;
+	if (p->conn == -1) lx_child_event(e->tid, code, status, 17);
+	else if (p->conn >= 0) {
+		struct kmsg m = {.type = K_CHLD, .a = e->tid, .b = code, .c = status, .d = {17}};
+		ksend(p->conn, &m, -1);
+	}
+}
+// To the tracee's process: K_PTON, K_PTOFF, K_PTINTR
+static void pt_post(const struct kproc *p, int type, int tid, int flags, uint32_t opts) {
+	if (p->conn == -1) {
+		if (type == K_PTON) lx_pt_on(tid, flags, opts);
+		else if (type == K_PTOFF) lx_pt_off(tid);
+		else lx_pt_interrupt(tid);
+	} else if (p->conn >= 0) {
+		struct kmsg m = {.type = (uint32_t)type, .a = tid, .b = flags, .c = opts};
+		ksend(p->conn, &m, -1);
+	}
+}
+
+static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *si);
+
+static long srv_ptrace(int caller, int op, int tid, long arg, int fd_in, int *fd_out, uint32_t *opts) {
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller);
+	struct tracee *e = pt_find(tid);
+	int mine = e && e->tracer == caller && !e->exited;
+	long r = -3;
+	switch (op) {
+	case LX_PT_STOP:  // the tracee stopped (arg: its wait status); fd_in: the channel's other end
+		if (!e || e->exited || fd_in < 0) break;
+		if (e->cmd >= 0) close(e->cmd);
+		e->cmd = fcntl(fd_in, F_DUPFD_CLOEXEC, 3);
+		e->stopped = 1, e->report = (int)arg;
+		pt_tell(e, 4, (int)arg >> 8 & 0xff);  // CLD_TRAPPED
+		r = 0;
+		break;
+	case LX_PT_GET:
+		if (mine && e->stopped && e->cmd >= 0 && (*fd_out = fcntl(e->cmd, F_DUPFD_CLOEXEC, 3)) >= 0) r = 0;
+		break;
+	case LX_PT_RESUMED:
+		if (mine) { e->stopped = 0, e->report = 0; if (e->cmd >= 0) close(e->cmd); e->cmd = -1; r = 0; }
+		break;
+	case LX_PT_DETACH:
+		if (mine) pt_remove(e), r = 0;
+		break;
+	case LX_PT_TRACEME: case LX_PT_DOATTACH: {
+		int pid = tid;
+		struct kproc *p = find(tid);
+		for (unsigned i = ntids; !p && i-- > (ntids > 4096 ? ntids - 4096 : 0);)
+			if (tids[i % 4096].tid == tid) pid = tids[i % 4096].pid, p = find(pid);
+		if (!p || p->zombie || !c) break;
+		r = -1;
+		if (e) break;  // traced already
+		if (op == LX_PT_TRACEME) {
+			if (pt_add((struct tracee){.tid = tid, .pid = p->pid, .tracer = p->ppid, .cmd = -1})) r = 0;
+			break;
+		}
+		// Linux's rule (euid 0 stands for CAP_SYS_PTRACE): all of the target's ids are the caller's real ones
+		if (p == &init_proc || p == c || (c->u[1] && (c->u[0] != p->u[0] || c->u[0] != p->u[1] || c->u[0] != p->u[2] ||
+		    c->g[0] != p->g[0] || c->g[0] != p->g[1] || c->g[0] != p->g[2]))) break;
+		int flags = (int)arg & 3;
+		if (!pt_add((struct tracee){.tid = tid, .pid = pid, .tracer = caller, .cmd = -1, .opts = (uint32_t)(arg >> 8),
+		                            .seized = flags & LX_PT_SEIZED, .attach = p->conn == -2 && flags & LX_PT_ATTACH})) { r = -12; break; }
+		pt_post(p, K_PTON, tid, flags, (uint32_t)(arg >> 8));
+		r = 0;
+		break;
+	}
+	case LX_PT_KILL: case LX_PT_INTERRUPT: {
+		struct kproc *p = mine ? find(e->pid) : NULL;
+		if (!p) break;
+		if (op == LX_PT_KILL) deliver(p, K_SIGNAL, 9, NULL);
+		else if (!e->seized) { r = -5; break; }
+		else if (p->conn == -2) e->intr = 1;  // still starting: it asks (LX_PT_QUERY)
+		else pt_post(p, K_PTINTR, tid, 0, 0);
+		r = 0;
+		break;
+	}
+	case LX_PT_OPTIONS:
+		if (mine) e->opts = (uint32_t)arg, r = 0;
+		break;
+	case LX_PT_CHILD: {  // arg: child | event << 32
+		int child = (int)arg, ev = (int)(arg >> 32);
+		r = 0;
+		if (!e || e->exited || !(e->opts & (ev == 1 ? 2u : ev == 2 ? 4u : 8u))) break;
+		struct tracee n = {.tid = child, .pid = ev == 3 && !find(child) ? e->pid : child, .tracer = e->tracer, .cmd = -1,
+		                   .opts = e->opts, .seized = e->seized, .first = 1};
+		if (pt_add(n)) r = 4 | n.seized;
+		break;
+	}
+	case LX_PT_EXITED:  // a thread of a traced process ended (arg: wait status)
+		if (!e || e->exited) break;
+		e->exited = 1, e->stopped = 0, e->report = (int)arg;
+		pt_tell(e, (int)arg & 0x7f ? 2 : 1, (int)arg & 0x7f ? (int)arg & 0x7f : (int)arg >> 8);
+		r = 0;
+		break;
+	case LX_PT_QUERY:  // a process starting: is it traced?
+		r = 0;
+		if (e && !e->exited) {
+			r = 4 | (e->seized ? LX_PT_SEIZED : 0) | (e->attach ? LX_PT_ATTACH : 0) | (e->intr ? LX_PT_INTR : 0) |
+			    (e->first ? LX_PT_FIRST : 0);
+			*opts = e->opts;
+			e->attach = e->intr = e->first = 0;
+		}
+		break;
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+// Process p is dying with wait status ws (under sl): as a tracer it lets go, as a tracee its end is news for the
+// tracer too (before the parent's, when they differ)
+static void pt_died(const struct kproc *p, int ws) {
+	for (int i = 0; i < npts; i++) {
+		struct tracee *e = &pts[i];
+		if (e->tracer == p->pid) {
+			struct kproc *q = find(e->pid);
+			if (q && !q->zombie && !e->exited) {
+				if (e->opts & 0x100000) deliver(q, K_SIGNAL, 9, NULL);  // PTRACE_O_EXITKILL
+				else if (e->stopped && e->cmd >= 0) lx_pt_send_detach(e->cmd);
+				else pt_post(q, K_PTOFF, e->tid, 0, 0);
+			}
+			pt_remove(e), i--;
+		} else if (e->pid == p->pid && !e->exited) {
+			if (e->tid == p->pid && e->tracer == p->ppid) { pt_remove(e), i--; continue; }  // the ordinary wait tells
+			e->exited = 1, e->stopped = 0, e->report = ws;
+			pt_tell(e, ws & 0x7f ? 2 : 1, ws & 0x7f ? ws & 0x7f : ws >> 8);
+		}
+	}
+}
 
 // si: the signal's siginfo, NULL: the kernel's own (tty, job control)
 static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *si) {  // caller holds sl
@@ -321,6 +480,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 	if (cpu) memcpy(p->cpu, cpu, sizeof p->cpu);
 	p->hpid = 0;
 	p->nq = 0;
+	pt_died(p, ws);
 	for (int i = 0; i < 4; i++) { free(p->str[i]); p->str[i] = NULL; p->len[i] = 0; }
 	if (p->pidfd[1] > 0) { close(p->pidfd[1]); p->pidfd[1] = -1; }
 	conn_release(old);
@@ -352,6 +512,8 @@ static void srv_forget(int pid) {  // a process that never ran (failed fork): no
 	int cg_id = -1;
 	if (p && p != &init_proc) {
 		int conn = p->conn;
+		struct tracee *e = pt_find(pid);
+		if (e) pt_remove(e);
 		if (!p->zombie) { cg_id = p->cg_id; lx_sysv_exit(pid), lx_plk_exit(pid); }  // fork counted its attachments
 		reap(p);
 		conn_release(conn);
@@ -423,6 +585,19 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 	struct kproc *c = find(caller);
 	int pg = pid < -1 ? -pid : pid == 0 && c ? c->pgid : 0;
 	long r = -10;
+	int traced = 0;
+	for (int i = 0; i < npts; i++) {  // tracees first: their stops and, when the parent is someone else, their end
+		struct tracee *e = &pts[i];
+		struct kproc *p = pg ? find(e->pid) : NULL;
+		if (e->tracer != caller || (pid > 0 && e->tid != pid) || (pg && (!p || p->pgid != pg))) continue;
+		traced = 1;
+		if (!e->report || (e->exited && !(options & 4))) continue;
+		r = e->tid;
+		*w = (struct lk_wstat){.ws = e->report};
+		if (!(options & 0x1000000)) { e->report = 0; if (e->exited) pt_remove(e); }
+		pthread_mutex_unlock(&sl);
+		return r;
+	}
 	for (int i = 0; i < nprocs; i++) {
 		struct kproc *p = &procs[i];
 		if (p->ppid != caller || (pid > 0 && p->pid != pid) || (pg && p->pgid != pg)) continue;
@@ -445,6 +620,7 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 		}
 		r = 0;
 	}
+	if (r == -10 && traced) r = 0;
 	pthread_mutex_unlock(&sl);
 	return r;
 }
@@ -753,6 +929,14 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		pthread_mutex_unlock(&sl);
 		return 0;
 	}
+	case K_PTRACE: {  // a: op, b: tid, d: arg; back in d: the options (LX_PT_QUERY)
+		long arg;
+		uint32_t opts = 0;
+		memcpy(&arg, m->d, sizeof arg);
+		long r = srv_ptrace(caller, (int)m->a, (int)m->b, arg, fd_in, fd_out, &opts);
+		memcpy(m->d, &opts, sizeof opts);
+		return r;
+	}
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
 	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
 	case K_RLIMITS: {
@@ -909,6 +1093,7 @@ void lx_kernel_server_init(void) {
 	memset(uts, 0, sizeof uts);
 	strcpy(uts[0], "fairyland");
 	strcpy(uts[1], "(none)");
+	while (npts) pt_remove(&pts[0]);
 	for (int i = 0; i < nprocs; i++) { if (!procs[i].zombie) lx_sysv_exit(procs[i].pid), lx_plk_exit(procs[i].pid); kfree(&procs[i]); }
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	kfree(&init_proc);
@@ -967,6 +1152,9 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			if (m.b == lx_pid) lx_rlimit_remote((int)m.a, &v);
 			continue;
 		}
+		if (m.type == K_PTON) { lx_pt_on((int)m.a, (int)m.b, (uint32_t)m.c); continue; }
+		if (m.type == K_PTOFF) { lx_pt_off((int)m.a); continue; }
+		if (m.type == K_PTINTR) { lx_pt_interrupt((int)m.a); continue; }
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c, m.d[0]); continue; }
 		if (m.type == K_PPID) {
 			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
@@ -1122,6 +1310,16 @@ long lk_rlimits(int pid, struct lx_rlim *out) {
 	if (!r) memcpy(out, m.d, LX_RLIM_N * sizeof *out);
 	return r;
 }
+long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts) {
+	struct kmsg m = {.type = K_PTRACE, .a = op, .b = tid};
+	memcpy(m.d, &arg, sizeof arg);
+	int fd = -1;
+	long r = request_fd(&m, fd_in, &fd);
+	if (opts) memcpy(opts, m.d, sizeof *opts);
+	if (op == LX_PT_GET && !r) return fd >= 0 ? fd : -3;
+	if (fd >= 0) close(fd);
+	return r;
+}
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }
 long lk_ttycheck(int id, int op, int shielded) {
@@ -1189,6 +1387,12 @@ static long call_ipc(int type, struct lx_ipc *q, int fd_in, int *fd_out) {
 long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SYSV, q, fd_in, fd_out); }
 long lk_plk(struct lx_ipc *q, int fd_in) { return call_ipc(K_PLK, q, fd_in, NULL); }
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_EVENTS, q, fd_in, fd_out); }
+void lk_events_post(const struct lx_ipc *q) {  // no reply wanted (the reader thread drops it)
+	struct kmsg m = {.type = K_EVENTS, .c = lx_getpid()};
+	memcpy(m.d, q, sizeof *q);
+	if (is_server) lx_events_server((struct lx_ipc *)m.d, -1, NULL);
+	else if (kfd >= 0) ksend(kfd, &m, -1);
+}
 
 long lk_uevent(int route, int *fd_out) { struct kmsg m = {.type = K_UEVENT, .a = route}; return request(&m, fd_out); }
 void lk_nl_kick(void) { struct kmsg m = {.type = K_NLKICK}; request(&m, NULL); }

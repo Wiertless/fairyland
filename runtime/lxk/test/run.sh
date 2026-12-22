@@ -41,11 +41,15 @@ t '^sigrace ok$'           /opt/lxtest/sigrace
 t '^extra ok$'           /opt/lxtest/extra
 t '^extra2 ok$'          /opt/lxtest/extra2
 t '^net ok$'               /opt/lxtest/net
+t '^seqpacket ok$'         /opt/lxtest/seqpacket
+t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^events ok$'            /opt/lxtest/events
+t '^epoll2 ok$'            /opt/lxtest/epoll2
 t '^inotify ok$'           /opt/lxtest/inotify
+t '^inotify2 ok$'          /opt/lxtest/inotify2
 t '^spalign ok$'           /opt/lxtest/spalign
 t '^redzone ok$'           /opt/lxtest/redzone
 t '^oldstub ok$'           /opt/lxtest/oldstub
@@ -96,10 +100,14 @@ t '^forkmem ok$'     /opt/lxtest/forkmem
 t '^timers ok$'      /opt/lxtest/timers
 t '^restart ok$'     /opt/lxtest/restart
 t '^cputime ok$'     /opt/lxtest/cputime
+t '^cputimers ok$'   /opt/lxtest/cputimers
 t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
+t '^prctl ok$'       /opt/lxtest/prctl
+t '^ptrace ok$'      /opt/lxtest/ptrace
+t '^mqueue ok$'      /opt/lxtest/mqueue
 t '^perms ok$'       /opt/lxtest/perms
 # owners and set-id bits of the image survive the import
 t '^0 42 640 0 0 1777$' /bin/sh -c 'echo $(stat -c "%u %g %a" /etc/shadow /tmp)'

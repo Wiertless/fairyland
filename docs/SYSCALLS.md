@@ -15,7 +15,6 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 41, 472 | pivot_root, fchroot | ENOSYS | container runtimes | low |
 | 60, 443 | quotactl, quotactl_fd | ENOSYS | quota tools | low |
 | 128 | restart_syscall | ENOSYS (lxk restarts calls itself) | never called by programs | none |
-| 180-185 | mq_* (POSIX message queues) | ENOSYS | a few daemons, LTP; musl `mq_open` | low |
 | 217-219 | add_key, request_key, keyctl | ENOSYS | systemd, Kerberos, cryptsetup (fall back) | none |
 | 234 | remap_file_pages | ENOSYS | obsolete | none |
 | 235-239, 450 | NUMA memory policy | ENOSYS | numactl, databases, Chromium (fall back) | none |
@@ -41,9 +40,9 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 |---|---|---|---|---|
 | 0-4 | io_setup and the other AIO calls | ENOSYS | PostgreSQL/MariaDB optionally, nginx `aio` | low |
 | 97, 268, 220/435 with CLONE_NEW* | unshare, setns, namespace flags | EPERM, as an unprivileged process on Linux (not EINVAL as a kernel without namespaces: bubblewrap and glycin rely on EPERM to fall back) | sandboxes, containers | none |
-| 117, 438 | ptrace, pidfd_getfd | EPERM, as without ptrace rights | strace, gdb | mid (debugging only; needs a design) |
-| 270, 271 | process_vm_readv/writev | own process only; others EPERM | crash handlers, debuggers | low |
-| 89, 104-106, 116, 142, 224, 225, 273, 294 | acct, kexec, modules, syslog, reboot, swap, finit_module, kexec_file | EPERM | admin tools, `dmesg` | low (`dmesg` prints an error) |
+| 438 | pidfd_getfd | EPERM, as without ptrace rights | a few debuggers | low |
+| 270, 271 | process_vm_readv/writev | own process and stopped tracees; others EPERM | crash handlers, debuggers | low |
+| 89, 104-106, 142, 224, 225, 273, 294 | acct, kexec, modules, reboot, swap, finit_module, kexec_file | EPERM | admin tools | low |
 | 112, 170, 171, 266 | clock_settime, settimeofday, adjtimex, clock_adjtime | setting EPERM, reading works | NTP daemons | none |
 | 91 | capset | EPERM; capget reports none | capsh, daemons dropping capabilities | low |
 | 283, 293 | membarrier, rseq | ENOSYS | liburcu, .NET, jemalloc, glibc (fall back) | low |
@@ -53,9 +52,9 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 
 | Nr | Name | What lxk does | Used by | Priority |
 |---|---|---|---|---|
-| 19-22 | eventfd, epoll | registration ends when the registered fd closes, though a dup is open | event loops | low |
+| 19-22 | eventfd, epoll | a registration ends once this process closed the file (a fork child holding it does not keep it); EPOLLEXCLUSIVE wakes all waiters | event loops | low |
 | 25 | fcntl | record and OFD locks do not see each other; F_SETLEASE and F_NOTIFY are EINVAL; F_ADD_SEALS sees only the caller's mappings; F_SETPIPE_SZ is told, not set, and stops at 64 KiB | databases, Samba (leases), Wayland | low |
-| 26-28 | inotify | IN_DONT_FOLLOW and IN_EXCL_UNLINK ignored; IN_CLOSE_WRITE with every IN_MODIFY; no IN_Q_OVERFLOW; 256 watched children; path not followed after IN_MOVE_SELF | file managers, GLib, editors | mid |
+| 26-28 | inotify | no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE; IN_CLOSE_WRITE at each process's last close of an inherited file; the queue holds what 512 KiB do, not 16384 events; 8192 watches, 4096 watched files (beyond: modifications show at their close) | file managers, GLib, editors | low |
 | 29 | ioctl | the tty, socket, fd and DRM/evdev ones; others ENOTTY | various | low |
 | 33 | mknodat | FIFOs and files; device nodes EPERM | apk scripts | low |
 | 40 | mount | the kinds in `mount.c`; no real filesystems | init scripts, elogind | mid |
@@ -63,18 +62,18 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 50-55 | chmod, chown | owners and set-id bits kept in an attribute | everything | (other work) |
 | 76, 77 | splice, tee | splice copies; tee EINVAL | coreutils, a few servers | low |
 | 98 | futex | PI operations EOPNOTSUPP; REQUEUE of shared waiters wakes them | musl PI mutexes, PipeWire | low |
-| 102, 103 | getitimer, setitimer | ITIMER_VIRTUAL and PROF never fire | profilers (`gprof`, Go's pprof) | mid |
-| 107-111 | POSIX timers | CPU-time clocks refused; CLOCK_REALTIME ones ignore wall-clock jumps; 32 per process | runtimes, profilers | low |
+| 102, 103, 107-111 | itimers, POSIX timers | CPU-time timers are polled (1-100 ms) and signal the process, not the thread that ran; no timer on another process's CPU clock | profilers | low |
 | 118-127, 274, 275 | scheduler | policies, priorities and affinity kept and told back, the host schedules; other processes' cannot be changed | taskset, chrt, PipeWire, pulseaudio | low |
 | 129-138, 240 | signals | RLIMIT_SIGPENDING counted per process, not per user; a queued signal to another process that does not fit is dropped (Linux: EAGAIN); tgkill of another process's thread other than the first fails | runtimes | low |
 | 140, 141 | setpriority, getpriority | the caller only | renice | low |
 | 143-159 | credentials, process groups | per process; file access stays the app's | daemons | (other work) |
 | 161, 162 | sethostname, setdomainname | the guest's own names | hostname | none |
-| 163, 164, 261 | resource limits | kept per process; only NOFILE, FSIZE and SIGPENDING are enforced (not CPU, AS, DATA, STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low (AS/CPU: mid for test suites) |
-| 165 | getrusage | a thread's time all as user time | time, make | low |
-| 167 | prctl | name, dumpable, no_new_privs, keepcaps, pdeathsig, subreaper, capability bounding set; others EINVAL | daemons, Chromium | mid |
-| 179 | sysinfo | uptime and memory; load and process count 0 | uptime, monitors | low |
-| 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); SOCK_SEQPACKET is a stream; only SCM_RIGHTS and SCM_CREDENTIALS control messages; no autobind; some options accepted without effect | Chromium IPC, D-Bus, ping | mid (seqpacket, IP_PKTINFO) |
+| 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS and DATA are enforced (not STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
+| 165 | getrusage | children have no ru_maxrss | time, make | low |
+| 167 | prctl | the ones a kernel on arm64 without seccomp has; dumpable, securebits and the capability bounding set change nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
+| 116 | syslog | a fixed boot log | dmesg, klogd | low |
+| 180-185 | mq_* | no SIGEV_THREAD notification, no /dev/mqueue, poll always says writable | a few daemons, LTP | low |
+| 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |
 | 214 | brk | never grows; allocators use mmap | musl mallocng | none |
 | 222-233, 284 | memory | no anonymous PROT_EXEC (JIT mode aside); mlock and most madvise are no-ops; mincore says all resident | JITs, databases | (design) |
 | 220, 435 | clone, clone3 | threads, fork, vfork; no CLONE_VM without CLONE_THREAD or CLONE_VFORK; CLONE_INTO_CGROUP and newer flags EINVAL | libc | low |
@@ -82,6 +81,15 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 436 | close_range | CLOSE_RANGE_UNSHARE ignored | libc | none |
 | 437 | openat2 | RESOLVE_* checked before opening, not atomically | systemd, container tools | low |
 | 439 | faccessat2 | root's view (any x bit); AT_EMPTY_PATH does not check X | shells | (other work) |
+
+## ptrace
+
+Enough for `strace -f`: TRACEME, ATTACH, SEIZE, DETACH, CONT, SYSCALL, INTERRUPT, LISTEN, KILL, syscall, signal,
+group and event stops (FORK, VFORK, CLONE, EXEC, EXIT), GET_SYSCALL_INFO, GETREGSET/SETREGSET (NT_PRSTATUS,
+NT_PRFPREG, NT_ARM_SYSTEM_CALL, NT_ARM_TLS), PEEK/POKEDATA, process_vm_readv/writev. **No breakpoints or single
+steps** (gdb): iOS code pages are never writable, so POKETEXT into code and PTRACE_SINGLESTEP are EIO, as on a kernel
+without them. Also not: registers changed at a signal-delivery stop (only a handler's frame sees them), following an
+exec made by a thread other than the main one, seccomp stops, TracerPid in /proc.
 
 ## Extended attributes, async I/O signals
 
