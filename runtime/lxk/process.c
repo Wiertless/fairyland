@@ -39,8 +39,9 @@ struct img_hdr {
 	struct lx_cred cred;
 	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
-	int32_t strace, timing;
-	uint64_t t_fork, t_image;  // lx_now
+	int32_t strace, tries;      // tries: processes that had no room for this fork's arena (lxk_image_place)
+	int32_t timing, pad2_;
+	uint64_t t_fork, t_image;   // lx_now
 	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
 	int32_t naio, pad4_;
 	struct lx_aiosave aio[LX_NAIOSAVE];
@@ -545,6 +546,21 @@ out:
 int lxk_image_is_exec(int img) {
 	struct img_hdr h;
 	return !read_all(img, &h, sizeof h, 0) && h.magic == MAGIC && h.exec;
+}
+
+// For a new process (iOS): can it take this image? Reserves the arena a fork needs. 0: something of the host's is in
+// the way here, another process has another layout. After some tries 1, so that the fork fails instead of going round.
+int lxk_image_place(int img) {
+	struct img_hdr *h = malloc(sizeof *h);
+	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); return 1; }  // the restore reports it
+	int ok = h->exec || !lx_vm_init(h->arena_lo, h->arena_hi - h->arena_lo);
+	if (!ok) {
+		LOG("[lxk] arena %#llx not available here (try %d)", (unsigned long long)h->arena_lo, h->tries + 1);
+		ok = ++h->tries >= 8;
+		write_all(img, &h->tries, sizeof h->tries, offsetof(struct img_hdr, tries));
+	}
+	free(h);
+	return ok;
 }
 
 int lxk_image_fits(int img) {
