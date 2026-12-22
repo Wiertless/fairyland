@@ -34,6 +34,7 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		uint64_t off = r->x[5];
 		int fixed = (fl & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE)) != 0;
 		if (!(fl & 3) || !len) return -22;  // needs SHARED, PRIVATE or SHARED_VALIDATE; MAP_NORESERVE/GROWSDOWN/STACK/POPULATE etc. are accepted and ignored
+		if ((fl & 3) == 3 && fl & ~0xfc17f933l) return -95;  // SHARED_VALIDATE: no flags we do not know (MAP_SYNC)
 		if (!(fl & L_MAP_ANON) && (off & (PG - 1))) return -22;
 		if (fixed && (addr & (PG - 1))) return -22;
 		if ((fl & L_MAP_FIXED_NOREPLACE) && !(fl & L_MAP_FIXED) && lx_vm_overlaps(addr, addr + ((len + PG - 1) & ~(PG - 1))))
@@ -101,7 +102,8 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if (addr + len < addr || addr + len > -PG) return -12;
 		if (lx_jit_owns(addr, len)) return 0;
 		if (!lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1))) return -12;
-		// FREE, WILLNEED, HUGEPAGE, COLD, ...: no-ops (FREE may keep the contents)
+		if (adv == 8 || adv == 9 || adv == 18 || adv == 19) return lx_vm_advise(addr, len, adv);
+		// WILLNEED, HUGEPAGE, COLD, ...: no-ops
 		return adv == 4 ? lx_vm_dontneed(addr, len) : 0;
 	}
 	case 227: {  // msync(addr, len, flags): MS_ASYNC 1, MS_INVALIDATE 2, MS_SYNC 4

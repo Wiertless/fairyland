@@ -462,6 +462,22 @@ static long remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_
 	return (long)dst;
 }
 
+// Records across the edges of [addr, e) are cut there. Caller holds lock.
+static void split(uint64_t addr, uint64_t e) {
+	for (int i = 0; i < lx_nvma; i++) {
+		struct lx_vma v = lx_vmas[i];
+		if (v.end <= addr || v.start >= e || (v.start >= addr && v.end <= e)) continue;
+		uint64_t cut = v.start < addr ? addr : e;
+		struct lx_vma hi = v;
+		hi.start = cut;
+		hi.off += (int64_t)(cut - v.start);
+		hi.fd = v.fd >= 0 ? fcntl(v.fd, F_DUPFD_CLOEXEC, 3) : -1;
+		hi.path = v.path ? strdup(v.path) : NULL;
+		lx_vmas[i].end = cut;
+		if (insert(&hi)) break;
+	}
+}
+
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	if (addr & (PG - 1)) return -22;
 	if (!len) return 0;
@@ -476,19 +492,7 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	for (int i = 0; i < lx_nvma && (prot & PROT_EXEC); i++)
 		if (lx_vmas[i].start < e && lx_vmas[i].end > addr && lx_vmas[i].kind != LX_VMA_EXEC) { pthread_mutex_unlock(&lock); return -13; }
 	if (mprotect((void *)addr, e - addr, prot)) { int er = errno; pthread_mutex_unlock(&lock); return lx_err(er); }
-	// split records at the edges, then set prot inside
-	for (int i = 0; i < lx_nvma; i++) {
-		struct lx_vma v = lx_vmas[i];
-		if (v.end <= addr || v.start >= e || (v.start >= addr && v.end <= e)) continue;
-		uint64_t cut = v.start < addr ? addr : e;
-		struct lx_vma hi = v;
-		hi.start = cut;
-		hi.off += (int64_t)(cut - v.start);
-		hi.fd = v.fd >= 0 ? fcntl(v.fd, F_DUPFD_CLOEXEC, 3) : -1;
-		hi.path = v.path ? strdup(v.path) : NULL;
-		lx_vmas[i].end = cut;
-		if (insert(&hi)) break;
-	}
+	split(addr, e);
 	for (int i = 0; i < lx_nvma; i++)
 		if (lx_vmas[i].start >= addr && lx_vmas[i].end <= e) lx_vmas[i].prot = prot;
 	note('p', addr, e - addr, prot, 0);
@@ -538,6 +542,27 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len) {
 	note('d', addr, end - addr, 0, 0);
 	pthread_mutex_unlock(&lock);
 	return 0;
+}
+
+// FREE 8: nothing to do. REMOVE 9: a hole in shared memory, which reads as zero. WIPEONFORK 18, KEEPONFORK 19: a fork's
+// child finds the memory zeroed (random generators keep their state in such: a copy would give out the same numbers)
+long lx_vm_advise(uint64_t addr, uint64_t len, int adv) {
+	uint64_t e = ROUND(addr + len);
+	long r = 0;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < lx_nvma && !r; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if (v->start >= e || v->end <= addr) continue;
+		if (adv == 9 ? v->kind != LX_VMA_SHARED : adv != 19 && (v->kind != LX_VMA_ANON || !v->sparse)) r = -22;
+		else if (adv == 9 && !(v->prot & PROT_WRITE)) r = -13;
+	}
+	if (!r && adv >= 18) {
+		split(addr, e);
+		for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].start >= addr && lx_vmas[i].end <= e) lx_vmas[i].wipe = adv == 18;
+	}
+	pthread_mutex_unlock(&lock);
+	if (!r && adv == 9) memset((void *)addr, 0, e - addr);
+	return r;
 }
 
 const struct lx_vma *lx_vm_find(uint64_t addr) {

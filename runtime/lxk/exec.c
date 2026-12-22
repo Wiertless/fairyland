@@ -107,6 +107,12 @@ int lx_exec_stat(const char *hp) {
 // inaccessible: name is a /dev/fd/N that will be gone (a close-on-exec fd).
 static int prepare(char **file, const char *name, char ***av, int inaccessible) {
 	char hp[1200];
+	if (!**av) {  // as Linux: argv[0] is "" then, never missing
+		char **v = dupvec((char *[]){"", NULL});
+		if (!v) return -12;
+		free(*av);
+		*av = v;
+	}
 	for (int depth = 0;; depth++) {
 		if (depth > 5) return -40;  // ELOOP
 		int e = exec_path(file, hp, sizeof hp);

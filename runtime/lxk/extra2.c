@@ -40,6 +40,11 @@ int lx_pidfd_pid(int g) {
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
 	int h = lx_fd_host(g);
+	char p[64];
+	if (h >= 0 && lx_fd_tty(g) == LX_DEV_PROCDIR && !lx_proc_dirpath(h, p, sizeof p)) {  // an open /proc/PID will do
+		int pid = 0, n = 0;
+		return sscanf(p, "/proc/%d%n", &pid, &n) == 1 && !p[n] ? pid : -9;
+	}
 	if (h < 0 || getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec != LX_PIDFD_MAGIC || tv.tv_sec <= 0) return -9;
 	return (int)tv.tv_sec;
 }

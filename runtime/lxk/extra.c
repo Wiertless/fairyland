@@ -121,6 +121,8 @@ static long sys_sched(long nr, struct lx_regs *r) {
 	struct lx_thread *t = sched_target(pid);
 	if (!t && lk_getpgid(pid) < 0) return -3;  // another process: set has no effect, get shows the defaults
 	struct lx_sched s = t ? t->sched : (struct lx_sched){0};
+	if (!t && nr != 120 && nr != 121 && nr != 123 && nr != 127 && nr != 275 && !lx_capable(CAP_SYS_NICE) &&
+	    lk_getcred(pid) >> 32 != lx_cred.u[1]) return -1;  // to set it: one's own
 	switch (nr) {
 	case 122: {  // setaffinity(pid, len, mask)
 		uint64_t m = 0;
@@ -151,8 +153,11 @@ static long sys_sched(long nr, struct lx_regs *r) {
 		return 0;
 	}
 	case 274: {  // setattr(pid, attr, flags): {u32 size, policy; u64 flags; s32 nice; u32 priority; ...}
-		const uint32_t *at = (const uint32_t *)A(1);
-		if (!at || A(2) || (at[0] && at[0] < 48)) return -22;
+		uint32_t *at = (uint32_t *)A(1);
+		if (!at || A(2)) return -22;
+		int big = (at[0] && at[0] < 48) || at[0] > 4096;
+		for (uint32_t i = 14; !big && i < at[0] / 4; i++) big = at[i] != 0;  // fields we do not know
+		if (big) { at[0] = 56; return -7; }  // E2BIG
 		long e = set_policy(t, (int)at[1], (int)at[5]);
 		if (!e && t && (at[1] == 0 || at[1] == 3)) e = lk_nice(0, lx_getpid(), 1, (int)at[4] < -20 ? -20 : (int)at[4] > 19 ? 19 : (int)at[4]);
 		return e;

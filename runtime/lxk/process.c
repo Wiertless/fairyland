@@ -46,7 +46,7 @@ struct img_hdr {
 	int32_t nsfd, pad3_;
 	struct lx_sfsave sfd[64];   // signalfds: the new process makes its own
 };
-struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, nowrite; };  // slot: in fds
+struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, nowrite, wipe; };  // slot: in fds
 
 static int write_all(int fd, const void *p, size_t n, off_t off) {
 	const uint8_t *b = p;
@@ -297,13 +297,13 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 		const struct lx_vma *m = &lx_vmas[i];
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
 		                        .prot = m->prot, .kind = m->kind, .slot = v[i].slot, .shm = m->shm,
-		                        .nowrite = m->nowrite};
+		                        .nowrite = m->nowrite, .wipe = m->wipe};
 		if (m->path) {
 			v[i].pathlen = (int32_t)strlen(m->path) + 1;
 			e = write_all(img, m->path, (size_t)v[i].pathlen, (off_t)off);
 			off += (uint64_t)v[i].pathlen;
 		}
-		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ)) {
+		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ) && !m->wipe) {
 			v[i].data = data;
 			e = e || write_mem(img, m, data);
 			data += m->end - m->start;
@@ -656,7 +656,11 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			if (v[i].data) a = lx_vm_map(v[i].start, len, v[i].prot, 0, img, (int64_t)v[i].data, 1, LX_VMA_ANON, NULL);
 			else a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
 			if (a < 0) e = -1;
-			else if (v[i].data) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sparse = LX_SPARSE_IMG;
+			else {
+				struct lx_vma *m = (struct lx_vma *)lx_vm_find((uint64_t)a);
+				if (v[i].data) m->sparse = LX_SPARSE_IMG;
+				m->wipe = v[i].wipe;
+			}
 		}
 	}
 	for (int i = 0; i < h->nvma; i++) {  // the records hold their own dups

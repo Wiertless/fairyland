@@ -168,9 +168,9 @@ void lx_exec_take(struct lx_thread *t);        // main thread: carry out another
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse, shm, nowrite; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse, shm, nowrite, wipe; };
 // fd: shared memory's file (every LX_VMA_SHARED record has its own). shm: System V segment id + 1, 0 = none
-// nowrite: a SHM_RDONLY attach, which mprotect may not make writable
+// nowrite: a SHM_RDONLY attach, which mprotect may not make writable. wipe: MADV_WIPEONFORK
 // ino: the wrapper's inode (EXEC, and DEAD with a path: former code still mapped, see vm.c adopt)
 // sparse: what a page fork does not copy reads as. 0: unknown (fork copies every page); LX_SPARSE_ZERO: anonymous
 // memory, a page never touched is zero; LX_SPARSE_IMG: private mapping of this process's fork image (lx_img_fd), a
@@ -186,6 +186,7 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 long lx_vm_unmap(uint64_t addr, uint64_t len);
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
 long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on private anonymous memory
+long lx_vm_advise(uint64_t addr, uint64_t len, int adv);  // madvise FREE, REMOVE, WIPEONFORK, KEEPONFORK
 int lx_vm_covered(uint64_t s, uint64_t e);   // [s,e) entirely mapped
 int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too) in [s,e), or outside the arena
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);

@@ -24,7 +24,8 @@
 
 struct attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t rt, dl, period; };
 
-int main(void) {
+int main(int argc, char **argv) {
+	if (argc == 1 && argv[0] && !argv[0][0]) return 77;
 	alarm(30);
 	// faccessat2
 	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
@@ -158,6 +159,29 @@ int main(void) {
 	unsigned char in[4], *mem = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	mem[pg] = 1;
 	CHECK(!mincore(mem, 4 * pg, in) && !(in[0] & 1) && in[1] & 1 && !(in[2] & 1) && !(in[3] & 1));
+	// memory a fork's child finds zeroed, and its child too
+	memset(mem, 1, 4 * pg);
+	CHECK(!madvise(mem + pg, pg, MADV_WIPEONFORK) && !madvise(mem + 2 * pg, 2 * pg, MADV_WIPEONFORK) && !madvise(mem + 3 * pg, pg, MADV_KEEPONFORK));
+	int ws = 0;
+	if (!(kid = fork())) {
+		int bad = mem[0] != 1 || mem[pg] || mem[2 * pg] || mem[3 * pg] != 1;
+		mem[pg] = 1;
+		if (!fork()) _exit(mem[0] != 1 || mem[pg] || mem[3 * pg] != 1);
+		wait(&ws);
+		_exit(bad || ws);
+	}
+	waitpid(kid, &ws, 0);
+	CHECK(!ws && mem[pg] == 1);
+	char *shm = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	CHECK(madvise(shm, pg, MADV_WIPEONFORK) == -1 && errno == EINVAL && madvise(shm, pg, MADV_FREE) == -1 && errno == EINVAL);
+	shm[5] = 1;
+	CHECK(!madvise(shm, pg, MADV_REMOVE) && !shm[5] && madvise(mem, pg, MADV_REMOVE) == -1 && errno == EINVAL);
+	CHECK(mmap(NULL, pg, PROT_READ, MAP_SHARED_VALIDATE | MAP_ANONYMOUS | 1 << 10, -1, 0) == MAP_FAILED);
+	// an exec without arguments has an empty argv[0]
+	char *noarg[] = {NULL};
+	if (!(kid = fork())) { execve("/proc/self/exe", noarg, noarg); _exit(9); }
+	waitpid(kid, &ws, 0);
+	CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 77);
 	unlink("/tmp/sc"); unlink("/tmp/sc-ln");
 	puts("syscalls ok");
 	return 0;
