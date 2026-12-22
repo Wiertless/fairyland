@@ -46,7 +46,7 @@ int main(void) {
 		memcpy(CMSG_DATA(c), fds, sizeof fds);
 		CHECK(sendmsg(sv[1], &sm, 0) == 1);
 		char rc[CMSG_SPACE(sizeof fds) + 64] = {0};
-		size_t want = round == 0 ? CMSG_SPACE(sizeof(int)) : round == 1 ? 1 : sizeof rc;
+		size_t want = round == 0 ? CMSG_LEN(sizeof(int)) : round == 1 ? 1 : sizeof rc;
 		char y = 0;
 		struct iovec ri = {&y, 1};
 		struct msghdr rm = {.msg_iov = &ri, .msg_iovlen = 1, .msg_control = rc, .msg_controllen = want};
