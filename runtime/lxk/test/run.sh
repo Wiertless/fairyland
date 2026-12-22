@@ -26,6 +26,7 @@ t '^f$'                    /bin/ls /tmp/x
 # no fork/exec yet (later M2 step): pipelines and external commands from sh are not tested
 t '^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$' /opt/lxtest/threads
 t '^signals ok$'           /opt/lxtest/signals
+t '^extra ok$'           /opt/lxtest/extra
 t 'CPU implementer.: 0x61' /bin/cat /proc/cpuinfo
 t '^Mem:'                  /usr/bin/free -m
 t '^execd$'                /bin/sh -c 'exec /bin/echo execd'

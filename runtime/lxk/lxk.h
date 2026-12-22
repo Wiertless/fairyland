@@ -182,6 +182,7 @@ void lx_meminfo(uint64_t *total, uint64_t *avail);
 const char *lx_guest_of_host(const char *host_path);
 // misc.c
 long sys_misc(long nr, struct lx_regs *r, int *handled);
+long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 struct lx_thread *lx_self(void);
 struct lx_thread *lx_find_thread(int tid);

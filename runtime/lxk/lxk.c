@@ -146,6 +146,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_mem(nr, r, &h);
 	if (!h) v = sys_process(nr, r, &h);
 	if (!h) v = sys_misc(nr, r, &h);
+	if (!h) v = sys_extra(nr, r, &h);
 	if (!h) v = -38;
 	if (lxk_cfg->strace || !h) {
 		const char *n = nr >= 0 && (size_t)nr < sizeof NAMES / sizeof *NAMES && NAMES[nr] ? NAMES[nr] : "?";
