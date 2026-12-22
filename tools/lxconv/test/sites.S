@@ -96,6 +96,26 @@ _start:
 	mov w10, #13
 	cmp x18, #9
 	b.ne fail
+	// sp set from x18 (variable-size stack allocation): x16/x17 survive the stub
+	mov x9, sp
+	mov x16, #16
+	mov x17, #17
+	sub x18, x9, #512
+	mov sp, x18
+	mov x6, sp
+	mov w10, #15
+	cmp x6, x18
+	b.ne fail
+	add x18, x9, #0
+	mov sp, x18
+	mov x6, sp
+	mov w10, #16
+	cmp x6, x9
+	b.ne fail
+	cmp x16, #16
+	b.ne fail
+	cmp x17, #17
+	b.ne fail
 	// x18 survives a syscall
 	mov x18, #0x123
 	mov x0, #1
