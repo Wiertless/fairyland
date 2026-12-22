@@ -377,6 +377,20 @@ static int take_signal(struct lx_thread *t, struct lk_sinfo *si, struct l_sigcon
 // SIGCHLD, SIGCONT, SIGURG, SIGWINCH; the others stop (STOPS) or terminate by default
 static int default_ignores(int sig) { return sig == 17 || sig == 18 || sig == 23 || sig == 28; }
 
+int lx_signal_fatal(void) {
+	struct lx_thread *t = lx_self();
+	uint64_t p = takeable(t) & ~STOPS;
+	if (!p) return 0;
+	pthread_mutex_lock(&act_lock);
+	int r = 0;
+	for (; p && !r; p &= p - 1) {
+		int sig = __builtin_ctzll(p) + 1;
+		r = acts_of(t)[sig].handler == SIG_DFL_ && !default_ignores(sig);
+	}
+	pthread_mutex_unlock(&act_lock);
+	return r;
+}
+
 // Builds the frame for `sig` over the interrupted state `in`; fills `out` with the handler's entry state.
 // Returns 1 if a handler is to run, 0 if the signal was ignored. Default-terminating signals end the guest.
 static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *in, const struct lk_sinfo *si,

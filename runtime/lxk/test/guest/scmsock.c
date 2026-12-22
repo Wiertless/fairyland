@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -78,6 +79,29 @@ static void hangup(int fd) {  // the peer is closed for good: seen at once
 	CHECK(now() - t < 2);
 }
 
+// MSG_PEEK takes nothing out of the message; the fds it gives, if any, are copies of those in it
+static void peek(void) {
+	int s[2], p[2], fd;
+	char b = 0;
+	struct stat in, st, was;
+	CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, s) && !pipe(p) && !fstat(p[0], &in) && !fstat(0, &was));
+	send_fd(s[0], p, 1);
+	struct iovec v = {&b, 1};
+	union { struct cmsghdr h; char c[CMSG_SPACE(4 * sizeof(int))]; } u;
+	struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = u.c, .msg_controllen = sizeof u.c};
+	CHECK(recvmsg(s[1], &m, MSG_PEEK) == 1 && b == 'm');
+	for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+		memcpy(&fd, CMSG_DATA(c), sizeof fd);
+		CHECK(!fstat(fd, &st) && st.st_ino == in.st_ino && S_ISFIFO(st.st_mode));
+		close(fd);
+	}
+	CHECK(!fstat(0, &st) && st.st_ino == was.st_ino);
+	recv_fd(s[1], &fd, 1);
+	CHECK(write(p[1], "x", 1) == 1 && read(fd, &b, 1) == 1 && b == 'x');
+	close(fd), close(p[0]), close(p[1]), close(s[0]), close(s[1]);
+}
+
 enum { ROUNDS = 600 };
 
 // takes a socket and an eventfd each round, answers over the socket
@@ -100,6 +124,7 @@ static void receiver(int c) {
 int main(void) {
 	signal(SIGPIPE, SIG_IGN);
 	alarm(100);
+	peek();
 	int c[2];
 	CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, c));
 	pid_t k = fork();

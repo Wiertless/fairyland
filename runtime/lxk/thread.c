@@ -69,6 +69,17 @@ struct lx_thread *lx_find_thread(int tid) {
 	return t;
 }
 
+// The host thread of guest thread tid, as a port: that thread may end at any time, and its struct with it. 0: it is
+// still starting, -1: there is none
+long lx_thread_port(int tid) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && t->tid != tid) t = t->next;
+	long p = !t ? -1 : t->host ? (long)pthread_mach_thread_np((pthread_t)t->host) : 0;
+	pthread_mutex_unlock(&reg);
+	return p;
+}
+
 int lx_thread_count(void) {
 	pthread_mutex_lock(&reg);
 	int n = 0;
@@ -449,7 +460,7 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	pthread_mutex_unlock(&reg);
 	int e = pthread_create(&th, &at, thread_main, s);
 	pthread_attr_destroy(&at);
-	if (e) { unregister(t); free(s); free(t->pt); free(t); return -11; }
+	if (e) { unregister(t); free(s); lx_pt_free(t->pt); free(t); return -11; }
 	if (followed) lx_pt_forked(parent, r, 3, tid);
 	return tid;
 }
@@ -484,10 +495,10 @@ static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
 	lx_robust_release(t);
 	if (t->pt && !atomic_load(&lx_exiting)) lx_pt_thread_gone(t, atomic_load(&last_exit));  // (else the process's end tells)
-	free(t->pt);
-	t->pt = NULL;
 	atomic_fetch_add(&leaving, 1);
 	unregister(t);
+	lx_pt_free(t->pt);  // (now that no other thread looks at it)
+	t->pt = NULL;
 	lx_signal_thread_gone(t);
 	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main
 }

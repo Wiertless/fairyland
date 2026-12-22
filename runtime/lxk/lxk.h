@@ -220,6 +220,7 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
 int lx_vm_prot(uint64_t addr);  // guest PROT_* of the mapping at addr, -1 if none (takes the vm lock)
+int lx_vm_poke(uint64_t addr, const void *b, size_t n);
 uint64_t lx_vm_size(void);
 uint64_t lx_vm_data(void);
 int lx_thread_count(void);
@@ -244,12 +245,14 @@ long sys_net(long nr, struct lx_regs *r, int *handled);
 // For sends that must not wait on a socket that may be a blocking one: Darwin's send ignores MSG_DONTWAIT there (XNU
 // sosendcheck asks for SS_NBIO or this flag of the kernel's sys/socket.h, which sendto and sendmsg pass on)
 #define LX_SEND_NOW (MSG_DONTWAIT | 0x20000)  // MSG_NBIO [VERIFY] on iOS
+#define LX_DEV_DGRAM 119      // an AF_UNIX SOCK_DGRAM socket (net.c)
 #define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
-int lx_seq_next(int host);
-int lx_dgram_reset(int host);
+int lx_msg_next(int host, int kind);  // FIONREAD: the next message's size
+void lx_dgram_reset(int host);  // a receive on a LX_DEV_DGRAM socket gave ECONNRESET
 int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing
-short lx_poll_fix(int host, short events, short revents);  // events.c: poll() results as Linux gives them
+short lx_poll_fix(int host, int kind, short events, short revents);  // events.c: poll() results as Linux gives them
+int lx_epoll_ready(int g);                               // events.c: is there anything in epoll fd g?
 void lx_net_resolv_conf(void);
 int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
 // netlink.c
@@ -342,7 +345,6 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
 long lx_pty_local(int op, int id, int *fd_out);
 void lx_tty_session_exit(int sid);  // server: a session leader exited, hang up its controlling pty  // K_PTY, server side (tty.c)
 void lx_tty_set_pgrp(int pid);
-void lx_tty_eof_local(int id);
 // kernel.c: cross-process state (server in the root process, clients elsewhere)
 extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
@@ -447,8 +449,6 @@ long lx_snd_ioctl(int host, int tty, unsigned long req, void *arg);
 long lx_snd_rw(int host, int tty, void *buf, size_t n, int write);
 long lx_snd_mmap(int host, uint64_t addr, uint64_t len, int prot, uint64_t off, int fixed);
 int lx_snd_kind(int host);  // lx_file.tty of a sound fd received over a socket, 0: not one
-int lx_snd_closing(int host);  // the server's file it names
-void lx_snd_closed(int id);
 long lx_snd_server(struct lx_ipc *q, int fd_in, int *fd_out);
 long lk_snd(struct lx_ipc *q, int fd_in, int *fd_out);
 const char *lx_snd_proc_dir(const char *p);  // names in /proc/<p> ("name/": a directory), NULL: not one of ours
@@ -496,16 +496,16 @@ int lx_input_path(const char *g);
 void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-> id, master fd), 1: its slave fd
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
-void lk_tty_eof(int pgrp, int id);
 // ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).
 enum { LX_PT_STOP = 1, LX_PT_GET, LX_PT_RESUMED, LX_PT_DETACH, LX_PT_TRACEME, LX_PT_DOATTACH, LX_PT_KILL, LX_PT_INTERRUPT,
-       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_QUERY };
+       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_ON, LX_PT_ISON };
 #define LX_PT_SEIZED 1
 #define LX_PT_ATTACH 2  // stops with a SIGSTOP of its own
-// LX_PT_QUERY also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
+// lk_traced also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
 #define LX_PT_INTR 8
 #define LX_PT_FIRST 16
-long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts);  // LX_PT_GET -> the channel's fd
+long lk_ptrace(int op, int tid, long arg, int fd_in);  // LX_PT_GET -> the channel's fd
+int lk_traced(uint32_t *opts);  // what the server said to this process's hello: LX_PT_*, 0: not traced
 long sys_ptrace(struct lx_regs *r);
 int lx_pt_enter(struct lx_thread *t, struct lx_regs *r);
 long lx_pt_leave(struct lx_thread *t, struct lx_regs *r, long v);
@@ -518,6 +518,7 @@ void lx_pt_off(int tid);
 void lx_pt_interrupt(int tid);
 void lx_pt_send_detach(int channel);
 struct lx_pt *lx_pt_child(struct lx_thread *t, int child, int ev);  // ev: 1 fork, 2 vfork, 3 clone
+void lx_pt_free(struct lx_pt *p);
 void lx_pt_forked(struct lx_thread *t, struct lx_regs *r, int ev, int child);
 void lx_pt_first_stop(struct lx_thread *t, struct lx_regs *r);
 void lx_pt_exec(struct lx_thread *t, uint64_t entry, uint64_t sp);
@@ -530,7 +531,8 @@ void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ void *held; /* its entry read but not returned */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote, onroot; uint32_t ofd; };  // ofd: the same for dups (close reports, epoll)
+                 int anon, pipesz, wrote, onroot; uint32_t ofd; int reg; };  // ofd: the same for dups (close reports, epoll)
+  // reg: a regular file with a name, not opened read-only: inotify hears of its last close
   // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ; onroot: fs.c fd_mnt_stat
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
@@ -699,7 +701,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
 long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 #define LX_DEV_PIDFD 107     // lx_file.tty of a pidfd; a pidfd received over a socket is a plain fd (see lx_pidfd_pid)
 #define LX_DEV_PIDFD_NB 108  // opened with PIDFD_NONBLOCK
-_Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_SEQPACKET && LX_DEV_SEQPACKET < LX_DEV_MQ,
+_Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_DGRAM && LX_DEV_SEQPACKET < LX_DEV_MQ,
                "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
@@ -712,6 +714,7 @@ uint64_t lx_vdso_sigreturn(void);  // return address for handlers without SA_RES
 long sys_thread(long nr, struct lx_regs *r, int *handled);  // thread.c
 struct lx_thread *lx_self(void);
 struct lx_thread *lx_find_thread(int tid);
+long lx_thread_port(int tid);
 void lx_futex_kick(void);                 // wake every futex waiter (they recheck signals)
 void lx_exit_group(int status) __attribute__((noreturn));  // status: exit code, or -1000-signal
 extern struct lx_thread *lx_main_thread;
@@ -744,6 +747,7 @@ void lx_signalfd_wake(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
+int lx_signal_fatal(void);                  // one that ends the guest waits for the calling thread
 void lx_signal_cont_gen(uint32_t gen);  // before a SIGCONT from the server is raised
 int lx_signal_nocldstop(void);
 int lx_signal_shielded(int sig);

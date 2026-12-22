@@ -63,9 +63,6 @@ static struct tty ttys[NTTY] = {{.guest_fd = -1, .ui_fd = -1, .master = -1, .row
 static pthread_mutex_t tlock = PTHREAD_MUTEX_INITIALIZER;  // all ttys' line state
 #define con (&ttys[0])
 
-// Process side: ^D on an empty line (sent by the server to the reading process) ends one read with 0.
-static _Atomic int eof_pending[NTTY];
-static struct lx_thread *_Atomic reader[NTTY];  // guest thread blocked in read() on that tty
 // TIOCPKT: this process's reads of the pty master lead with a status byte.
 // shortcut: only the process that set it (not its fork children), and only TIOCPKT_DATA, no flush/stop notices
 static _Atomic char packet[NTTY];
@@ -176,7 +173,6 @@ static void erase_word(struct tty *T) {  // back over what is no letter, then ov
 }
 
 static void tty_input(struct tty *T, const char *buf, size_t len) {
-	const int id = (int)(T - ttys);
 	pthread_mutex_lock(&tlock);
 	size_t raw = 0;  // non-canonical bytes gathered for one write
 	char rb[4096];
@@ -185,6 +181,7 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 		const uint32_t ifl = T->t.iflag, lfl = T->t.lflag;
 		const uint8_t *cc = T->t.cc;
 		if (ifl & ISTRIP) c &= 0x7f;
+		if (!c && lfl & ICANON) { T->lnext = 0; continue; }  // shortcut: a NUL stands for ^D in what the slave reads
 		if (T->lnext && lfl & ICANON) {
 			T->lnext = 0;
 			if (T->n < sizeof T->line - 1) T->line[T->n++] = (char)c;
@@ -231,9 +228,9 @@ static void tty_input(struct tty *T, const char *buf, size_t len) {
 			}
 		}
 		if (c == cc[VKILL]) { while (T->n) erase_one(T); continue; }
-		if (c == cc[VEOF]) {
-			if (T->n) { push(T, T->line, T->n); T->n = 0; }
-			else if (T->pgrp > 0) lk_tty_eof(T->pgrp, id);  // read() in the foreground group returns 0 once
+		if (c == cc[VEOF]) {  // the line so far, or the end: a NUL, as Linux keeps it, for whoever reads next (tty_get)
+			push(T, T->n ? T->line : "", T->n ? T->n : 1);
+			T->n = 0;
 			continue;
 		}
 		if (T->n < sizeof T->line - 1) T->line[T->n++] = (char)c;
@@ -320,10 +317,11 @@ static void *pump(void *arg) {
 		}
 	}
 	if (lxk_cfg->strace) LOG("[lxk] pty %d: hangup (sid %d pgrp %d)", id, T->sid, T->pgrp);
-	// hangup: slave readers see EOF, the foreground group SIGHUP (shortcut: not the session leader separately)
+	// hangup: slave readers see EOF; SIGHUP and SIGCONT go to the session leader (a shell passes them on to its jobs in
+	// the background) and the foreground group (shortcut: at once; on Linux when the leader ends)
 	shutdown(T->ui_fd, SHUT_RDWR);
 	pthread_mutex_lock(&tlock);
-	int pg = T->pgrp;
+	int pg = T->pgrp, sid = T->sid;
 	close(T->master); close(T->ui_fd); close(T->guest_fd);
 	T->master = T->ui_fd = T->guest_fd = -1;
 	T->pgrp = T->sid = 0;
@@ -331,7 +329,8 @@ static void *pump(void *arg) {
 	T->iq = NULL, T->iqn = T->iqcap = T->eqn = 0;
 	T->used = 0;
 	pthread_mutex_unlock(&tlock);
-	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }  // SIGHUP, SIGCONT
+	if (sid > 0 && sid != pg) { lk_tty_signal(-sid, 1); lk_tty_signal(-sid, 18); }  // (a leader's group is always its own)
+	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }
 	return NULL;
 }
 
@@ -438,9 +437,8 @@ long lx_pty_local(int op, int id, int *fd_out) {
 	return got;
 }
 
-// ^D on an empty line (via the kernel server, in the reading process): its read() returns 0 once.
 void lx_tty_recycle(void) {
-	for (int i = 0; i < NTTY; i++) { atomic_store(&eof_pending[i], 0); atomic_store(&reader[i], NULL); atomic_store(&packet[i], 0); }
+	for (int i = 0; i < NTTY; i++) atomic_store(&packet[i], 0);
 }
 
 long lx_tty_master_read(int id, int fd, void *buf, size_t n) {
@@ -453,25 +451,20 @@ long lx_tty_master_read(int id, int fd, void *buf, size_t n) {
 }
 void lx_tty_master_new(int id) { if (okid(id)) atomic_store(&packet[id], 0); }  // the id may have been another pty's
 
-void lx_tty_eof_local(int id) {
-	if (!okid(id)) return;
-	atomic_store(&eof_pending[id], 1);
-	struct lx_thread *r = atomic_load(&reader[id]);
-	if (r) lx_kick_thread(r);
-}
-
 // Job control (process side): may the caller read (op 0), write (1) or change (2) tty id from where it is?
 static long job_check(int id, int op) { return lk_ttycheck(id, op, lx_signal_shielded(22), NULL); }
 long lx_tty_write_check(int id) { return job_check(okid(id) ? id : 0, 1); }
 
 // What a read of a slave gets. mode (lk_ttycheck): canonical, VMIN, VTIME
 static long tty_get(int fd, char *b, size_t n, const uint8_t mode[3]) {
-	while (mode[0]) {  // a line; what was typed ahead of it stays for the next read, which may be another program's
+	while (mode[0]) {  // a line, or up to a ^D; what was typed ahead stays for the next read, which may be another program's
+		char end;
 		ssize_t k = recv(fd, b, n, MSG_PEEK);
 		if (k <= 0) return k < 0 ? lx_err(errno) : 0;
-		const char *nl = memchr(b, '\n', (size_t)k);
-		k = recv(fd, b, nl ? (size_t)(nl - b) + 1 : (size_t)k, MSG_DONTWAIT);
-		if (k >= 0 || (errno != EAGAIN && errno != EINTR)) return k < 0 ? lx_err(errno) : k;  // else another reader was faster
+		const char *eof = memchr(b, 0, (size_t)k), *nl = memchr(b, '\n', eof ? (size_t)(eof - b) : (size_t)k);
+		size_t want = nl ? (size_t)(nl - b) + 1 : eof ? (size_t)(eof - b) : (size_t)k;
+		k = recv(fd, want ? b : &end, want ? want : 1, MSG_DONTWAIT);
+		if (k >= 0 || (errno != EAGAIN && errno != EINTR)) return k < 0 ? lx_err(errno) : want ? k : 0;  // else another reader was faster
 	}
 	size_t got = 0, need = mode[1] < n ? mode[1] : n;
 	struct pollfd p = {.fd = fd, .events = POLLIN};
@@ -488,17 +481,10 @@ static long tty_get(int fd, char *b, size_t n, const uint8_t mode[3]) {
 	}
 }
 
-// read() on a tty fd: ^D on an empty line ends one read with 0.
 long lx_tty_read(int id, int fd, void *buf, size_t n) {
 	uint8_t mode[3] = {0, 1, 0};
-	if (!okid(id)) id = 0;
-	long j = lk_ttycheck(id, 0, lx_signal_shielded(21), mode);
-	if (j) return j;
-	if (atomic_exchange(&eof_pending[id], 0) || !n) return 0;
-	atomic_store(&reader[id], lx_self());
-	long k = tty_get(fd, buf, n, mode);
-	atomic_store(&reader[id], NULL);
-	return k == -4 && atomic_exchange(&eof_pending[id], 0) ? 0 : k;
+	long j = lk_ttycheck(okid(id) ? id : 0, 0, lx_signal_shielded(21), mode);
+	return j ? j : n ? tty_get(fd, buf, n, mode) : 0;
 }
 
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt) {
@@ -573,7 +559,10 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 		pthread_mutex_lock(&tlock);
 		memcpy(&T->t, arg, sizeof T->t);
 		if (!(T->t.iflag & IXON)) T->stopped = 0;
-		if (!(T->t.lflag & ICANON)) T->lnext = 0;
+		if (!(T->t.lflag & ICANON)) {  // the line begun so far is input now (typed ahead of a shell's prompt)
+			push(T, T->line, T->n);
+			T->n = T->lnext = 0;
+		}
 		if (req == 0x5404) input_drop(T);
 		pthread_mutex_unlock(&tlock);
 		return 0;

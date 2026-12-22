@@ -1,5 +1,6 @@
 // epoll: a registration lives as long as the open file (a dup keeps it), EPOLLEXCLUSIVE / WAKEUP, nested epoll
-// fds, registrations without IN/OUT interest, thousands of registrations. Prints "epoll2 ok".
+// fds (also polled, and in a fork child), registrations without IN/OUT interest, small result arrays, thousands of
+// registrations. Prints "epoll2 ok".
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("epoll2 FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -69,10 +71,55 @@ int main(void) {
 	pthread_join(th, NULL);
 	CHECK(poll(&pf, 1, 0) == 1 && epoll_wait(ep, out, 16, 0) == 1 && out[0].data.u64 == 5);
 	CHECK(epoll_wait(in, out, 16, 0) == 1 && out[0].data.u64 == 4 && read(p[0], &c, 1) == 1);
-	CHECK(epoll_wait(out2, out, 16, 0) == 0);
+	CHECK(epoll_wait(out2, out, 16, 0) == 0 && poll(&pf, 1, 0) == 0);
 	ERR(add(in, ep, EPOLLIN, 0), ELOOP);
 	ERR(add(in, out2, EPOLLIN, 0), ELOOP);
-	close(in); close(out2); close(p[0]); close(p[1]);
+	// what was read since is no news, to a poll that waits and to a one-shot registration either, and later data is
+	int once = epoll_create1(0);
+	CHECK(once >= 0 && write(p[1], "s", 1) == 1 && epoll_wait(in, out, 16, 0) == 1 && read(p[0], &c, 1) == 1);
+	CHECK(!add(once, in, EPOLLIN | EPOLLONESHOT, 7) && epoll_wait(once, out, 16, 20) == 0);
+	CHECK(write(p[1], "t", 1) == 1 && epoll_wait(in, out, 16, 0) == 1 && read(p[0], &c, 1) == 1);
+	CHECK(!pthread_create(&th, NULL, later, NULL));
+	CHECK(poll(&pf, 1, 3000) == 1 && pf.revents == POLLIN && epoll_wait(once, out, 16, 0) == 1 && out[0].data.u64 == 7);
+	CHECK(epoll_wait(once, out, 16, 0) == 0);  // it has fired
+	pthread_join(th, NULL);
+	CHECK(read(p[0], &c, 1) == 1);
+	close(once); close(in); close(out2);
+	// looking at an epoll fd takes nothing from it: edges and one-shot events are still there
+	for (int i = 0; i < 2; i++) {
+		CHECK((in = epoll_create1(0)) >= 0 && (out2 = epoll_create1(0)) >= 0);
+		CHECK(!add(in, p[0], EPOLLIN | (i ? EPOLLET : EPOLLONESHOT), 4) && !add(out2, in, EPOLLIN, 6));
+		CHECK(write(p[1], "e", 1) == 1);
+		pf = (struct pollfd){in, POLLIN, 0};
+		for (int k = 0; k < 3; k++) CHECK(poll(&pf, 1, 0) == 1 && epoll_wait(out2, out, 16, 0) == 1 && out[0].data.u64 == 6);
+		CHECK(epoll_wait(in, out, 16, 0) == 1 && out[0].data.u64 == 4 && epoll_wait(in, out, 16, 0) == 0);
+		CHECK(poll(&pf, 1, 0) == 0 && read(p[0], &c, 1) == 1);
+		close(in); close(out2);
+	}
+	close(p[0]); close(p[1]);
+
+	// both directions of an fd come in one result, however small the array; one-shot disarms both
+	int two[2];
+	CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, two) && write(two[1], "2", 1) == 1);
+	CHECK(!add(ep, two[0], EPOLLIN | EPOLLOUT, 9));
+	for (int i = 0; i < 3; i++) CHECK(epoll_wait(ep, out, 1, 0) == 1 && out[0].events == (EPOLLIN | EPOLLOUT));
+	e = (struct epoll_event){.events = EPOLLIN | EPOLLOUT | EPOLLONESHOT, .data.u64 = 9};
+	CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, two[0], &e));
+	CHECK(epoll_wait(ep, out, 1, 0) == 1 && out[0].events == (EPOLLIN | EPOLLOUT) && epoll_wait(ep, out, 1, 0) == 0);
+	close(two[0]); close(two[1]);
+
+	// a closed fd in poll's array is an event
+	struct pollfd none[2] = {{two[0], POLLIN, 0}, {-1, POLLIN, 7}};
+	CHECK(poll(none, 2, 5000) == 1 && none[0].revents == POLLNVAL && !none[1].revents);
+
+	// a fork child waits on sets that watch each other (the outer one has the lower number)
+	int outer = epoll_create1(0), inner = epoll_create1(0), st;
+	CHECK(outer >= 0 && inner > outer && !pipe(p) && !add(outer, inner, EPOLLIN, 1) && !add(inner, p[0], EPOLLIN, 2));
+	pid_t k = fork();
+	CHECK(k >= 0);
+	if (!k) _exit(!(epoll_wait(outer, out, 1, 5000) == 1 && out[0].data.u64 == 1 && epoll_wait(inner, out, 1, 0) == 1 && out[0].data.u64 == 2));
+	CHECK(write(p[1], "f", 1) == 1 && waitpid(k, &st, 0) == k && st == 0);
+	close(outer); close(inner); close(p[0]); close(p[1]);
 
 	// interest in neither direction: only hangups and errors, and waiting does not end early for data
 	int sv[2];
