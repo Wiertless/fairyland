@@ -46,10 +46,10 @@ static int pty_path(const char *g) {
 }
 
 // stat of a device: char device, Linux numbering (ptmx 5:2, pts 136:N, console tty 4:1, card0 226:0,
-// eventN 13:64+N). pts: -2 ptmx, -1 console, -3 card0, -10-N eventN, else /dev/pts/pts.
+// eventN 13:64+N, tty 5:0). pts: -2 ptmx, -1 console, -3 card0, -4 /dev/tty, -10-N eventN, else /dev/pts/pts.
 static void tty_stat(struct stat *st, int pts) {
-	st->st_mode = S_IFCHR | (pts == -2 ? 0666 : pts <= -10 ? 0660 : 0620);
-	st->st_rdev = pts <= -10 ? makedev(13, 64 + (-10 - pts)) : pts == -3 ? makedev(226, 0) : pts == -2 ? makedev(5, 2)
+	st->st_mode = S_IFCHR | (pts == -2 || pts == -4 ? 0666 : pts <= -10 ? 0660 : 0620);
+	st->st_rdev = pts <= -10 ? makedev(13, 64 + (-10 - pts)) : pts == -3 ? makedev(226, 0) : pts == -4 ? makedev(5, 0) : pts == -2 ? makedev(5, 2)
 	              : pts == -1 ? makedev(4, 1) : makedev(136, pts);
 	st->st_ino = 0x7700 + (ino_t)(pts + 100);
 	st->st_dev = makedev(0, 5);  // one "devtmpfs" for path stat and fd fstat alike (ttyname compares dev + ino)
@@ -103,6 +103,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		snprintf(work, sizeof work, "%s", rest);
 		p = work;
 	}
+	if (host_dev(out)) { snprintf(host, cap, "%s", out); return 0; }  // through a symlink or an unclean path
 	if (snprintf(host, cap, "%s%s", root, out[0] ? out : "/") >= (int)cap) return -36;
 	return 0;
 }
@@ -125,6 +126,13 @@ static int meta_set(int fd, const char *hp, int nofollow, const struct meta *m) 
 	return fd >= 0 ? fsetxattr(fd, META, m, sizeof *m, 0, 0) : setxattr(hp, META, m, sizeof *m, 0, nofollow ? XATTR_NOFOLLOW : 0);
 }
 static void meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
+	if (S_ISCHR(st->st_mode)) {  // host_dev passthrough: Linux's numbers (elogind and udisks check /dev/null's)
+		int mj = major(st->st_rdev), mn = minor(st->st_rdev);
+		st->st_rdev = makedev(1, mj == 3 ? (mn == 2 ? 3 : 5) : mn ? 9 : 8);  // Darwin: null 3:2, zero 3:3, random M:0, urandom M:1
+		st->st_mode = S_IFCHR | 0666;
+		st->st_uid = st->st_gid = 0;
+		return;
+	}
 	struct meta m;
 	meta_get(fd, hp, nofollow, &m);
 	st->st_uid = m.uid; st->st_gid = m.gid;
@@ -198,6 +206,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
 	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && host_dev(hp)) snprintf(g, cap, "%s", hp);
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
 	else {  // pipe:[ino] / socket:[ino] as Linux; [VERIFY] iOS gives pipes and sockets a nonzero st_ino
@@ -372,7 +381,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
 		if (g) lx_sysfs_power_refresh(g);
-		int pd = 0;
+		char selfd[40];
+		int pd = 0, sf = -1, e1 = 0;
+		snprintf(selfd, sizeof selfd, "/proc/%d/fd/%%d%%n", (int)lx_getpid());
+		// a tty or other emulated device by its /proc fd name (/dev/stdout): keep what lxk knows about it
+		if (g && (sscanf(g, "/proc/self/fd/%d%n", &sf, &e1) == 1 || sscanf(g, selfd, &sf, &e1) == 1) && !g[e1] && lx_fd_tty(sf))
+			return lx_fd_dup(sf, 0, -1, (fl & 02000000) != 0);
 		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;
 		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd ? LX_DEV_PROCDIR : 0);
@@ -403,7 +417,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
-		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3
+		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3 : !strcmp(S(1), "/dev/tty") ? -4
 		          : lx_input_path(S(1)) >= 0 ? -10 - lx_input_path(S(1)) : pty_path(S(1));
 		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
 			if (fstat(H(0), &st)) return lx_err(errno);

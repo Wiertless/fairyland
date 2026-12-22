@@ -20,9 +20,29 @@ static void put(const char *path, const char *fmt, ...) {
 
 static int up;  // set in the process that ran lx_sysfs_init (others have no /sys base: stale values)
 
+static struct lx_power cur = {.capacity = 80, .charging = 0, .ac_online = 0, .temp_mc = 25000, .brightness = 128};
+
+// From the host UI when the battery changes (maybe before the guest starts): kept, so a refresh shows it too.
+void lxk_battery_update(int capacity, int status) {
+	if (capacity < 0) return;
+	cur.capacity = capacity;
+	cur.charging = status == 1;
+	cur.ac_online = status == 1 || status == 3;
+	if (up) lx_sysfs_power_init();
+}
+
+// uevent and subsystem link: libudev finds a device's subsystem only by the link (UPower, gsd-power, mutter)
+static void device(const char *dir, const char *cls, const char *root_up, const char *uevent) {
+	char p[200], t[100];
+	if (uevent) { snprintf(p, sizeof p, "%s/uevent", dir); lx_sysfs_put(p, uevent); }
+	snprintf(p, sizeof p, "%s/subsystem", dir);
+	snprintf(t, sizeof t, "%sclass/%s", root_up, cls);
+	lx_sysfs_link(p, t);
+}
+
 void lx_sysfs_power_init(void) {
 	up = 1;
-	struct lx_power p = {.capacity = 80, .charging = 0, .ac_online = 0, .temp_mc = 25000, .brightness = 128};
+	struct lx_power p = cur;
 	lx_power_hook(&p);
 	if (p.capacity < 0) p.capacity = 0;
 	if (p.capacity > 100) p.capacity = 100;
@@ -57,6 +77,7 @@ void lx_sysfs_power_init(void) {
 	    "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_PRESENT=1\n"
 	    "POWER_SUPPLY_TECHNOLOGY=Li-ion\nPOWER_SUPPLY_CAPACITY=%d\n", st, p.capacity);
 	lnk("../../devices/platform/fairyland-battery/power_supply/BAT0", "/sys/class/power_supply/BAT0");
+	device("/sys/devices/platform/fairyland-battery/power_supply/BAT0", "power_supply", "../../../../../", NULL);
 
 	// mains
 	put("/sys/devices/platform/fairyland-ac/power_supply/AC/type", "Mains\n");
@@ -65,6 +86,7 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/platform/fairyland-ac/power_supply/AC/uevent",
 	    "POWER_SUPPLY_NAME=AC\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=%d\n", p.ac_online);
 	lnk("../../devices/platform/fairyland-ac/power_supply/AC", "/sys/class/power_supply/AC");
+	device("/sys/devices/platform/fairyland-ac/power_supply/AC", "power_supply", "../../../../../", NULL);
 
 	// thermal
 	put("/sys/devices/virtual/thermal/thermal_zone0/type", "soc-thermal\n");
@@ -74,6 +96,7 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/virtual/thermal/thermal_zone0/trip_point_0_temp", "95000\n");
 	put("/sys/devices/virtual/thermal/thermal_zone0/trip_point_0_type", "critical\n");
 	lnk("../../devices/virtual/thermal/thermal_zone0", "/sys/class/thermal/thermal_zone0");
+	device("/sys/devices/virtual/thermal/thermal_zone0", "thermal", "../../../../", "");
 
 	// backlight (Apple panels: raw type, 0..255)
 	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/type", "raw\n");
@@ -82,8 +105,9 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/actual_brightness", "%d\n", p.brightness);
 	put("/sys/devices/platform/fairyland-backlight/backlight/apple-panel/bl_power", "0\n");
 	lnk("../../devices/platform/fairyland-backlight/backlight/apple-panel", "/sys/class/backlight/apple-panel");
+	device("/sys/devices/platform/fairyland-backlight/backlight/apple-panel", "backlight", "../../../../../", "");
 
-	// net: loopback only (host networking is the real device; no netlink here)
+	// shortcut: net has loopback only, the host's interfaces show through netlink (netlink.c), upgrade if a tool lists here
 	put("/sys/devices/virtual/net/lo/address", "00:00:00:00:00:00\n");
 	put("/sys/devices/virtual/net/lo/addr_len", "6\n");
 	put("/sys/devices/virtual/net/lo/mtu", "65536\n");
@@ -93,6 +117,7 @@ void lx_sysfs_power_init(void) {
 	put("/sys/devices/virtual/net/lo/operstate", "unknown\n");
 	put("/sys/devices/virtual/net/lo/carrier", "1\n");
 	lnk("../../devices/virtual/net/lo", "/sys/class/net/lo");
+	device("/sys/devices/virtual/net/lo", "net", "../../../../", "INTERFACE=lo\nIFINDEX=1\n");
 }
 
 // Called from the openat path: refresh before the guest reads dynamic values.

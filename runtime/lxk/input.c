@@ -213,6 +213,11 @@ void lx_input_sysfs(void) {
 		snprintf(p, sizeof p, "/sys/dev/char/13:%d", 64 + n);
 		snprintf(t, sizeof t, "../../devices/virtual/input/input%d/event%d", n, n); lx_sysfs_link(p, t);
 		snprintf(p, sizeof p, "/dev/input/event%d", n); lx_sysfs_touch(p);
+		// the udev db entry: with eudev's libudev (no udevd runs) libinput ignores a device without one
+		static const char *const id[] = {"ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1", "ID_INPUT_MOUSE=1", "ID_INPUT_TOUCHSCREEN=1"};
+		_Static_assert(sizeof id / sizeof *id == NDEV, "one udev class per device");
+		snprintf(p, sizeof p, "/run/udev/data/c13:%d", 64 + n);
+		snprintf(t, sizeof t, "I:1\nE:ID_INPUT=1\nE:%s\nG:seat\nQ:seat\nV:1\n", id[n]); lx_sysfs_put(p, t);
 	}
 }
 

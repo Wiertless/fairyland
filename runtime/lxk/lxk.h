@@ -174,6 +174,17 @@ void lx_jit_reset(void);
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
 void lx_net_resolv_conf(void);
+int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
+// netlink.c
+long lx_nl_socket(long type, long proto);
+long lx_nl_call(long nr, struct lx_regs *r, int host, int route, int *handled);
+// procsys.c: constant /proc files; the FILE versions return 0 if the name is not one
+void lx_procsys_init(void);
+int lx_procsys_top(const char *name, FILE *f);
+int lx_procsys_pid(const char *name, FILE *f);
+const char *lx_procsys_pidname(size_t i);
+const char *lx_procsys_nsname(size_t i);
+unsigned lx_procsys_ns(const char *name);
 int lx_conv_maybe(const char *host_path);  // 0, or -ENOEXEC (-8) if it is an ELF that cannot be converted
 int lx_conv_failed_fd(int fd);             // the open file is marked as failed to convert
 int lx_thread_others(void);
@@ -274,7 +285,7 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 // events.c: epoll (kqueue), timerfd, signalfd, inotify, memfd
 #define LX_DEV_TIMERFD 100  // lx_file.tty of a timerfd (reads sum expirations)
 #define LX_DEV_SIGNALFD 101
-#define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (net.c)
+#define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (netlink.c)
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
 #define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
 void lx_passcred_closed(int host);  // net.c: drop its SO_PASSCRED flag
@@ -338,6 +349,7 @@ long lx_proc_open(const char *guest_path, long linux_flags, int *dir);  // fd, -
 long lx_proc_stat(const char *guest_path, int follow, struct stat *st);   // 0, -errno, 1 = not a /proc path
 long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // length, -errno, 1 = not a /proc path
 #define LX_DEV_PROCDIR 105  // lx_file.tty of an open /proc directory (a temp file of linux_dirent64 records)
+#define LX_DEV_NLROUTE 107  // a NETLINK_ROUTE socket (netlink.c)
 #define LX_DEV_CGROUP 106   // lx_file.tty of a cgroup v2 control file (cgroup.procs/threads/kill/subtree_control)
 // mount.c: mount(2), umount2(2), /proc/mounts + mountinfo, unified cgroup v2
 enum { LX_CG_MKDIR = 1, LX_CG_RMDIR, LX_CG_PROCS, LX_CG_ATTACH, LX_CG_KILL, LX_CG_PIDPATH };

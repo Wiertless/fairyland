@@ -98,6 +98,9 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^sysfs ok$'           /opt/lxtest/sysfs
+t '^netlink ok$'      /opt/lxtest/netlink
+t '^sysenv ok$'       /opt/lxtest/sysenv
+t '^devfd ok$'        /bin/sh -c 'echo devfd ok > /dev/stdout'
 t '^procfs ok$'      /opt/lxtest/procfs
 t '^blockdev ok$'   /opt/lxtest/blockdev
 t '^ *[0-9]+ ps$'    /bin/sh -c 'ps -o pid,comm'
