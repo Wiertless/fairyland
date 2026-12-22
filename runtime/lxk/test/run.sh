@@ -50,6 +50,7 @@ t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^ptyhup ok$'            /opt/lxtest/ptyhup
 t '^ttymodes ok$'          /opt/lxtest/ttymodes
+t '^suspend ok$'           /opt/lxtest/suspend
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^snd ok$'               /opt/lxtest/snd

@@ -57,7 +57,7 @@ static void session(void) {  // caller holds lock
 		         error:&e];
 	else [a setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&e];
 	if (e) LOGA("[sound] session category: %s", e.localizedDescription.UTF8String);
-	[a setPreferredIOBufferDuration:0.005 error:&e];
+	[a setPreferredIOBufferDuration:streams[0].token || streams[1].token ? 0.005 : 0.1 error:&e];  // only silence: wake up rarely
 	if (![a setActive:YES error:&e]) LOGA("[sound] session activate: %s", e.localizedDescription.UTF8String);
 }
 
@@ -96,8 +96,41 @@ static int run_queue(int capture) {
 	return 0;  // kept: a queue that cannot start now is started by the next notification
 }
 
+// ---- running on in the background ----
+// iOS suspends an app that is not in front unless it plays audio (Info.plist: UIBackgroundModes). While this is on, a
+// queue plays silence, mixed with what other apps play. It costs battery, so it is off unless the user asks.
+// [VERIFY]: the extension processes the guests live in are left running as well (spikes/app/suspend.sh --keep)
+static AudioQueueRef quiet;
+static int keep;
+static void quiet_cb(void *u, AudioQueueRef q, AudioQueueBufferRef b) { (void)u; AudioQueueEnqueueBuffer(q, b, 0, NULL); }
+static void quiet_run(void) {  // caller holds lock
+	if (!keep) return;
+	session();
+	if (!quiet) {
+		AudioStreamBasicDescription f = {.mSampleRate = 8000, .mFormatID = kAudioFormatLinearPCM,
+		    .mFormatFlags = kAudioFormatFlagIsPacked | kAudioFormatFlagIsSignedInteger, .mBytesPerPacket = 2, .mFramesPerPacket = 1,
+		    .mBytesPerFrame = 2, .mChannelsPerFrame = 1, .mBitsPerChannel = 16};
+		if (AudioQueueNewOutput(&f, quiet_cb, NULL, NULL, NULL, 0, &quiet)) { quiet = NULL; return; }
+		for (int i = 0; i < 2; i++) {
+			AudioQueueBufferRef b;
+			if (AudioQueueAllocateBuffer(quiet, 16000, &b)) break;  // a second
+			memset(b->mAudioData, 0, 16000);
+			b->mAudioDataByteSize = 16000;
+			AudioQueueEnqueueBuffer(quiet, b, 0, NULL);
+		}
+	}
+	OSStatus r = AudioQueueStart(quiet, NULL);
+	if (r) LOGA("[sound] background silence: %d", (int)r);
+}
+static void quiet_end(void) {
+	if (quiet) AudioQueueDispose(quiet, true);
+	quiet = NULL;
+}
+
 static void resume(int remake) {
 	[lock lock];
+	if (remake) quiet_end();
+	quiet_run();
 	for (int i = 0; i < 2; i++) {
 		if (remake) dispose(&streams[i]);
 		run_queue(i);
@@ -155,9 +188,24 @@ void spike_audio_stop(const struct lxk_config *cfg, int token) {
 		if (s->token == token) {
 			dispose(s);
 			s->token = 0;
-			if (!streams[0].token && !streams[1].token)
+			if (!streams[0].token && !streams[1].token && !keep)
 				[AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
 			else session();
+		}
+		[lock unlock];
+	}
+}
+
+void spike_keep_running(int on) {
+	@autoreleasepool {
+		observe();
+		[lock lock];
+		keep = on;
+		if (on) quiet_run();
+		else {
+			quiet_end();
+			if (!streams[0].token && !streams[1].token)
+				[AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
 		}
 		[lock unlock];
 	}
