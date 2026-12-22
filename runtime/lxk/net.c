@@ -1306,6 +1306,22 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			}
 			return r2;
 		}
+		if (nr == 203) {
+			// Darwin does not wait in a connect made again (a restart after a signal, or the guest's own): Linux does
+			static __thread int interrupted;
+			int err = v ? errno : 0;
+			if (v && (err == EALREADY || (err == EISCONN && interrupted == h + 1)) && !(fcntl(h, F_GETFL) & O_NONBLOCK)) {
+				struct pollfd p = {.fd = h, .events = POLLOUT};
+				while (err == EALREADY && poll(&p, 1, 100) <= 0)
+					if (lx_signal_deliverable(lx_self()) || atomic_load(&lx_exiting)) return -4;
+				int pend = 0;
+				socklen_t pl = sizeof pend;
+				interrupted = 0;
+				return !getsockopt(h, SOL_SOCKET, SO_ERROR, &pend, &pl) && pend ? lx_err(pend) : 0;
+			}
+			interrupted = err == EINTR ? h + 1 : 0;
+			errno = err;
+		}
 		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
 		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error

@@ -372,6 +372,8 @@ void lx_nice_set(int v) {
 
 struct lx_cred lx_cred;  // all 0: root
 
+enum { P_NODUMP = 1, P_KEEPCAPS = 2, P_NNP = 4, P_THP = 8, P_MCE = 4 };  // lx_sched.prctl (P_MCE: 2 bits there)
+
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
 static long set_id(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
@@ -415,9 +417,123 @@ void lx_cred_exec(const char *hp) {
 	struct lx_cred was = lx_cred;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
+	struct lx_thread *t = lx_self();
+	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS);  // execve resets both
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
+}
+
+// The kernel log (dmesg, klogd): the boot lines, the same for every process. shortcut: nothing is added later, and
+// clearing is this process's.
+#define LOG_BUF 16384
+static long syslog_(int op, char *buf, int len) {
+	static int cleared, read_done;
+	if (lx_cred.u[1] && op != 3 && op != 10) return -1;
+	char log[1024];
+	uint64_t total = 0, avail = 0;
+	lx_meminfo(&total, &avail);
+	int n = snprintf(log, sizeof log, "<5>[    0.000000] Linux version 6.6.0-fairyland (lxk) #1 SMP\n"
+	                 "<6>[    0.000000] CPU: %ld processors\n<6>[    0.000000] Memory: %lluK\n<6>[    0.000000] Run /sbin/init as init process\n",
+	                 sysconf(_SC_NPROCESSORS_ONLN), (unsigned long long)(total >> 10));
+	switch (op) {
+	case 0: case 1: case 6: case 7: return 0;
+	case 8: return len < 1 || len > 8 ? -22 : 0;
+	case 10: return LOG_BUF;
+	case 5: cleared = 1; return 0;
+	case 9: return read_done ? 0 : n;
+	case 2: case 3: case 4: {
+		if (!buf || len < 0) return -22;
+		if (!len) return 0;
+		if (op == 2 && read_done) {  // waits for more, which does not come
+			for (;;) {
+				if (lx_signal_deliverable(lx_self())) return -4;
+				usleep(10000);
+			}
+		}
+		if (cleared && op != 2) return 0;
+		int k = len < n ? len : n;
+		memcpy(buf, log + n - k, (size_t)k);
+		if (op == 2) read_done = 1;
+		if (op == 4) cleared = 1;
+		return k;
+	}
+	}
+	return -22;
+}
+
+// prctl. What only the process itself asks about is kept in its (first) thread's lx_sched, which new threads and
+// processes inherit; what a kernel without the feature (or arm64) does not have is EINVAL.
+static long prctl_(const uint64_t *a) {
+	struct lx_thread *t = lx_self();
+	struct lx_sched *s = &t->sched;
+	int op = (int)a[0];
+	uint64_t a2 = a[1];
+	switch (op) {
+	case 1: return a2 > 64 ? -22 : lk_prctl(1, (int)a2);  // SET_PDEATHSIG
+	case 36: return lk_prctl(36, a2 != 0);                // SET_CHILD_SUBREAPER
+	case 2: case 37: {  // the gets: into *arg2
+		long v = lk_prctl(op, 0);
+		if (v >= 0) *(int32_t *)a2 = (int32_t)v;
+		return v < 0 ? v : 0;
+	}
+	case 3: return !(s->prctl & P_NODUMP);
+	case 4: if (a2 > 1) return -22; s->prctl = a2 ? s->prctl & ~P_NODUMP : s->prctl | P_NODUMP; return 0;
+	case 7: return !!(s->prctl & P_KEEPCAPS);
+	case 8: if (a2 > 1) return -22; s->prctl = a2 ? s->prctl | P_KEEPCAPS : s->prctl & ~P_KEEPCAPS; return 0;
+	case 13: return 0;                      // GET_TIMING: statistical
+	case 14: return a2 ? -22 : 0;
+	case 15: {  // SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
+		char name[16] = {0};
+		snprintf(name, sizeof name, "%.15s", (const char *)a2);
+		if (!t->vfork) lx_thread_set_comm(t->tid, name);
+		return 0;
+	}
+	case 16: {
+		char name[16] = {0};
+		lx_thread_comm(t->tid, name);
+		memcpy((char *)a2, name, 16);
+		return 0;
+	}
+	case 21: return 0;  // GET_SECCOMP: none (SET_SECCOMP: EINVAL, as without CONFIG_SECCOMP)
+	case 23: return a2 > 40 ? -22 : !(s->capdrop >> a2 & 1);  // CAPBSET_READ
+	case 24: if (a2 > 40) return -22; if (lx_cred.u[1]) return -1; s->capdrop |= 1ull << a2; return 0;
+	case 27: return s->securebits;
+	case 28: if (lx_cred.u[1]) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
+	case 29: s->slack = a2; return 0;                            // SET_TIMERSLACK, 0: the default
+	case 30: return s->slack ? (long)s->slack : 50000;
+	case 31: case 32: return 0;                                  // TASK_PERF_EVENTS_*: none
+	case 33:  // MCE_KILL: kept
+		if (a2 > 1 || (a2 == 1 && a[2] > 2) || a[3] || a[4] || (!a2 && a[2])) return -22;
+		s->prctl = (s->prctl & ~(3u << P_MCE)) | (uint32_t)(a2 ? (a[2] + 1) % 3 : 0) << P_MCE;
+		return 0;
+	case 34: return a2 || a[2] || a[3] || a[4] ? -22 : (long)(((s->prctl >> P_MCE & 3) + 2) % 3);  // LATE 0, EARLY 1, DEFAULT 2
+	case 38: if (a2 != 1 || a[2] || a[3] || a[4]) return -22; s->prctl |= P_NNP; return 0;
+	case 39: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_NNP);
+	case 40: *(uint64_t *)a2 = t->clear_child_tid; return 0;     // GET_TID_ADDRESS
+	case 41: if (a[2] || a[3] || a[4]) return -22; s->prctl = a2 ? s->prctl | P_THP : s->prctl & ~P_THP; return 0;
+	case 42: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_THP);
+	case 47:  // CAP_AMBIENT: there is nothing to raise
+		if (a2 == 4) return a[2] || a[3] || a[4] ? -22 : 0;
+		if (a2 < 1 || a2 > 3 || a[2] > 40 || a[3] || a[4]) return -22;
+		return a2 == 2 ? -1 : 0;
+	case 0x53564d41: {  // SET_VMA_ANON_NAME (arg2 0), shown in /proc/PID/maps
+		uint64_t addr = a[2], len = a[3];
+		const char *name = (const char *)a[4];
+		if (a2 || (addr & 0x3fff) || addr + len < addr) return -22;
+		if (name) {
+			size_t n = strnlen(name, 80);
+			if (n == 80) return -22;
+			for (size_t i = 0; i < n; i++) if (name[i] < 32 || name[i] > 126 || strchr("\\`$[]", name[i])) return -22;
+		}
+		len = (len + 0x3fff) & ~0x3fffull;
+		if (!len) return 0;
+		if (!lx_vm_covered(addr, addr + len)) return -12;
+		lx_vma_name(addr, len, name);
+		return 0;
+	}
+	}
+	return -22;
 }
 
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
@@ -438,32 +554,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
 		return 0;
 	}
-	case 167:                  // prctl: process name; a full capability bounding set
-		if (a[0] == 15) {  // PR_SET_NAME: the calling thread's (shortcut: a vfork child's own name is not kept)
-			char name[16] = {0};
-			snprintf(name, sizeof name, "%.15s", (const char *)a[1]);
-			if (!lx_self()->vfork) lx_thread_set_comm(lx_self()->tid, name);
-			return 0;
-		}
-		if (a[0] == 4 || a[0] == 38) return 0;  // DUMPABLE, NO_NEW_PRIVS
-		// KEEPCAPS: daemons that drop root ask for it (libcap-ng fails the drop otherwise); there are no capabilities
-		if (a[0] == 8) return a[1] > 1 ? -22 : 0;
-		if (a[0] == 7) return 0;
-		if (a[0] == 1) return a[1] > 64 ? -22 : lk_prctl(1, (int)a[1]);  // PR_SET_PDEATHSIG
-		if (a[0] == 36) return lk_prctl(36, a[1] != 0);                  // PR_SET_CHILD_SUBREAPER
-		if (a[0] == 2 || a[0] == 37) {  // the gets: into *arg2
-			long v = lk_prctl((int)a[0], 0);
-			if (v >= 0) *(int32_t *)a[1] = (int32_t)v;
-			return v < 0 ? v : 0;
-		}
-		if (a[0] == 16) {  // PR_GET_NAME
-			char name[16] = {0};
-			lx_thread_comm(lx_self()->tid, name);
-			memcpy((char *)a[1], name, 16);
-			return 0;
-		}
-		if (a[0] == 23) return a[1] <= 40;                      // PR_CAPBSET_READ
-		return -22;
+	case 167: return prctl_(a);
 	case 172: return lx_getpid();
 	case 174: return lx_cred.u[0];  // getuid
 	case 175: return lx_cred.u[1];  // geteuid
@@ -622,10 +713,18 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		memset((void *)a[0], 0, 112);
 		uint64_t *s = (uint64_t *)a[0];
 		s[0] = now_ns() / 1000000000u;  // uptime, the /proc/uptime clock (busybox ps ELAPSED = uptime - starttime)
+		double load[3] = {0};
+		getloadavg(load, 3);
+		for (int i = 0; i < 3; i++) s[1 + i] = (uint64_t)(load[i] * 65536);
 		lx_meminfo(&s[4], &s[5]);  // totalram, freeram
-		((uint32_t *)a[0])[26] = 1;            // mem_unit
+		int fd = -1;
+		long n = lk_procinfo(0, 0, &fd);  // guest processes (threads aside)
+		if (fd >= 0) close(fd);
+		((uint16_t *)a[0])[40] = (uint16_t)(n > 0 ? n : 1);
+		((uint32_t *)a[0])[26] = 1;       // mem_unit
 		return 0;
 	}
+	case 116: return syslog_((int)a[0], (char *)a[1], (int)a[2]);
 	case 72: {  // pselect6(n, rd, wr, ex, timeout, sigmask): as ppoll over the set bits (guest fds -> host fds)
 		// a[5]: {const sigset_t *, size_t} (lx_sigmask_begin)
 		int n = (int)a[0];

@@ -48,6 +48,8 @@ struct lx_thread {
 		uint64_t affinity;      // 0: every CPU
 		int32_t policy, rtprio, ioprio;
 		uint32_t persona;
+		uint32_t prctl, securebits;  // misc.c: P_*
+		uint64_t slack, capdrop;
 	} sched;
 };
 _Static_assert(offsetof(struct lx_thread, x18) == LX_THREAD_X18, "abi");
@@ -421,6 +423,7 @@ int lx_epoll_save(struct lx_epsave *out, int max);  // fork: epoll fds and their
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_EVENTFD 110
+#define LX_DEV_MQ 121  // .. 126: a message queue: + access mode (0-2) + 3 if O_NONBLOCK
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
@@ -586,6 +589,7 @@ void lx_proc_push(void);  // the last exec's info again (exec image: lx_load ran
 void lx_proc_set_comm(const char *name);
 const char *lx_proc_comm(void);
 void lx_proc_cwd_changed(void);
+void lx_vma_name(uint64_t addr, uint64_t len, const char *name);  // prctl(PR_SET_VMA), NULL: unnamed
 int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd/g links to
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384

@@ -33,6 +33,8 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"sys/kernel/random/poolsize", "256\n"},
 	{"sys/fs/file-max", "1048576\n"},
 	{"sys/fs/pipe-max-size", "1048576\n"},
+	{"sys/fs/mqueue/msg_max", "10\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"},
+	{"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msgsize_default", "8192\n"},
 	{"sys/fs/inotify/max_user_instances", "128\n"},  // events.c
 	{"sys/fs/inotify/max_user_watches", "8192\n"},
 	{"sys/fs/inotify/max_queued_events", "16384\n"},

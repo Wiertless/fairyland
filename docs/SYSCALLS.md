@@ -15,7 +15,6 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 41, 472 | pivot_root, fchroot | ENOSYS | container runtimes | low |
 | 60, 443 | quotactl, quotactl_fd | ENOSYS | quota tools | low |
 | 128 | restart_syscall | ENOSYS (lxk restarts calls itself) | never called by programs | none |
-| 180-185 | mq_* (POSIX message queues) | ENOSYS | a few daemons, LTP; musl `mq_open` | low |
 | 217-219 | add_key, request_key, keyctl | ENOSYS | systemd, Kerberos, cryptsetup (fall back) | none |
 | 234 | remap_file_pages | ENOSYS | obsolete | none |
 | 235-239, 450 | NUMA memory policy | ENOSYS | numactl, databases, Chromium (fall back) | none |
@@ -43,7 +42,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 97, 268, 220/435 with CLONE_NEW* | unshare, setns, namespace flags | EPERM, as an unprivileged process on Linux (not EINVAL as a kernel without namespaces: bubblewrap and glycin rely on EPERM to fall back) | sandboxes, containers | none |
 | 117, 438 | ptrace, pidfd_getfd | EPERM, as without ptrace rights | strace, gdb | mid (debugging only; needs a design) |
 | 270, 271 | process_vm_readv/writev | own process only; others EPERM | crash handlers, debuggers | low |
-| 89, 104-106, 116, 142, 224, 225, 273, 294 | acct, kexec, modules, syslog, reboot, swap, finit_module, kexec_file | EPERM | admin tools, `dmesg` | low (`dmesg` prints an error) |
+| 89, 104-106, 142, 224, 225, 273, 294 | acct, kexec, modules, reboot, swap, finit_module, kexec_file | EPERM | admin tools | low |
 | 112, 170, 171, 266 | clock_settime, settimeofday, adjtimex, clock_adjtime | setting EPERM, reading works | NTP daemons | none |
 | 91 | capset | EPERM; capget reports none | capsh, daemons dropping capabilities | low |
 | 283, 293 | membarrier, rseq | ENOSYS | liburcu, .NET, jemalloc, glibc (fall back) | low |
@@ -71,8 +70,9 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 161, 162 | sethostname, setdomainname | the guest's own names | hostname | none |
 | 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS and DATA are enforced (not STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
 | 165 | getrusage | children have no ru_maxrss | time, make | low |
-| 167 | prctl | name, dumpable, no_new_privs, keepcaps, pdeathsig, subreaper, capability bounding set; others EINVAL | daemons, Chromium | mid |
-| 179 | sysinfo | uptime and memory; load and process count 0 | uptime, monitors | low |
+| 167 | prctl | the ones a kernel on arm64 without seccomp has; dumpable, securebits and the capability bounding set change nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
+| 116 | syslog | a fixed boot log | dmesg, klogd | low |
+| 180-185 | mq_* | no SIGEV_THREAD notification, no /dev/mqueue, poll always says writable | a few daemons, LTP | low |
 | 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |
 | 214 | brk | never grows; allocators use mmap | musl mallocng | none |
 | 222-233, 284 | memory | no anonymous PROT_EXEC (JIT mode aside); mlock and most madvise are no-ops; mincore says all resident | JITs, databases | (design) |

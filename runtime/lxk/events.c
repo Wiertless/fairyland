@@ -305,7 +305,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 }
 
 // ---- what a socket stands for ----
-enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
+enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL, TAG_MQ };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
 
 static int tag(int fd, int id, int magic) {
 	struct timeval tv = {.tv_sec = id, .tv_usec = magic};
@@ -315,14 +315,14 @@ static int tag(int fd, int id, int magic) {
 static int tag_of(int host, int *id) {  // -> magic, or 0
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
-	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_SIGNAL) return 0;
+	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_MQ) return 0;
 	*id = (int)tv.tv_sec;
 	return (int)tv.tv_usec;
 }
 static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magic ? id : -1; }
 
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
-	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD};
+	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
 	return m ? ty[m - TAG_EVENT] : 0;
 }
@@ -331,7 +331,9 @@ int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 // The guest holds one end of a stream socketpair that has a byte queued exactly while a read would return
 // something. Requests carry that end along, so that the server can empty it under its lock. The object goes once
 // every copy of the end is closed (EOF on the server's end).
-enum { EV_NEW, EV_READ, EV_WRITE, EV_SETTIME, EV_GETTIME, EV_ADDWATCH, EV_RMWATCH, EV_CLOSEW };
+enum { EV_NEW, EV_READ, EV_WRITE, EV_SETTIME, EV_GETTIME, EV_ADDWATCH, EV_RMWATCH, EV_CLOSEW,
+       EV_MQOPEN, EV_MQUNLINK, EV_MQSEND, EV_MQRECV, EV_MQNOTIFY, EV_MQATTR };
+struct mqmsg { struct mqmsg *next; uint32_t prio; size_t len; uint8_t d[]; };
 struct obj {
 	int id, kind, w;  // w: the server's end
 	uint64_t count;   // eventfd
@@ -340,6 +342,12 @@ struct obj {
 	int wall, cancel, cancelled;  // due is wall-clock time; TFD_TIMER_CANCEL_ON_SET, and it was set
 	int64_t offset;               // wall clock minus monotonic when armed
 	dispatch_source_t eof, timer;
+	// message queue: count is its messages
+	char name[256];
+	int rfd, mode, notify_pid, notify_sig;  // rfd: the end to copy for mq_open, -1 once unlinked
+	uint32_t uid, gid;
+	int64_t maxmsg, msgsize, notify_value;
+	struct mqmsg *msgs;
 	struct obj *next;
 };
 static struct obj *objs;
@@ -374,6 +382,7 @@ static void obj_free(struct obj *o) {  // caller holds lock
 	if (o->timer) { dispatch_source_cancel(o->timer); dispatch_release(o->timer); }
 	dispatch_source_cancel(o->eof);  // its cancel handler closes w
 	dispatch_release(o->eof);
+	for (struct mqmsg *m; (m = o->msgs);) o->msgs = m->next, free(m);
 	free(o);
 }
 
@@ -408,8 +417,9 @@ static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // event
 	if (tag(sv[0], id, magic)) { long e = lx_err(errno); close(sv[0]); close(sv[1]); free(o); return e; }
 	if (!tq) tq = dispatch_queue_create("lxk.events", DISPATCH_QUEUE_SERIAL);
 	o->id = id; o->kind = magic; o->w = sv[1]; o->sema = sema;
+	o->rfd = -1;
 	if (magic == TAG_EVENT) o->count = init;
-	else {
+	else if (magic == TAG_TIMER) {
 		o->clock = (int)init;
 		o->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
 		dispatch_source_set_event_handler(o->timer, ^{ expired(id); });
@@ -500,6 +510,122 @@ static long obj_op(struct lx_ipc *q, int fd) {
 		uint64_t now = now_of(o);
 		o->due = !v ? 0 : o->wall ? v : now + v;
 		arm(o, !v ? 0 : !o->wall ? v : v > now ? v - now : 1);
+		return 0;
+	}
+	}
+	return -22;
+}
+
+// ---- POSIX message queues ----
+// A queue is one of the server's objects (below eventfd's): its socketpair end, of which every mq_open gets a copy,
+// is readable while there are messages. The server keeps one copy to hand out until mq_unlink, and drops the queue
+// once all copies are closed. A descriptor's access mode and O_NONBLOCK are its lx_file.tty.
+// shortcut: poll always says writable; a waiting receiver does not hold back mq_notify; no SIGEV_THREAD (musl wants
+// the kernel to write to a netlink socket); no /dev/mqueue.
+#define MQ_MAXMSG 10  // unprivileged limits and defaults (fs.mqueue.*)
+#define MQ_MSGSIZE 8192
+struct mqinfo { int64_t maxmsg, msgsize, cur; uint32_t prio, pid, sig, uid; int64_t value; };
+_Static_assert(sizeof(struct mqinfo) <= sizeof ((struct lx_ipc *)0)->d, "kmsg");
+
+// caller holds lock. name: from the caller's file
+static long mq_open_(struct lx_ipc *q, const char *name, int *fd_out) {
+	struct mqinfo in;
+	memcpy(&in, q->d, sizeof in);
+	int oflag = (int)q->a, acc = oflag & 3, n = 0;
+	struct obj *o = NULL;
+	for (struct obj *p = objs; p; p = p->next) {
+		if (p->kind != TAG_MQ || p->rfd < 0) continue;
+		n++;
+		if (!strcmp(p->name, name)) o = p;
+	}
+	if (o) {
+		if ((oflag & 0100) && (oflag & 0200)) return -17;  // O_CREAT | O_EXCL
+		int bits = q->uid == o->uid ? o->mode >> 6 : q->gid == o->gid ? o->mode >> 3 : o->mode;
+		if (q->uid && (((acc != 1) && !(bits & 4)) || (acc && !(bits & 2)))) return -13;
+	} else {
+		if (!(oflag & 0100)) return -2;
+		if (!q->c) in.maxmsg = MQ_MAXMSG, in.msgsize = MQ_MSGSIZE;
+		if (in.maxmsg <= 0 || in.msgsize <= 0 || in.maxmsg > (q->uid ? MQ_MAXMSG : 65536) || in.msgsize > (q->uid ? MQ_MSGSIZE : 1 << 24)) return -22;
+		if (n >= 256) return -28;
+		int fd;
+		long e = obj_new(TAG_MQ, 0, 0, &fd);
+		if (e) return e;
+		o = objs;  // the newest
+		o->rfd = fd;
+		snprintf(o->name, sizeof o->name, "%s", name);
+		o->uid = q->uid, o->gid = q->gid, o->mode = (int)q->b & 0777;
+		o->maxmsg = in.maxmsg, o->msgsize = in.msgsize;
+	}
+	if ((*fd_out = fcntl(o->rfd, F_DUPFD_CLOEXEC, 3)) < 0) return lx_err(errno);
+	return 0;
+}
+
+static long mq_unlink_(uint32_t uid, const char *name) {  // caller holds lock
+	for (struct obj *o = objs; o; o = o->next)
+		if (o->kind == TAG_MQ && o->rfd >= 0 && !strcmp(o->name, name)) {
+			if (uid && uid != o->uid) return -13;
+			close(o->rfd);
+			o->rfd = -1;
+			return 0;
+		}
+	return -2;
+}
+
+// EV_MQSEND / RECV / NOTIFY / ATTR on object o; fd: the message (send) or the caller's end (receive). *wake: a
+// notification to send once the lock is dropped. Caller holds lock.
+static long mq_op(struct lx_ipc *q, int fd, int *fd_out, struct mqinfo *wake) {
+	struct obj *o = obj_by(q->id);
+	if (!o || o->kind != TAG_MQ) return -9;
+	struct mqinfo in;
+	memcpy(&in, q->d, sizeof in);
+	switch (q->op) {
+	case EV_MQSEND: {
+		size_t len = (size_t)q->b;
+		if ((int64_t)len > o->msgsize) return -90;  // EMSGSIZE
+		if (o->count >= (uint64_t)o->maxmsg) return -11;
+		struct mqmsg *m = malloc(sizeof *m + len), **pp = &o->msgs;
+		if (!m) return -12;
+		if (len && pread(fd, m->d, len, 0) != (ssize_t)len) { free(m); return -5; }
+		m->prio = (uint32_t)q->a, m->len = len;
+		while (*pp && (*pp)->prio >= m->prio) pp = &(*pp)->next;  // highest first, in order within one
+		m->next = *pp;
+		*pp = m;
+		if (!o->count++) {
+			signal_(o);
+			if (o->notify_pid) {  // once
+				*wake = (struct mqinfo){.pid = (uint32_t)o->notify_pid, .sig = (uint32_t)o->notify_sig, .value = o->notify_value,
+				                        .prio = in.pid, .uid = q->uid};
+				o->notify_pid = 0;
+			}
+		}
+		return 0;
+	}
+	case EV_MQRECV: {
+		if (q->a < o->msgsize) return -90;
+		struct mqmsg *m = o->msgs;
+		if (!m) return -11;
+		int f = lx_proc_tmp();
+		if (f < 0) return f;
+		if (m->len && pwrite(f, m->d, m->len, 0) != (ssize_t)m->len) { close(f); return -5; }
+		in = (struct mqinfo){.prio = m->prio, .cur = (int64_t)m->len};
+		memcpy(q->d, &in, sizeof in);
+		o->msgs = m->next;
+		free(m);
+		if (!--o->count) drain(fd);
+		*fd_out = f;
+		return 0;
+	}
+	case EV_MQNOTIFY:
+		if (!q->c) {  // NULL sigevent: unregister one's own
+			if (o->notify_pid == (int)in.pid) o->notify_pid = 0;
+			return 0;
+		}
+		if (o->notify_pid && o->notify_pid != (int)q->b) return -16;  // EBUSY (b: a registrant found gone)
+		o->notify_pid = (int)in.pid, o->notify_sig = (int)in.sig, o->notify_value = in.value;
+		return 0;
+	case EV_MQATTR: {
+		struct mqinfo out = {o->maxmsg, o->msgsize, (int64_t)o->count, 0, 0, 0, 0, 0};
+		memcpy(q->d, &out, sizeof out);
 		return 0;
 	}
 	}
@@ -1093,6 +1219,14 @@ static long inotify_rm_(int id, int wd) {  // caller holds lock
 long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out) {
 	long r = -22;
 	char path[1024];
+	struct mqinfo wake = {0};
+	if (q->op == EV_MQNOTIFY) {  // asked outside the lock: the kernel's own comes before this one (signal delivery)
+		pthread_mutex_lock(&lock);
+		struct obj *o = obj_by(q->id);
+		int pid = o ? o->notify_pid : 0;
+		pthread_mutex_unlock(&lock);
+		q->b = pid && lk_getpgid(pid) < 0 ? pid : 0;
+	}
 	pthread_mutex_lock(&lock);
 	switch (q->op) {
 	case EV_NEW: r = q->a == TAG_INOTIFY ? inotify_new(fd_out) : obj_new((int)q->a, (uint64_t)q->b, (int)q->c, fd_out); break;
@@ -1103,9 +1237,19 @@ long lx_events_server(struct lx_ipc *q, int fd_in, int *fd_out) {
 	}
 	case EV_RMWATCH: r = inotify_rm_(q->id, (int)q->a); break;
 	case EV_CLOSEW: in_closed((dev_t)q->a, (ino_t)q->b); r = 0; break;
+	case EV_MQOPEN: case EV_MQUNLINK: {
+		char name[257] = {0};
+		if (pread(fd_in, name, 256, 0) > 0) r = q->op == EV_MQOPEN ? mq_open_(q, name, fd_out) : mq_unlink_(q->uid, name);
+		break;
+	}
+	case EV_MQSEND: case EV_MQRECV: case EV_MQNOTIFY: case EV_MQATTR: r = mq_op(q, fd_in, fd_out, &wake); break;
 	default: r = obj_op(q, fd_in);
 	}
 	pthread_mutex_unlock(&lock);
+	if (wake.pid && wake.sig) {  // mq_notify: SI_MESGQ from the sender, with the registered value
+		struct lk_sinfo si = {.code = -3, .a = wake.prio | (uint64_t)wake.uid << 32, .b = (uint64_t)wake.value};
+		lk_sigqueue((int)wake.pid, (int)wake.sig, &si);
+	}
 	return r;
 }
 
@@ -1333,9 +1477,136 @@ void lx_aio_restore(const struct lx_aiosave *in, int n) {
 	}
 }
 
+// ---- message queues: the caller's side ----
+static int mq_fd(int g, int *acc, int *nb) {  // -> host fd, or -EBADF
+	int ty = lx_fd_tty(g) - LX_DEV_MQ, h = lx_fd_host(g);
+	if (h < 0 || ty < 0 || ty > 5) return -9;
+	*acc = ty % 3, *nb = ty / 3;
+	return h;
+}
+
+// A request with `n` bytes passed in a file
+static long mq_call(struct lx_ipc *q, const void *data, size_t n, int *fd_out) {
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : -28;
+	close(fd);
+	return e;
+}
+
+static long mq_name(const char *name) {  // as the kernel takes it (libc strips the leading slash)
+	if (!name) return -14;
+	if (!*name) return -2;
+	if (strnlen(name, 256) > 255) return -36;
+	return strchr(name, '/') ? -13 : 0;
+}
+
+// Waits until the request can be made again: 0, or what ends the wait
+static long mq_wait(int h, const struct timespec *abs) {
+	if (abs) {
+		if (abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000 || abs->tv_sec < 0) return -22;
+		struct timespec now;
+		clock_gettime(CLOCK_REALTIME, &now);
+		if (now.tv_sec > abs->tv_sec || (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec)) return -110;
+	}
+	return nap(h, 10);
+}
+
+static long sys_mq(long nr, struct lx_regs *r) {
+	int acc, nb, h;
+	switch (nr) {
+	case 180: case 181: {  // mq_open(name, oflag, mode, attr), mq_unlink(name)
+		const char *name = (const char *)A(0);
+		long e = mq_name(name);
+		if (e) return e;
+		struct lx_ipc q = {.op = nr == 180 ? EV_MQOPEN : EV_MQUNLINK, .uid = lx_cred.u[1], .gid = lx_cred.g[1]};
+		int fd = -1, oflag = (int)A(1);
+		if (nr == 180) {
+			q.a = oflag, q.b = A(2), q.c = (oflag & 0100) && A(3);
+			if (q.c) {
+				struct mqinfo in = {((const int64_t *)A(3))[1], ((const int64_t *)A(3))[2], 0, 0, 0, 0, 0, 0};
+				memcpy(q.d, &in, sizeof in);
+			}
+			if ((oflag & 3) == 3) return -22;
+		}
+		e = mq_call(&q, name, strlen(name) + 1, &fd);
+		if (e || nr == 181) return e;
+		return lx_fd_install(fd, 0, -1, 1, LX_DEV_MQ + (oflag & 3) + 3 * !!(oflag & 04000));
+	}
+	case 182: {  // mq_timedsend(fd, msg, len, prio, abs_timeout)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0 || !acc) return -9;
+		if (A(3) >= 32768) return -22;
+		if (A(2) > 1 << 24) return -90;
+		for (;;) {
+			struct mqinfo in = {.pid = (uint32_t)lx_getpid()};
+			struct lx_ipc q = {.op = EV_MQSEND, .id = id_of(h, TAG_MQ), .a = (int64_t)A(3), .b = (int64_t)A(2), .uid = lx_cred.u[0]};
+			memcpy(q.d, &in, sizeof in);
+			long e = mq_call(&q, (const void *)A(1), A(2), NULL);
+			if (e != -11 || nb) return e;
+			if ((e = mq_wait(-1, (const struct timespec *)A(4)))) return e;
+		}
+	}
+	case 183: {  // mq_timedreceive(fd, buf, len, &prio, abs_timeout)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0 || acc == 1) return -9;
+		for (;;) {
+			struct lx_ipc q = {.op = EV_MQRECV, .id = id_of(h, TAG_MQ), .a = A(2) > 1 << 24 ? 1 << 24 : (int64_t)A(2)};
+			int fd = -1;
+			long e = lk_events(&q, h, &fd);
+			if (!e) {
+				struct mqinfo in;
+				memcpy(&in, q.d, sizeof in);
+				if (in.cur && pread(fd, (void *)A(1), (size_t)in.cur, 0) != (ssize_t)in.cur) e = -14;
+				close(fd);
+				if (e) return e;
+				if (A(3)) *(uint32_t *)A(3) = in.prio;
+				return (long)in.cur;
+			}
+			if (e != -11 || nb) return e;
+			if ((e = mq_wait(h, (const struct timespec *)A(4)))) return e;
+		}
+	}
+	case 184: {  // mq_notify(fd, sigevent: value @0, signo @8, notify @12)
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0) return -9;
+		const uint8_t *ev = (const uint8_t *)A(1);
+		struct mqinfo in = {.pid = (uint32_t)lx_getpid()};
+		int notify = 0;
+		if (ev) {
+			memcpy(&in.value, ev, 8);
+			memcpy(&in.sig, ev + 8, 4);
+			memcpy(&notify, ev + 12, 4);
+			if (notify != 0 && notify != 1) return -22;  // SIGEV_SIGNAL, NONE
+			if (notify == 0 && (in.sig < 1 || in.sig > 64)) return -22;
+			if (notify == 1) in.sig = 0;
+		}
+		struct lx_ipc q = {.op = EV_MQNOTIFY, .id = id_of(h, TAG_MQ), .c = ev != NULL};
+		memcpy(q.d, &in, sizeof in);
+		return lk_events(&q, -1, NULL);
+	}
+	case 185: {  // mq_getsetattr(fd, new, old): struct mq_attr {flags, maxmsg, msgsize, curmsgs, 4 reserved}
+		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0) return -9;
+		const int64_t *nw = (const int64_t *)A(1);
+		if (nw && nw[0] & ~04000ll) return -22;
+		struct lx_ipc q = {.op = EV_MQATTR, .id = id_of(h, TAG_MQ)};
+		long e = lk_events(&q, -1, NULL);
+		if (e) return e;
+		struct mqinfo in;
+		memcpy(&in, q.d, sizeof in);
+		if (A(2)) {
+			int64_t *o = (int64_t *)A(2);
+			memset(o, 0, 64);
+			o[0] = nb ? 04000 : 0, o[1] = in.maxmsg, o[2] = in.msgsize, o[3] = in.cur;
+		}
+		if (nw) lx_files[A(0)].tty = LX_DEV_MQ + acc + 3 * !!(nw[0] & 04000);  // shortcut: not its dups'
+		return 0;
+	}
+	}
+	return -38;
+}
+
 // ---- syscalls ----
 long sys_events(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
+	if (nr >= 180 && nr <= 185) return sys_mq(nr, r);
 	switch (nr) {
 	case 20: {  // epoll_create1
 		if (A(0) & ~02000000ul) return -22;

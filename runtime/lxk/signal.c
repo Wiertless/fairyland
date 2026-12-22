@@ -453,8 +453,6 @@ static int sock_timeout(uint64_t gfd, int opt) {
 // stopped: it was a stop with no handler, after which sleeps, poll, select, sigsuspend and futex waits go on too
 // (epoll and timed sockets still fail). ppoll and pselect6 wait for what they wrote back as left (misc.c), sleeps
 // and futex waits until their old deadline (t->deadline).
-// shortcut: connect is not restarted (EINTR; Linux restarts it): Darwin answers a second connect with EALREADY.
-// Upgrade to waiting for writability if a guest gives up on that EINTR.
 static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int stopped) {
 	const uint64_t *a = &t->sc[1];
 	switch (t->sc[0]) {
@@ -462,6 +460,7 @@ static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int sto
 	case 72: case 73: case 101: case 115: case 133: if (!stopped) return 0; break;  // pselect, ppoll, sleeps, sigsuspend
 	case 188: case 189: if (!stopped) return 0; break;  // msgrcv, msgsnd
 	case 25: if (a[1] != 7 && a[1] != 38) return 0; break;                          // fcntl: F_SETLKW, F_OFD_SETLKW
+	case 203: if (sock_timeout(a[0], SO_SNDTIMEO)) return 0; break;  // connect (net.c waits on)
 	case 71: if (!a[2]) return 0; break;  // sendfile: without an offset, input already read may be gone
 	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || (a[3] && !stopped)) return 0; break;  // futex WAIT, WAIT_BITSET
 	case 63: case 65: case 202: case 242: case 207: case 212: case 243:  // read, readv, accept, accept4, recvfrom, recv(m)msg

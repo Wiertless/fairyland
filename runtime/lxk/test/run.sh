@@ -105,6 +105,8 @@ t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
+t '^prctl ok$'       /opt/lxtest/prctl
+t '^mqueue ok$'      /opt/lxtest/mqueue
 t '^perms ok$'       /opt/lxtest/perms
 # owners and set-id bits of the image survive the import
 t '^0 42 640 0 0 1777$' /bin/sh -c 'echo $(stat -c "%u %g %a" /etc/shadow /tmp)'
