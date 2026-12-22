@@ -178,6 +178,9 @@ int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, 
 // netlink.c
 long lx_nl_socket(long type, long proto);
 long lx_nl_call(long nr, struct lx_regs *r, int host, int route, int *handled);
+long lx_uevent_local(int *fd_out);  // K_UEVENT, server side: a new uevent socket's end
+long lk_uevent(int *fd_out);
+void lx_uevent_change(const char *devpath, const char *subsystem, const char *props);  // server: to every listener
 // netif.c: the host's interfaces, for netlink, the SIOCGIF* ioctls and /sys/class/net
 #define LX_NETIF_MAX 32
 #define LX_IFADDR_MAX 96
