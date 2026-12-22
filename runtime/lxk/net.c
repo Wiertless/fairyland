@@ -276,6 +276,16 @@ static void sock_register(int h) {
 // Per-socket SO_PASSCRED flag (keyed by kernel socket id). Used by recvmsg_ to attach SCM_CREDENTIALS.
 static pthread_mutex_t pcl = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t passcred_ids[64];
+static int passcred_n;
+// shortcut: closing any fd of a dup'd socket clears its flag; fine until guests dup SO_PASSCRED sockets
+void lx_passcred_closed(int h) {
+	if (!passcred_n) return;
+	uint64_t id = sock_id(h, 0);
+	if (!id) return;
+	pthread_mutex_lock(&pcl);
+	for (int i = 0; i < 64; i++) if (passcred_ids[i] == id) { passcred_ids[i] = 0; passcred_n--; }
+	pthread_mutex_unlock(&pcl);
+}
 static int passcred_get(int h) {
 	uint64_t id = sock_id(h, 0);
 	if (!id) return 0;
@@ -285,17 +295,19 @@ static int passcred_get(int h) {
 	pthread_mutex_unlock(&pcl);
 	return found;
 }
-static void passcred_set(int h, int on) {
+static int passcred_set(int h, int on) {
 	uint64_t id = sock_id(h, 0);
-	if (!id) return;
+	if (!id) return 0;
+	int r = 0;
 	pthread_mutex_lock(&pcl);
 	int free_ = -1;
 	for (int i = 0; i < 64; i++) {
-		if (passcred_ids[i] == id) { if (!on) passcred_ids[i] = 0; pthread_mutex_unlock(&pcl); return; }
+		if (passcred_ids[i] == id) { if (!on) { passcred_ids[i] = 0; passcred_n--; } pthread_mutex_unlock(&pcl); return 0; }
 		if (!passcred_ids[i] && free_ < 0) free_ = i;
 	}
-	if (on && free_ >= 0) passcred_ids[free_] = id;
+	if (on) { if (free_ >= 0) { passcred_ids[free_] = id; passcred_n++; } else r = -12; }  // ENOMEM: table full
 	pthread_mutex_unlock(&pcl);
+	return r;
 }
 
 static void peercred_of(int h, int32_t cred[3]) {
@@ -404,8 +416,7 @@ static long setsockopt_(int h, long level, long name, const void *val, uint32_t 
 		if (len < 4) return -22;
 		int iv = 0;
 		memcpy(&iv, val, 4);
-		passcred_set(h, iv != 0);
-		return 0;
+		return passcred_set(h, iv != 0);
 	}
 	default: return -92;  // read-only: ERROR, DOMAIN, PROTOCOL, PEERCRED
 	}
@@ -487,8 +498,9 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 		}
 	}
 	if (lm->name) sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
-	int fl = msg_out(m.msg_flags);
+	int fl = msg_out(m.msg_flags);  // carries MSG_CTRUNC from the host cbuf
 	uint64_t used = 0;
+	uint64_t cap = lm->control ? (lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf) : 0;
 	if (m.msg_control && m.msg_controllen) {
 		for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
 			if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -496,8 +508,8 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 			int32_t *hfds = (int32_t *)CMSG_DATA(c);
 			uint64_t need = sizeof(struct l_cmsg) + nfd * 4;
 			size_t fit = nfd;
-			if (used + need > lm->controllen) {
-				fit = lm->controllen > used + sizeof(struct l_cmsg) ? (lm->controllen - used - sizeof(struct l_cmsg)) / 4 : 0;
+			if (used + need > cap) {
+				fit = cap > used + sizeof(struct l_cmsg) ? (cap - used - sizeof(struct l_cmsg)) / 4 : 0;
 				fl |= 0x8;  // MSG_CTRUNC
 			}
 			uint8_t *out = (uint8_t *)lm->control + used;
@@ -516,7 +528,7 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 			}
 		}
 	}
-	if (lm->control && lm->controllen && passcred_get(h)) {
+	if (v > 0 && lm->control && lm->controllen && passcred_get(h)) {
 		uint64_t need = sizeof(struct l_cmsg) + 12;
 		if (used + need <= lm->controllen) {
 			int32_t cred[3];

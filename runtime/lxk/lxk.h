@@ -268,6 +268,7 @@ long lx_input_ioctl(int n, unsigned long req, void *arg);
 #define LX_DEV_NETLINK 102   // a NETLINK_KOBJECT_UEVENT socket (net.c)
 #define LX_DEV_INOTIFY 103   // reads whole struct inotify_event records
 #define LX_DEV_EPOLL 104     // an epoll fd (a kqueue)
+void lx_passcred_closed(int host);  // net.c: drop its SO_PASSCRED flag
 void lx_epoll_closed(int host);  // fd.c: host fd is being closed
 // Linux credentials of this process (misc.c): uid/gid each real, effective, saved, fs. lxk itself keeps the app's
 // host identity; these are what the guest sees and checks (dbus's activation helper, privilege drops).

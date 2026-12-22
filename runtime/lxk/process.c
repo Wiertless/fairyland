@@ -131,21 +131,36 @@ static void *watch(void *p) {  // one per child: its status pipe gets {ws, pad, 
 	return NULL;
 }
 
+// Refreshes children's pgids; RPCs run without holding cl.
+static void refresh_pgids(void) {
+	int pids[256], n = 0;
+	pthread_mutex_lock(&cl);
+	for (struct child *c = children; c && n < 256; c = c->next) pids[n++] = c->pid;
+	pthread_mutex_unlock(&cl);
+	long pgs[256];
+	for (int i = 0; i < n; i++) pgs[i] = lk_getpgid(pids[i]);
+	pthread_mutex_lock(&cl);
+	for (struct child *c = children; c; c = c->next)
+		for (int i = 0; i < n; i++) if (pids[i] == c->pid && pgs[i] > 0) c->pgid = (int)pgs[i];
+	pthread_mutex_unlock(&cl);
+}
+
 // nowait (waitid WNOWAIT): report the child but leave it waitable
 static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int nowait) {
 	struct lx_thread *t = lx_self();
-	int want_pg = pid == 0 ? (int)lk_getpgid(lx_getpid()) : pid < -1 ? -pid : 0;
-	pthread_mutex_lock(&cl);
+	int want_pg = pid < -1 ? -pid : 0;
+	if (pid == 0) {
+		long g = lk_getpgid(lx_getpid());
+		if (g > 0) want_pg = (int)g;  // RPC failed: wait for any child rather than none
+	}
 	for (;;) {
+		if (want_pg) refresh_pgids();
+		pthread_mutex_lock(&cl);
 		int any = 0;
 		for (struct child **pp = &children; *pp; pp = &(*pp)->next) {
 			struct child *c = *pp;
 			if (pid > 0 && c->pid != pid) continue;
-			if (want_pg) {
-				long pg = lk_getpgid(c->pid);
-				if (pg > 0) c->pgid = (int)pg;
-				if (c->pgid != want_pg) continue;
-			}
+			if (want_pg && c->pgid != want_pg) continue;
 			any = 1;
 			if (!c->done) continue;
 			int r = c->pid, ws = c->ws;
@@ -164,7 +179,8 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, int now
 		ts.tv_nsec += 20 * 1000000;
 		if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
 		pthread_cond_timedwait(&cc, &cl, &ts);
-		if (lx_signal_deliverable(t)) { pthread_mutex_unlock(&cl); return -4; }  // EINTR
+		pthread_mutex_unlock(&cl);
+		if (lx_signal_deliverable(t)) return -4;  // EINTR
 	}
 }
 
@@ -552,6 +568,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 		int idt = (int)r->x[0], opt = (int)r->x[3], ws = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
 		if (idt < 0 || idt > 2 || !(opt & 4)) return -22;  // shortcut: only WEXITED (no WSTOPPED/WCONTINUED)
+		if (idt == 1 && (int)r->x[1] <= 0) return -22;
 		int wp = idt == 1 ? (int)r->x[1] : idt == 2 ? ((int)r->x[1] > 0 ? -(int)r->x[1] : 0) : -1;
 		long pid = wait4_(wp, &ws, opt & 1, (void *)r->x[4], (opt & 0x1000000) != 0);
 		if (pid < 0) return pid;
