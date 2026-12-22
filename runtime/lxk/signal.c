@@ -906,7 +906,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 134: {  // rt_sigaction(sig, act, oact, sigsetsize)
 		int sig = (int)a[0];
-		if (sig < 1 || sig > 64) return -22;
+		if (sig < 1 || sig > 64 || a[3] != 8) return -22;
 		if (a[1] && (sig == 9 || sig == 19)) return -22;
 		struct l_sigaction nw = {0}, was;
 		if (a[1]) memcpy(&nw, (const void *)a[1], sizeof nw);
@@ -927,6 +927,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 135: {  // rt_sigprocmask(how, set, oset, sigsetsize)
 		uint64_t old = t->blocked;
+		if (a[3] != 8) return -22;
 		if (a[1]) {
 			uint64_t s = *(const uint64_t *)a[1];
 			switch ((int)a[0]) {
@@ -941,8 +942,9 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (a[2]) *(uint64_t *)a[2] = old;
 		return 0;
 	}
-	case 136: *(uint64_t *)a[0] = pending_of(t) & t->blocked; return 0;  // rt_sigpending
-	case 133: {  // rt_sigsuspend(mask): wait for a deliverable signal, then EINTR (handler runs on return)
+	case 136: if (a[1] > 8) return -22; *(uint64_t *)a[0] = pending_of(t) & t->blocked; return 0;  // rt_sigpending
+	case 133: {  // rt_sigsuspend(mask, sigsetsize): wait for a deliverable signal, then EINTR (handler runs on return)
+		if (a[1] != 8) return -22;
 		uint64_t m = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
 		t->saved_mask = t->blocked;
 		t->saved_mask_valid = 1;
@@ -959,6 +961,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		uint64_t set = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
 		const struct timespec *to = (const struct timespec *)a[2];
 		struct timespec now, end = {0, 0};
+		if (to && (to->tv_sec < 0 || to->tv_nsec < 0 || to->tv_nsec >= 1000000000)) return -22;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		if (to) { end.tv_sec = now.tv_sec + to->tv_sec; end.tv_nsec = now.tv_nsec + to->tv_nsec; }
 		// shortcut: 1 ms polling as rt_sigsuspend (KICK cuts the sleep short)

@@ -1660,7 +1660,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (!v) put_times((struct l_itimerspec *)A(1), q.d);
 		return v;
 	}
-	case 74: return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
+	case 74: if (A(2) != 8 || A(3) & ~02004000ull) return -22; return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
 	case 279: {  // memfd_create(name, flags): an unlinked file, its seals in an attribute
 		// CLOEXEC 1, ALLOW_SEALING 2, NOEXEC_SEAL 8, EXEC 0x10 (not both). shortcut: no huge pages (HUGETLB 4)
 		if ((A(1) & ~0x1bull) || (A(1) & 0x18) == 0x18) return -22;

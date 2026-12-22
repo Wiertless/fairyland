@@ -144,6 +144,7 @@ void lx_stat_out(const struct stat *st, void *linux_stat);  // -> struct stat (a
 
 // fs.c: guest paths -> host paths (root prefix). Returns 0 or -ENAMETOOLONG.
 int lx_path(long dirfd, const char *guest, char *host, size_t cap);
+int lx_fd_is_path(int host);  // opened with O_PATH
 int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap);  // a symlink at the end stays
 long lx_sys_xattr(long nr, struct lx_regs *r);  // xattr.c
 long sys_fs(long nr, struct lx_regs *r, int *handled);
@@ -343,7 +344,7 @@ void lx_kernel_client_init(int fd, int pid);
 int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
 void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
 long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe (read end, not consumed)
-struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child
+struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[2]; };  // of a reaped child
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
 long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER

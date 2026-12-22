@@ -607,14 +607,14 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 			if (!(options & 4)) continue;  // no child to wait for without WEXITED
 			if (discard && p->xsig == 17) { reap(p); i--; continue; }
 			r = p->pid;
-			*w = (struct lk_wstat){.ws = p->ws, .cpu = {p->cpu[0], p->cpu[1]}};
+			*w = (struct lk_wstat){.ws = p->ws, .uid = p->u[0], .cpu = {p->cpu[0], p->cpu[1]}};
 			if (!(options & 0x1000000)) reap(p);
 			break;
 		}
 		if ((p->stop_report && (options & 2)) || (p->cont_report && (options & 8))) {  // WUNTRACED, WCONTINUED
 			int st = p->stop_report && (options & 2);
 			r = p->pid;
-			*w = (struct lk_wstat){.ws = st ? p->stopped << 8 | 0x7f : 0xffff};
+			*w = (struct lk_wstat){.ws = st ? p->stopped << 8 | 0x7f : 0xffff, .uid = p->u[0]};
 			if (!(options & 0x1000000)) *(st ? &p->stop_report : &p->cont_report) = 0;
 			break;
 		}

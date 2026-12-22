@@ -139,7 +139,7 @@ void lx_child_event(int pid, int code, int status, int xsig) {  // from the serv
 
 // options: Linux's; exited children only count with WEXITED (4), stops with WUNTRACED (2), continues with
 // WCONTINUED (8).
-static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
+static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, uint32_t *uid) {
 	struct lx_thread *t = lx_self();
 	for (;;) {
 		unsigned gen = atomic_load(&chld_gen);
@@ -149,6 +149,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 		if (r > 0) {
 			if (!(options & 0x1000000)) lx_cpu_reaped(w.cpu);  // WNOWAIT
 			if (wstatus) *wstatus = w.ws;
+			if (uid) *uid = w.uid;
 			lx_rusage_put(rusage, w.cpu, NULL);
 		}
 		if (r || (options & 1)) return r;  // or WNOHANG
@@ -678,7 +679,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 260:  // WNOHANG WUNTRACED WCONTINUED __WNOTHREAD __WALL __WCLONE
 		if ((uint32_t)r->x[2] & ~0xe000000bu) return -22;
-		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3]);
+		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3], NULL);
 	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2, P_PIDFD 3
 		int idt = (int)r->x[0], id = (int)r->x[1], opt = (int)r->x[3], ws = 0, nb = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
@@ -690,7 +691,8 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 			idt = 1;
 		} else if (idt == 1 ? id <= 0 : idt == 2 && id < 0) return -22;
 		int wp = idt == 1 ? id : idt == 2 ? (id > 0 ? -id : 0) : -1;
-		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4]);
+		uint32_t uid = 0;
+		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4], &uid);
 		if (pid < 0) return pid;
 		if (nb && !pid) return -11;  // EAGAIN: PIDFD_NONBLOCK
 		if (si) {
@@ -701,6 +703,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 				*(int32_t *)si = 17;                          // si_signo SIGCHLD
 				*(int32_t *)(si + 8) = code;                  // si_code
 				*(int32_t *)(si + 16) = (int32_t)pid;         // si_pid
+				*(uint32_t *)(si + 20) = uid;                 // si_uid
 				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
 			}
 		}
