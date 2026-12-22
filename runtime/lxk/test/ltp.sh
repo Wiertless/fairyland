@@ -25,7 +25,8 @@ else
   cp "$w/r1/opt/ltp/list" "$w/all"; cp "$w/r1/opt/ltp/groups" "$out/groups"
 fi
 
-# what is left of the list after the skip list and the patterns, in batches
+# what is left of the list after the skip list and the patterns, in batches. What Linux does not pass does not count, so
+# it is not run on lxk
 set -f; skips=$(grep -v '^#' "$here/ltp/skip"); only=$*; set +f
 while read -r name cmd; do
   set -f
@@ -36,8 +37,11 @@ while read -r name cmd; do
   set +f
   [ -z "$name" ] || echo "$name $cmd"
 done < "$w/all" > "$w/list"
-split -l $size -a 3 "$w/list" "$w/todo/b"
 cut -d' ' -f1 "$w/list" > "$out/names"
+if [ -z "$native" ] && [ -s "$ref" ]; then
+  awk 'FNR == NR { if ($2 != "0") bad[$1] = 1; next } !($1 in bad)' "$ref" "$w/list" > "$w/l"; mv "$w/l" "$w/list"
+fi
+split -l $size -a 3 "$w/list" "$w/todo/b"
 echo "ltp: $(wc -l < "$w/list" | tr -d ' ') tests, $jobs at a time"
 
 # watched NOW-FILE LOG CMD...: ends CMD and its process group once NOW-FILE has not changed for $idle seconds (counted,

@@ -111,13 +111,14 @@ struct counts { int n[4]; char why[600]; };  // passed, failed, broken, skipped
 // Counts what a test said: the summary of LTP's library, else its lines (the old library, or it never got that far)
 static void read_log(const char *log, struct counts *c) {
 	static const char *const word[] = {"TPASS", "TFAIL", "TBROK", "TCONF", "TWARN"}, *const sum[] = {"passed ", "failed ", "broken ", "skipped "};
-	char l[4096];
+	char l[4096], last[160] = "";
 	int lines[5] = {0}, summed = 0, whys = 0;
 	memset(c, 0, sizeof *c);
 	FILE *f = fopen(log, "r");
 	while (f && fgets(l, sizeof l, f)) {
 		l[strcspn(l, "\n")] = 0;
 		if (!strcmp(l, "Summary:")) summed = 1;
+		if (*l) snprintf(last, sizeof last, "%.155s", l);
 		for (int k = 0; k < 5; k++) {
 			if (summed && k < 4 && !strncmp(l, sum[k], strlen(sum[k]))) c->n[k] += atoi(l + strlen(sum[k]));
 			char *w = strstr(l, word[k]);
@@ -135,6 +136,8 @@ static void read_log(const char *log, struct counts *c) {
 	}
 	if (f) fclose(f);
 	if (!summed) memcpy(c->n, lines, sizeof c->n);
+	for (char *t = last; *t; t++) if (*t == '\t') *t = ' ';
+	if (!whys && !summed) snprintf(c->why, sizeof c->why, "%s", last);  // not one of LTP's: its last words
 }
 
 static void shorten(const char *log) {  // its beginning and its end

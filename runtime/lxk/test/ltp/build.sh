@@ -2,6 +2,7 @@
 # Builds the Linux Test Project (GPL-2.0, fetched at a pinned release, never vendored) into DEST/opt/ltp, for the
 # machine this runs on: as root in an Alpine container of the guest's release (it installs packages).
 # Usage: sh build.sh DEST [WORK]. What comes out: testcases/bin, ltprun, list (name command...), groups (name directory).
+# The Open POSIX tests that come with it (a program each, only the exit code counts) follow LTP's own in both.
 set -eu
 VER=20260930
 SHA=b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d
@@ -44,4 +45,17 @@ echo "pipeio pipe" >> dirs
 grep -v '^#' "$work/ltp-full-$VER/runtest/syscalls" |
   awk 'FNR == NR { d[$1] = $2; next } NF > 1 && ($2 in d) { print > "list"; print $1, d[$2] > "groups" }' dirs -
 rm dirs
-echo "ltp $VER: $(wc -l < list) tests, $(du -sm . | cut -f1) MiB"
+n=$(wc -l < list)
+cd "$work/ltp-full-$VER/testcases/open_posix_testsuite"
+F="-O2 -g0 -w -std=gnu99 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -Iinclude"
+cc $F -c -o common.o lib/common.c
+mkdir -p "$dest/opt/ltp/posix"
+find conformance/interfaces -name '*.c' ! -name '*-buildonly.c' ! -path '*/testfrmw/*' | sort -V > all
+xargs -P "$j" -I{} sh -c "n=\$(echo {} | sed 's,conformance/interfaces/,,; s,/,_,g; s,\.c\$,,'); \
+  cc $F -s -o $dest/opt/ltp/posix/\$n {} common.o 2>/dev/null || echo ltp: posix \$n does not build" < all
+sed 's,conformance/interfaces/,,; s,/[^/]*$,,; s,/.*,,' all > dir
+sed 's,conformance/interfaces/,,; s,/,_,g; s,\.c$,,' all | paste -d' ' - dir | while read -r name d; do
+  [ ! -x "$dest/opt/ltp/posix/$name" ] || { echo "$name /opt/ltp/posix/$name" >> "$dest/opt/ltp/list"; echo "$name posix:$d" >> "$dest/opt/ltp/groups"; }
+done
+cd "$dest/opt/ltp"
+echo "ltp $VER: $n tests, $(($(wc -l < list) - n)) POSIX tests, $(du -sm . | cut -f1) MiB"

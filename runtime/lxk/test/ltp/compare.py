@@ -46,29 +46,31 @@ def main(ref_path, out):
     ref, got = load(ref_path), load(os.path.join(out, "results"))
     group = dict(l.split()[:2] for l in lines(os.path.join(out, "groups")))
     names, notes = lines(os.path.join(out, "names")), lxk_notes(out)
-    same, diff, hang, moot, missing, less = [], {}, 0, 0, [], []
+    same, diff, less = [], {}, []
+    count = {}  # LTP's own, POSIX: run, as Linux, hang, do not count, not run
     for t in names:
         r, g = ref.get(t), got.get(t)
-        if not g:
-            missing.append(t)
+        c = count.setdefault(group.get(t, "").startswith("posix:") and "POSIX" or "LTP", [0] * 5)
         if not r or r["st"] != "0":
-            moot += 1
+            c[3] += 1
             continue
         if not g:
+            c[4] += 1
             continue
+        c[0] += 1
         if g["st"] == "0":
             same.append(t)
+            c[1] += 1
             if g["n"][3] > r["n"][3]:
                 less.append("%s (%d checks, Linux %d)" % (t, g["n"][0], r["n"][0]))
             continue
-        hang += g["st"] in ("hang", "dead")
+        c[2] += g["st"] in ("hang", "dead")
         diff.setdefault(group.get(t, "?"), []).append(t)
-    n = sum(len(v) for v in diff.values())
     for s in sorted(diff):
         print("== %s" % s)
         for t in diff[s]:
             g = got[t]
-            st = {"1": "fail", "2": "broken", "32": "skipped", "hang": "HANG", "dead": "DEAD"}.get(g["st"], g["st"])
+            st = {"1": "fail", "2": "broken", "4": "unsupp.", "32": "skipped", "hang": "HANG", "dead": "DEAD"}.get(g["st"], g["st"])
             print("  %-20s %-7s %d/%d  %s" % (t, st, g["n"][0], ref[t]["n"][0], g["why"][:330]))
             for x in notes.get(t, [])[:2]:
                 print("  %-20s   lxk: %s" % ("", x[:200]))
@@ -78,8 +80,9 @@ def main(ref_path, out):
         print("== as Linux, but some checks are skipped here\n  " + ", ".join(less))
     slow = sorted(got.items(), key=lambda x: -x[1]["secs"])[:12]
     print("== slowest\n  " + ", ".join("%s %.0fs" % (t, g["secs"]) for t, g in slow))
-    print("LTP: %d run, %d as Linux, %d different, %d hang (%d more do not count: Linux skips or fails them; %d not run)"
-          % (len(same) + n, len(same), n - hang, hang, moot, len(missing)))
+    for k, (run, as_linux, hang, moot, missing) in count.items():
+        print("%s: %d run, %d as Linux, %d different, %d hang (%d more do not count: Linux skips or fails them; %d not run)"
+              % (k, run, as_linux, run - as_linux - hang, hang, moot, missing))
     ok = set(same)
     lost = [t for t in lines(os.path.join(here, "expected")) if t in names and t not in ok and ref.get(t, {}).get("st") == "0"]
     if lost:
