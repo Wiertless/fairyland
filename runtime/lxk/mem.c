@@ -109,7 +109,10 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if ((addr & (PG - 1)) || (fl & ~7) || ((fl & 1) && (fl & 4))) return -22;
 		if (!len) return 0;
 		if (addr + len < addr || addr + len > -PG) return -12;
-		return lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1)) ? 0 : -12;
+		if (!lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1))) return -12;
+		// shared pages are the file's anyway; a database that wants them on disk gets that (anonymous ones: nothing to do)
+		if (fl & 4) msync((void *)addr, len, MS_SYNC);
+		return 0;
 	}
 	case 228: case 229: case 284: {  // mlock, munlock, mlock2: pages are never evicted from our side; just check the range
 		if (nr == 284 && r->x[2] & ~1ull) return -22;
