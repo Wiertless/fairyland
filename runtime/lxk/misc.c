@@ -122,7 +122,7 @@ static long cpu_clock(long id, uint64_t *ns) {
 		if (type == 3) return -22;
 		if (id & 4) {  // a thread of this process
 			struct lx_thread *t = pid ? lx_find_thread(pid) : lx_self();
-			if (!t || !t->host || thread_cpu(t, us)) return -22;
+			if (!t || (t->host && thread_cpu(t, us))) return -22;  // (one whose host thread is starting has used none)
 		} else if (!pid || pid == lx_getpid()) lx_cpu_self(us);
 		else {
 			// [VERIFY] iOS may refuse another extension's numbers (proc_pidinfo): the clock stands still then
