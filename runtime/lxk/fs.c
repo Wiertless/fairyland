@@ -650,6 +650,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
 		// shortcut: seals are accepted but not enforced (foot/wayland seal their shm pools against shrinking)
+		case 8: return 0;     // F_SETOWN (see FIOASYNC below)
+		case 9: return 0;     // F_GETOWN: none
 		case 1033: return 0;  // F_ADD_SEALS
 		case 1034: return 0;  // F_GET_SEALS: none
 		case 3: {  // F_GETFL -> Linux flags
@@ -681,6 +683,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 29: {  // ioctl
 		int fd = H(0);
+		// FIOASYNC and F_SETOWN: accepted (nginx's master will not start workers without them). shortcut: SIGIO is
+		// never delivered; upgrade if a guest waits for it
+		if ((uint32_t)A(1) == 0x5452) return 0;
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
