@@ -410,7 +410,7 @@ const char *lx_proc_comm(void) {
 
 enum { P_NONE, P_FILE, P_DIR, P_LINK };
 static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "mountinfo",
-                                         "cgroup", "auxv", "syscall", "wchan", "maps", "smaps"};
+                                         "cgroup", "auxv", "syscall", "wchan", "maps", "smaps", "limits"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
                                          "cgroups", "filesystems", "stat", "partitions", "diskstats", "cmdline",
                                          "swaps", "devices", "net", "sysvipc"};
@@ -593,6 +593,7 @@ static const char *state_name(char c) { return c == 'R' ? "running" : c == 'Z' ?
 
 static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	if (!strcmp(what, "cgroup")) { lx_cg_proc_line(pid, f); return; }
+	if (!strcmp(what, "limits")) { lx_rlimit_proc(f, pid); return; }
 	if (!strcmp(what, "maps") || !strcmp(what, "smaps")) { gen_maps(f, *what == 's'); return; }
 	if (!strncmp(what, "fdinfo/", 7)) {  // flags through the guest's own F_GETFL
 		struct lx_regs q = {0};

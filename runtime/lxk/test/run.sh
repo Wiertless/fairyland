@@ -117,6 +117,14 @@ t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^locks ok$'       /opt/lxtest/locks
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
+t '^mmsg ok$'        /opt/lxtest/mmsg
+t '^rlimits ok$'     /opt/lxtest/rlimits
+t '^clone3 ok$'      /opt/lxtest/clone3
+t '^sigqueue ok$'    /opt/lxtest/sigqueue
+t '^sigio ok$'       /opt/lxtest/sigio
+t '^xattr ok$'       /opt/lxtest/xattr
+t '^seals ok$'       /opt/lxtest/seals
+t '^syscalls ok$'    /opt/lxtest/syscalls
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
 t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec

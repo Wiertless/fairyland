@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -73,9 +73,11 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // conn: -1 = the root process itself, -2 = its process is starting (signals wait in `queued` until it connects),
 // -3 = gone (a zombie, pid 1, or waiting for its status)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
-struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
+struct ksig { int sig; struct lk_sinfo si; };
+struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; struct ksig *q; int nq; uint64_t start_ns; char comm[16]; char *str[4]; uint32_t len[4];
                uint32_t u[4], g[4];  // credentials others see (kill, SO_PEERCRED, /proc/N/status): as lx_cred
                int ngroups; uint32_t groups[LX_NGROUPS_SHOWN];
+               struct lx_rlim rl[LX_RLIM_N];
                int pidfd[2];   // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none, -1: closed, it exited)
                uint8_t zombie, dying, vfork, execed, subreaper, pdeathsig;  // vfork: runs on its parent's process until exec
                uint8_t watched;  // its status pipe is in wkq: that says when and how it died
@@ -108,6 +110,17 @@ static void kfree(struct kproc *p) {
 	for (int i = 0; i < 4; i++) free(p->str[i]);
 	if (p->pidfd[1] > 0) close(p->pidfd[1]);  // every pidfd of it becomes readable
 	if (p->pidfd[1]) close(p->pidfd[0]);
+	free(p->q);
+}
+
+// Signals for a process that cannot take them yet, in the order sent; a standard one once. 1024 at most.
+static void hold(struct kproc *p, int sig, const struct lk_sinfo *si) {
+	for (int i = 0; sig < 32 && i < p->nq; i++) if (p->q[i].sig == sig) return;
+	if (p->nq >= 1024) return;
+	struct ksig *q = realloc(p->q, sizeof *q * (size_t)(p->nq + 1));
+	if (!q) return;
+	p->q = q;
+	q[p->nq++] = (struct ksig){sig, *si};
 }
 
 static void reap(struct kproc *p) {  // forget it (moves the last record into its place)
@@ -116,7 +129,7 @@ static void reap(struct kproc *p) {  // forget it (moves the last record into it
 }
 
 // kind: 0 a process (fork), 1 a thread id only, 2 a vfork child
-static int srv_alloc(int ppid, int kind, int conn) {
+static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 	pthread_mutex_lock(&sl);
 	int pid = next_pid++, cg_id = 0;
 	if (kind != 1) {
@@ -126,11 +139,13 @@ static int srv_alloc(int ppid, int kind, int conn) {
 		}
 		// ppid 1: the root process, a session of its own (nothing forks from pid 1)
 		struct kproc *p = ppid == 1 ? NULL : find(ppid),
-		             n = {.pid = pid, .ppid = ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid, .conn = conn,
+		             n = {.pid = pid, .ppid = sibling && p ? p->ppid : ppid, .pgid = p ? p->pgid : pid, .sid = p ? p->sid : pid, .conn = conn,
 		                  .hpid = conn == -1 ? getpid() : 0, .cg_id = p ? p->cg_id : 0, .start_ns = mono_ns(),
 		                  .vfork = kind == 2, .xsig = 17};
 		cg_id = n.cg_id;
-		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
+		lx_rlimit_defaults(n.rl);
+		if (p) {
+			memcpy(n.rl, p->rl, sizeof n.rl);  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
 			memcpy(n.u, p->u, sizeof n.u);
 			memcpy(n.g, p->g, sizeof n.g);
@@ -166,38 +181,42 @@ static void notify(struct kproc *p, const struct kproc *child, int code, int sta
 	}
 }
 
-#define STOP_SIGS (0xfull << 18)  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU in a signal set
 static int is_stop(int sig) { return sig >= 19 && sig <= 22; }
 
-// si: siginfo of a queued or thread-directed signal (rt_sigqueueinfo, tgkill), NULL: a plain one
+// si: the signal's siginfo, NULL: the kernel's own (tty, job control)
 static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *si) {  // caller holds sl
 	if (p->zombie || p == &init_proc) return;  // pid 1 ignores every signal
+	struct lk_sinfo own = {.code = 0x80 /* SI_KERNEL */, .set = 1};
+	if (!si) si = &own;
 	if (type == K_SIGNAL) {
 		if (sig == 18) {  // SIGCONT resumes the process whatever it does with the signal
 			p->contgen++;
-			p->queued &= ~STOP_SIGS;
+			for (int i = 0; i < p->nq; i++)
+				if (is_stop(p->q[i].sig)) memmove(&p->q[i], &p->q[i + 1], sizeof *p->q * (size_t)(--p->nq - i)), i--;
 			if (p->stopped) {
 				p->stopped = p->stop_report = 0;
 				p->cont_report = 1;
 				struct kproc *par = find(p->ppid);
 				if (par && par != &init_proc) notify(par, p, 6, 18);  // CLD_CONTINUED
 			}
-		} else if (is_stop(sig)) p->queued &= ~(1ull << 17);
+		} else if (is_stop(sig)) {
+			for (int i = 0; i < p->nq; i++)
+				if (p->q[i].sig == 18) memmove(&p->q[i], &p->q[i + 1], sizeof *p->q * (size_t)(--p->nq - i)), i--;
+		}
 		else if (sig == 9) p->stopped = p->stop_report = 0;
 	}
 	// not connected yet; or a stop for a vfork child, which must not stop the parent whose process it runs on
 	if (p->conn == -2 || (p->vfork && type == K_SIGNAL && is_stop(sig))) {
-		if (type == K_SIGNAL && sig > 0 && sig <= 64) p->queued |= 1ull << (sig - 1);
+		if (type == K_SIGNAL && sig > 0 && sig <= 64) hold(p, sig, si);
 		return;
 	}
 	if (p->conn == -1) {
 		if (type == K_TTYEOF) { lx_tty_eof_local(sig); return; }
 		if (sig == 18) lx_signal_cont_gen(p->contgen);
-		if (si) lx_signal_info(sig, si->code, si->a, si->b);
-		lx_signal_process(sig);
+		if (lx_signal_send(NULL, sig, si)) LOG("[lxk] signal %d dropped: the queue is full", sig);
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid, .c = p->contgen};
-		if (si) memcpy(m.d, si, sizeof *si);
+		memcpy(m.d, si, sizeof *si);
 		ksend(p->conn, &m, -1);
 	}
 }
@@ -235,6 +254,8 @@ static long srv_kill(int caller, int pid, int sig, int type, const struct lk_sin
 	pthread_mutex_lock(&sl);
 	struct kproc *c = caller > 1 ? find(caller) : NULL;  // NULL: the server itself (tty)
 	long r = -3;
+	struct lk_sinfo from = {.code = 0 /* SI_USER */, .set = 1};
+	if (!si && c && type == K_SIGNAL) from.a = (uint32_t)c->pid | (uint64_t)c->u[0] << 32, si = &from;
 	if (pid == 1) r = may_signal(c, &init_proc, sig) ? 0 : -1;
 	else for (int i = 0; i < nprocs; i++) {
 		struct kproc *p = &procs[i];
@@ -299,7 +320,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 	p->ws = ws;
 	if (cpu) memcpy(p->cpu, cpu, sizeof p->cpu);
 	p->hpid = 0;
-	p->queued = 0;
+	p->nq = 0;
 	for (int i = 0; i < 4; i++) { free(p->str[i]); p->str[i] = NULL; p->len[i] = 0; }
 	if (p->pidfd[1] > 0) { close(p->pidfd[1]); p->pidfd[1] = -1; }
 	conn_release(old);
@@ -423,6 +444,35 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 			break;
 		}
 		r = 0;
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+// prlimit64 on pid (d: set it or not, the new limit; out: the old one)
+static long srv_rlimit(int caller, int pid, int res, uint64_t *d) {
+	struct lx_rlim nw = {d[1], d[2]};
+	if ((unsigned)res >= LX_RLIM_N) return -22;
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller), *p = find(pid);
+	long r = !p || p == &init_proc ? -3 : 0;
+	if (!r && p != c && c && c->u[1] &&
+	    (c->u[0] != p->u[0] || c->u[0] != p->u[1] || c->u[0] != p->u[2] || c->g[0] != p->g[0] || c->g[0] != p->g[1] || c->g[0] != p->g[2]))
+		r = -1;
+	// the process itself has checked (prlimit_); for another one, raising the hard limit is root's
+	if (!r && d[0] && p != c && c && c->u[1] && nw.max > p->rl[res].max) r = -1;
+	if (!r) {
+		struct lx_rlim old = p->rl[res];
+		if (d[0]) {
+			p->rl[res] = nw;
+			if (p != c && p->conn == -1) lx_rlimit_remote(res, &nw);
+			else if (p != c && p->conn >= 0) {
+				struct kmsg m = {.type = K_RLSET, .a = res, .b = p->pid};
+				memcpy(m.d, &nw, sizeof nw);
+				ksend(p->conn, &m, -1);
+			}
+		}
+		memcpy(d, &old, sizeof old);
 	}
 	pthread_mutex_unlock(&sl);
 	return r;
@@ -649,7 +699,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	*fd_out = -1;
 	int caller = (int)m->c;
 	switch (m->type) {
-	case K_ALLOC: return srv_alloc(caller, (int)m->a, conn);
+	case K_ALLOC: return srv_alloc(caller, (int)m->a, conn, (int)m->b);
 	case K_HELLO: {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find((int)m->a);
@@ -661,8 +711,11 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 			p->vfork = 0;
 			if (old != conn) conn_release(old);  // exec: the old image's connection
 			push_ppid(p);  // its parent may have died while it started
-			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s, NULL);
-			p->queued = 0;
+			struct ksig *q = p->q;
+			int nq = p->nq;
+			p->q = NULL, p->nq = 0;
+			for (int i = 0; i < nq; i++) deliver(p, K_SIGNAL, q[i].sig, &q[i].si);
+			free(q);
 		}
 		pthread_mutex_unlock(&sl);
 		return p ? 0 : -3;
@@ -672,7 +725,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_KILL: {
 		struct lk_sinfo si;
 		memcpy(&si, m->d, sizeof si);
-		return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL, si.code ? &si : NULL);
+		return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL, si.set ? &si : NULL);
 	}
 	case K_WATCH: return fd_in < 0 ? -9 : srv_watch((int)m->a, (int)m->b, fd_in);
 	case K_WAIT: {
@@ -701,6 +754,18 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return 0;
 	}
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
+	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
+	case K_RLIMITS: {
+		pthread_mutex_lock(&sl);
+		struct kproc *p = find((int)m->a);
+		if (p) {
+			_Static_assert(sizeof p->rl <= sizeof m->d, "kmsg");
+			memcpy(m->d, p->rl, sizeof p->rl);
+			if (p == &init_proc) lx_rlimit_defaults((struct lx_rlim *)(void *)m->d);
+		}
+		pthread_mutex_unlock(&sl);
+		return p ? 0 : -3;
+	}
 	case K_STOPPED: return srv_stopped(caller, (int)m->a, (uint32_t)m->b);
 	case K_TTYCHK: return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
 	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
@@ -862,7 +927,7 @@ void lx_kernel_server_init(void) {
 	}
 	pthread_mutex_unlock(&sl);
 	lx_ppid = 1;
-	lx_pid = srv_alloc(1, 0, -1);
+	lx_pid = srv_alloc(1, 0, -1, 0);
 	lx_mnt_server_init(lxk_cfg->root);
 	lx_tty_set_pgrp(lx_pid);
 }
@@ -892,11 +957,16 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 			if (m.a == 18) lx_signal_cont_gen((uint32_t)m.c);
 			struct lk_sinfo si;
 			memcpy(&si, m.d, sizeof si);
-			if (si.code) lx_signal_info((int)m.a, si.code, si.a, si.b);
-			lx_signal_remote((int)m.a);
+			lx_signal_remote((int)m.a, &si);
 			continue;
 		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
+		if (m.type == K_RLSET) {
+			struct lx_rlim v;
+			memcpy(&v, m.d, sizeof v);
+			if (m.b == lx_pid) lx_rlimit_remote((int)m.a, &v);
+			continue;
+		}
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c, m.d[0]); continue; }
 		if (m.type == K_PPID) {
 			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
@@ -979,7 +1049,7 @@ void lx_kernel_client_init(int fd, int pid) {
 }
 
 // ---- API (local in the server, a round trip elsewhere) ----
-int lk_alloc_pid(int kind) { struct kmsg m = {.type = K_ALLOC, .a = kind}; return (int)request(&m, NULL); }
+int lk_alloc_pid(int kind, int sibling) { struct kmsg m = {.type = K_ALLOC, .a = kind, .b = sibling}; return (int)request(&m, NULL); }
 long lk_setpgid(int pid, int pgid) { struct kmsg m = {.type = K_SETPGID, .a = pid, .b = pgid}; return request(&m, NULL); }
 long lk_getpgid(int pid) { struct kmsg m = {.type = K_GETPGID, .a = pid}; return request(&m, NULL); }
 long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NULL); }
@@ -987,7 +1057,9 @@ long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return r
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
 long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si) {
 	struct kmsg m = {.type = K_KILL, .a = pid, .b = sig};
-	memcpy(m.d, si, sizeof *si);
+	struct lk_sinfo s = *si;
+	s.set = 1;
+	memcpy(m.d, &s, sizeof s);
 	return request(&m, NULL);
 }
 long lk_pidfd(int pid, int *fd_out) { struct kmsg m = {.type = K_PIDFD, .a = pid}; return request(&m, fd_out); }
@@ -1035,6 +1107,20 @@ void lk_uts_set(int which, const char *s, size_t n) {
 	struct kmsg m = {.type = K_UTS, .a = which, .b = (int64_t)n};
 	memcpy(m.d, s, n);
 	request(&m, NULL);
+}
+long lk_rlimit(int pid, int res, const struct lx_rlim *nw, struct lx_rlim *old) {
+	struct kmsg m = {.type = K_RLIMIT, .a = pid, .b = res};
+	uint64_t d[3] = {nw != NULL, nw ? nw->cur : 0, nw ? nw->max : 0};
+	memcpy(m.d, d, sizeof d);
+	long r = request(&m, NULL);
+	if (!r && old) memcpy(old, m.d, sizeof *old);
+	return r;
+}
+long lk_rlimits(int pid, struct lx_rlim *out) {
+	struct kmsg m = {.type = K_RLIMITS, .a = pid};
+	long r = request(&m, NULL);
+	if (!r) memcpy(out, m.d, LX_RLIM_N * sizeof *out);
+	return r;
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }

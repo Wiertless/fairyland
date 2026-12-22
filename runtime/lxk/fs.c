@@ -197,6 +197,7 @@ int lx_fs_set_cwd(const char *g) {
 }
 
 int lx_path(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 1, host, cap); }
+int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 0, host, cap); }
 
 const char *lx_guest_of_host(const char *hp) {
 	if (strncmp(hp, root, rootlen)) return NULL;
@@ -270,6 +271,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
 			return lx_counter_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
@@ -279,6 +281,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME)
 			return lx_uts_write(lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME, H(0), (const void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }  // TOSTOP
+		if (lx_write_limited((int)A(0))) {
+			size_t n = A(2);
+			long e = lx_write_check((int)A(0), -1, &n);
+			if (e) return e;
+			RET(write(H(0), (const void *)A(1), n));
+		}
 		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -305,6 +313,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				at += n;
 			}
 			return k;
+		}
+		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) {  // the first buffer: shortcut, nobody scatters records
+			const struct iovec *iv = (const struct iovec *)A(1);
+			return (int)A(2) > 0 ? lx_signalfd_read(H(0), iv[0].iov_base, iv[0].iov_len) : 0;
 		}
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
@@ -354,9 +366,17 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return tot;
 		}
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
+		if (lx_write_limited((int)A(0))) return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), -1);
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
-	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
+	case 68: {
+		size_t n = A(2);
+		if (lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0) {
+			long e = lx_write_check((int)A(0), (int64_t)A(3), &n);
+			if (e) return e;
+		}
+		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
+	}
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
@@ -373,6 +393,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_is_tty((int)A(1))) return -22;
 		int64_t *offp = (int64_t *)A(2);
 		size_t left = A(3), done = 0;
+		if (lx_write_limited((int)A(0))) {
+			long e = lx_write_check((int)A(0), -1, &left);
+			if (e) return e;
+		}
 		char buf[65536];
 		while (left) {
 			size_t want = left < sizeof buf ? left : sizeof buf;
@@ -417,6 +441,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
+		if (!lx_fd_room(1)) return -24;  // before anything is created
 		// emulated devices (shortcut: absolute paths only)
 		int dk = 0, dh = -1;
 		if (!strcmp(S(1), "/dev/dri/card0")) {
@@ -526,14 +551,17 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (pv != 1) return pv;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
-	case 48: case 439: {  // faccessat(2)
-		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+	case 48: case 439: {  // faccessat(2); the flags are faccessat2's: AT_EACCESS, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH
+		uint64_t fl = nr == 439 ? A(3) : 0;
+		if (A(2) & ~7ull || fl & ~0x1300ull) return -22;
+		if (fl & 0x1000 && !*S(1)) return lx_fd_host((int)A(0)) < 0 && (int)A(0) != -100 ? -9 : 0;  // shortcut: no X check
+		if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 		// Root semantics from stat, not access(): access(X_OK) is EPERM inside the iOS sandbox.
 		struct stat st;
 		const char *g = lx_guest_of_host(hp);
-		long pv = g ? lx_proc_stat(g, 1, &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
+		long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
 		if (pv < 0) return pv;
-		if (pv == 1 && stat(hp, &st)) return lx_err(errno);
+		if (pv == 1 && (fl & 0x100 ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 		if ((A(2) & 1) && !S_ISDIR(st.st_mode) && !(st.st_mode & 0111)) return -13;
 		return 0;
 	}
@@ -653,14 +681,18 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
 		RET(utimensat(AT_FDCWD, hp, tp, (A(3) & 0x100) ? AT_SYMLINK_NOFOLLOW : 0));
 	}
-	case 46: RET(ftruncate(H(0), (off_t)A(1)));
+	case 46: {
+		long e = lx_size_check(H(0), (int64_t)A(1));
+		if (e) return e;
+		RET(ftruncate(H(0), (off_t)A(1)));
+	}
 	case 82: case 83: RET(fsync(H(0)));
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);
 	case 24:  // dup3
 		if (A(0) == A(1)) return -22;
-		if ((long)A(1) < 0 || A(1) >= LX_MAXFD) return -9;
+		if ((long)A(1) < 0 || A(1) >= LX_MAXFD || A(1) >= lx_rlim_cur(7)) return -9;
 		return lx_fd_dup((int)A(0), 0, (int)A(1), (A(2) & 02000000) != 0);
 	case 59: {  // pipe2
 		int p[2], g[2];
@@ -680,33 +712,59 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (fd < 0) return -9;
 		switch ((int)A(1)) {
 		case 0: case 1030:  // F_DUPFD, F_DUPFD_CLOEXEC
-			if ((long)A(2) < 0 || A(2) >= LX_MAXFD) return -22;
+			if ((long)A(2) < 0 || A(2) >= LX_MAXFD || A(2) >= lx_rlim_cur(7)) return -22;
 			return lx_fd_dup(g, (int)A(2), -1, A(1) == 1030);
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
-		// shortcut: seals are accepted but not enforced (foot/wayland seal their shm pools against shrinking)
-		case 8: return 0;     // F_SETOWN (see FIOASYNC below)
-		case 9: return 0;     // F_GETOWN: none
-		case 1033: return 0;  // F_ADD_SEALS
-		case 1034: return 0;  // F_GET_SEALS: none
+		case 8: case 9: case 10: case 11: case 15: case 16: return lx_aio_fcntl(g, (int)A(1), A(2));  // SIGIO
+		case 1033: {  // F_ADD_SEALS
+			int s = lx_seals(fd);
+			struct stat st;
+			if (s < 0 || A(2) & ~0x3full) return -22;
+			if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY || s & 1 /* F_SEAL_SEAL */) return -1;
+			// shortcut: only this process's mappings are seen, Linux refuses for anyone's
+			if (A(2) & 8 && !(s & 8) && (fstat(fd, &st) || lx_vm_shared_writable((uint64_t)st.st_dev, st.st_ino))) return -16;
+			uint32_t v = (uint32_t)s | (uint32_t)A(2);
+			return fsetxattr(fd, LX_SEALS, &v, sizeof v, 0, 0) ? lx_err(errno) : 0;
+		}
+		case 1034: { int s = lx_seals(fd); return s < 0 ? -22 : s; }  // F_GET_SEALS
+		case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ. Darwin's pipes grow to 64 KiB and no further
+			struct stat st;
+			if (fstat(fd, &st) || !S_ISFIFO(st.st_mode)) return -9;
+			if (A(1) == 1032) return lx_files[g].pipesz ? lx_files[g].pipesz : 65536;
+			if (A(2) > 65536) return A(2) > 1u << 31 ? -22 : -1;
+			int n = 16384;  // the page, rounded up to a power of two
+			while (n < (int)A(2)) n *= 2;
+			return lx_files[g].pipesz = n;  // shortcut: told, not set, and the other end does not hear of it
+		}
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);
 			long l = f & 3;
 			if (f & O_APPEND) l |= 02000;
 			if (f & O_NONBLOCK) l |= 04000;
+			if (lx_aio_on(g)) l |= 020000;  // O_ASYNC
 			return l;
 		}
-		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
+		case 4:
+			if (fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK))) return lx_err(errno);
+			lx_aio_set(g, !!(A(2) & 020000));  // a file that cannot signal just drops O_ASYNC
+			return 0;
 		case 5: case 6: case 7: case 36: case 37: case 38: return lx_fcntl_lock(fd, (int)A(1), (void *)A(2));
 		default: return -22;
 		}
 	}
 	case 29: {  // ioctl
 		int fd = H(0);
-		// FIOASYNC and F_SETOWN: accepted (nginx's master will not start workers without them). shortcut: SIGIO is
-		// never delivered; upgrade if a guest waits for it
-		if ((uint32_t)A(1) == 0x5452) return fd < 0 ? -9 : 0;
+		if (fd < 0) return -9;
+		switch ((uint32_t)A(1)) {
+		case 0x5452: return A(2) ? lx_aio_set((int)A(0), *(int *)A(2) != 0) : -14;  // FIOASYNC
+		case 0x8901: case 0x8902: return A(2) ? lx_aio_fcntl((int)A(0), 8, (uint64_t)*(int *)A(2)) : -14;  // FIOSETOWN, SIOCSPGRP
+		case 0x8903: case 0x8904:  // FIOGETOWN, SIOCGPGRP
+			if (!A(2)) return -14;
+			*(int *)A(2) = (int)lx_aio_fcntl((int)A(0), 9, 0);
+			return 0;
+		}
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static struct lx_file files_[LX_MAXFD];  // the process's table
@@ -28,9 +29,20 @@ int lx_fd_tty(int g) { return g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 ? 
 int lx_fd_is_tty(int g) { int t = lx_fd_tty(g); return t > 0 && t < LX_DEV_DRM; }
 
 static void release(struct lx_file *f) {  // caller holds lock
+	if (f->aio && f >= files_ && f < files_ + LX_MAXFD) lx_aio_closing(f);
 	if (f->dir) closedir(f->dir);  // owns a dup of host
 	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f->host); close(f->host); }
 	*f = (struct lx_file){.host = -1};
+}
+
+static int fd_limit(void) {
+	uint64_t l = lx_rlim_cur(7);  // RLIMIT_NOFILE
+	return l < LX_MAXFD ? (int)l : LX_MAXFD;
+}
+int lx_fd_room(int n) {
+	for (int g = 0, l = fd_limit(); g < l; g++)
+		if (lx_files[g].host < 0 && !--n) return 1;
+	return 0;
 }
 
 // Installs host fd h at the lowest free guest fd >= min (or exactly at `at` if at >= 0, replacing it).
@@ -40,11 +52,15 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 	fcntl(h, F_SETFD, FD_CLOEXEC);  // host-side: never leaks into host children
 	pthread_mutex_lock(&lock);
 	int g = at;
-	if (at < 0) for (g = min < 0 ? 0 : min; g < LX_MAXFD && lx_files[g].host >= 0; g++) {}
-	if (g < 0 || g >= LX_MAXFD) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
+	// the limit is for new numbers: fds open above a lowered one stay usable, and `at` is checked by dup3
+	int lim = at < 0 ? fd_limit() : LX_MAXFD;
+	if (at < 0) for (g = min < 0 ? 0 : min; g < lim && lx_files[g].host >= 0; g++) {}
+	if (g < 0 || g >= lim) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
 	if (lx_files[g].host >= 0) lx_plk_closed(lx_files[g].host);
 	release(&lx_files[g]);
-	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty};
+	struct stat st;
+	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty,
+	                               .anon = !fstat(h, &st) && S_ISREG(st.st_mode) && !st.st_nlink};
 	pthread_mutex_unlock(&lock);
 	return g;
 }
@@ -62,7 +78,10 @@ long lx_fd_dup(int g, int min, int at, int cloexec) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
 	if (at == g) return g;
-	return lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
+	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz;  // the open file's, so the new fd's too
+	long n = lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
+	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz;
+	return n;
 }
 
 void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory streams
@@ -81,7 +100,8 @@ void lx_fd_vfork_copy(struct lx_file *out) {
 	struct lx_file *f = lx_files;
 	for (int i = 0; i < LX_MAXFD; i++)
 		out[i] = f[i].host < 0 ? (struct lx_file){.host = -1}
-		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty};
+		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty, .aio = f[i].aio,
+		                                     .anon = f[i].anon, .pipesz = f[i].pipesz};
 	pthread_mutex_unlock(&lock);
 }
 
