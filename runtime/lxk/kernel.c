@@ -416,8 +416,9 @@ static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *s
 		}
 		else if (sig == 9) p->stopped = p->stop_report = 0;
 	}
-	// not connected yet; or a stop for a vfork child, which must not stop the parent whose process it runs on
-	if (p->conn == -2 || (p->vfork && type == K_SIGNAL && is_stop(sig))) {
+	// not connected yet; or a vfork child: its parent, whose process it runs on, must not get what is the child's.
+	// shortcut: it waits for the child's exec, a child that never comes to that is not interrupted
+	if (p->conn == -2 || (p->vfork && type == K_SIGNAL)) {
 		if (type == K_SIGNAL && sig > 0 && sig <= 64) hold(p, sig, si);
 		return;
 	}

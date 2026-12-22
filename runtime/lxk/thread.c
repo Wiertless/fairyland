@@ -92,7 +92,7 @@ int lx_thread_snap(struct lx_tsnap *out, int max) {
 struct lx_thread *lx_find_first_unblocked(uint64_t bit) {
 	pthread_mutex_lock(&reg);
 	struct lx_thread *t = threads;
-	while (t && (t->blocked & bit)) t = t->next;
+	while (t && (t->blocked & bit || t->vfork)) t = t->next;
 	pthread_mutex_unlock(&reg);
 	return t;
 }

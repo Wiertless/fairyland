@@ -28,6 +28,59 @@ static void *poller(void *a) {
 static void on_usr1(int s) { got++; }
 static void *raiser(void *a) { pthread_kill(*(pthread_t *)a, SIGUSR1); return 0; }
 
+// Signals for the parent that come while its vfork child runs (mask open, actions default, as posix_spawn leaves them)
+// are the parent's: the child neither sees nor loses them. What is sent to the child is not the parent's.
+static volatile sig_atomic_t usr2, chld;
+static void count(int s) { if (s == SIGCHLD) chld++; else usr2++; }
+static int window(int blocked) {
+	int p[2], ws = 0;
+	sigset_t all, old, none, s;
+	struct sigaction sa = {.sa_handler = count};
+	sigfillset(&all), sigemptyset(&none);
+	sigaction(SIGUSR2, &sa, 0), sigaction(SIGCHLD, &sa, 0);
+	usr2 = chld = 0;
+	if (pipe(p)) return 1;
+	pid_t me = getpid(), other = fork();
+	if (!other) { char c; close(p[1]); (void)!read(p[0], &c, 1); kill(me, SIGUSR2); _exit(0); }
+	sigprocmask(SIG_SETMASK, blocked ? &all : &none, &old);
+	if (blocked) raise(SIGUSR2);
+	pid_t kid = vfork();
+	if (!kid) {
+		signal(SIGUSR2, SIG_DFL), signal(SIGCHLD, SIG_DFL);
+		int bad = sigpending(&s) || sigismember(&s, SIGUSR2);
+		sigprocmask(SIG_SETMASK, &none, 0);
+		(void)!write(p[1], "x", 1);
+		usleep(150000);  // the other one sends and ends
+		bad |= sigpending(&s) || sigismember(&s, SIGUSR2) || sigismember(&s, SIGCHLD);
+		_exit(bad);
+	}
+	int early = blocked && (usr2 || chld);
+	sigprocmask(SIG_SETMASK, &old, 0);
+	pid_t r = waitpid(kid, &ws, 0);
+	waitpid(other, 0, 0);
+	close(p[0]), close(p[1]);
+	// raised for the thread and sent to the process: pending twice
+	if (early || r != kid || ws || usr2 != 1 + blocked || chld < 1) { printf("FAIL window %d: early %d status %#x usr2 %d chld %d\n", blocked, early, ws, usr2, chld); return 1; }
+	// a signal for the child, before its exec
+	usr2 = 0;
+	if (pipe(p)) return 1;
+	fcntl(p[1], F_SETFD, FD_CLOEXEC);
+	if (!(other = fork())) { pid_t k = 0; close(p[1]); if (read(p[0], &k, sizeof k) == sizeof k) kill(k, SIGUSR2); _exit(0); }
+	if (!(kid = vfork())) {
+		pid_t k = getpid();
+		signal(SIGUSR2, SIG_DFL);
+		(void)!write(p[1], &k, sizeof k);
+		usleep(50000);
+		execl("/bin/sleep", "sleep", "5", (char *)0);
+		_exit(127);
+	}
+	waitpid(kid, &ws, 0);
+	waitpid(other, 0, 0);
+	close(p[0]), close(p[1]);
+	if (usr2 || !WIFSIGNALED(ws) || WTERMSIG(ws) != SIGUSR2) { printf("FAIL child's signal: status %#x, parent's handler ran %d times\n", ws, usr2); return 1; }
+	return 0;
+}
+
 int main(void) {
 	int p[2], keep;
 	char cwd0[256], cwd1[256];
@@ -67,6 +120,7 @@ int main(void) {
 	struct sigaction cur;
 	sigaction(SIGUSR1, 0, &cur);
 	if (cur.sa_handler != on_usr1) { puts("FAIL SIGUSR1 action reset by the child"); return 1; }
+	if (window(0) || window(1)) return 1;
 	puts("vforkmt ok");
 	return 0;
 }

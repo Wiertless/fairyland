@@ -413,6 +413,7 @@ struct vsave {
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	int ppid;  // its getppid: the caller, or the caller's parent (CLONE_PARENT)
 	struct vsave *prev;
+	struct lx_thread hold;  // the parent's own pending signals, meanwhile
 };
 
 int lx_getpid(void) {
@@ -462,6 +463,8 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	}
 	s->pt = t->pt;
 	t->pt = cp;
+	atomic_store(&s->hold.pending, 0);
+	lx_signal_move(t, &s->hold);
 	s->prev = t->vfork;
 	t->vfork = s;
 	struct lx_regs *c = (struct lx_regs *)s->child;
@@ -477,6 +480,12 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 }
 
 // died: the child ended without exec, with Linux wait status ws
+uint64_t lx_vfork_mask(const struct lx_thread *t) {
+	const struct vsave *s = t->vfork;
+	while (s && s->prev) s = s->prev;
+	return s ? s->blocked : t->blocked;
+}
+
 static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) __attribute__((noreturn));
 static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	struct vsave *s = t->vfork;
@@ -499,7 +508,12 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	p->sp = (uint64_t)top;
 	if (t->pt) p->x[0] = (uint64_t)lx_pt_leave(t, p, pid);
 	t->vfork_done = s;  // freed at the next vfork: lxk_resume_q still reads it
-	t->in_sys = 0;
+	lx_signal_thread_gone(t);  // the child's
+	lx_signal_move(&s->hold, t);
+	uint64_t sp = p->sp;
+	p->sp += lx_stub_push(p);
+	lx_on_syscall_return(t, p, (long)p->x[0]);  // the signals that came meanwhile
+	p->sp = sp;
 	lxk_resume_q(p);
 }
 

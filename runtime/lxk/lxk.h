@@ -315,6 +315,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, ch
                    char *const envp[]);  // -errno
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
 void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
+uint64_t lx_vfork_mask(const struct lx_thread *t);  // the signal mask of the process whose vfork child runs on t
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
 extern uint64_t lx_t_fork, lx_t_image;  // of the image restored: when fork or execve began, when it was written
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);

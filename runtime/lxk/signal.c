@@ -99,7 +99,8 @@ static int queued;
 // Taken by senders and takers. The KICK handler takes it only when it interrupted guest code, which holds no lock.
 static pthread_mutex_t ql = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t pending_of(struct lx_thread *t) { return atomic_load(&t->pending) | atomic_load(&shared); }
+// (a vfork child has none of its parent's: what comes for the process it runs on waits for the parent's return)
+static uint64_t pending_of(struct lx_thread *t) { return atomic_load(&t->pending) | (t->vfork ? 0 : atomic_load(&shared)); }
 uint64_t lx_signal_pending(void) { return pending_of(lx_self()); }
 
 // 0, or -EAGAIN: a real-time signal past RLIMIT_SIGPENDING (a kill() then only leaves it pending). Holds ql.
@@ -585,13 +586,17 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		atomic_store(&post_gen, atomic_load(&cont_gen));
 	}
 	struct lx_thread *to = t, *self = lx_self();
-	if (!to) to = self && !(self->blocked & BIT(sig)) ? self : lx_find_first_unblocked(BIT(sig));
+	if (!to) to = self && !self->vfork && !(self->blocked & BIT(sig)) ? self : lx_find_first_unblocked(BIT(sig));
 	if (!to) to = lx_main_thread;
 	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
-	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
-	uint64_t h = acts_of(to)[sig].handler;
+	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR). One for the process goes by the
+	// process's actions, and by the parent's mask where only a vfork child's thread is left (posix_spawn resets the
+	// child's: the parent lost a SIGCHLD that came then)
+	uint64_t h = (t ? acts_of(to) : acts)[sig].handler;
+	int away = !t && to->vfork;
+	uint64_t blocked = away ? lx_vfork_mask(to) : to->blocked;
 	long e = 0;
-	if ((to->blocked & BIT(sig)) || to->pt || (h != SIG_IGN_ && !(h == SIG_DFL_ && default_ignores(sig)))) {
+	if ((blocked & BIT(sig)) || to->pt || (h != SIG_IGN_ && !(h == SIG_DFL_ && default_ignores(sig)))) {
 		pthread_mutex_lock(&ql);
 		e = enqueue(t, sig, si);
 		pthread_mutex_unlock(&ql);
@@ -600,7 +605,7 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 			// One that blocks it has nothing to hear, and its calls go on undisturbed. If it unblocks it just now (ppoll's
 			// mask, sigprocmask) it looks at `pending` after writing `blocked`, and here it is the other way round: one
 			// of the two sees the other's
-			if (to != self && to->host && (!(to->blocked & BIT(sig)) || to->pt)) pthread_kill((pthread_t)to->host, KICK);
+			if (to != self && to->host && !away && (!(blocked & BIT(sig)) || to->pt)) pthread_kill((pthread_t)to->host, KICK);
 			if (!t || to != self) lx_futex_kick();
 		}
 	}
