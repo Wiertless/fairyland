@@ -205,7 +205,11 @@ long lxk_syscall(struct lx_regs *r) {
 		    h ? "" : " (unimplemented)");
 	}
 	if (!v && (nr == 49 || nr == 50) && !t->vfork) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes (a vfork child's is its own)
-	if (v == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 75 || nr == 76) && lx_fd_tty((int)r->x[0]) != LX_DEV_SEQPACKET && lx_fd_tty((int)r->x[0]) != LX_DEV_DGRAM) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
+	if (v == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 75 || nr == 76)) {  // EPIPE also raises SIGPIPE
+		int out = (int)r->x[nr == 76 ? 2 : 0], ty = lx_fd_tty(out);
+		if (lx_fd_is_tty(out)) v = -5;  // a terminal that has been hung up: EIO and no signal
+		else if (ty != LX_DEV_SEQPACKET && ty != LX_DEV_DGRAM) lx_signal_thread(t, 13);
+	}
 	if (t->pt) v = lx_pt_leave(t, r, v);
 	lx_check_exiting(t);  // the guest ended while this call blocked: leave, do not return into a torn-down process
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any

@@ -1519,7 +1519,7 @@ void lx_kernel_client_fini(void) {
 }
 
 // From the tty (server only): signal / EOF to the foreground process group.
-void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL, NULL); }
+void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL, NULL); }  // -pid: that process only
 void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF, NULL); }  // id rides in the signal field
 
 // ---- mount.c helpers (server-side procs[] access; never call back into mount.c while holding sl) ----

@@ -1310,6 +1310,7 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 				used = put_cmsg(lm, used, cap, c, &fl, m.msg_control, m.msg_controllen);
 				continue;
 			}
+			if (lflags & 2) { fl |= 0x8; continue; }  // MSG_PEEK: Darwin puts zeros for the fds. shortcut: Linux gives copies
 			size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / 4;
 			int32_t *hfds = (int32_t *)CMSG_DATA(c);
 			uint64_t need = sizeof(struct l_cmsg) + nfd * 4;

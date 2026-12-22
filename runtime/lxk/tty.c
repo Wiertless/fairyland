@@ -279,10 +279,11 @@ static void *pump(void *arg) {
 		}
 	}
 	if (lxk_cfg->strace) LOG("[lxk] pty %d: hangup (sid %d pgrp %d)", id, T->sid, T->pgrp);
-	// hangup: slave readers see EOF, the foreground group SIGHUP (shortcut: not the session leader separately)
+	// hangup: slave readers see EOF; SIGHUP and SIGCONT go to the session leader (a shell passes them on to its jobs in
+	// the background) and the foreground group (shortcut: at once; on Linux when the leader ends)
 	shutdown(T->ui_fd, SHUT_RDWR);
 	pthread_mutex_lock(&tlock);
-	int pg = T->pgrp;
+	int pg = T->pgrp, sid = T->sid;
 	close(T->master); close(T->ui_fd); close(T->guest_fd);
 	T->master = T->ui_fd = T->guest_fd = -1;
 	T->pgrp = T->sid = 0;
@@ -290,7 +291,8 @@ static void *pump(void *arg) {
 	T->iq = NULL, T->iqn = T->iqcap = T->eqn = 0;
 	T->used = 0;
 	pthread_mutex_unlock(&tlock);
-	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }  // SIGHUP, SIGCONT
+	if (sid > 0 && sid != pg) { lk_tty_signal(-sid, 1); lk_tty_signal(-sid, 18); }  // (a leader's group is always its own)
+	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }
 	return NULL;
 }
 
