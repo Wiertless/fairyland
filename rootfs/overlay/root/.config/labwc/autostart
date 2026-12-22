@@ -1,0 +1,2 @@
+# iPad screens are ~264 dpi: 2x (wlr-randr is optional)
+command -v wlr-randr >/dev/null && wlr-randr --output eDP-1 --scale 2

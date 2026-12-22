@@ -75,12 +75,18 @@ struct linux_stat {
 };
 _Static_assert(sizeof(struct linux_stat) == 128, "linux stat");
 
+// Host dev_t (Darwin: major << 24 | minor) -> Linux's encoding (glibc/musl major()/minor()).
+uint64_t lx_dev_linux(uint64_t d) {
+	uint64_t ma = (d >> 24) & 0xff, mi = d & 0xffffff;
+	return (mi & 0xff) | ((ma & 0xfff) << 8) | ((mi & ~0xffull) << 12) | ((ma & ~0xfffull) << 32);
+}
+
 void lx_stat_out(const struct stat *st, void *out) {
 	struct linux_stat l;
 	memset(&l, 0, sizeof l);
-	l.dev = (uint64_t)st->st_dev; l.ino = st->st_ino; l.mode = st->st_mode; l.nlink = st->st_nlink;
-	l.uid = 0; l.gid = 0;  // shortcut: everything owned by root until fakefs (M2) records owners
-	 l.rdev = (uint64_t)st->st_rdev; l.size = st->st_size;
+	l.dev = lx_dev_linux((uint64_t)st->st_dev); l.ino = st->st_ino; l.mode = st->st_mode; l.nlink = st->st_nlink;
+	l.uid = st->st_uid; l.gid = st->st_gid;  // fs.c meta_apply put the guest owner here (root by default)
+	 l.rdev = lx_dev_linux((uint64_t)st->st_rdev); l.size = st->st_size;
 	l.blksize = st->st_blksize; l.blocks = st->st_blocks;
 	l.atime = st->st_atimespec.tv_sec; l.atime_ns = st->st_atimespec.tv_nsec;
 	l.mtime = st->st_mtimespec.tv_sec; l.mtime_ns = st->st_mtimespec.tv_nsec;

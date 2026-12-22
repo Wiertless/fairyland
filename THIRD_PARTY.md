@@ -4,7 +4,11 @@ Nothing is vendored yet. Check each license before vendoring and add a row.
 
 | Component | Use | License | How obtained | Vendored? |
 |-----------|-----|---------|--------------|-----------|
-| Capstone 5.x | disassembly in `tools/census` (later `lxconv`) | BSD-3-Clause | distro package (`capstone-devel`) | no |
+| Capstone 5.x | disassembly in `tools/census` and `lxconv` (host builds) | BSD-3-Clause | distro package (`capstone-devel`); Homebrew on the macOS CI job | no |
+| Capstone 5.0.6 (core + AArch64) | on-device conversion (lxconv inside lxk) in the iOS app | BSD-3-Clause (+ LLVM-derived tables: Apache-2.0 WITH LLVM-exception, LICENSE_LLVM.TXT) | `spikes/app/fetch_capstone.sh` (sha256-pinned) -> `Vendor/capstone` | statically linked into the app |
+| Khronos registry XML (`gl.xml` OpenGL-Registry @6af574a1, `egl.xml` EGL-Registry @aa39a347) | input of the GL/EGL thunk generator (`gfx/thunkgen`); generated thunk C derives from it | Apache-2.0 (SPDX header in both files) | fetched by `gfx/build.sh` at pinned commits, sha256-checked, cached in `~/.cache/fairyland/khronos` | no |
+| ANGLE chromium-7151_rev1, macOS arm64 dylibs (kivy/angle-builder) | host GLES for the `gles` guest test under lxkrun on the macOS CI runner | BSD-3-Clause (LICENSE in the archive, copied next to the dylibs); build scripts MIT | `gfx/fetch_angle_macos.sh` (sha256-pinned) | no (CI only, not shipped) |
+| Mesa GBM ABI (`gbm.h`: function names, struct layouts, constants) | `gfx/thunk/gbm.c` reimplements the interface (no Mesa code copied) so binaries linked against Mesa's `libgbm.so.1` load ours | MIT (Mesa `gbm.h`); interfaces only | written from the public header/docs | no |
 | Alpine Linux packages | census input only (downloaded, scanned, deleted) | per package | dl-cdn.alpinelinux.org | no |
 
 ## Licenses to check before use

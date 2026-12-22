@@ -40,21 +40,42 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
 - musl ld.so via exec-mapping hook (Strategy A) or mini linker (B).
 - Networking (TCP/UDP/DNS), `apk` works; post-install hook converts new ELFs in place.
 - **Exit (iPad):** `apk add python3 && python3 -c 'print(1)'`, run at native speed (compare to the interpreter-based tools).
+- Status 2026-12-13: **met.** `apk add python3` on the iPad; `sum(i*i for i in range(10**7))` 0.55 s warm (about native M1),
+  `python3 -c pass` 0.10 s.
 
 ## M4 — Multi-process
 - Extension-process guests, kernel server, execve, vfork/posix_spawn path, full fork, pipes/socketpairs across
   processes, wait/exit status, job control, sessions/ptys across processes, shared futexes.
 - **Exit (iPad):** `sh -c 'ls /usr/bin | grep py | wc -l'` (3 processes), `apk add build-base` + compile & run hello.c.
+- Status 2026-12-13: pipelines pass (M2 list). `clang -fuse-ld=lld hello.c` compiles and runs on the iPad (0.97 s warm;
+  native ~0.1 s: three process starts loading libLLVM). gcc fails: its driver and cc1 are ET_EXEC (spike S10 FAIL) ->
+  lxconv rebasing in progress.
 
 ## M5 — Display (software)
 - DRM/KMS emulation with IOSurface dumb buffers, evdev input, libudev-zero, seat noop.
 - labwc (pixman renderer) + foot terminal.
 - **Exit (iPad):** labwc desktop, foot terminal, trackpad + keyboard usable, external display works.
+- Status 2026-12-13: labwc + foot render on the iPad at native 1640x2360, 2x scale (`startdesktop` in the rootfs
+  overlay); CI desktop smoke test passes on macOS. Input usability and external display not verified yet.
 
 ## M6 — GPU: GLES
 - Thunk generator (Khronos XML → guest stubs + host marshallers, Apple-ABI aware).
 - EGL/GLES/gbm thunks → ANGLE (Metal); dma-buf ↔ IOSurface; cross-process sharing.
 - **Exit (iPad):** labwc/sway on the GLES2 renderer, `glmark2-es2-wayland` runs, smooth compositing.
+- **Status 2026-12-13: phase 1 done off-device (CI), iPad check pending.** `gfx/thunkgen` (Khronos XML → guest
+  C, Apple-ABI marshalling in the guest), thunk libs in `/usr/lib/fairyland` (ld-musl path first), lxk host table
+  (`gl.c`, `lxk_config.gl_proc`), EGL surfaceless/pbuffer on ANGLE's Metal display. Guest test `gles` (pbuffer,
+  shader + float uniforms, readback, stack-arg calls) under lxkrun with macOS ANGLE in CI; in the app's M2 list.
+- **Status 2026-12-13: phase 2a (GPU compositing) done off-device (CI), iPad check pending.** labwc with
+  `WLR_RENDERER=gles2`: our `libgbm.so.1` (dumb buffers), EGL GBM platform + dma-buf import as zero-copy Metal
+  textures (lxk `metal.m`, `EGL_ANGLE_metal_texture_client_buffer`), implicit sync on glFlush, scanout through
+  lxk's DRM card (ARCHITECTURE §6 "GPU compositing"). CI: guest test `gbm` (GPU write seen through the dma-buf
+  mapping and back) and the labwc+foot desktop test with gles2 next to pixman. Present is zero-copy since
+  2026-12-15 (scanout buffer wrapped as a cached Metal texture; IOSurface memcpy only as fallback), iPad check pending.
+- **Status 2026-12-15: phase 2b (Wayland EGL window surfaces) done off-device (CI), iPad check pending.** GLES apps
+  on Wayland get window surfaces: ANGLE pbuffer, blitted on swap into a dma-buf dumb buffer that goes to the
+  compositor as a linux-dmabuf wl_buffer (frame callbacks, releases, resize, swap interval; ARCHITECTURE §6
+  "Window surfaces"). CI: guest client `wlegl` inside labwc (gles2): its pixels reach the screen upright.
 
 ## M7 — GPU: Vulkan
 - Vulkan ICD thunk → MoltenVK (switch to KosmicKrisp if it ships for iOS). Try Zink for desktop GL.
@@ -65,6 +86,16 @@ Each milestone has an exit criterion that a human can verify on the iPad (or in 
   clipboard bridge, file sharing with Files app, state persistence across app suspension.
 - **Exit:** daily-usable desktop session on the iPad.
 
-## Side track — JIT mode (M1 iPad is pre-TXM)
-- StikDebug attach/detach enables JIT. Allow anon PROT_EXEC with svc/x18 rewriting at mprotect time.
+## Side track — JIT mode (docs/JIT.md; spike S11)
+- Debugger-prepared JIT window per process (TXM protocol; M1 TXM status on iPadOS 27 [VERIFY]); svc/tpidr patched at W→X.
   Unlocks Firefox JIT, Node, llvmpipe. Never required for core functionality.
+
+## Side track — x86_64 Linux apps via FEX (needs JIT mode)
+- FEX-Emu (MIT) as a converted aarch64 guest under lxk in JIT mode; binfmt-style hook in execve for x86_64 ELFs;
+  x86 rootfs (e.g. Alpine x86_64) alongside the aarch64 one. FEX's generated code must avoid x18 / raw `svc`
+  (configure, or rewrite at mprotect time like other JITs).
+- Known limits: iOS pages are 16 KiB (some x86 programs assume 4 KiB; Asahi runs FEX in a 4K microVM for this);
+  no hardware TSO for apps (the M1 TSO bit is kernel-controlled), so FEX's software memory ordering costs speed
+  in multithreaded code.
+- Not Rosetta: iPadOS has none, and Rosetta for Linux is licensed only for macOS VMs (and relies on hardware TSO).
+- **Exit:** an x86_64 Linux CLI program (e.g. a static busybox) runs; report speed vs native aarch64.

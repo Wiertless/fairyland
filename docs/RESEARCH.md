@@ -34,7 +34,9 @@
 ## JIT on iOS 26/27
 - StikDebug: https://stikdebug.org/ · integration notes (non-TXM: attach/detach enough):
   https://github.com/StikDebug/StikJIT/blob/main/INTEGRATION.md
-- M1 iPad is pre-TXM (example report): https://github.com/xenios-jp/XeniOS/issues/39
+- M1 iPad was non-TXM on iPadOS 26.5.2, but needed prepare + dual mapping: https://github.com/xenios-jp/XeniOS/issues/39
+- StikDebug treats all iOS 27 devices except iPad8,11/12 as TXM (PR #416, 2026-06-17); StikJIT protocol and scripts: https://github.com/StikDebug/StikJIT
+- Full research and plan: docs/JIT.md
 
 ## Graphics
 - KosmicKrisp (Mesa Vulkan-on-Metal; macOS now, iOS planned/experimental): https://docs.mesa3d.org/drivers/kosmickrisp.html ·

@@ -1,0 +1,188 @@
+# Phosh on the iPad
+
+Next desktop target after labwc: **Phosh**, GNOME's mobile shell. It has three parts:
+- **phoc**: the compositor, on wlroots.
+- **phosh**: the shell, GTK3 with libhandy.
+- **squeekboard**: the on-screen keyboard.
+
+GNOME apps (GTK4 and libadwaita) run on top of it. Alpine aarch64 only, from the release pinned in `rootfs/mkroot.sh`
+(3.25). GNOME Shell mobile is a later option.
+
+Status 2026-12-17: off-device groundwork only. Nothing in this file has run on the iPad yet. Every statement about
+runtime behavior is an assumption until the user tries the steps in §5.
+
+## 1. Packages (Alpine v3.25 aarch64 APKINDEX, 2026-12-15)
+
+| Package | Version | Notes |
+|---|---|---|
+| phosh | 0.59.0-r3 | `/usr/libexec/phosh`, `/usr/bin/phosh-session`, `/usr/share/phosh/phoc.ini` |
+| phoc | 0.59.0-r0 | `/usr/bin/phoc`; **wlroots is linked in statically** (see below) |
+| squeekboard | 1.43.1-r6 | Rust + GTK3. Provides `phosh-keyboard`, as does `stevia` (phosh-osk-stub). Name one explicitly. |
+| phosh-mobile-settings | 0.59.0-r0 | +8 packages on top of phosh |
+| gnome-console | 51.0 | +4 (vte3-gtk4) |
+| gnome-text-editor | 51.0 | +4 (gtksourceview5) |
+| gnome-calculator | 51.1 | +5 |
+| nautilus | 51.2 | +44 (ffmpeg libs, exiv2, gexiv2, libportal, ...) |
+
+### Size
+`apk add phosh squeekboard libudev-zero font-dejavu` resolves to **451 packages, about 795 MiB installed**. Every ELF in
+them is converted by lxconv after install, so the first install takes long.
+
+phosh hard-depends on many packages it can run without:
+- gnome-control-center, gnome-session, gnome-settings-daemon;
+- evolution-data-server, which pulls in **webkit2gtk-6.0** (125 MiB);
+- gst-plugins-base, which pulls in **mesa + llvm23-libs** (174 MiB);
+- pipewire, wireplumber, polkit-elogind, upower, xwayland, NetworkManager and ModemManager client libs.
+
+Trimming that would need fake "provides" packages; not worth it yet.
+
+### wlroots
+- labwc links Alpine's shared `libwlroots-0.20.so`.
+- phoc has no `so:libwlroots` dependency. Its binary contains wlroots itself (`wlr_drm_backend_create`,
+  `wlr_gles2_renderer_create`, `wlr_vk_renderer`, libliftoff hooks). That is phoc's pinned wlroots subproject.
+  [VERIFY] whether it is 0.19.x or 0.20.x; no version string is in the binary.
+- So phoc is not the same library file as labwc's. It is the same code path, though: the DRM backend with legacy-KMS
+  fallback, libinput through libudev, libseat. It reads the same variables: `WLR_BACKENDS`, `WLR_RENDERER`,
+  `WLR_NO_HARDWARE_CURSORS`, `WLR_DRM_NO_ATOMIC`, `WLR_LIBINPUT_NO_DEVICES`, `LIBSEAT_BACKEND` (strings in the
+  binary).
+- phoc links libvulkan (wlroots built with the Vulkan renderer). Without an ICD that renderer fails. Always set
+  `WLR_RENDERER` (pixman or gles2).
+
+### GL
+| Component | What it needs |
+|---|---|
+| phoc, `WLR_RENDERER=gles2` | Same as labwc: our libEGL / libGLESv2 / libgbm thunks in `/usr/lib/fairyland` win over mesa through `/etc/ld-musl-aarch64.path`. |
+| phosh, squeekboard (GTK3) | Draw with cairo (software). No GL needed. |
+| GTK4 / libadwaita apps | GSK picks Vulkan if it can. With no ICD it falls back to `ngl` = GLES 3 through libepoxy → our libEGL (Wayland EGL window surfaces, M6 phase 2b). [VERIFY] GTK4 ngl on our EGL. `GSK_RENDERER=cairo` is the safe fallback. |
+
+### JIT
+- No gjs or mozjs anywhere in the phosh closure. Phosh is C; squeekboard is Rust.
+- webkit2gtk-6.0 (JavaScriptCore) is installed but only used by evolution-data-server's OAuth dialog. Nothing in this
+  setup starts it.
+- llvm23-libs belongs to mesa's llvmpipe. It is never loaded while our libEGL wins the lookup.
+
+### Services phosh talks to
+All over D-Bus, all optional unless noted.
+
+| Service | Bus | Without it |
+|---|---|---|
+| dbus session bus | — | **required**: dconf/GSettings, squeekboard (`sm.puri.OSK0`), feedbackd, calendar server, notifications |
+| dconf-service | session | started on demand |
+| org.freedesktop.login1 (elogind) | system | phosh logs "Failed to get login1 session proxy"; no session lock/idle hints, no suspend |
+| org.gnome.SessionManager (gnome-session 48) | session | no logout/reboot dialog, no autostart; phosh logs warnings |
+| gnome-settings-daemon | session | no media keys, power, color/night light, etc. |
+| upower | system | no battery icon |
+| feedbackd | session | no haptics / LED (it needs a vibra/LED in sysfs anyway) |
+| iio-sensor-proxy | system | no auto-rotate (needs IIO sysfs) |
+| NetworkManager / ModemManager | system | no wifi or mobile quick settings (none exist under lxk) |
+| polkit | system | no polkit agent prompts |
+| gnome-session | — | not needed with the launch below; phoc runs phosh directly |
+
+These "without it" columns are [VERIFY]: phosh's strings show it handles a missing login1 proxy with a warning, but
+other paths have not been seen.
+
+## 2. How labwc runs today, and what phoc reuses
+`rootfs/overlay/usr/local/bin/startdesktop`:
+- `LIBSEAT_BACKEND=noop`, `XDG_RUNTIME_DIR=/tmp/xdg`, `WLR_RENDERER=pixman|gles2`, `WLR_NO_HARDWARE_CURSORS=1`.
+- No logind or seatd: the noop libseat backend opens `/dev/dri/card0` and `/dev/input/event*` directly.
+- `libudev-zero` builds udev device properties from lxk's sysfs (`runtime/lxk/sysfs.c`, `input.c`). No udevd.
+- Display: lxk DRM emulation (`runtime/lxk/drm.c`). It has one eDP-1 connector with one mode at the host display's
+  size, and legacy KMS only (no atomic: wlroots falls back). Page flips are presented by the app (`display.m`).
+- Input: evdev devices fed by the app (`display.m` → `lxk_input_event`):
+  - event0: keyboard.
+  - event1: absolute pointer (trackpad/mouse).
+  - event2: **multitouch touchscreen**. New in this change: fingers used to be pointer clicks.
+
+phoc uses exactly this: `WLR_BACKENDS=drm,libinput` (phosh-session's default) with the noop seat.
+
+**libudev:** both `libudev-zero` and `eudev-libs` provide `so:libudev.so.1`. Neither declares `replaces`, so both
+cannot be installed at once.
+- apk takes the provider that is in the world file. That is how `apk add labwc libudev-zero` works today.
+- So keep **libudev-zero** in the same `apk add`. With eudev's libudev and no udevd, libinput sees uninitialized
+  devices and ignores them.
+- phosh's deps also pull the `eudev` daemon package through libwacom's `udev` dependency. It is installed but never
+  started; it does not depend on eudev-libs by name.
+- [VERIFY] which package owns `/usr/lib/libudev.so.1` after the install (§5 step 3).
+
+## 3. Startup sequence (`startphosh`, in the rootfs overlay)
+1. Environment, as for labwc, plus the session variables:
+   - `XDG_SESSION_TYPE=wayland`
+   - `XDG_CURRENT_DESKTOP=Phosh:GNOME`
+   - `GDK_BACKEND=wayland`
+   - `NO_AT_BRIDGE=1 GTK_A11Y=none`: no at-spi bus to wait for.
+2. `dbus-uuidgen --ensure=/etc/machine-id`.
+3. System bus, best effort: `dbus-daemon --system --fork`.
+   - The stock `system.conf` switches to user `messagebus`. lxk's setuid is a no-op that succeeds, so this is fine.
+   - [VERIFY] the messagebus user exists (the dbus pre-install script makes it when apk runs scripts in the guest).
+   - Skip with `NO_SYSTEM_BUS=1`.
+4. `dbus-run-session -- phoc -v -S -C /etc/phosh/phoc.ini -E "startphosh --session"`.
+   - `/etc/phosh/phoc.ini` (overlay): `xwayland=false`, `[output:eDP-1] scale = 2`.
+   - Note: phosh-session prefers `/etc/phosh/phoc.ini` as well.
+5. Inside the session (`--session`):
+   - `gsettings set org.gnome.desktop.screensaver lock-enabled false`. Unlocking needs PAM and a password.
+   - `gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true`.
+   - squeekboard in the background (after 2 s).
+   - `exec /usr/libexec/phosh`.
+6. Later, once the basics work: gnome-session (`phosh-session` does `gnome-session --session=phosh` with all the gsd
+   RequiredComponents), a login1 stub, upower.
+
+## 4. Gaps (lxk / rootfs / app), prioritized
+
+What already exists, checked in `runtime/lxk`:
+- epoll; eventfd; timerfd; signalfd; inotify.
+- memfd_create. `F_ADD_SEALS` is accepted but not enforced; `F_GET_SEALS` returns 0. wlroots then keeps its
+  SIGBUS-safe shm path, which works with labwc.
+- AF_UNIX:
+  - SCM_RIGHTS.
+  - `SO_PEERCRED`: uid 0 and the real guest pid.
+  - Abstract names, mapped to files in one directory. dbus `unix:tmpdir=` listens on an abstract name.
+  - SEQPACKET as STREAM.
+- `close_range`, `clone3` (ENOSYS → fallback), setuid/setgid family (no-ops), `/proc/PID/*`, DRM legacy KMS, evdev.
+
+| # | Gap | Who needs it | Proposed fix | Size |
+|---|---|---|---|---|
+| 1 | **Touchscreen device** | phosh gestures (home bar, top panel drag, lock-screen swipe has `touch-only`), squeekboard, GTK kinetic scrolling and touch-mode OSK behavior | **Done in this change**: lxk `event2` (multitouch protocol B, 10 slots, `INPUT_PROP_DIRECT`, `EVIOCGPROP`, `EVIOCGMTSLOTS`, sysfs `properties`); `display.m` sends fingers/Pencil there and trackpad to `event1`. Guest test `input` covers the ioctls. [VERIFY] libudev-zero tags it `ID_INPUT_TOUCHSCREEN`; labwc's touch handling for clients without touch support (foot) | done |
+| 2 | **logind** (org.freedesktop.login1) | phosh: session proxy (`/org/freedesktop/login1/session/auto`), lock/idle hints, suspend/power menu; polkit; gnome-session 48 | First try without it (phosh warns). If phosh misbehaves: a small stub on the system bus: Manager `GetSession`/`GetSessionByPID` → one session object with `Active=true`, `LockedHint`, `SetLockedHint`, `Lock`/`Unlock` signals, `Seat=seat0`, `Type=wayland`, `Class=user`. Python + py3-gobject3, or C with GDBus. Do not run real elogind: it needs cgroupfs, /run/systemd, and owning seats/VTs | M |
+| 3 | `/proc/self/mountinfo` | GLib GUnixMounts via libmount (nautilus, gvfs, GtkFileChooser "Other Locations"), udisks | Generate it next to `/proc/mounts` (proc.c), same entries in mountinfo format | S |
+| 4 | SCM_CREDENTIALS on recvmsg when SO_PASSCRED is set | GDBus as the *server* of a peer-to-peer connection (`g_unix_connection_receive_credentials` expects one cmsg). dbus-daemon itself uses SO_PEERCRED: not affected | net.c: remember SO_PASSCRED per socket; on recvmsg add a `struct ucred {pid, 0, 0}` cmsg (pid from LOCAL_PEERPID like SO_PEERCRED). Only if a p2p server fails | S |
+| 5 | GTK4 `ngl` on our EGL | gnome-console, text editor, nautilus, phosh-mobile-settings | [VERIFY] on the iPad; if it fails, `GSK_RENDERER=cairo` while fixing the thunk (likely missing EGL extensions: `EGL_KHR_surfaceless_context`, `EGL_KHR_no_config_context`, `EGL_EXT_buffer_age` / swap-with-damage queries) | ? |
+| 6 | `pidfd_open` / `pidfd_send_signal` (ENOSYS) | GLib child watches (falls back to SIGCHLD), systemd-style code | Leave; GLib's fallback is fine | — |
+| 7 | Battery | upower → phosh battery icon | sysfs `/sys/class/power_supply/BAT0` fed from `UIDevice.batteryLevel/State` (host), like the input sysfs | S-M |
+| 8 | Rotation | phosh/phoc auto-rotate (iio-sensor-proxy over IIO sysfs) | Easier on the host: change the DRM mode/size on rotation (connector hotplug event) instead of faking IIO | M |
+| 9 | DRM gamma (`gamma_size` 0) | phosh night light (wlr-gamma-control) | Leave (night-light quick setting shows nothing) or do it in the Metal blit | — |
+| 10 | Process start cost | session startup spawns many processes (dbus activation, gsettings, squeekboard, apps); each one is an extension process (~100-200 ms) | Pre-started process pool (ROADMAP M4 open item) | M |
+| 11 | Install size / time | ~800 MiB incl. webkit2gtk and llvm | Build the rootfs off-device with `FAIRY_PKGS="phosh squeekboard libudev-zero font-dejavu gnome-console"` (mkroot.sh converts it) instead of apk on the iPad. That path skips package scripts and triggers: run `glib-compile-schemas /usr/share/glib-2.0/schemas` and `addgroup -S messagebus; adduser -S -G messagebus messagebus` in the guest once | — |
+
+Not gaps: `/run/user/UID` (`XDG_RUNTIME_DIR=/tmp/xdg` as for labwc), seat (noop backend), udev database (libudev-zero),
+x18/svc/tpidr (lxconv handles all binaries alike).
+
+## 5. iPad steps (for the user)
+A rootfs with this branch's overlay is needed for `startphosh` and `/etc/phosh/phoc.ini`. Without it, copy both files
+in by hand. The app needs a rebuild for the touchscreen.
+
+1. Build and install the app from this branch: `xtool dev run`, as usual.
+2. In the guest terminal, install the packages. This is the long step; watch free space, it needs about 1 GiB:
+   ```
+   apk add phosh squeekboard libudev-zero font-dejavu gnome-console
+   ```
+3. Check that libudev-zero won the library name:
+   ```
+   ls -l /usr/lib/libudev.so.1
+   apk info --who-owns /usr/lib/libudev.so.1
+   ```
+   It must be owned by libudev-zero. If apk refuses the install with a file conflict on that path, report the apk
+   message.
+4. Start it from the guest terminal: `startphosh`. That gives the pixman renderer. For the GPU renderer run
+   `WLR_RENDERER=gles2 startphosh` instead.
+5. What to report:
+   - whether the shell appears (top bar, home bar);
+   - whether the app grid opens by tapping or dragging the home bar up;
+   - whether fingers work (tap, drag);
+   - whether squeekboard shows when tapping a text field;
+   - whether gnome-console opens from the app grid.
+6. Logs: `/tmp/phosh.log` has phoc, phosh and squeekboard (stderr) in one file. Get it with `sh spikes/app/devssh.sh cat /tmp/phosh.log`, or pull the app log with devloop.
+7. If phosh exits at once, retry with the system bus off: `NO_SYSTEM_BUS=1 startphosh`. If GTK4 apps crash or draw
+   black, retry with `GSK_RENDERER=cairo`.
+8. Touch in labwc (regression check): `startdesktop`, then tap in foot. Fingers are now touch events, no longer left
+   clicks. If foot or the labwc menus ignore taps, report it. The fix is labwc's `<touch mouseEmulation="yes"/>` in
+   rc.xml, or an app setting.

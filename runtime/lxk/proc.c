@@ -4,10 +4,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -110,7 +113,7 @@ static void gen_maps(FILE *f, int smaps) {
 		           "AnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\nFilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\n"
 		           "Private_Hugetlb:       0 kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\n"
 		           "THPeligible:           0\nVmFlags: %s%s%s%s\n",
-		        kb, 16, 16, rss, rss, ro ? rss : 0, ro ? 0 : rss, rss, v->file || v->path ? 0 : rss,
+		        kb, 16, 16, rss, rss, ro ? rss : 0, ro ? 0 : rss, rss, v->path ? 0 : rss,
 		        v->prot & 1 ? "rd " : "", v->prot & 2 ? "wr " : "", v->prot & 4 ? "ex " : "", v->kind == LX_VMA_SHARED ? "sh mr mw me ms" : "mr mw me");
 	}
 }
@@ -128,21 +131,594 @@ static void gen_meminfo(FILE *f) {
 	        (unsigned long long)total / 1024, 1ull << 28);
 }
 
-// Returns an fd with the content of /proc path `g`, -2 (ENOENT) if lxk does not provide it, or 1 if `g` is not
-// under /proc (the caller opens the real file).
-long lx_proc_open(const char *g) {
-	if (strncmp(g, "/proc/", 6)) return 1;
-	const char *p = g + 6;
+// ---- processes: /proc/PID/..., /proc/self, /proc/stat ----
+// What a process shows comes from the kernel server (kernel.c, lk_pinfo): pushed by each process at exec, chdir and
+// PR_SET_NAME, copied from the parent at fork. A process's own CPU time, RSS, threads and cwd are read locally.
+
+int lx_proc_tmp(void) {
+	static _Atomic unsigned seq;
 	char tmp[1200];
-	snprintf(tmp, sizeof tmp, "%s/.proc.%d.%ld", lxk_cfg->cache, getpid(), (long)pthread_mach_thread_np(pthread_self()));
+	snprintf(tmp, sizeof tmp, "%s/.proc.%d.%ld.%u", lxk_cfg->cache, getpid(), (long)pthread_mach_thread_np(pthread_self()), seq++);
 	int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
-	if (fd < 0) return lx_err(errno);
+	if (fd < 0) return (int)lx_err(errno);
 	unlink(tmp);
+	if (fd < 3) {  // host 0-2 can be free (spawned children): 1 would read as lx_proc_open's "not /proc"
+		int d = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+		close(fd);
+		fd = d < 0 ? (int)lx_err(errno) : d;
+	}
+	return fd;
+}
+
+// This process's last exec (for the server; pushed again after connecting, lx_proc_push) and its name
+static uint8_t execinfo[LK_INFO_MAX];
+static size_t execlen;
+static char comm[16];
+
+static size_t vec(char *const v[], uint8_t *out, size_t cap) {  // NUL-separated strings, cut at cap
+	size_t n = 0;
+	for (int i = 0; v && v[i] && n < cap; i++) {
+		size_t l = strlen(v[i]) + 1;
+		if (l > cap - n) l = cap - n;
+		memcpy(out + n, v[i], l);
+		n += l;
+	}
+	if (n == cap) out[n - 1] = 0;
+	return n;
+}
+
+void lx_proc_exec(const char *exe, char *const argv[], char *const envp[]) {
+	// shortcut: a #! script shows its interpreter's name (Linux: the script's), exec_prepare passes only that on
+	const char *b = strrchr(exe, '/');
+	snprintf(comm, sizeof comm, "%s", b ? b + 1 : exe);
+	char hp[1200];
+	const char *g = lx_path(-100, exe, hp, sizeof hp) ? NULL : lx_guest_of_host(hp);  // symlinks resolved
+	uint32_t len[5];  // comm, exe, cwd, cmdline, environ (kernel.c srv_setinfo)
+	uint8_t *o = execinfo + sizeof len;
+	len[0] = (uint32_t)strlen(comm);
+	memcpy(o, comm, len[0]);
+	o += len[0];
+	char *const strs[2][2] = {{(char *)(g ? g : exe), NULL}, {(char *)lx_fs_cwd(), NULL}};
+	len[1] = (uint32_t)vec(strs[0], o, 1024);
+	o += len[1];
+	len[2] = (uint32_t)vec(strs[1], o, 1024);
+	o += len[2];
+	len[3] = (uint32_t)vec(argv, o, 4096);  // shortcut: cmdline cut at 4 KiB, environ at 8 KiB
+	o += len[3];
+	len[4] = (uint32_t)vec(envp, o, 8192);
+	o += len[4];
+	memcpy(execinfo, len, sizeof len);
+	execlen = (size_t)(o - execinfo);
+	lx_proc_push();
+}
+
+void lx_proc_push(void) { if (execlen) lk_setinfo(LK_INFO_EXEC, execinfo, execlen); }
+
+void lx_proc_set_comm(const char *name) {
+	snprintf(comm, sizeof comm, "%s", name);  // 15 characters, as Linux's TASK_COMM_LEN
+	lk_setinfo(LK_INFO_COMM, comm, strlen(comm));
+}
+
+void lx_proc_cwd_changed(void) {
+	const char *c = lx_fs_cwd();
+	lk_setinfo(LK_INFO_CWD, c, strlen(c) + 1);
+}
+
+struct pinfo {
+	struct lk_pinfo i;
+	const char *s[4];  // exe, cwd, cmdline, environ (i.len[k] bytes)
+	char *buf;
+	int threads;
+	uint64_t vsize;
+};
+
+static int is_self(int pid) { return pid == lx_getpid(); }
+
+// Kernel-server records: of pid (0: all; full: with strings and host numbers). Returns the count, buffer in *out.
+static long precs(int pid, int full, char **out, size_t *n) {
+	int fd = -1;
+	long c = lk_procinfo(pid, full, &fd);
+	*out = NULL;
+	if (c < 0 || fd < 0) { if (fd >= 0) close(fd); return c < 0 ? c : -5; }
+	struct stat st;
+	*n = fstat(fd, &st) ? 0 : (size_t)st.st_size;
+	*out = malloc(*n + 1);
+	if (!*out || pread(fd, *out, *n, 0) != (ssize_t)*n) c = -5;
+	close(fd);
+	if (c < 0) { free(*out); *out = NULL; }
+	return c;
+}
+
+static void pfree(struct pinfo *p) { free(p->buf); }
+
+static int pget(int pid, struct pinfo *p) {  // 0, or -ESRCH
+	size_t n;
+	memset(p, 0, sizeof *p);
+	if (precs(pid, 1, &p->buf, &n) <= 0 || n < sizeof p->i) { pfree(p); return -3; }
+	memcpy(&p->i, p->buf, sizeof p->i);
+	size_t at = sizeof p->i;
+	for (int k = 0; k < 4; k++) {
+		if (p->i.len[k] > n - at) p->i.len[k] = (uint32_t)(n - at);
+		p->s[k] = p->i.len[k] ? p->buf + at : "";
+		at += p->i.len[k];
+	}
+	p->threads = 1;  // shortcut: other processes' thread counts are not tracked
+	p->vsize = p->i.rss;  // shortcut: other processes' guest mappings are not known here
+	if (is_self(pid)) {
+		struct rusage ru;
+		if (!getrusage(RUSAGE_SELF, &ru)) {
+			p->i.utime_ns = (uint64_t)ru.ru_utime.tv_sec * 1000000000u + (uint64_t)ru.ru_utime.tv_usec * 1000;
+			p->i.stime_ns = (uint64_t)ru.ru_stime.tv_sec * 1000000000u + (uint64_t)ru.ru_stime.tv_usec * 1000;
+		}
+		mach_task_basic_info_data_t ti;
+		mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+		if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&ti, &cnt) == KERN_SUCCESS) p->i.rss = ti.resident_size;
+		p->threads = lx_thread_count();
+		p->vsize = lx_vm_size();
+		p->s[1] = lx_fs_cwd();
+		p->i.len[1] = (uint32_t)strlen(p->s[1]) + 1;
+	}
+	return 0;
+}
+
+static int alive(int pid) {
+	if (is_self(pid)) return 1;
+	char *b;
+	size_t n;
+	long c = precs(pid, 0, &b, &n);
+	free(b);
+	return c > 0;
+}
+
+// ---- threads and fds (/proc/PID/syscall, wchan, fd/, task/): only the process itself knows them, so it writes
+// them as text (lx_proc_dbg; other processes get it through the kernel server, K_PROCDBG):
+//   T <tid> <wchan> <the syscall file's line>     per thread, main first
+//   F <fd> <what /proc/PID/fd/<fd> links to>      per open fd
+
+// The kernel function Linux would show a thread blocked in syscall sc[0] waiting in (symbolic, as wchan prints)
+static const char *wchan_of(const uint64_t *sc) {
+	switch ((long)sc[0]) {
+	case 63: case 65: case 67: case 69: case 64: case 66: case 68: case 70: {  // read*, write* (odd: read)
+		struct stat st;
+		int h = lx_fd_host((int)sc[1]);
+		if (h >= 0 && !fstat(h, &st) && S_ISFIFO(st.st_mode)) return sc[0] & 1 ? "pipe_read" : "pipe_write";
+		return "wait_woken";  // tty, socket
+	}
+	case 95: case 260: return "do_wait";
+	case 98: return "futex_wait_queue";
+	case 22: case 441: return "ep_poll";
+	case 101: case 115: return "hrtimer_nanosleep";
+	case 73: return "do_sys_poll";
+	case 72: return "do_select";
+	case 133: return "sigsuspend";
+	case 202: case 242: return "wait_woken";  // accept
+	}
+	return "0";
+}
+
+void lx_proc_dbg(FILE *f) {
+	struct lx_tsnap *t = malloc(256 * sizeof *t);
+	int n = t ? lx_thread_snap(t, 256) : 0;  // shortcut: 256 threads shown, upgrade with a guest that has more
+	for (int i = 0; i < n; i++) {
+		const uint64_t *c = t[i].sc;
+		fprintf(f, "T %d %s ", t[i].tid, t[i].in_sys ? wchan_of(c) : "0");
+		if (!t[i].in_sys) fprintf(f, "running\n");
+		else fprintf(f, "%lld 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", (long long)c[0],
+		             (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3],
+		             (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6],
+		             (unsigned long long)c[7], (unsigned long long)c[8]);
+	}
+	free(t);
+	char g[1200];
+	for (int i = 0; i < LX_MAXFD; i++)
+		if (lx_fd_host(i) >= 0 && !lx_fd_guest_path(i, g, sizeof g) && !strchr(g, '\n')) fprintf(f, "F %d %s\n", i, g);
+}
+
+// pid's lx_proc_dbg text (malloc'd), NULL if it cannot be had
+static char *dbg_get(int pid) {
+	char *b = NULL;
+	size_t n = 0, cap = 4096;
+	if (is_self(pid)) {
+		FILE *f = open_memstream(&b, &n);
+		if (!f) return NULL;
+		lx_proc_dbg(f);
+		fclose(f);
+		return b;
+	}
+	int fd = -1;
+	if (lk_procdbg(pid, &fd) < 0 || fd < 0) { if (fd >= 0) close(fd); return NULL; }
+	if (!(b = malloc(cap + 1))) { close(fd); return NULL; }
+	for (;;) {
+		struct pollfd pf = {fd, POLLIN, 0};
+		// shortcut: a process that does not answer within 2 s (stopped, or suspended by iOS) shows what came so far
+		if (poll(&pf, 1, 2000) <= 0) break;
+		if (n == cap) {
+			char *nb = cap < (1u << 20) ? realloc(b, (cap *= 2) + 1) : NULL;
+			if (!nb) break;
+			b = nb;
+		}
+		ssize_t k = read(fd, b + n, cap - n);
+		if (k <= 0) break;
+		n += (size_t)k;
+	}
+	close(fd);
+	b[n] = 0;
+	return b;
+}
+
+// The line of b starting with "<kind> <id> " (kind 'T': thread, 'F': fd), past that prefix; NULL if none
+static const char *dbg_line(const char *b, char kind, int id) {
+	char pre[24];
+	int pl = snprintf(pre, sizeof pre, "%c %d ", kind, id);
+	for (const char *l = b; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL)
+		if (!strncmp(l, pre, (size_t)pl)) return l + pl;
+	return NULL;
+}
+
+// Thread tid of process pid (tid 0: the main thread) in b, past "T <tid> ". A vfork child's pid is no thread of
+// its host process: it gets the first (main) one. shortcut: a vfork child shows its host process's main thread,
+// upgrade when a vfork child runs long enough to be debugged.
+static const char *dbg_thread(const char *b, int pid, int tid) {
+	const char *l = b ? dbg_line(b, 'T', tid ? tid : pid) : NULL;
+	if (!l && (!tid || tid == pid) && b && !strncmp(b, "T ", 2)) l = strchr(b + 2, ' ') + 1;
+	return l;
+}
+
+static int exists(int pid, int tid) {  // process pid, and its thread tid unless 0
+	if (!pid) return 1;
+	if (!alive(pid)) return 0;
+	if (!tid || tid == pid) return 1;
+	char *b = dbg_get(pid);
+	int ok = b && dbg_line(b, 'T', tid);
+	free(b);
+	return ok;
+}
+
+const char *lx_proc_comm(void) {
+	if (!*comm) {  // a forked child before its own exec/PR_SET_NAME: the name the server copied from the parent
+		struct pinfo p;
+		if (!pget(lx_getpid(), &p)) snprintf(comm, sizeof comm, "%s", p.i.comm);
+		pfree(&p);
+	}
+	return comm;
+}
+
+enum { P_NONE, P_FILE, P_DIR, P_LINK };
+static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "mountinfo",
+                                         "cgroup", "auxv", "syscall", "wchan"};
+static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
+                                         "cgroups", "filesystems", "stat", "partitions", "diskstats"};
+
+// Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
+// (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
+// process's X (threads share it) except syscall, wchan, and the pid in stat and status.
+static int classify(const char *g, int *pid, int *tid, const char **rest) {
+	if (strncmp(g, "/proc", 5) || (g[5] && g[5] != '/')) return -1;
+	const char *p = g[5] ? g + 6 : "";
+	char *end;
+	*pid = *tid = 0;
+	*rest = p;
+	if (!*p) return P_DIR;
+	if (!strcmp(p, "self") || !strcmp(p, "thread-self")) return P_LINK;
+	if (!strncmp(p, "self/", 5)) { *pid = lx_getpid(); p += 5; }
+	else if (!strncmp(p, "thread-self/", 12)) {
+		struct lx_thread *th = lx_self();
+		*pid = lx_getpid();
+		*tid = th && !th->vfork ? th->tid : 0;
+		p += 12;
+	}
+	else if (*p >= '1' && *p <= '9') {
+		long v = strtol(p, &end, 10);
+		if (*end && *end != '/') return P_NONE;
+		*pid = (int)v;
+		p = end + (*end == '/');
+	} else return P_FILE;  // top level: lx_proc_open knows which names exist
+	if (!strncmp(p, "task/", 5) && p[5] >= '0' && p[5] <= '9') {
+		*tid = (int)strtol(p + 5, &end, 10);
+		if (*end && *end != '/') return P_NONE;
+		p = end + (*end == '/');
+	}
+	*rest = p;
+	if (!*p || !strcmp(p, "fd") || !strcmp(p, "task")) return P_DIR;
+	if (!strcmp(p, "exe") || !strcmp(p, "cwd") || !strcmp(p, "root")) return P_LINK;
+	if (!strncmp(p, "fd/", 3) && p[3] && !p[3 + strspn(p + 3, "0123456789")]) return P_LINK;
+	for (size_t i = 0; i < sizeof PID_FILES / sizeof *PID_FILES; i++) if (!strcmp(p, PID_FILES[i])) return P_FILE;
+	return P_NONE;
+}
+
+static long link_target(int pid, const char *rest, char *t, size_t cap) {
+	int self = lx_getpid();
+	if (!pid) {  // self, thread-self
+		struct lx_thread *th = lx_self();
+		if (*rest == 't') snprintf(t, cap, "%d/task/%d", self, th && !th->vfork ? th->tid : self);
+		else snprintf(t, cap, "%d", self);
+		return 0;
+	}
+	if (!strncmp(rest, "fd/", 3)) {
+		if (pid == self) return lx_fd_guest_path(atoi(rest + 3), t, cap) ? -2 : 0;
+		char *b = dbg_get(pid);
+		const char *l = b ? dbg_line(b, 'F', atoi(rest + 3)) : NULL;
+		if (l) snprintf(t, cap, "%.*s", (int)strcspn(l, "\n"), l);
+		free(b);
+		return l ? 0 : -2;
+	}
+	if (!strcmp(rest, "root")) { snprintf(t, cap, "/"); return 0; }
+	struct pinfo p;
+	if (pget(pid, &p)) return -2;
+	int k = !strcmp(rest, "exe") ? 0 : 1;
+	snprintf(t, cap, "%.*s", (int)p.i.len[k], p.s[k]);
+	pfree(&p);
+	return *t ? 0 : -2;
+}
+
+long lx_proc_readlink(const char *g, char *buf, size_t cap) {
+	int pid, tid;
+	const char *rest;
+	int k = classify(g, &pid, &tid, &rest);
+	if (k < 0) return 1;
+	if (k != P_LINK) return k == P_NONE || !exists(pid, tid) ? -2 : -22;
+	char t[1200];
+	long e = link_target(pid, rest, t, sizeof t);
+	if (e) return e;
+	size_t n = strlen(t);
+	if (n > cap) n = cap;
+	memcpy(buf, t, n);
+	return (long)n;
+}
+
+// ---- /proc directories: a temp file holding the directory's guest path (HDR bytes), then linux_dirent64 records
+#define HDR 64
+
+static void dent(FILE *f, const char *name, int type) {
+	uint8_t d[64] = {0};
+	size_t nl = strlen(name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
+	if (rl > sizeof d) return;
+	int64_t off = ftell(f) + (int64_t)rl;  // d_off: where the next record starts (lseek / seekdir go there)
+	uint64_t ino = (uint64_t)off;
+	uint16_t r16 = (uint16_t)rl;
+	memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
+	d[18] = (uint8_t)type;
+	memcpy(d + 19, name, nl);
+	fwrite(d, 1, rl, f);
+}
+
+static void gen_dir(FILE *f, int pid, int tid, const char *rest) {
+	char path[HDR] = {0}, nm[24], tp[24] = "";
+	if (tid) snprintf(tp, sizeof tp, "/task/%d", tid);
+	if (!pid) snprintf(path, sizeof path, "/proc");
+	else snprintf(path, sizeof path, "/proc/%d%s%s%s", pid, tp, *rest ? "/" : "", rest);
+	fwrite(path, 1, HDR, f);
+	dent(f, ".", 4);
+	dent(f, "..", 4);
+	if (!pid) {
+		dent(f, "self", 10);
+		dent(f, "thread-self", 10);
+		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], 8);
+		char *b;
+		size_t n;
+		long c = precs(0, 0, &b, &n);
+		for (long i = 0; i < c && (size_t)(i + 1) * sizeof(struct lk_pinfo) <= n; i++) {
+			struct lk_pinfo r;
+			memcpy(&r, b + (size_t)i * sizeof r, sizeof r);
+			snprintf(nm, sizeof nm, "%d", r.pid);
+			dent(f, nm, 4);
+		}
+		free(b);
+	} else if (!*rest) {
+		for (size_t i = 0; i < sizeof PID_FILES / sizeof *PID_FILES; i++) dent(f, PID_FILES[i], 8);
+		dent(f, "exe", 10); dent(f, "cwd", 10); dent(f, "root", 10);
+		dent(f, "fd", 4); dent(f, "task", 4);
+	} else {  // fd, task: from the process's own account
+		char *b = dbg_get(pid);
+		int fd = !strcmp(rest, "fd"), id, own = 0;
+		for (const char *l = b; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL)
+			if (*l == (fd ? 'F' : 'T') && sscanf(l + 1, "%d", &id) == 1) {
+				own |= id == pid;
+				snprintf(nm, sizeof nm, "%d", id);
+				dent(f, nm, fd ? 10 : 4);
+			}
+		if (!fd && !own) {  // a vfork child (its host process's threads are not its own), or no answer
+			snprintf(nm, sizeof nm, "%d", pid);
+			dent(f, nm, 4);
+		}
+		free(b);
+	}
+}
+
+long lx_proc_getdents(int h, uint8_t *buf, size_t cap) {
+	off_t pos = lseek(h, 0, SEEK_CUR);
+	if (pos < HDR) pos = HDR;
+	ssize_t k = pread(h, buf, cap, pos);
+	if (k < 0) return lx_err(errno);
+	size_t used = 0;
+	while (used + 19 <= (size_t)k) {
+		uint16_t rl;
+		memcpy(&rl, buf + used + 16, 2);
+		if (used + rl > (size_t)k) break;
+		used += rl;
+	}
+	if (!used && k) return -22;  // buffer too small for the next record
+	lseek(h, pos + (off_t)used, SEEK_SET);
+	return (long)used;
+}
+
+int lx_proc_dirpath(int h, char *out, size_t cap) {
+	char p[HDR + 1] = {0};
+	if (pread(h, p, HDR, 0) != HDR || strncmp(p, "/proc", 5)) return -1;
+	snprintf(out, cap, "%s", p);
+	return 0;
+}
+
+// ---- files ----
+static const char *state_name(char c) { return c == 'R' ? "running" : "sleeping"; }
+
+static void gen_pid(FILE *f, int pid, int tid, const char *what) {
+	if (!strcmp(what, "cgroup")) { lx_cg_proc_line(pid, f); return; }
+	if (!strcmp(what, "syscall") || !strcmp(what, "wchan")) {
+		// shortcut: made at open, so a process reading its own thread's file sees that open (Linux: the read)
+		char *b = dbg_get(pid);
+		const char *l = dbg_thread(b, pid, tid);  // "<wchan> <syscall line>"
+		if (*what == 'w') fprintf(f, "%.*s", l ? (int)strcspn(l, " \n") : 1, l ? l : "0");
+		else if (l && (l = strchr(l, ' '))) fprintf(f, "%.*s\n", (int)strcspn(l + 1, "\n"), l + 1);
+		else fprintf(f, "running\n");
+		free(b);
+		return;
+	}
+	struct pinfo p;
+	if (pget(pid, &p)) return;
+	struct lk_pinfo *i = &p.i;
+	char st = is_self(pid) ? 'R' : 'S';  // shortcut: no zombies (the server forgets a process when it exits)
+	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
+	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
+	// other processes: their effective ids in every column (shortcut: real/saved/fs ids are not shared)
+	long oc = is_self(pid) ? 0 : lk_getcred(pid);
+#define C(k, n) (is_self(pid) ? lx_cred.k[n] : oc < 0 ? 0u : #k[0] == 'u' ? (uint32_t)(oc >> 32) : (uint32_t)oc)
+	if (!strcmp(what, "stat"))
+		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu "
+		           "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, p.threads, start, vsz, rss);
+	else if (!strcmp(what, "status"))
+		fprintf(f, "Name:\t%s\nUmask:\t0022\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
+		           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
+		           "NSsid:\t%d\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t       0 kB\nVmHWM:\t%8llu kB\n"
+		           "VmRSS:\t%8llu kB\nThreads:\t%d\nSigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n"
+		           "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
+		           "Cpus_allowed_list:\t0-%d\n",
+		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, C(u, 0), C(u, 1), C(u, 2), C(u, 3),
+		        C(g, 0), C(g, 1), C(g, 2), C(g, 3), LX_MAXFD, i->pid,
+		        tid ? tid : i->pid, i->pgid, i->sid,
+		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, sysint("hw.logicalcpu", 1) - 1);
+	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
+		char b[128];
+		lx_jit_stats(b, sizeof b);
+		fprintf(f, "LxkJit:\t%s\n", b);
+	}
+	else if (!strcmp(what, "statm")) fprintf(f, "%llu %llu 0 0 0 %llu 0\n", vsz / pg, rss, vsz / pg);
+	else if (!strcmp(what, "comm")) fprintf(f, "%s\n", i->comm);
+	else if (!strcmp(what, "cmdline")) fwrite(p.s[2], 1, i->len[2], f);
+	else if (!strcmp(what, "environ")) fwrite(p.s[3], 1, i->len[3], f);
+	else if (!strcmp(what, "auxv")) {  // busybox ps reads AT_CLKTCK here (garbage ELAPSED without it)
+		// shortcut: the value entries every process shares; no address ones (AT_PHDR, AT_ENTRY, AT_RANDOM...)
+		uint64_t hw, hw2;
+		lx_hwcaps(&hw, &hw2);
+		uint64_t v[] = {6, 16384, 17, 100, 11, 0, 12, 0, 13, 0, 14, 0, 23, 0, 16, hw, 26, hw2, 0, 0};
+		fwrite(v, sizeof v, 1, f);  // PAGESZ CLKTCK UID EUID GID EGID SECURE HWCAP HWCAP2 NULL
+	}
+	pfree(&p);
+}
+
+static void gen_stat(FILE *f) {  // /proc/stat: CPU ticks (100 Hz) per CPU, boot time, process counts
+	natural_t ncpu = 0;
+	processor_info_array_t info = NULL;
+	mach_msg_type_number_t cnt = 0;
+	unsigned long long tot[4] = {0};  // user, nice, system, idle
+	// [VERIFY] iOS: host_processor_info is allowed in the app sandbox (all zeros if refused)
+	int ok = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &cnt) == KERN_SUCCESS;
+	processor_cpu_load_info_t ld = (processor_cpu_load_info_t)info;
+	for (natural_t c = 0; ok && c < ncpu; c++) {
+		tot[0] += ld[c].cpu_ticks[CPU_STATE_USER]; tot[1] += ld[c].cpu_ticks[CPU_STATE_NICE];
+		tot[2] += ld[c].cpu_ticks[CPU_STATE_SYSTEM]; tot[3] += ld[c].cpu_ticks[CPU_STATE_IDLE];
+	}
+	fprintf(f, "cpu  %llu %llu %llu %llu 0 0 0 0 0 0\n", tot[0], tot[1], tot[2], tot[3]);
+	for (natural_t c = 0; ok && c < ncpu; c++)
+		fprintf(f, "cpu%u %u %u %u %u 0 0 0 0 0 0\n", c, ld[c].cpu_ticks[CPU_STATE_USER], ld[c].cpu_ticks[CPU_STATE_NICE],
+		        ld[c].cpu_ticks[CPU_STATE_SYSTEM], ld[c].cpu_ticks[CPU_STATE_IDLE]);
+	if (ok) vm_deallocate(mach_task_self(), (vm_address_t)info, cnt * sizeof *info);
+	struct timespec mono, real;
+	clock_gettime(CLOCK_MONOTONIC, &mono);
+	clock_gettime(CLOCK_REALTIME, &real);
+	char *b;
+	size_t n;
+	long np = precs(0, 0, &b, &n);
+	free(b);
+	fprintf(f, "intr 0\nctxt 0\nbtime %ld\nprocesses %ld\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n",
+	        (long)(real.tv_sec - mono.tv_sec), np > 0 ? np : 1);
+}
+
+static long proc_open(const char *g, long fl, int *dir);
+
+// st for a /proc path (follow: through self, exe, cwd, fd/N)
+long lx_proc_stat(const char *g, int follow, struct stat *st) {
+	int pid, tid, d;
+	const char *rest;
+	int k = classify(g, &pid, &tid, &rest);
+	if (k < 0) return 1;
+	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(rest, "cgroup")))) return -2;
+	memset(st, 0, sizeof *st);
+	if (k == P_LINK && follow) {
+		if (!pid) k = P_DIR;
+		else {
+			char t[1200], hp[1200];
+			long e = link_target(pid, rest, t, sizeof t);
+			if (e) return e;
+			if (!strncmp(rest, "fd/", 3) && is_self(pid)) return fstat(lx_fd_host(atoi(rest + 3)), st) ? lx_err(errno) : 0;
+			if (*t != '/') {  // another process's pipe:[N], socket:[N], anon_inode:[...]
+				const char *br = strchr(t, '[');
+				st->st_mode = !strncmp(t, "pipe:", 5) ? S_IFIFO | 0600 : !strncmp(t, "socket:", 7) ? S_IFSOCK | 0777 : S_IFREG | 0600;
+				st->st_nlink = 1;
+				st->st_ino = br ? (ino_t)strtoull(br + 1, NULL, 10) : 0;
+				st->st_dev = makedev(0, 4);
+				return 0;
+			}
+			if ((e = lx_path(-100, t, hp, sizeof hp))) return e;
+			return stat(hp, st) ? lx_err(errno) : 0;
+		}
+	}
+	if (k == P_FILE) {
+		long fd = proc_open(g, 0, &d);
+		if (fd < 0) return fd;
+		fstat((int)fd, st);
+		close((int)fd);
+		st->st_mode = S_IFREG | 0444;
+	} else st->st_mode = k == P_DIR ? S_IFDIR | 0555 : S_IFLNK | 0777;
+	st->st_nlink = k == P_DIR ? 2 : 1;
+	st->st_uid = st->st_gid = 0;
+	int op = 0;  // /proc/PID and what is under it belong to the process's effective ids (ps, top: USER)
+	if (!strncmp(g, "/proc/", 6) && sscanf(g + 6, "%d", &op) == 1 && op > 0) {
+		long c = is_self(op) ? (long)((uint64_t)(lx_cred.u[1] & 0x7fffffffu) << 32 | lx_cred.g[1]) : lk_getcred(op);
+		if (c > 0) st->st_uid = (uid_t)(c >> 32), st->st_gid = (gid_t)(uint32_t)c;
+	}
+	uint64_t h = 1469598103934665603ull;  // FNV-1a of the path: stable inode numbers
+	for (const char *c = g; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+	st->st_ino = (ino_t)h;
+	st->st_dev = makedev(0, 4);
+	clock_gettime(CLOCK_REALTIME, &st->st_mtimespec);
+	st->st_atimespec = st->st_ctimespec = st->st_mtimespec;
+	return 0;
+}
+
+// Returns an fd with the content of /proc path `g`, -2 (ENOENT) if lxk does not provide it, or 1 if `g` is not
+// under /proc (the caller opens the real file). A directory (*dir set) is a temp file for lx_proc_getdents.
+static long proc_open(const char *g, long fl, int *dir) {
+	int pid, tid;
+	const char *p;
+	*dir = 0;
+	int k = classify(g, &pid, &tid, &p);
+	if (k < 0) return 1;
+	if (k == P_NONE || (!exists(pid, tid) && !(pid == 1 && !strcmp(p, "cgroup")))) return -2;
+	if (k == P_LINK && !pid) { pid = lx_getpid(); p = ""; k = P_DIR; }  // self, thread-self
+	if (k == P_LINK) {  // exe, cwd, root, fd/N: the file itself
+		if (!strncmp(p, "fd/", 3)) {
+			if (!is_self(pid)) return -13;
+			int h = lx_fd_host(atoi(p + 3)), d = h < 0 ? -1 : fcntl(h, F_DUPFD_CLOEXEC, 0);
+			return h < 0 ? -2 : d < 0 ? lx_err(errno) : d;
+		}
+		char t[1200], hp[1200];
+		long e = link_target(pid, p, t, sizeof t);
+		if (e || (e = lx_path(-100, t, hp, sizeof hp))) return e;
+		int fd = open(hp, lx_open_flags(fl & ~0100L));  // never O_CREAT
+		return fd < 0 ? lx_err(errno) : fd;
+	}
+	if (k == P_FILE && (fl & 040000)) return -20;  // O_DIRECTORY
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
 	FILE *f = fdopen(dup(fd), "w");
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	extern char lx_exe_path[];
-	if (!strcmp(p, "cpuinfo")) gen_cpuinfo(f);
+	if (k == P_DIR) { *dir = 1; gen_dir(f, pid, tid, p); }
+	else if (pid && strcmp(p, "mounts") && strcmp(p, "mountinfo")) gen_pid(f, pid, tid, p);  // PID/mounts{,info}: top-level
+	else if (!strcmp(p, "stat")) gen_stat(f);
+	else if (!strcmp(p, "cpuinfo")) gen_cpuinfo(f);
 	else if (!strcmp(p, "meminfo")) gen_meminfo(f);
 	else if (!strcmp(p, "self/maps")) gen_maps(f, 0);
 	else if (!strcmp(p, "self/smaps")) gen_maps(f, 1);
@@ -153,14 +729,17 @@ long lx_proc_open(const char *g) {
 		getloadavg(l, 3);
 		fprintf(f, "%.2f %.2f %.2f 1/1 %d\n", l[0], l[1], l[2], getpid());
 	} else if (!strcmp(p, "mounts") || !strcmp(p, "self/mounts"))
-		fprintf(f, "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n");
-	else if (!strcmp(p, "filesystems")) fprintf(f, "nodev\tproc\n\text4\n");
-	else if (!strcmp(p, "self/cmdline") || !strcmp(p, "self/comm")) {
-		const char *b = strrchr(lx_exe_path, '/');
-		b = b ? b + 1 : lx_exe_path;
-		if (p[5] == 'c' && p[6] == 'o') fprintf(f, "%.15s\n", b);
-		else fwrite(lx_exe_path, 1, strlen(lx_exe_path) + 1, f);
-	} else {
+		lx_mnt_write_mounts(f, 0);
+	else if (!strcmp(p, "mountinfo") || !strcmp(p, "self/mountinfo"))
+		lx_mnt_write_mounts(f, 1);
+	else if (!strcmp(p, "partitions") || !strcmp(p, "diskstats")) lx_blk_proc(f, *p == 'd');
+	else if (!strcmp(p, "cgroups"))
+		fprintf(f, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+	else if (!strcmp(p, "filesystems"))
+		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
+	else if (!strcmp(p, "sys/kernel/overflowuid") || !strcmp(p, "sys/kernel/overflowgid")) fprintf(f, "65534\n");
+	else if (!strcmp(p, "sys/kernel/osrelease")) fprintf(f, "6.6.0-fairyland\n");
+	else {
 		fclose(f);
 		close(fd);
 		return -2;
@@ -168,4 +747,10 @@ long lx_proc_open(const char *g) {
 	fclose(f);
 	lseek(fd, 0, SEEK_SET);
 	return fd;
+}
+
+long lx_proc_open(const char *g, long fl, int *dir) {
+	long r = proc_open(g, fl, dir);
+	if (lx_strace && r != 1) LOG("[lxk %d] /proc open %s = %ld%s", lx_getpid(), g, r, *dir ? " (dir)" : "");
+	return r;
 }

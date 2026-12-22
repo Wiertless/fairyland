@@ -4,11 +4,17 @@
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+
+static volatile int norest_hits;
+static void norest_handler(int s) { (void)s; norest_hits++; }
 
 static volatile sig_atomic_t got, spin_stop;
 static sigjmp_buf jb;
@@ -91,6 +97,39 @@ int main(void) {
 	for (int i = 0; i < 1000; i++) { acc += d * i; if (i == 500) raise(SIGALRM); }
 	CHECK(acc > 49949.9 && acc < 49950.1 && got == SIGALRM + 1, "fp across handler: %f got %d", acc, got);
 
+	// alarm (ITIMER_REAL): SIGALRM interrupts a blocking read (no SA_RESTART: EINTR), and setitimer rearms
+	{
+		struct sigaction sa = {.sa_handler = h_usr1};  // records the signal in got
+		sigaction(SIGALRM, &sa, NULL);
+		int pf[2];
+		pipe(pf);
+		got = 0;
+		alarm(1);
+		char c;
+		ssize_t r = read(pf[0], &c, 1);
+		CHECK(r == -1 && errno == EINTR && got == SIGALRM, "alarm: read %zd errno %d got %d", r, errno, (int)got);
+		struct itimerval it = {{0, 50000}, {0, 50000}}, cur;
+		setitimer(ITIMER_REAL, &it, NULL);
+		int n = 0;
+		for (int i = 0; i < 4; i++) { got = 0; if (read(pf[0], &c, 1) < 0 && got == SIGALRM) n++; }
+		setitimer(ITIMER_REAL, &(struct itimerval){0}, &cur);
+		CHECK(n == 4 && cur.it_interval.tv_usec == 50000, "itimer: %d ticks, interval %ld", n, (long)cur.it_interval.tv_usec);
+		close(pf[0]); close(pf[1]);
+	}
+
+	{  // CTR_EL0 is readable at EL0 on Linux (iOS traps it: lxk emulates). Bit 31 is RES1; line sizes nonzero.
+		uint64_t ctr;
+		__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+		CHECK((ctr >> 31 & 1) && (ctr & 15) && (ctr >> 16 & 15), "ctr_el0 %#llx", (unsigned long long)ctr);
+	}
+
+	{  // a handler installed without SA_RESTORER (as Go does) returns through the vDSO's __kernel_rt_sigreturn
+		struct { void (*h)(int); unsigned long flags; void (*r)(void); uint64_t mask; } ka = {norest_handler, 0, 0, 0};
+		if (syscall(SYS_rt_sigaction, SIGURG, &ka, 0, 8)) { printf("FAIL rt_sigaction: %d\n", errno); return 1; }
+		raise(SIGURG);
+		raise(SIGURG);
+		if (norest_hits != 2) { printf("FAIL no-restorer handler ran %d times\n", norest_hits); return 1; }
+	}
 	puts("signals ok");
 	return 0;
 }

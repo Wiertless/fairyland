@@ -18,6 +18,8 @@ The agent builds the artifact and writes the exact steps; the **user** runs it o
 | S7 | Memory: `os_proc_available_memory()` in app and extension; with/without `increased-memory-limit` entitlement (available on this account type?) | record numbers | **~5 GB / process** | 2026-12-12, iPad13,16 (M1, 8 GB). With `com.apple.developer.kernel.increased-memory-limit` in app + extension (accepted by free-account provisioning): app 5089 MiB available, touched 4992 MiB (64 MiB chunks, random-free memset) without a kill; each extension 5115 MiB. Without the entitlement: not measured. Several processes share the device's RAM (see S5). |
 | S8 | Census (off-device): over Alpine edge aarch64 main+community binaries, count svc sites, x18 uses, tpidr_el0 accesses, stub-distance violations (>128 MiB text), non-16K-congruent PT_LOADs, TEXTREL, binaries without mapping symbols | report table | **DONE** | 2026-12-12, complete: 44,259 ELF files (aarch64 ET_EXEC/ET_DYN) in 9,978 packages, 19.87 GiB of code. See "S8 results" below. |
 | S9 | Is ANGLE (Metal backend) buildable/usable in an iOS app from Linux toolchain (xtool) or prebuilt? | triangle renders | **PASS** | 2026-12-12 runs 18–23. Prebuilt ANGLE `chromium-7151_rev1` from kivy/angle-builder (iphoneos-arm64 `libEGL`/`libGLESv2` frameworks, minos 16, sha256-pinned in `spikes/app/fetch_angle.sh`), wrapped as xcframeworks → SwiftPM `binaryTarget`; xtool embeds and re-signs them. `GL_RENDERER = ANGLE (Apple, ANGLE Metal Renderer: Apple M1 GPU ...)`, `OpenGL ES 3.0.0`, EGL 1.5. Host: GLES3 rotating triangle on an EGL window surface = **`CAMetalLayer`** (a plain `CALayer` swapped frames but showed nothing): 601 frames in 10 s (60 fps), visible in screenshot. Extension: pbuffer, pixel check PASS, 600 draws + glFinish 2–11 ms, shaders link in 1–21 ms (GLSL→MSL at runtime, no JIT needed). **Gotcha:** xtool embeds the frameworks in both the app and the appex, so the extension has two `libGLESv2` copies; libEGL loads the appex one, direct `gl*` imports bound to the app one → no current context (`GL_RENDERER` NULL). Fix: resolve GL through `eglGetProcAddress` (what guest thunks will do anyway). Building ANGLE ourselves from Linux not attempted. |
+| S10 | Can a non-PIE (ET_EXEC) guest get its link address (0x400000) by linking the app/extension with a small `__PAGEZERO` (`-pagezero_size 0x4000`)? | low mmap succeeds | **FAIL** | 2026-12-13: with `-Xlinker -pagezero_size -Xlinker 0x4000` on both the app and the extension, the app installs but never starts (`dvt launch`: "openApplication ... succeeded, but a PID could not be found"), no crash report: iOS refuses arm64 executables with a `__PAGEZERO` under 4 GiB. ET_EXEC guests (371 files in Alpine, mostly the gcc family: `gcc`, `cc1`, `collect2`) must be rebased by lxconv instead. |
+| S11 | Optional JIT mode (docs/JIT.md §6): does the iPad behave as TXM on iPadOS 27 (attach+detach alone vs. prepared region)? With a debugger attached over USB (pymobiledevice3 debugserver + `spikes/jit/jitbroker.py`, `brk #0xf00d` universal protocol), does a prepared RX region + `vm_remap` RW alias run written code before and after detach, in the app and in an extension? Can a prepared page be remapped at a fixed address and swapped RX↔RW? Prepare cost per MiB, memory cost | returns 42 after detach in app and extension; record step 5c, timings | **PASS (prepare protocol)** | 2026-12-15, iPad13,16, iPadOS 27 (24A446), debugserver over pymobiledevice3's userspace RSD tunnel (`PYMOBILEDEVICE3_USERSPACE=1`). No debugger: `MAP_JIT` EPERM. Attach alone (`CS_DEBUGGED`, plain RX + alias or mprotect flip): code does not run, so the device behaves as TXM. Prepared region (`brk #0xf00d`, 0x69 per page): write via `vm_remap` RW alias, run RX -> 42 before and 43 after detach, app and extension. Prepare 64 MiB 0.37-0.6 s, 512 MiB 2.9 s (~6 ms/MiB), attach ~1 s; prepared memory is resident (64 MiB = 64 MiB less available). 5a/5b: a prepared page remapped elsewhere (anywhere or FIXED) does not run; 5c: FIXED swap RX<->RW then RX does not run. 5d: protection flips on the existing mappings work (rx alias r--/r-x, rw alias r--/rw-); 5e: mprotect rx alias rw- works (write ok; flipping back to r-x then running untested). 5g: vm_protect pair 1.2-3 us, protect+write fault+unprotect in a handler 3.6-5.6 us. Step 6: `mrs ctr_el0` raises SIGILL (EL0 access trapped): must be emulated/rewritten. Plain (unprepared) region after detach: does not run. Conclusion: JIT works only at the prepared addresses; lxk must place guest exec mappings inside a per-process prepared window. |
 
 ## S8 results (2026-12-12, complete scan)
 | Metric | Total | Files affected |
@@ -67,6 +69,23 @@ days; data-in-text false positives in stripped binaries. S4 (end-to-end busybox 
 ## Results log
 _(newest first)_
 
+### 2026-12-12 M3 device findings (on-device conversion, sockets in extensions, dropbear; iPad13,16, iPadOS 27.0.1)
+- On-device lxconv works: `apk add python3 curl git file` then running them converts each ELF/.so at first open
+  (libpython 959 tpidr + 303 x18 sites, libzstd 1799 x18, ...); python3 (hashlib, sqlite3), git, file run. M2 27/27.
+- An extension process may not `bind`/`connect` AF_UNIX sockets at paths in the app's container (EPERM; the guest root
+  is there), nor bind one in the app's Library. lxk now has the kernel server (in the app) do it on the same socket
+  (`K_SOCKOP`). Binding in the extension's own `$TMPDIR` works (eventfd emulation).
+- A TCP socket passed to a new process (SCM_RIGHTS, in flight in the fork job) loses its connection when the
+  sender's last process fd is closed before the receiver has taken it: the device sends RST (usbmux log
+  `sock_receive returned errno 54`), the receiver's `getpeername` fails with EINVAL and buffered data is gone.
+  Linux keeps in-flight sockets alive. [VERIFY: mechanism] Fix: the app holds dups of a job's fds until the child
+  reports it received them (`lxKernelConn:job`). With that, dropbear works: `ssh` over `usbmux forward` (devssh.sh).
+- `apk fix busybox` had replaced the converted busybox with Alpine's (x18 90 sites); lxk converted it at next exec.
+- An unmapped code range cannot be mapped again even with MAP_FIXED of a validly signed file (EACCES), so a reused
+  process keeps former code mapped and reuses it only for the same wrapper at the same address. Reusing extension
+  processes: 100 × `/bin/true` from ash 9.7 s → 0.77 s; 10 × `(:)` 1.16 s → 0.10 s. M2 27/27. A long fork stress
+  (pipes, `$(...)`) stalled once: a handed-back job's fds were held by the app for 10 s (fixed); stress re-run pending.
+
 ### 2026-12-12 M2/M4 device findings (FairySpikes M2 + terminal, iPad13,16, iPadOS 27.0.1)
 - `openpty` → -1 EPERM in the app sandbox: no host ptys. lxk has its own tty (runtime/lxk/tty.c).
 - `access(path, X_OK)` → EPERM in the sandbox even for files the app owns: lxk checks mode bits from `stat`.
@@ -83,6 +102,30 @@ _(newest first)_
 - NSXPC reply carrying NSArray of NSFileHandle → error 4101; one NSFileHandle (an AF_UNIX datagram socket) plus
   SCM_RIGHTS over it works.
 - Guest process start (extension launch + fork/exec image) ≈ 100-200 ms on device.
+
+### 2026-12-12 benchmark: native iOS vs Linux guest under lxk (iPad13,16, same source + clang -O2, same run)
+`runtime/lxk/test/guest/bench.c`; spike app button/autorun BENCH (native copy built in the app, guest copy
+`/opt/lxtest/bench` converted with lxconv). Native Linux cannot run on this iPad; native iOS is the same CPU.
+
+| test | native iOS | lxk guest |
+|---|---|---|
+| int-mix | 483 Mops/s | 490 Mops/s |
+| fp-matmul 384² | 12.7 GFLOP/s | 3.6 GFLOP/s (x18 rewritten in the inner loop); 12.5 with `-ffixed-x18` |
+| memcpy 32 MiB | 28.9 GB/s | 28.3 GB/s |
+| random load latency 64 MiB | 77 ns | 77 ns |
+| quicksort 4M ints | 273 ms | 272 ms |
+| getppid | 114 ns (real syscall) | 23 ns (answered in lxk) |
+| clock_gettime | 21 ns | 57 ns (no vDSO: trap into lxk) |
+| read 1 B /dev/zero | 361 ns | 386 ns |
+| pipe 1 B round trip | 462 ns | 524 ns |
+| pthread create+join | 18 µs | 25 µs |
+| mutex/condvar ping-pong | 2.7 µs | 3.1 µs |
+| fork+exit+wait | — | 111 ms (extension process start) |
+| posix_spawn /bin/true + wait | — | 104 ms |
+
+Compute and memory run at native speed. Costs: x18 rewriting in hot loops (stub calls; register renaming in
+lxconv would remove it), syscalls +5-15 %, clock_gettime 2.7× (a vDSO-like fast path would fix it), process start
+~100 ms (pre-started extension pool).
 - An extension request's handler runs on a GCD worker thread; a guest run there never saw signals (^C/kill
   delivered to the process, but lxk's pthread_kill kick did nothing; cause assumed: workqueue threads reject
   pthread_kill [VERIFY]). Running the guest on a plain pthread fixed it.

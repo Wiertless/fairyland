@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
+#include <dlfcn.h>
 
 extern char **environ;
 static char self[1024];
@@ -69,6 +70,58 @@ static void *reader(void *p) {
 	return NULL;
 }
 
+// Display: count frames; log the first, every 60th and (up to 30) those whose middle row changed, with a checksum
+// of that row, its centre pixel and the pixel a quarter of the height above it (the test greps these). Also the
+// zero-copy scanout texture the app presents (lx_mtl_scanout_texture): its centre pixel (must equal the file's) and
+// how many distinct buffers were wrapped so far (a swapchain's few, not one per frame).
+static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
+                    uint32_t offset) {
+	(void)cfg;
+	static void *seen[64];
+	static int nseen;
+	void *tex = lx_mtl_scanout_texture(NULL, fd, w, h, pitch, format, offset);
+	int s = 0;
+	while (s < nseen && seen[s] != tex) s++;
+	if (tex && s == nseen && nseen < 64) seen[nseen++] = tex;  // by address: a freed one's reuse undercounts (fine for an upper bound)
+	uint32_t texc = tex ? lx_mtl_pixel(tex, w / 2, h / 2) : 0;
+	lx_mtl_release(tex);
+	static int frames, changes;
+	static uint32_t last;
+	uint32_t sum = 0, row[4096];
+	size_t n = w < 4096 ? w : 4096;
+	int got = pread(fd, row, n * 4, (off_t)offset + (off_t)pitch * (h / 2)) == (ssize_t)(n * 4);
+	if (got)
+		for (size_t i = 0; i < n; i++) sum = sum * 31 + row[i];
+	int changed = frames && sum != last && changes < 30;
+	changes += changed;
+	last = sum;
+	if (frames++ % 60 && !changed) return;
+	uint32_t up = 0;
+	if (pread(fd, &up, 4, (off_t)offset + (off_t)pitch * (h / 4) + (off_t)(w / 2) * 4) != 4) up = 0;
+	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x tex %s%08x buffers %d", frames, w,
+	      h, format, sum, got && n > w / 2 ? row[w / 2] : 0, up, tex ? "" : "none ", texc, nseen);
+}
+
+// GL for guest thunk libraries: $LXK_ANGLE = directory with ANGLE's libEGL.dylib + libGLESv2.dylib (macOS build).
+// Forked children inherit the environment. Without it, guest GL calls fail (the gles test is skipped).
+static void *egl_lib;
+static void *(*egl_proc)(const char *);
+static void *angle_proc(const char *name) {
+	void *p = egl_proc(name);
+	return p || strncmp(name, "egl", 3) ? p : dlsym(egl_lib, name);  // core EGL functions, if ANGLE does not list them
+}
+static void *(*angle_init(void))(const char *) {
+	const char *dir = getenv("LXK_ANGLE");
+	char path[1100];
+	if (!dir) return NULL;
+	snprintf(path, sizeof path, "%s/libEGL.dylib", dir);
+	if (!(egl_lib = dlopen(path, RTLD_NOW | RTLD_LOCAL)) || !(egl_proc = dlsym(egl_lib, "eglGetProcAddress"))) {
+		fprintf(stderr, "lxkrun: ANGLE: %s\n", dlerror());
+		return NULL;
+	}
+	return angle_proc;
+}
+
 static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
 	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
 	int hi[LX_MAXFD + 2], n = 0, r;
@@ -105,7 +158,7 @@ int main(int argc, char **argv) {
 	adhoc_.ident = "fairyland.lx";
 	if (argc == 6 && !strcmp(argv[1], "--fork-child")) {
 		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[5]), .log = logf_,
-		                         .signer = &adhoc_, .spawn = spawn_child};
+		                         .signer = &adhoc_, .spawn = spawn_child, .gl_proc = angle_init()};
 		int nfds = atoi(argv[4]), fds[LX_MAXFD];
 		for (int i = 0; i < nfds && i < LX_MAXFD; i++) fds[i] = fcntl(10 + i, F_GETFD) < 0 ? -1 : 10 + i;
 		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4, 5);
@@ -119,7 +172,7 @@ int main(int argc, char **argv) {
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
 	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
-	                         .spawn = spawn_child};
+	                         .spawn = spawn_child, .present = present, .gl_proc = angle_init()};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];
 	if (script) {
@@ -130,6 +183,7 @@ int main(int argc, char **argv) {
 		pthread_create(&th[0], NULL, reader, NULL);
 		pthread_create(&th[1], NULL, typist, NULL);
 	}
+	cfg.jit_mib = getenv("LXK_JIT") ? atoi(getenv("LXK_JIT")) : 0;  // JIT mode: window MiB
 	int st = lxk_run(&cfg, argv + 3, envp);
 	if (script) { usleep(200000); fflush(stdout); }
 	if (st < 0) fprintf(stderr, "lxkrun: guest status %d\n", st);

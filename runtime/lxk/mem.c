@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define PG 0x4000ull
 #define L_MAP_SHARED 0x01
@@ -30,7 +31,22 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if (fixed && (addr & (PG - 1))) return -22;
 		if ((fl & L_MAP_FIXED_NOREPLACE) && !(fl & L_MAP_FIXED) && lx_vm_overlaps(addr, addr + ((len + PG - 1) & ~(PG - 1))))
 			return -17;  // EEXIST
+		if (!(fl & L_MAP_ANON) && lx_fd_tty(fd) == LX_DEV_DRM) {  // a dumb buffer (MAP_DUMB offset)
+			uint64_t fo;
+			long b = lx_drm_mmap_fd(off, &fo);
+			if (b < 0) return b;
+			long a = lx_vm_map(addr, len, prot & ~PROT_EXEC, 1, (int)b, (int64_t)fo, fixed, LX_VMA_SHARED, NULL);
+			close((int)b);
+			return a;
+		}
 		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
+		// JIT mode: anonymous PROT_EXEC, and anything MAP_FIXED into the window, comes from the window
+		if (lx_jit_on && (fl & L_MAP_ANON) && ((prot & PROT_EXEC) || (fixed && lx_jit_owns(addr, len))))
+			return lx_jit_mmap(addr, len, prot, fixed);
+		// ... and private ones hinted near it, as they may become executable later (mmap RW, mprotect RX: LuaJIT)
+		long jw = lx_jit_on && (fl & L_MAP_ANON) && !fixed && !(fl & L_MAP_SHARED) && lx_jit_near(addr) ? lx_jit_mmap(addr, len, prot, 0) : -1;
+		if (jw >= 0) return jw;  // window full: an ordinary mapping
+		if (fixed && lx_jit_owns(addr, len)) return -22;  // shortcut: no file mappings in the JIT window
 		if (prot & PROT_EXEC) {
 			if ((fl & L_MAP_ANON) || (prot & PROT_WRITE)) return -13;  // EACCES: no JIT in default mode
 			return lx_map_exec(fd, addr, len, off, fixed);
@@ -41,31 +57,24 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 215: {
 		// musl's __unmapself unmaps the running thread's stack, then exits: the svc stub still needs that stack.
+		if (lx_jit_owns(addr, len)) return lx_jit_unmap(addr, len);
 		struct lx_thread *t = lx_self();
 		if (t != lx_main_thread && r->sp >= addr && r->sp - addr < len) { t->unmap_addr = addr; t->unmap_len = len; return 0; }
 		return lx_vm_unmap(addr, len);
 	}
 	case 226:
-		if ((r->x[2] & ~0x7ull & ~0x1000000ull) ) return -22;  // unknown bits (PROT_GROWSDOWN/UP are not emulated)
-		if ((prot & PROT_EXEC) && len && addr + len > addr && addr < lx_arena_hi) {  // only signed code may be executable
-			for (uint64_t a = addr & ~(PG - 1); a < addr + len; a += PG) {
-				const struct lx_vma *v = lx_vm_find(a);
-				if (v && v->kind != LX_VMA_EXEC) return -13;
-			}
-		}
-		return lx_vm_protect(addr, len, prot);
+		if (r->x[2] & ~0x1000007ull) return -22;  // unknown bits
+		return lx_jit_owns(addr, len) ? lx_jit_protect(addr, len, prot) : lx_vm_protect(addr, len, prot);
 	case 233: {  // madvise
 		int adv = (int)r->x[2];
 		if (addr & (PG - 1)) return -22;
 		if (!((adv >= 0 && adv <= 25) || adv == 100 || adv == 101)) return -22;
 		if (!len) return 0;
 		if (addr + len < addr || addr + len > -PG) return -12;
-		uint64_t e = (addr + len + PG - 1) & ~(PG - 1);
-		if (!lx_vm_covered(addr, e)) return -12;
-		// DONTNEED/DONTNEED_LOCKED: anonymous private pages come back zeroed. FREE, WILLNEED, HUGEPAGE, COLD, ...: no-ops
-		// (FREE may keep the contents). shortcut: DONTNEED on a private file mapping keeps its modified pages.
-		if (adv == 4) return lx_vm_zero(addr, e);
-		return 0;
+		if (lx_jit_owns(addr, len)) return 0;
+		if (!lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1))) return -12;
+		// FREE, WILLNEED, HUGEPAGE, COLD, ...: no-ops (FREE may keep the contents)
+		return adv == 4 ? lx_vm_dontneed(addr, len) : 0;
 	}
 	case 227: {  // msync(addr, len, flags): MS_ASYNC 1, MS_INVALIDATE 2, MS_SYNC 4
 		int fl = (int)r->x[2];
@@ -90,15 +99,6 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_vm_covered(addr, e)) return -12;
 		memset((void *)r->x[2], 1, (e - addr) / PG);  // shortcut: reports everything resident
 		return 0;
-	}
-	case 279: {  // memfd_create(name, flags): MFD_CLOEXEC 1, MFD_ALLOW_SEALING 2
-		if (r->x[1] & ~3ull) return -22;
-		char tmp[1200];
-		snprintf(tmp, sizeof tmp, "%s/.memfd.%d.%ld", lxk_cfg->cache, getpid(), (long)pthread_mach_thread_np(pthread_self()));
-		int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-		if (fd < 0) return lx_err(errno);
-		unlink(tmp);
-		return lx_fd_install(fd, 0, -1, (int)(r->x[1] & 1), 0);
 	}
 	case 214:  // brk: a fixed fake break that can never grow; Linux semantics for a refused request are "return the
 		   // current break", which glibc and mallocng then treat as failure and use mmap instead

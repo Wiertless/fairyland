@@ -1,6 +1,8 @@
 // Files, directories, paths. Guest paths live under cfg->root; lxk resolves every component itself because
 // absolute symlinks in the rootfs (/bin/ls -> /bin/busybox) must resolve against the guest root, not the host's.
 #include "lxk.h"
+#include <sys/mount.h>
+#include <sys/file.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,24 +12,51 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
 static char root[1024];  // realpath of cfg->root, no trailing slash
 static size_t rootlen;
-static char gcwd[1024] = "/";  // guest cwd
+static char gcwd_[1024] = "/";  // guest cwd (the process's; a vfork child has its own, lxk.h struct lx_vview)
+static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : gcwd_; }
+static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
-	strcpy(gcwd, "/");
+	strcpy(gcwd_, "/");
+	ctty = 0;
 }
 
 // Host passthrough for a few device paths.
 static int host_dev(const char *g) {
 	return !strcmp(g, "/dev/null") || !strcmp(g, "/dev/zero") || !strcmp(g, "/dev/urandom") ||
-	       !strcmp(g, "/dev/random") || !strcmp(g, "/dev/tty");
+	       !strcmp(g, "/dev/random");
+}
+
+// "/dev/ptmx" -> -2, "/dev/pts/N" -> N, else -1.
+static int pty_path(const char *g) {
+	if (!strcmp(g, "/dev/ptmx") || !strcmp(g, "/dev/pts/ptmx")) return -2;
+	if (strncmp(g, "/dev/pts/", 9) || !g[9]) return -1;
+	char *end;
+	long n = strtol(g + 9, &end, 10);
+	return *end || n < 0 || n > 1000 ? -1 : (int)n;
+}
+
+// stat of a device: char device, Linux numbering (ptmx 5:2, pts 136:N, console tty 4:1, card0 226:0,
+// eventN 13:64+N). pts: -2 ptmx, -1 console, -3 card0, -10-N eventN, else /dev/pts/pts.
+static void tty_stat(struct stat *st, int pts) {
+	st->st_mode = S_IFCHR | (pts == -2 ? 0666 : pts <= -10 ? 0660 : 0620);
+	st->st_rdev = pts <= -10 ? makedev(13, 64 + (-10 - pts)) : pts == -3 ? makedev(226, 0) : pts == -2 ? makedev(5, 2)
+	              : pts == -1 ? makedev(4, 1) : makedev(136, pts);
+	st->st_ino = 0x7700 + (ino_t)(pts + 100);
+	st->st_dev = makedev(0, 5);  // one "devtmpfs" for path stat and fd fstat alike (ttyname compares dev + ino)
+	st->st_nlink = 1;
+}
+static int dev_of(int ty) {
+	return ty >= LX_DEV_INPUT ? -10 - (ty - LX_DEV_INPUT) : ty == LX_DEV_DRM ? -3 : ty < 0 ? -2 : ty - 2;
 }
 
 // Guest directory of a host fd (for *at() with a real dirfd).
@@ -78,14 +107,67 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 	return 0;
 }
 
+// ---- fakefs-lite: Linux owner and set-id/sticky bits the host can't hold, in an xattr on the host file ----
+// iOS keeps every file owned by the app's user and drops S_ISUID/S_ISGID; Linux tools (apk, ls, install, tar -p)
+// expect chown and chmod to stick. Files without the xattr read as root:root with the host mode.
+struct meta { uint32_t uid, gid, extra; };  // extra: mode bits 07000
+#define META "com.fairyland.meta"
+static int meta_get(int fd, const char *hp, int nofollow, struct meta *m) {
+	ssize_t n = fd >= 0 ? fgetxattr(fd, META, m, sizeof *m, 0, 0)
+	                    : getxattr(hp, META, m, sizeof *m, 0, nofollow ? XATTR_NOFOLLOW : 0);
+	if (n == (ssize_t)sizeof *m) return 1;
+	*m = (struct meta){0, 0, 0};
+	return 0;
+}
+static int meta_set(int fd, const char *hp, int nofollow, const struct meta *m) {
+	if (!m->uid && !m->gid && !m->extra)  // back to the default: drop the xattr
+		return (fd >= 0 ? fremovexattr(fd, META, 0) : removexattr(hp, META, nofollow ? XATTR_NOFOLLOW : 0)) && errno != ENOATTR ? -1 : 0;
+	return fd >= 0 ? fsetxattr(fd, META, m, sizeof *m, 0, 0) : setxattr(hp, META, m, sizeof *m, 0, nofollow ? XATTR_NOFOLLOW : 0);
+}
+static void meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
+	struct meta m;
+	meta_get(fd, hp, nofollow, &m);
+	st->st_uid = m.uid; st->st_gid = m.gid;
+	st->st_mode = (st->st_mode & ~07000) | (m.extra & 07000) | (S_ISDIR(st->st_mode) ? st->st_mode & 01000 : 0);
+}
+// execve: the Linux owner and set-id bits of the image (lx_cred_exec)
+void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid) {
+	struct meta m;
+	meta_get(-1, hp, 0, &m);
+	*uid = m.uid; *gid = m.gid; *setid = m.extra & 06000;
+}
+static long chmod_meta(int fd, const char *hp, mode_t mode) {
+	struct stat st;
+	if (fd >= 0 ? fstat(fd, &st) : stat(hp, &st)) return lx_err(errno);
+	mode_t host = mode & (S_ISDIR(st.st_mode) ? 01777 : 0777);  // Darwin keeps sticky on dirs only
+	if (fd >= 0 ? fchmod(fd, host) : chmod(hp, host)) return lx_err(errno);
+	struct meta m;
+	int had = meta_get(fd, hp, 0, &m);
+	m.extra = mode & 07000;
+	if (!had && !m.extra) return 0;
+	return meta_set(fd, hp, 0, &m) ? lx_err(errno) : 0;
+}
+static long chown_meta(int fd, const char *hp, int nofollow, long uid, long gid) {
+	struct stat st;
+	if (fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(hp, &st) : stat(hp, &st)) return lx_err(errno);
+	struct meta m;
+	meta_get(fd, hp, nofollow, &m);
+	if ((uint32_t)uid != 0xffffffffu) m.uid = (uint32_t)uid;
+	if ((uint32_t)gid != 0xffffffffu) m.gid = (uint32_t)gid;
+	if (!S_ISDIR(st.st_mode)) m.extra &= ~06000u;  // Linux clears set-id bits on chown of a non-directory
+	if (meta_set(fd, hp, nofollow, &m)) return errno == EPERM && S_ISLNK(st.st_mode) ? 0 : lx_err(errno);  // shortcut: symlink owners not kept where the host refuses link xattrs
+	return 0;
+}
+
 static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
 	char base[1024];
-	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", gcwd);
+	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", cwdp());
+	else if (lx_fd_tty((int)dirfd) == LX_DEV_PROCDIR) { if (lx_proc_dirpath(lx_fd_host((int)dirfd), base, sizeof base)) return -9; }
 	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
 	return resolve(base, g, follow, host, cap);
 }
 
-const char *lx_fs_cwd(void) { return gcwd; }
+const char *lx_fs_cwd(void) { return cwdp(); }
 
 int lx_fs_set_cwd(const char *g) {
 	char hp[1200];
@@ -93,7 +175,7 @@ int lx_fs_set_cwd(const char *g) {
 	if (rc) return rc;
 	if (chdir(hp)) return (int)lx_err(errno);
 	const char *gg = lx_guest_of_host(hp);
-	snprintf(gcwd, sizeof gcwd, "%s", gg ? gg : "/");
+	snprintf(cwdp(), sizeof gcwd_, "%s", gg ? gg : "/");
 	return 0;
 }
 
@@ -104,10 +186,35 @@ const char *lx_guest_of_host(const char *hp) {
 	return hp[rootlen] ? hp + rootlen : "/";
 }
 
+// /proc/self/fd/N (ttyname, realpath of an fd): the guest path of what guest fd N is. -1: not open.
+int lx_fd_guest_path(int pfd, char *g, size_t cap) {
+	char hp[1200];
+	if (lx_fd_host(pfd) < 0) return -1;
+	int ty = lx_fd_tty(pfd);
+	if (ty == 1) snprintf(g, cap, "/dev/console");
+	else if (ty > 1 && ty < LX_DEV_DRM) snprintf(g, cap, "/dev/pts/%d", ty - 2);
+	else if (ty < 0) snprintf(g, cap, "/dev/ptmx");
+	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
+	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
+	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
+	else if (ty && ty != LX_DEV_CGROUP) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : "socket");
+	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
+		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
+	else {  // pipe:[ino] / socket:[ino] as Linux; [VERIFY] iOS gives pipes and sockets a nonzero st_ino
+		struct stat st;
+		int ok = !fstat(lx_fd_host(pfd), &st);
+		unsigned long long ino = ok && st.st_ino ? (unsigned long long)st.st_ino : (unsigned long long)pfd;
+		// shortcut: files outside the guest root show as sockets, upgrade if a tool needs their real kind
+		snprintf(g, cap, "%s:[%llu]", ok && S_ISFIFO(st.st_mode) ? "pipe" : "socket", ino);
+	}
+	return 0;
+}
+
 // ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
 static long getdents64(int g, uint8_t *buf, size_t cap) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
+	if (lx_fd_tty(g) == LX_DEV_PROCDIR) return lx_proc_getdents(h, buf, cap);
 	DIR *dir = lx_files[g].dir;
 	if (!dir) {
 		int d = dup(h);
@@ -142,37 +249,185 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	switch (nr) {
-	case 63: if (lx_fd_is_tty((int)A(0))) return lx_tty_read(H(0), (void *)A(1), A(2));
+	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD) return lx_timerfd_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
+		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
-	case 64: RET(write(H(0), (const void *)A(1), A(2)));
-	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(H(0), (const struct iovec *)A(1), (int)A(2));
+	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+		RET(write(H(0), (const void *)A(1), A(2)));
+	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
-	case 66: RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
+	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {
+			const struct iovec *iv = (const struct iovec *)A(1);
+			int cnt = (int)A(2);
+			long tot = 0;
+			char tmp[64];
+			for (int i = 0; i < cnt && (size_t)tot < sizeof tmp - 1; i++) {
+				size_t take = iv[i].iov_len;
+				if (take > sizeof tmp - 1 - (size_t)tot) take = sizeof tmp - 1 - (size_t)tot;
+				memcpy(tmp + tot, iv[i].iov_base, take);
+				tot += (long)take;
+			}
+			long rv = lx_cg_write(H(0), tmp, (size_t)tot);
+			if (rv < 0) return rv;
+			long all = 0;
+			for (int i = 0; i < cnt; i++) all += (long)iv[i].iov_len;
+			return all;
+		}
+		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));
 	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
 	case 57: return lx_fd_close((int)A(0));
+	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
+		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;
+		for (uint64_t g = A(0); g <= A(1) && g < LX_MAXFD; g++)
+			if (lx_files[g].host >= 0) { if (A(2) & 4) lx_files[g].cloexec = 1; else lx_fd_close((int)g); }
+		return 0;
+	}
+	case 32: RET(flock(H(0), (int)A(1)));
+	case 71: {  // sendfile(out, in, offset*, count): copy through a buffer (Darwin sendfile only does file -> socket)
+		int out = H(0), in = H(1);
+		// as Linux: a tty is no sendfile source (EINVAL; callers fall back to read/write). Reading the tty's host
+		// socket here would also skip the line discipline's EOF (busybox cat > f, then ^D, never ended)
+		if (lx_fd_is_tty((int)A(1))) return -22;
+		int64_t *offp = (int64_t *)A(2);
+		size_t left = A(3), done = 0;
+		char buf[65536];
+		while (left) {
+			size_t want = left < sizeof buf ? left : sizeof buf;
+			ssize_t k = offp ? pread(in, buf, want, (off_t)(*offp + (int64_t)done)) : read(in, buf, want);
+			if (k < 0) { if (done) break; return lx_err(errno); }
+			if (k == 0) break;
+			ssize_t w = write(out, buf, (size_t)k);
+			if (w < 0) {
+				if (!offp && done == 0) return lx_err(errno);
+				break;  // shortcut: bytes read but not written are lost from a non-seekable input
+			}
+			done += (size_t)w;
+			left -= (size_t)w;
+			if (w < k) { if (!offp) lseek(in, (off_t)(w - k), SEEK_CUR); break; }
+		}
+		if (offp) *offp += (int64_t)done;
+		return (long)done;
+	}
+	case 43: case 44: {  // statfs(path, buf), fstatfs(fd, buf): Linux aarch64 struct statfs (120 bytes)
+		struct statfs d;
+		char gbuf[1200];
+		const char *g = NULL;
+		if (nr == 44) {
+			if (fstatfs(H(0), &d)) return lx_err(errno);
+			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') g = gbuf;
+		} else {
+			char hp[PATH_MAX];
+			long e = lx_path(-100, S(0), hp, sizeof hp);
+			if (e < 0) return e;
+			if (statfs(hp, &d)) return lx_err(errno);
+			g = lx_guest_of_host(hp);
+		}
+		uint64_t *o = (uint64_t *)A(1);
+		memset(o, 0, 120);
+		o[0] = 0xef53;  // EXT4_SUPER_MAGIC: default for the root disk
+		o[1] = d.f_bsize; o[2] = d.f_blocks; o[3] = d.f_bfree; o[4] = d.f_bavail; o[5] = d.f_files; o[6] = d.f_ffree;
+		o[8] = 255; o[9] = d.f_bsize;  // f_namelen, f_frsize (f_fsid stays 0)
+		if (g) lx_mnt_statfs(g, o);
+		return 0;
+	}  // LOCK_SH/EX/NB/UN have the same values
 	case 56: {  // openat
 		long fl = (long)A(2);
+		// emulated devices (shortcut: absolute paths only)
+		int dk = 0, dh = -1;
+		if (!strcmp(S(1), "/dev/dri/card0")) {
+			long h = lx_drm_open();
+			if (h < 0) return h;
+			dh = (int)h; dk = LX_DEV_DRM;
+		} else if (lx_input_path(S(1)) >= 0) {
+			int n = lx_input_path(S(1));
+			long e = lk_input(n, &dh);
+			if (e < 0) return e;
+			dk = LX_DEV_INPUT + n;
+		} else if (!strcmp(S(1), "/dev/tty")) {
+			// the controlling terminal: the pty this process took with TIOCSCTTY, else the tty on fd 0, 1 or 2
+			// shortcut: not inherited across fork/exec as a record (children find it on their fds 0-2)
+			if (ctty > 1) {
+				long e = lk_pty(1, ctty - 1, &dh);
+				if (e < 0) return e;
+				dk = ctty;
+			} else {
+				int t = lx_fd_is_tty(0) ? 0 : lx_fd_is_tty(1) ? 1 : lx_fd_is_tty(2) ? 2 : -1;
+				if (t < 0) return -6;  // ENXIO: no controlling terminal
+				return lx_fd_dup(t, 0, -1, (fl & 02000000) != 0);
+			}
+		} else if (pty_path(S(1)) != -1) {  // the controlling-tty rules of O_NOCTTY are not modelled
+			int pty = pty_path(S(1));
+			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
+			if (id < 0) return id;
+			dk = pty == -2 ? -(int)id - 1 : pty + 2;
+		}
+		if (dk) {
+			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
+			return lx_fd_install(dh, 0, -1, (fl & 02000000) != 0, dk);
+		}
 		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
-		long pv = g ? lx_proc_open(g) : 1;
+		if (g) lx_sysfs_power_refresh(g);
+		int pd = 0;
+		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;
-		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, 0);
+		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd ? LX_DEV_PROCDIR : 0);
+		if (g) {
+			int iscg = 0;
+			long cv = lx_cg_open(hp, g, fl, &iscg);
+			if (cv != 1) return cv < 0 ? cv : lx_fd_install((int)cv, 0, -1, cx, iscg ? LX_DEV_CGROUP : 0);
+		}
+		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
+		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
+		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
 		return lx_fd_install(open(hp, lx_open_flags(fl), (mode_t)A(3)), 0, -1, cx, 0);
 	}
-	case 80: { struct stat st; if (fstat(H(0), &st)) return lx_err(errno); lx_stat_out(&st, (void *)A(1)); return 0; }
+	case 80: {
+		struct stat st;
+		if (fstat(H(0), &st)) return lx_err(errno);
+		int ty = lx_fd_tty((int)A(0));
+		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
+		if (!ty || ty == LX_DEV_CGROUP) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
+		else if (!ty || ty == LX_DEV_CGROUP) {
+			char gbuf[1200];
+			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
+		}
+		lx_stat_out(&st, (void *)A(1));
+		return 0;
+	}
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
-		if ((fl & 0x1000) && !S(1)[0]) { if (fstat(H(0), &st)) return lx_err(errno); }  // AT_EMPTY_PATH
-		else {
+		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3
+		          : lx_input_path(S(1)) >= 0 ? -10 - lx_input_path(S(1)) : pty_path(S(1));
+		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
+			if (fstat(H(0), &st)) return lx_err(errno);
+			int ty = lx_fd_tty((int)A(0));
+			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
+			if (!ty || ty == LX_DEV_CGROUP) meta_apply(&st, H(0), NULL, 0); else st.st_uid = st.st_gid = 0;
+			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
+			else if (!ty || ty == LX_DEV_CGROUP) {
+				char gbuf[1200];
+				if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
+			}
+		} else if (pty != -1) {
+			memset(&st, 0, sizeof st);
+			tty_stat(&st, pty);
+		} else {
 			if ((rc = path_at((long)A(0), S(1), !(fl & 0x100), hp, sizeof hp))) return rc;
 			const char *g = lx_guest_of_host(hp);
-			long pv = g ? lx_proc_open(g) : 1;
-			if (pv >= 0 && pv != 1) { fstat((int)pv, &st); close((int)pv); st.st_mode = S_IFREG | 0444; }
-			else if (pv < 0) return pv;
-			else if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+			long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;
+			if (pv < 0) return pv;
+			if (pv == 1) {
+				if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
+				meta_apply(&st, -1, hp, (fl & 0x100) != 0);
+				if (g) lx_mnt_stat(g, &st);
+			}
 		}
 		lx_stat_out(&st, (void *)A(2));
 		return 0;
@@ -180,13 +435,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 291: return -38;  // statx: musl falls back to fstatat
 	case 61: return getdents64((int)A(0), (uint8_t *)A(1), A(2));
 	case 78: {  // readlinkat
-		if (!strcmp(S(1), "/proc/self/exe")) {
-			extern char lx_exe_path[];
-			size_t n = strlen(lx_exe_path); if (n > A(3)) n = A(3);
-			memcpy((void *)A(2), lx_exe_path, n);
-			return (long)n;
-		}
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		const char *g = lx_guest_of_host(hp);
+		long pv = g ? lx_proc_readlink(g, (char *)A(2), A(3)) : 1;  // /proc/self/exe, /proc/PID/fd/N, ...
+		if (pv != 1) return pv;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
 	case 48: case 439: {  // faccessat(2)
@@ -198,9 +450,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 17: {  // getcwd
-		size_t n = strlen(gcwd) + 1;
+		size_t n = strlen(cwdp()) + 1;
 		if (n > A(1)) return -34;
-		memcpy((void *)A(0), gcwd, n);
+		memcpy((void *)A(0), cwdp(), n);
 		return (long)n;
 	}
 	case 49: {  // chdir
@@ -208,31 +460,93 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;
-		if (chdir(hp)) return lx_err(errno);
+		if (!lx_vview() && chdir(hp)) return lx_err(errno);  // host cwd is process-wide: not for a vfork child
 		const char *g = lx_guest_of_host(hp);
-		snprintf(gcwd, sizeof gcwd, "%s", g ? g : "/");
+		snprintf(cwdp(), sizeof gcwd_, "%s", g ? g : "/");
 		return 0;
 	}
 	case 50: {  // fchdir
 		char g[1024];
 		if (fd_guest_dir(H(0), g, sizeof g)) return -9;
-		if (fchdir(H(0))) return lx_err(errno);
-		snprintf(gcwd, sizeof gcwd, "%s", g);
+		if (!lx_vview() && fchdir(H(0))) return lx_err(errno);
+		snprintf(cwdp(), sizeof gcwd_, "%s", g);
 		return 0;
 	}
-	case 34: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc; RET(mkdir(hp, (mode_t)A(2)));
-	case 35: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
-		RET((A(2) & 0x200) ? rmdir(hp) : unlink(hp));
+	case 34: {
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		if (mkdir(hp, (mode_t)A(2))) return lx_err(errno);
+		const char *g = lx_guest_of_host(hp);
+		if (g) {
+			long cv = lx_cg_mkdir(g);
+			if (cv < 0) { rmdir(hp); return cv; }
+		}
+		return 0;
+	}
+	case 35: {
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		const char *g = lx_guest_of_host(hp);
+		if (A(2) & 0x200) {
+			if (g) {
+				long cv = lx_cg_rmdir(g);
+				if (cv != 1) return cv;
+			}
+			RET(rmdir(hp));
+		}
+		if (g) {
+			long cv = lx_cg_unlink_check(g);
+			if (cv < 0) return cv;
+		}
+		RET(unlink(hp));
+	}
 	case 38: case 276:  // renameat, renameat2 (flags ignored)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		RET(rename(hp, hp2));
 	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; RET(symlink(S(0), hp));
 	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		RET(link(hp, hp2));
-	case 53: if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc; RET(chmod(hp, (mode_t)A(2)));
-	case 52: RET(fchmod(H(0), (mode_t)A(1)));
-	case 54: case 55: return 0;  // fchownat/fchown: no real owners (fakefs later)
-	case 88: return 0;           // utimensat: shortcut, timestamps not settable yet
+	case 53:
+		if (pty_path(S(1)) != -1) return 0;  // pty nodes: no file underneath (shortcut: mode not kept)
+		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+		return chmod_meta(-1, hp, (mode_t)A(2));
+	case 452: {  // fchmodat2: AT_SYMLINK_NOFOLLOW (symlinks have no mode on Linux: EOPNOTSUPP), AT_EMPTY_PATH
+		if ((A(3) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : chmod_meta(H(0), NULL, (mode_t)A(2));
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		struct stat st;
+		if ((A(3) & 0x100) && !lstat(hp, &st) && S_ISLNK(st.st_mode)) return -95;
+		return chmod_meta(-1, hp, (mode_t)A(2));
+	}
+	case 52: if (lx_fd_tty((int)A(0))) return 0; return chmod_meta(H(0), NULL, (mode_t)A(1));
+	case 54:  // fchownat
+		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : chown_meta(H(0), NULL, 0, (long)A(2), (long)A(3));
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
+		return chown_meta(-1, hp, (A(4) & 0x100) != 0, (long)A(2), (long)A(3));
+	case 55: if (lx_fd_tty((int)A(0))) return 0; return chown_meta(H(0), NULL, 0, (long)A(1), (long)A(2));
+	case 33: {  // mknodat: FIFOs and regular files; device nodes need privileges we don't emulate (EPERM, as in a container)
+		mode_t mode = (mode_t)A(2);
+		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
+		if (S_ISFIFO(mode)) RET(mkfifo(hp, mode & 0777));
+		if (S_ISREG(mode) || !(mode & S_IFMT)) { int fd = open(hp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode & 0777); if (fd < 0) return lx_err(errno); close(fd); return 0; }
+		return -1;
+	}
+	case 88: {  // utimensat; Linux UTIME_NOW/OMIT ((1<<30)-1/-2) -> Darwin's; NULL path = the fd itself (futimens)
+		struct timespec ts[2], *tp = NULL;
+		if (A(2)) {
+			memcpy(ts, (const void *)A(2), sizeof ts);
+			for (int i = 0; i < 2; i++)
+				if (ts[i].tv_nsec == (1 << 30) - 1) ts[i].tv_nsec = UTIME_NOW;
+				else if (ts[i].tv_nsec == (1 << 30) - 2) ts[i].tv_nsec = UTIME_OMIT;
+			tp = ts;
+		}
+		if (!A(1) || ((A(3) & 0x1000) && !*S(1))) {  // AT_EMPTY_PATH
+			if (lx_fd_tty((int)A(0))) return 0;
+			RET(futimens(H(0), tp));
+		}
+		if (pty_path(S(1)) != -1) return 0;
+		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		RET(utimensat(AT_FDCWD, hp, tp, (A(3) & 0x100) ? AT_SYMLINK_NOFOLLOW : 0));
+	}
 	case 46: RET(ftruncate(H(0), (off_t)A(1)));
 	case 82: case 83: RET(fsync(H(0)));
 	case 81: sync(); return 0;
@@ -263,6 +577,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return lx_fd_dup(g, (int)A(2), -1, A(1) == 1030);
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
+		// shortcut: seals are accepted but not enforced (foot/wayland seal their shm pools against shrinking)
+		case 1033: return 0;  // F_ADD_SEALS
+		case 1034: return 0;  // F_GET_SEALS: none
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);
@@ -272,16 +589,50 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return l;
 		}
 		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
-		case 1033: return 0;  // F_ADD_SEALS: memfd sealing is not enforced (libwayland/GTK only need it to succeed)
-		case 1034: return 0;  // F_GET_SEALS
+		case 5: case 6: case 7: case 36: case 37: case 38: {  // F_GETLK/SETLK/SETLKW, OFD variants
+			// Linux struct flock: short type, whence; off_t start, len; pid_t pid. Types RD 0, WR 1, UN 2.
+			// shortcut: OFD locks are taken as process (POSIX) locks; lock holders' pids are host pids.
+			struct { int16_t type, whence; int32_t pad; int64_t start, len; int32_t pid, pad2; } *l = (void *)A(2);
+			static const short to_d[3] = {F_RDLCK, F_WRLCK, F_UNLCK};
+			if (l->type < 0 || l->type > 2) return -22;
+			struct flock d = {.l_start = l->start, .l_len = l->len, .l_type = to_d[l->type], .l_whence = l->whence};
+			long c = A(1), cmd = c == 5 || c == 36 ? F_GETLK : c == 6 || c == 37 ? F_SETLK : F_SETLKW;
+			if (fcntl(fd, (int)cmd, &d)) return lx_err(errno);
+			if (cmd == F_GETLK) {
+				l->type = d.l_type == F_RDLCK ? 0 : d.l_type == F_WRLCK ? 1 : 2;
+				l->whence = d.l_whence; l->start = d.l_start; l->len = d.l_len; l->pid = d.l_pid;
+			}
+			return 0;
+		}
 		default: return -22;
 		}
 	}
 	case 29: {  // ioctl
 		int fd = H(0);
-		if (lx_fd_is_tty((int)A(0))) return lx_tty_ioctl(fd, A(1), (void *)A(2));
-		switch (A(1)) {
+		int ty = lx_fd_tty((int)A(0));
+		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
+		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
+		if (ty >= LX_DEV_INPUT) {
+			if (req == 0x5421) {  // FIONBIO
+				int fl = fcntl(fd, F_GETFL);
+				RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+			}
+			if (req == 0x541b && ty == LX_DEV_INOTIFY) { int n = 0; if (ioctl(fd, FIONREAD, &n)) return lx_err(errno); *(int *)A(2) = n; return 0; }
+			return ty < LX_DEV_TIMERFD ? lx_input_ioctl(ty - LX_DEV_INPUT, req, (void *)A(2)) : -25;
+		}
+		if (ty > 0 && req == 0x540e) {  // TIOCSCTTY: remember it for /dev/tty opens in this process
+			long v = lx_tty_ioctl(ty - 1, 0, fd, req, (void *)A(2));
+			if (!v) ctty = ty;
+			return v;
+		}
+		if (ty) return lx_tty_ioctl(ty > 0 ? ty - 1 : -ty - 1, ty < 0, fd, req, (void *)A(2));
+		switch (req) {
 		case 0x5413: { struct winsize w; RET(ioctl(fd, TIOCGWINSZ, &w) ? -1 : (memcpy((void *)A(2), &w, 8), 0)); }
+		case 0x5421: {  // FIONBIO
+			int fl = fcntl(fd, F_GETFL);
+			RET(fcntl(fd, F_SETFL, *(int *)A(2) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
+		}
+		case 0x541b: { int n = 0; if (ioctl(fd, FIONREAD, &n)) return lx_err(errno); *(int *)A(2) = n; return 0; }  // FIONREAD
 		case 0x5401:  // TCGETS: only "is a tty" matters for now
 			if (!isatty(fd)) return -25;
 			memset((void *)A(2), 0, 60);

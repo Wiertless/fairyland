@@ -132,10 +132,12 @@ void lx_exit_report(void) {
 	if (lx_stomp_on) { put("lxharness: x18 stomps while in guest code: "); putdec(lx_stomps); put("\n"); }
 }
 
+#define STR_(x) #x
+#define STR(x) STR_(x)
 __asm__(
 	".text\n"
 	".globl lx_syscall_entry\n"
-	// x16 = lx_thread*, x30 = stub return (its ldp), [sp] = guest x16, [sp+8] = guest x30, guest sp = sp+16
+	// x16 = lx_thread*, x30 = stub return (its ldp), [sp] = guest x16, [sp+8] = guest x30, guest sp = sp+LX_STUB_SP
 	"lx_syscall_entry:\n"
 	"  cmp x8, #139\n  b.eq 1f\n"          // rt_sigreturn
 	"  cmp x8, #220\n  b.eq 2f\n"          // clone
@@ -146,7 +148,7 @@ __asm__(
 	"  cmp x8, #94\n  b.eq 5f\n"
 	"  cmp x8, #93\n  b.eq 5f\n"
 	"  svc #0\n  ret\n"
-	"1: ldp x16, x30, [sp], #16\n  svc #0\n"  // sigreturn: frame is at the guest sp
+	"1: ldp x16, x30, [sp], #" STR(LX_STUB_SP) "\n  svc #0\n"  // sigreturn: frame is at the guest sp
 	"2: stp x9, x10, [sp, #-16]!\n"
 	"  tst x0, #0x80000\n  b.eq 3f\n"         // CLONE_SETTLS: give the child its own lx_thread
 	"  adrp x9, lx_pool_next\n  add x9, x9, :lo12:lx_pool_next\n"
@@ -158,7 +160,7 @@ __asm__(
 	"  mov x3, x9\n"                            // real TPIDR_EL0 of the child = its lx_thread
 	"3: ldp x9, x10, [sp], #16\n"
 	"  add x16, x30, #4\n"                      // resume at the stub's `b site+4` (x16 is clobbered)
-	"  ldr x30, [sp, #8]\n  add sp, sp, #16\n"
+	"  ldr x30, [sp, #8]\n  add sp, sp, #" STR(LX_STUB_SP) "\n"
 	"  svc #0\n  br x16\n"
 	"4: mov x0, #-38\n  ret\n"                  // -ENOSYS
 	"6: stp x1, x2, [sp, #-160]!\n  stp x3, x4, [sp, #16]\n  stp x5, x6, [sp, #32]\n  stp x7, x8, [sp, #48]\n"
@@ -187,7 +189,7 @@ __asm__(
 	"  mov x29, #0\n  mov x30, #0\n  br x16\n");
 
 // ---- ELF loading -------------------------------------------------------------------------------------------
-struct image { uint64_t bias, entry, phdr, phnum; char interp[256]; };
+struct image { uint64_t bias, entry, phdr, phnum, rebased; char interp[256]; };
 
 static void load(const char *path, struct image *im) {
 	long fd = sys6(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0, 0);
@@ -220,7 +222,7 @@ static void load(const char *path, struct image *im) {
 		if (r < 0 && r > -4096) die("reserve failed");
 		im->bias = (((uint64_t)r + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1)) - lo;
 	}
-	im->phdr = 0;
+	im->phdr = 0; im->rebased = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type == PT_PHDR) im->phdr = im->bias + ph[i].p_vaddr;
 		if (ph[i].p_type != PT_LOAD) continue;
@@ -242,6 +244,28 @@ static void load(const char *path, struct image *im) {
 			long r = sys6(SYS_mmap, (long)fpage, (long)(gend - fpage), prot, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
 			if (r < 0 && r > -4096) die("bss mmap failed");
 		}
+	}
+	// PT_LX_RELR (rebased ET_EXEC, lx_abi.h): add the load base to the listed pointers, then protect the segments.
+	for (int i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LX_RELR) continue;
+		im->rebased = 1;
+		uint64_t buf[64], *where = 0;
+		for (uint64_t o = 0; o < ph[i].p_filesz; o += sizeof buf) {
+			long k = sys6(SYS_pread64, fd, (long)buf, (long)sizeof buf, (long)(ph[i].p_offset + o) + fb, 0, 0);
+			if (k <= 0) die("PT_LX_RELR read failed");
+			for (long j = 0; j < k / 8 && o + 8 * (uint64_t)j < ph[i].p_filesz; j++) {
+				uint64_t e = buf[j];
+				if (!(e & 1)) { where = (uint64_t *)(im->bias + e); *where++ += im->bias; continue; }
+				for (int b = 0; e >>= 1; b++) if (e & 1) where[b] += im->bias;
+				where += 63;
+			}
+		}
+	}
+	for (int i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD) continue;
+		int prot = (ph[i].p_flags & PF_R ? PROT_READ : 0) | (ph[i].p_flags & PF_W ? PROT_WRITE : 0) | (ph[i].p_flags & PF_X ? PROT_EXEC : 0);
+		uint64_t start = (im->bias + ph[i].p_vaddr) & ~(GUEST_PAGE - 1);
+		uint64_t gend = (im->bias + ph[i].p_vaddr + ph[i].p_memsz + GUEST_PAGE - 1) & ~(GUEST_PAGE - 1);
 		sys(226 /* mprotect */, start, gend - start, prot);
 	}
 	im->entry = im->bias + eh.e_entry;
@@ -299,6 +323,17 @@ void lx_main(uint64_t *sp0) {
 		if (x[0] == AT_GID) gid = x[1];
 		if (x[0] == AT_EGID) egid = x[1];
 	}
+	uint64_t at_phdr = main_im.phdr;
+	if (main_im.rebased && !main_im.interp[0]) {  // static rebased ET_EXEC: absolute phdrs (as lxk's lx_load)
+		top = (char *)(((uint64_t)top - main_im.phnum * sizeof(Elf64_Phdr)) & ~7ull);
+		Elf64_Phdr *c = (Elf64_Phdr *)top;
+		memcpy(c, (void *)main_im.phdr, main_im.phnum * sizeof(Elf64_Phdr));
+		for (uint64_t i = 0; i < main_im.phnum; i++) {
+			uint64_t to = c[i].p_type == PT_PHDR ? (uint64_t)c : c[i].p_memsz ? main_im.bias + c[i].p_vaddr : c[i].p_vaddr;
+			c[i].p_vaddr = c[i].p_paddr = to;
+		}
+		at_phdr = (uint64_t)c;
+	}
 	top -= 16; memcpy(top, (void *)rnd_src, 16);
 	char *rnd = top;
 	long gargc = argc - a;
@@ -312,7 +347,7 @@ void lx_main(uint64_t *sp0) {
 	for (uint64_t i = 0; i < nenv; i++) *w++ = (uint64_t)envp[i];
 	*w++ = 0;
 #define AUX(k, v) (*w++ = (k), *w++ = (uint64_t)(v))
-	AUX(AT_PHDR, main_im.phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main_im.phnum);
+	AUX(AT_PHDR, at_phdr); AUX(AT_PHENT, sizeof(Elf64_Phdr)); AUX(AT_PHNUM, main_im.phnum);
 	AUX(AT_PAGESZ, 16384); AUX(AT_BASE, base); AUX(AT_FLAGS, 0); AUX(AT_ENTRY, main_im.entry);
 	AUX(AT_UID, uid); AUX(AT_EUID, euid); AUX(AT_GID, gid); AUX(AT_EGID, egid);
 	AUX(AT_HWCAP, hwcap); AUX(AT_HWCAP2, hwcap2); AUX(AT_CLKTCK, 100); AUX(AT_RANDOM, rnd); AUX(AT_SECURE, 0);

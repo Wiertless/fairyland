@@ -20,10 +20,11 @@
 // lxk processes (lxproc.m). A job travels as one socket: its fds come over it with SCM_RIGHTS (XPC rejected
 // replies carrying arrays of NSFileHandle: error 4101).
 - (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *sock))reply;
-- (void)lxSpawn:(NSFileHandle *)sock reply:(void (^)(int pid))reply;
+- (void)lxSpare:(int)step pid:(int)pid reply:(void (^)(int job))reply;  // 0: hello (answered at once); 1: wait for a job
+- (void)lxSpawn:(NSFileHandle *)sock fresh:(int)fresh reply:(void (^)(int pid))reply;
 // A new connection to the lxk kernel server (in the app). Asked for directly: a kernel socket passed inside the
 // job socket arrived disconnected (recv 0) in some children.
-- (void)lxKernelConn:(void (^)(NSFileHandle *sock))reply;
+- (void)lxKernelConn:(int)job reply:(void (^)(NSFileHandle *sock))reply;  // also: job's fds received
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>
@@ -42,4 +43,4 @@
 
 void s6_host_got_surface(IOSurface *surface);
 void s6_ext_run(int idx, id<S5Host> host);
-extern int s5_count, s6_mode, s9_mode;
+extern int s5_count, s6_mode, s9_mode, s11_mode;

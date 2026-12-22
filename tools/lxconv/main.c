@@ -1,8 +1,9 @@
-// lxconv CLI: lxconv [-t linux|ios] [-k] [-q] IN OUT
+// lxconv CLI: lxconv [-t linux|ios] [-k] [-q] [-v] IN OUT
 //        lxconv key linux|ios IN                                                        (cache key)
 //        lxconv wrap -K KEY.pem -c CERT.der [-c CHAIN.der]... [-e HOST_MACHO] IN.elf OUT   (strategy A' wrapper)
 //   -t  stub target (how stubs find lx_thread); default linux (the passthrough harness)
 //   -k  keep going: leave unsupported x18 sites unrewritten instead of failing
+//   -v  log per function whether x18 was renamed to a free register or left to stubs (and why)
 #include "lxconv.h"
 #include "macho.h"
 #include <openssl/evp.h>
@@ -77,13 +78,14 @@ int main(int argc, char **argv) {
 	}
 	struct lxconv_opts o = {.target = LX_TARGET_LINUX, .log = log_stderr};
 	int ch;
-	while ((ch = getopt(argc, argv, "t:kq")) != -1) {
+	while ((ch = getopt(argc, argv, "t:kqv")) != -1) {
 		if (ch == 't') o.target = !strcmp(optarg, "ios") ? LX_TARGET_IOS : LX_TARGET_LINUX;
 		else if (ch == 'k') o.allow_unsupported = 1;
 		else if (ch == 'q') quiet = 1;
-		else { fprintf(stderr, "usage: lxconv [-t linux|ios] [-k] [-q] IN OUT\n"); return 2; }
+		else if (ch == 'v') o.verbose = 1;
+		else { fprintf(stderr, "usage: lxconv [-t linux|ios] [-k] [-q] [-v] IN OUT\n"); return 2; }
 	}
-	if (argc - optind != 2) { fprintf(stderr, "usage: lxconv [-t linux|ios] [-k] [-q] IN OUT\n"); return 2; }
+	if (argc - optind != 2) { fprintf(stderr, "usage: lxconv [-t linux|ios] [-k] [-q] [-v] IN OUT\n"); return 2; }
 	size_t n; uint8_t *in = slurp(argv[optind], &n);
 	if (!in) { perror(argv[optind]); return 1; }
 	uint8_t *out; size_t outn; struct lxconv_stats st;
@@ -92,9 +94,13 @@ int main(int argc, char **argv) {
 	if (!f || fwrite(out, 1, outn, f) != outn || fclose(f)) { perror(argv[optind + 1]); return 1; }
 	if (!quiet)
 		fprintf(stderr, "lxconv: %zu insns scanned; svc %zu, mrs tp %zu, msr tp %zu, x18 %zu (+%zu branch, %zu pc-rel), "
+		                "x18 renamed %zu (%zu spilled) in %zu functions, "
 		                "unsupported %zu, islands %zu; stubs %llu bytes at 0x%llx\n", st.scanned_insns, st.svc, st.mrs_tp, st.msr_tp,
-		        st.x18, st.x18_branch, st.x18_pcrel, st.unsupported, st.islands, (unsigned long long)st.stub_size,
+		        st.x18, st.x18_branch, st.x18_pcrel, st.x18_renamed, st.x18_spilled, st.x18_rename_funcs, st.unsupported, st.islands, (unsigned long long)st.stub_size,
 		        (unsigned long long)st.stub_vaddr);
+	if (!quiet && st.rebase_from)
+		fprintf(stderr, "lxconv: ET_EXEC rebased from 0x%llx to 0 (ET_DYN), %zu pointers for the loader\n",
+		        (unsigned long long)st.rebase_from, st.rebase_ptrs);
 	free(in); free(out);
 	return 0;
 }
