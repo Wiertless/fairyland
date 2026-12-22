@@ -9,6 +9,8 @@
 //     A call that ended in EINTR and may restart (SA_RESTART, restart_pc) gets pc = the start of the svc stub and its
 //     original x0 instead, as Linux backs pc up to the svc: resuming that state makes the syscall again.
 // Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
+// Job control: a stop parks every guest thread (park) where it would have delivered a signal. The host process is
+// never stopped: lxk's own threads (kernel connection, server) must keep running.
 #include "lxk.h"
 #include <errno.h>
 #include <pthread.h>
@@ -25,6 +27,7 @@
 #define KICK SIGUSR2  // host signal that interrupts a guest thread so it picks up a pending guest signal
 #define BIT(s) (1ull << ((s) - 1))
 #define UNBLOCKABLE (BIT(9) | BIT(19))  // SIGKILL, SIGSTOP
+#define STOPS (BIT(19) | BIT(20) | BIT(21) | BIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
 #define L_SA_SIGINFO 0x4
 #define L_SA_ONSTACK 0x08000000
 #define L_SA_RESTORER 0x04000000
@@ -49,6 +52,20 @@ int lx_signal_nocldwait(void) {
 	pthread_mutex_unlock(&act_lock);
 	return a.handler == SIG_IGN_ || (a.flags & 2);
 }
+int lx_signal_nocldstop(void) {
+	pthread_mutex_lock(&act_lock);
+	int r = (acts[17].flags & 1) != 0;  // SA_NOCLDSTOP
+	pthread_mutex_unlock(&act_lock);
+	return r;
+}
+// Blocked or ignored by the calling thread (the tty's SIGTTIN / SIGTTOU rules)
+int lx_signal_shielded(int sig) {
+	struct lx_thread *t = lx_self();
+	pthread_mutex_lock(&act_lock);
+	int r = (t->blocked & BIT(sig)) || acts_of(t)[sig].handler == SIG_IGN_;
+	pthread_mutex_unlock(&act_lock);
+	return r;
+}
 void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts_of(lx_self()), sizeof acts); pthread_mutex_unlock(&act_lock); }
 // A fork child here starts ~100-200 ms after fork returned in the parent (Linux: microseconds), and with the
 // parent's dispositions. A signal the parent sends right after fork (`sleep 30 & kill $!` in interactive ash, which
@@ -67,12 +84,43 @@ static int in_fork_window(void) {
 	fork_resumed.tv_sec = 0;
 	return 0;
 }
-void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; }
+// ---- stop and continue ----
+static _Atomic int stop_sig;       // the stop signal in effect: every guest thread parks
+static _Atomic uint32_t cont_gen;  // the server's SIGCONT count, as of the last one that reached us
+static __thread unsigned stops;    // stops this thread went through (its interrupted syscall restarts)
+void lx_signal_cont_gen(uint32_t gen) { atomic_store(&cont_gen, gen); }
+
+// Waits out a stop. SIGKILL and the guest ending get the thread out.
+static void park(struct lx_thread *t) {
+	stops++;
+	// shortcut: polls; a stopped process wakes 100 times a second per thread
+	while (atomic_load(&stop_sig) && !atomic_load(&lx_exiting) && !(atomic_load(&t->pending) & BIT(9))) {
+		struct timespec ts = {0, 10000000};
+		nanosleep(&ts, NULL);
+	}
+}
+
+// The default action of a stop signal. The server has the last word: not in an orphaned process group (except
+// SIGSTOP), and not if a SIGCONT was sent that has not reached us yet.
+static void stop(struct lx_thread *t, int sig) {
+	uint32_t gen = atomic_load(&cont_gen);  // before stop_sig: a SIGCONT from here on clears it or outdates gen
+	int running = 0;
+	if (!atomic_compare_exchange_strong(&stop_sig, &running, sig)) { park(t); return; }  // another thread's stop
+	if (lk_stopped(sig, gen)) {
+		atomic_store(&stop_sig, 0);
+		stops++;
+		return;
+	}
+	lx_threads_kick();  // the others park too
+	park(t);
+}
+
+void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; stop_sig = 0; cont_gen = 0; }
 void lx_signal_fork_resumed(void) { clock_gettime(CLOCK_MONOTONIC, &fork_resumed); }
 
 void lx_signal_remote(int sig) {  // a signal from another process (kernel server)
 	pthread_mutex_lock(&act_lock);
-	int hold = sig >= 1 && sig <= 64 && acts[sig].handler == SIG_IGN_ && in_fork_window();
+	int hold = sig >= 1 && sig <= 64 && sig != 18 && acts[sig].handler == SIG_IGN_ && in_fork_window();
 	if (hold) held |= BIT(sig);
 	pthread_mutex_unlock(&act_lock);
 	if (!hold) lx_signal_process(sig);
@@ -119,8 +167,12 @@ static void fill_fpsimd(struct l_sigcontext *sc, const void *v, uint32_t fpsr, u
 
 // Also true once the guest is ending: every wait that polls this (wait4, sigsuspend...) ends with EINTR and the
 // thread leaves at lxk_syscall's lx_check_exiting.
+static uint64_t takeable(struct lx_thread *t) {
+	// a vfork child leaves stops for the parent whose process it runs on (its own wait in the server until exec)
+	return atomic_load(&t->pending) & ~t->blocked & ~(t->vfork ? STOPS : 0);
+}
 int lx_signal_deliverable(struct lx_thread *t) {
-	return t && ((atomic_load(&t->pending) & ~t->blocked) != 0 || atomic_load(&lx_exiting));
+	return t && (takeable(t) != 0 || atomic_load(&lx_exiting));
 }
 
 // The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to
@@ -163,17 +215,15 @@ static void fill_info(struct l_siginfo *i, int sig) {
 }
 
 static int take_signal(struct lx_thread *t) {
-	uint64_t p = atomic_load(&t->pending) & ~t->blocked;
+	uint64_t p = takeable(t);
 	if (!p) return 0;
 	int sig = __builtin_ctzll(p) + 1;
 	atomic_fetch_and(&t->pending, ~BIT(sig));
 	return sig;
 }
 
-// Default action: 0 = ignore, 1 = terminate. shortcut: stop signals are ignored until job control (M4).
-static int default_terminates(int sig) {
-	return !(sig == 17 || sig == 18 || sig == 23 || sig == 28 || (sig >= 19 && sig <= 22));
-}
+// SIGCHLD, SIGCONT, SIGURG, SIGWINCH; the others stop (STOPS) or terminate by default
+static int default_ignores(int sig) { return sig == 17 || sig == 18 || sig == 23 || sig == 28; }
 
 // Builds the frame for `sig` over the interrupted state `in`; fills `out` with the handler's entry state.
 // Returns 1 if a handler is to run, 0 if the signal was ignored. Default-terminating signals end the guest.
@@ -183,7 +233,8 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	struct l_sigaction a = acts_of(t)[sig];
 	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts_of(t)[sig].handler = SIG_DFL_;
 	pthread_mutex_unlock(&act_lock);
-	if (a.handler == SIG_IGN_ || (a.handler == SIG_DFL_ && !default_terminates(sig))) return 0;
+	if (a.handler == SIG_IGN_ || (a.handler == SIG_DFL_ && default_ignores(sig))) return 0;
+	if (a.handler == SIG_DFL_ && (STOPS & BIT(sig))) { stop(t, sig); return 0; }
 	if (a.handler == SIG_DFL_) {
 		LOG("[lxk] tid %d: fatal signal %d (pc %#llx)", t->tid, sig, (unsigned long long)in->pc);
 		lx_exit_group(-1000 - sig);
@@ -261,15 +312,18 @@ static int sock_timeout(uint64_t gfd, int opt) {
 
 // Where to resume to make the syscall in t->sc again after EINTR, or 0 if Linux fails it with EINTR even with
 // SA_RESTART (signal(7): sleeps, poll/select/epoll, sigsuspend, sockets with a timeout, futex waits with a timeout).
+// stopped: it was a stop with no handler, after which sleeps, poll, select, sigsuspend and futex waits go on too
+// (epoll and timed sockets still fail). shortcut: poll and select restart with their whole timeout.
 // shortcut: connect is not restarted (EINTR; Linux restarts it): Darwin answers a second connect with EALREADY.
 // Upgrade to waiting for writability if a guest gives up on that EINTR.
-static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r) {
+static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int stopped) {
 	const uint64_t *a = &t->sc[1];
 	switch (t->sc[0]) {
-	case 32: case 56: case 67: case 68: case 69: case 70: case 95: case 260: break;  // flock, openat (fifo), p*v, wait
+	case 29: case 32: case 56: case 67: case 68: case 69: case 70: case 95: case 260: break;  // tty ioctl, flock, openat (fifo), p*v, wait
+	case 72: case 73: case 101: case 115: case 133: if (!stopped) return 0; break;  // pselect, ppoll, sleeps, sigsuspend
 	case 25: if (a[1] != 7 && a[1] != 38) return 0; break;                          // fcntl: F_SETLKW, F_OFD_SETLKW
 	case 71: if (!a[2]) return 0; break;  // sendfile: without an offset, input already read may be gone
-	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || a[3]) return 0; break;  // futex WAIT, WAIT_BITSET
+	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || (a[3] && !stopped)) return 0; break;  // futex WAIT, WAIT_BITSET
 	case 63: case 65: case 202: case 242: case 207: case 212:  // read, readv, accept, accept4, recvfrom, recvmsg
 		if (sock_timeout(a[0], SO_RCVTIMEO)) return 0;
 		break;
@@ -289,6 +343,9 @@ static void syscall_state(struct lx_thread *t, const struct lx_regs *r, long v, 
 	memcpy(in->regs, r->x, sizeof in->regs);
 	if (again) {
 		memcpy(in->regs, &t->sc[1], 6 * sizeof *in->regs);
+		// a relative sleep goes on with what the host left in *rem
+		if (t->sc[0] == 101 && t->sc[2]) in->regs[0] = t->sc[2];
+		if (t->sc[0] == 115 && !(t->sc[2] & 1) && t->sc[4]) in->regs[2] = t->sc[4];
 		in->sp = r->sp;
 		in->pc = again;
 	} else {
@@ -301,9 +358,11 @@ static void syscall_state(struct lx_thread *t, const struct lx_regs *r, long v, 
 // Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
 void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	t->in_sys = 0;
-	uint64_t again = v == -4 ? restart_pc(t, r) : 0;
-	if (!again && !lx_signal_deliverable(t)) return;
+	uint64_t again = v == -4 ? restart_pc(t, r, 0) : 0;
+	if (!again && !lx_signal_deliverable(t) && !atomic_load(&stop_sig)) return;
 	t->in_sys = 1;
+	unsigned before = stops;
+	if (atomic_load(&stop_sig)) park(t);
 	static __thread struct l_sigcontext in, out;
 	in.fault_address = 0;
 	uint64_t fpsr, fpcr;
@@ -320,14 +379,17 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 		}
 		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 	}
+	if (stops != before && atomic_load(&lx_exiting)) lx_check_exiting(t);  // the guest ended while we were stopped
 	t->in_sys = 0;
 	if (ran) resume(t, &out);
-	if (again) {  // no handler ran (signal ignored meanwhile, or a late KICK for one already handled): no EINTR on Linux
+	// rt_sigsuspend woken by a signal that needed no frame (ignored meanwhile, a stop): the old mask comes back now,
+	// before the call may be made again
+	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }
+	if (v == -4 && stops != before) again = restart_pc(t, r, 1);
+	if (again) {  // no handler ran (a stop, ignored meanwhile, or a late KICK for one already handled): no EINTR on Linux
 		syscall_state(t, r, v, again, &in);
 		resume(t, &in);
 	}
-	// rt_sigsuspend woken by a signal that needed no frame (ignored meanwhile): the old mask comes back now
-	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }
 }
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
@@ -343,17 +405,25 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	resume(t, cur);
 }
 
-void lx_signal_thread(struct lx_thread *t, int sig) {
+static void post(struct lx_thread *t, int sig) {
 	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
 	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
 	uint64_t h = acts_of(t)[sig].handler;
-	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && !default_terminates(sig)))) return;
+	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && default_ignores(sig)))) return;
 	if ((t->blocked & BIT(sig)) && lx_signalfd_take(sig)) return;  // shortcut: signalfd consumes it at once
 	atomic_fetch_or(&t->pending, BIT(sig));
 	if (t != lx_self() && t->host) {
 		pthread_kill((pthread_t)t->host, KICK);
 		lx_futex_kick();
 	}
+}
+
+void lx_signal_thread(struct lx_thread *t, int sig) {
+	// generating SIGCONT discards pending stops and the reverse; SIGCONT resumes even if blocked or ignored
+	if (sig == 18) lx_threads_discard(STOPS);
+	else if (STOPS & BIT(sig)) lx_threads_discard(BIT(18));
+	post(t, sig);
+	if (sig == 18) atomic_store(&stop_sig, 0);  // after post: a parked thread wakes to find SIGCONT pending
 }
 
 // Process-directed signal (tty ^C, SIGWINCH): the first thread that does not block it, else the main thread.
@@ -486,7 +556,9 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
 		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
 		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
-		if (!guest_pc || !in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
+		if (!guest_pc || !in_guest_code(t, pc)) return;  // inside lxk: syscall return delivers
+		if (atomic_load(&stop_sig)) park(t);
+		if (!lx_signal_deliverable(t)) return;
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
 		while ((sig = take_signal(t))) {
@@ -567,7 +639,7 @@ void lx_signal_unblock_host(void) {
 	pthread_sigmask(SIG_UNBLOCK, &s, NULL);
 }
 
-void lx_signal_reset(void) { memset(acts, 0, sizeof acts); }  // a new guest tree (lxk_run); fork keeps its table
+void lx_signal_reset(void) { memset(acts, 0, sizeof acts); stop_sig = 0; cont_gen = 0; }  // a new guest tree (lxk_run); fork keeps its table
 
 void lx_signal_init(void) {
 	lx_signal_unblock_host();
@@ -602,7 +674,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		struct l_sigaction *ac = acts_of(t);
 		if (a[2]) memcpy((void *)a[2], &ac[sig], sizeof ac[sig]);
 		if (a[1]) { memcpy(&ac[sig], (const void *)a[1], sizeof ac[sig]); ac[sig].mask &= ~UNBLOCKABLE; }
-		if (a[1] && (ac[sig].handler == SIG_IGN_ || (ac[sig].handler == SIG_DFL_ && !default_terminates(sig))))
+		if (a[1] && (ac[sig].handler == SIG_IGN_ || (ac[sig].handler == SIG_DFL_ && default_ignores(sig))))
 			atomic_fetch_and(&t->pending, ~BIT(sig));  // an ignored disposition discards pending
 		int raise_held = !t->vfork && (held & BIT(sig)) && ac[sig].handler != SIG_IGN_;
 		if (raise_held) held &= ~BIT(sig);

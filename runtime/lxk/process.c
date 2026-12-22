@@ -118,13 +118,16 @@ void lx_child_event(int pid, int code, int status) {  // from the server (in the
 	atomic_fetch_add(&chld_gen, 1);  // before the signal: a waiter that sees SIGCHLD also sees this
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
-	lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
-	lx_signal_process(17);  // SIGCHLD
+	if (code <= 2 || !lx_signal_nocldstop()) {
+		lx_signal_info(17, code, (uint32_t)pid, (uint32_t)status);  // si_pid, si_status
+		lx_signal_process(17);  // SIGCHLD
+	}
 	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
 	if (code <= 2 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
 }
 
-// options: Linux's; exited children only count with WEXITED (4). Stops and continues are never reported.
+// options: Linux's; exited children only count with WEXITED (4), stops with WUNTRACED (2), continues with
+// WCONTINUED (8).
 static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 	struct lx_thread *t = lx_self();
 	for (;;) {
@@ -534,11 +537,12 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 		if (si) {
 			memset(si, 0, 128);
 			if (pid > 0) {
-				int killed = (ws & 0x7f) != 0;
+				// CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED
+				int code = ws == 0xffff ? 6 : (ws & 0xff) == 0x7f ? 5 : ws & 0x7f ? 2 : 1;
 				*(int32_t *)si = 17;                          // si_signo SIGCHLD
-				*(int32_t *)(si + 8) = killed ? 2 : 1;        // si_code CLD_KILLED / CLD_EXITED
+				*(int32_t *)(si + 8) = code;                  // si_code
 				*(int32_t *)(si + 16) = (int32_t)pid;         // si_pid
-				*(int32_t *)(si + 24) = killed ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
+				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
 			}
 		}
 		return 0;

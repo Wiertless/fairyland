@@ -27,7 +27,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_WATCH, K_WAIT, K_REAP, K_DIE, K_PRCTL,
-       K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
+       K_STOPPED, K_TTYCHK, K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
 static int ksend(int s, const struct kmsg *m, int fd) {
@@ -75,6 +75,9 @@ struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, sta
                int pidfd[2];   // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none, -1: closed, it exited)
                uint8_t zombie, dying, vfork, execed, subreaper, pdeathsig;  // vfork: runs on its parent's process until exec
                uint8_t watched;  // its status pipe is in wkq: that says when and how it died
+               uint8_t stopped;  // the stop signal it is stopped by, 0: running
+               uint8_t stop_report, cont_report;  // for the parent's wait (WUNTRACED, WCONTINUED)
+               uint32_t contgen;  // SIGCONTs sent to it (a stop report older than the last is stale)
                int ws;           // zombie: Linux wait status
                uint64_t cpu[2]; };  // zombie: its lx_cpu_total, ns
 static struct kproc *procs;
@@ -146,15 +149,66 @@ static void conn_release(int c) {
 	shutdown(c, SHUT_RD);  // wakes serve's recvmsg with 0 [VERIFY: on iOS as on macOS]
 }
 
-static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
-	if (p->zombie || p == &init_proc) return;  // pid 1 ignores every signal
-	if (p->conn == -2) { if (type == K_SIGNAL && sig > 0 && sig <= 64) p->queued |= 1ull << (sig - 1); return; }
-	if (p->conn == -1) {
-		if (type == K_TTYEOF) lx_tty_eof_local(sig); else lx_signal_process(sig);
-	} else if (p->conn >= 0) {
-		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid};
+// Tells parent p about a child (code: CLD_*): wakes its wait4, raises its SIGCHLD.
+static void notify(struct kproc *p, int pid, int code, int status) {
+	if (p->conn == -1) lx_child_event(pid, code, status);
+	else if (p->conn >= 0) {
+		struct kmsg m = {.type = K_CHLD, .a = pid, .b = code, .c = status};
 		ksend(p->conn, &m, -1);
 	}
+}
+
+#define STOP_SIGS (0xfull << 18)  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU in a signal set
+static int is_stop(int sig) { return sig >= 19 && sig <= 22; }
+
+static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
+	if (p->zombie || p == &init_proc) return;  // pid 1 ignores every signal
+	if (type == K_SIGNAL) {
+		if (sig == 18) {  // SIGCONT resumes the process whatever it does with the signal
+			p->contgen++;
+			p->queued &= ~STOP_SIGS;
+			if (p->stopped) {
+				p->stopped = p->stop_report = 0;
+				p->cont_report = 1;
+				struct kproc *par = find(p->ppid);
+				if (par && par != &init_proc) notify(par, p->pid, 6, 18);  // CLD_CONTINUED
+			}
+		} else if (is_stop(sig)) p->queued &= ~(1ull << 17);
+		else if (sig == 9) p->stopped = p->stop_report = 0;
+	}
+	// not connected yet; or a stop for a vfork child, which must not stop the parent whose process it runs on
+	if (p->conn == -2 || (p->vfork && type == K_SIGNAL && is_stop(sig))) {
+		if (type == K_SIGNAL && sig > 0 && sig <= 64) p->queued |= 1ull << (sig - 1);
+		return;
+	}
+	if (p->conn == -1) {
+		if (type == K_TTYEOF) { lx_tty_eof_local(sig); return; }
+		if (sig == 18) lx_signal_cont_gen(p->contgen);
+		lx_signal_process(sig);
+	} else if (p->conn >= 0) {
+		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid, .c = p->contgen};
+		ksend(p->conn, &m, -1);
+	}
+}
+
+// No member of the group has a parent in another group of the same session: nobody is there to continue it
+static int orphaned(int pgid) {
+	for (int i = 0; i < nprocs; i++) {
+		struct kproc *p = &procs[i];
+		if (p->pgid != pgid || p->zombie) continue;
+		struct kproc *par = find(p->ppid);
+		if (par && par != &init_proc && par->pgid != pgid && par->sid == p->sid) return 0;
+	}
+	return 1;
+}
+
+static int any_stopped(int pgid) {
+	for (int i = 0; i < nprocs; i++) if (procs[i].pgid == pgid && procs[i].stopped) return 1;
+	return 0;
+}
+
+static void signal_group(int pgid, int sig) {
+	for (int i = 0; i < nprocs; i++) if (procs[i].pgid == pgid) deliver(&procs[i], K_SIGNAL, sig);
 }
 
 // Linux's permission rule, with the effective ids the server knows (euid 0 stands for CAP_KILL)
@@ -183,18 +237,10 @@ static long srv_kill(int caller, int pid, int sig, int type) {
 }
 
 // ---- the process tree ----
-// Tells parent p about a child (code: CLD_*): wakes its wait4, raises its SIGCHLD.
-static void notify(struct kproc *p, int pid, int code, int status) {
-	if (p->conn == -1) lx_child_event(pid, code, status);
-	else if (p->conn >= 0) {
-		struct kmsg m = {.type = K_CHLD, .a = pid, .b = code, .c = status};
-		ksend(p->conn, &m, -1);
-	}
-}
-
 static void push_ppid(struct kproc *p) {
 	if (p->conn < 0 || p->vfork) return;  // the root's parent is always 1; starting ones hear it with their hello
-	struct kmsg m = {.type = K_PPID, .a = p->ppid, .b = p->pid};
+	// with the SIGCONT count, which a new image has not heard (lk_stopped)
+	struct kmsg m = {.type = K_PPID, .a = p->ppid, .b = p->pid, .c = p->contgen};
 	ksend(p->conn, &m, -1);
 }
 
@@ -225,7 +271,17 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 	lx_cg_proc_del(cg_id);
 	pthread_mutex_lock(&sl);
 	if (!(p = find(pid))) { pthread_mutex_unlock(&sl); return; }
+	// the groups this death can orphan: its own and its children's (those not orphaned already)
+	int grp[64], ng = 0;
+	for (int i = -1; i < nprocs && ng < 64; i++) {
+		struct kproc *c = i < 0 ? p : &procs[i];
+		if (i >= 0 && c->ppid != pid) continue;
+		int seen = 0;
+		for (int k = 0; k < ng; k++) seen |= grp[k] == c->pgid;
+		if (!seen && !orphaned(c->pgid)) grp[ng++] = c->pgid;
+	}
 	p->zombie = 1;
+	p->stopped = p->stop_report = p->cont_report = 0;
 	p->ws = ws;
 	if (cpu) memcpy(p->cpu, cpu, sizeof p->cpu);
 	p->hpid = 0;
@@ -245,6 +301,11 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 		if (c->zombie && report_exit(c)) i--;
 	}
 	report_exit(find(pid));
+	for (int k = 0; k < ng; k++)
+		if (orphaned(grp[k]) && any_stopped(grp[k])) {  // Linux: SIGHUP, then SIGCONT
+			signal_group(grp[k], 1);
+			signal_group(grp[k], 18);
+		}
 	pthread_mutex_unlock(&sl);
 	if (leader) lx_tty_session_exit(pid);  // its controlling tty hangs up
 }
@@ -330,6 +391,13 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 			if (!(options & 0x1000000)) reap(p);
 			break;
 		}
+		if ((p->stop_report && (options & 2)) || (p->cont_report && (options & 8))) {  // WUNTRACED, WCONTINUED
+			int st = p->stop_report && (options & 2);
+			r = p->pid;
+			*w = (struct lk_wstat){.ws = st ? p->stopped << 8 | 0x7f : 0xffff};
+			if (!(options & 0x1000000)) *(st ? &p->stop_report : &p->cont_report) = 0;
+			break;
+		}
 		r = 0;
 	}
 	pthread_mutex_unlock(&sl);
@@ -346,6 +414,49 @@ static long srv_prctl(int caller, int op, int arg) {
 	case 36: p->subreaper = arg != 0; break;  // PR_SET_CHILD_SUBREAPER
 	case 37: r = p->subreaper; break;
 	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+// Process caller is about to stop by sig, having seen contgen SIGCONTs. -EPERM: it must not.
+static long srv_stopped(int caller, int sig, uint32_t contgen) {
+	pthread_mutex_lock(&sl);
+	struct kproc *p = find(caller);
+	long r = !p || p == &init_proc ? -3 : contgen != p->contgen || (sig != 19 && orphaned(p->pgid)) ? -1 : 0;
+	if (!r) {
+		p->stopped = (uint8_t)sig;
+		p->stop_report = 1;
+		p->cont_report = 0;
+		struct kproc *par = find(p->ppid);
+		if (par && par != &init_proc) notify(par, p->pid, 5, sig);  // CLD_STOPPED
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+long lx_kproc_tty_check(int caller, int sid, int fg, int sig, int shielded) {
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller);
+	long r = 0;
+	// only for the caller's controlling terminal, from outside its foreground group
+	// (shortcut: nor for a vfork child, which cannot stop before its exec)
+	if (c && !c->vfork && c->sid == sid && fg > 0 && c->pgid != fg) {
+		if (shielded) r = sig == 21 ? -5 : 0;  // EIO for a read, a write or change goes ahead
+		else if (orphaned(c->pgid)) r = -5;
+		else signal_group(c->pgid, sig), r = -4;
+	}
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
+long lx_kproc_tty_setpgrp(int caller, int sid, int pgrp) {
+	pthread_mutex_lock(&sl);
+	struct kproc *c = find(caller);
+	long r = -3;  // ESRCH
+	if (sid && (!c || c->sid != sid)) r = -25;  // ENOTTY: not its controlling terminal (sid 0: nobody's yet)
+	else if (pgrp < 0) r = -22;
+	else for (int i = 0; i < nprocs && r; i++)
+		if (procs[i].pgid == pgrp) r = c && procs[i].sid != c->sid ? -1 : 0;
 	pthread_mutex_unlock(&sl);
 	return r;
 }
@@ -442,7 +553,7 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 		struct kproc *p = i < 0 ? &init_proc : &procs[i];
 		if (pid && p->pid != pid) continue;
 		struct lk_pinfo o = {.pid = p->pid, .ppid = p->ppid, .pgid = p->pgid, .sid = p->sid, .starting = p->conn == -2,
-		                     .state = p->zombie ? 'Z' : 0, .start_ns = p->start_ns};
+		                     .state = p->zombie ? 'Z' : p->stopped ? 'T' : 0, .start_ns = p->start_ns};
 		memcpy(o.comm, p->comm, sizeof o.comm);
 		if (full) {
 			host_stats(p->hpid, &o);
@@ -547,6 +658,8 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	}
 	case K_DIE: proc_die((int)m->a, (int)m->b, NULL); return 0;
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
+	case K_STOPPED: return srv_stopped(caller, (int)m->a, (uint32_t)m->b);
+	case K_TTYCHK: return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
 	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
 	case K_PTY: return lx_pty_local((int)m->a, (int)m->b, fd_out);
 	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
@@ -709,12 +822,16 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 	int fd;
 	while (!krecv(kc, &m, &fd)) {
 		if (m.type == K_SIGNAL) {
+			if (m.a == 18) lx_signal_cont_gen((uint32_t)m.c);
 			lx_signal_remote((int)m.a);
 			continue;
 		}
 		if (m.type == K_TTYEOF) { lx_tty_eof_local((int)m.a); continue; }
 		if (m.type == K_CHLD) { lx_child_event((int)m.a, (int)m.b, (int)m.c); continue; }
-		if (m.type == K_PPID) { if (m.b == lx_pid) lx_ppid = (int)m.a; continue; }
+		if (m.type == K_PPID) {
+			if (m.b == lx_pid) { lx_ppid = (int)m.a; lx_signal_cont_gen((uint32_t)m.c); }
+			continue;
+		}
 		if (m.type == K_PROCDBG) {
 			pthread_t th;
 			pthread_attr_t at;
@@ -821,6 +938,11 @@ void lk_reap(int pid) {  // no reply wanted: the reader thread sends it, and cou
 	if (kfd >= 0) ksend(kfd, &m, -1);
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
+long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }
+long lk_ttycheck(int id, int op, int shielded) {
+	struct kmsg m = {.type = K_TTYCHK, .a = id, .b = op | (shielded != 0) << 2};
+	return request(&m, NULL);
+}
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len) {
 	struct kmsg m = {.type = K_SOCKOP, .a = connect_, .b = len};
 	if (len > sizeof m.d) return -36;

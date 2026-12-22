@@ -264,6 +264,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }  // TOSTOP
 		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -295,6 +296,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			for (int i = 0; i < cnt; i++) all += (long)iv[i].iov_len;
 			return all;
 		}
+		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: RET(pwrite(H(0), (const void *)A(1), A(2), (off_t)A(3)));

@@ -94,6 +94,7 @@ t '^cgroup ok$'      /opt/lxtest/cgroup
 t '^cghybrid ok$'  /opt/lxtest/cghybrid
 t '^waitpg ok$'      /opt/lxtest/waitpg
 t '^proctree ok$'    /opt/lxtest/proctree
+t '^jobctl ok$'      /opt/lxtest/jobctl
 t '^waitsel ok$'     /opt/lxtest/waitsel
 t '^passcred ok$'    /opt/lxtest/passcred
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
@@ -160,6 +161,9 @@ tt 'after-int' 'sleep 30\r|\x03|echo after-int\r|exit\r' /bin/sh -i
 tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty echo\r|exit\r' /bin/sh -i
 tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -i
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
+# job control: ^Z stops the foreground job, jobs shows it, bg and fg resume it, ^C then kills it
+tt 'Stopped.*sleep 30' 'sleep 30\r|\x1a|jobs\r|kill %1\r|exit\r' /bin/sh -i
+tt '^fg-done 130$' 'sleep 30\r|\x1a|bg\r|fg\r|\x03|echo fg-done $?\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 # Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (legacy KMS), libseat noop,
 # libudev-zero over lxk's /sys; a client starts inside it (foot, or with wlegl the Wayland EGL test client). Pass:

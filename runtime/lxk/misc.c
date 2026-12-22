@@ -422,7 +422,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			if (t.tv_nsec < 0) { t.tv_nsec += 1000000000; t.tv_sec--; }
 			if (t.tv_sec < 0) return 0;
 		}
-		return nanosleep(&t, NULL) ? lx_err(errno) : 0;
+		return nanosleep(&t, a[1] & 1 ? NULL : (struct timespec *)a[3]) ? lx_err(errno) : 0;  // *rem: relative only
 	}
 	case 124: sched_yield(); return 0;
 	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom

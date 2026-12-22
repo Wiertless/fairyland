@@ -145,6 +145,19 @@ struct lx_thread *lx_find_first_unblocked(uint64_t bit) {
 	return t;
 }
 
+void lx_threads_discard(uint64_t sigs) {  // drops these pending signals in every thread (stop / SIGCONT)
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t; t = t->next) atomic_fetch_and(&t->pending, ~sigs);
+	pthread_mutex_unlock(&reg);
+}
+
+void lx_threads_kick(void) {  // every other thread comes out of guest code or its blocking call
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t; t = t->next)
+		if (t != lx_self() && t->host) pthread_kill((pthread_t)t->host, SIGUSR2);
+	pthread_mutex_unlock(&reg);
+}
+
 static void unregister(struct lx_thread *t) {
 	pthread_mutex_lock(&reg);
 	for (struct lx_thread **p = &threads; *p; p = &(*p)->next)

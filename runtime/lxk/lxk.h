@@ -249,6 +249,14 @@ struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
 long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER
+long lk_stopped(int sig, uint32_t cont_gen);  // this process is about to stop; nonzero: it must not
+// Job control on tty id: may the caller read (op 0), write (1) or change it (2)? 0, -EIO, or -EINTR after its
+// group got SIGTTIN / SIGTTOU (the call restarts). shielded: it blocks or ignores that signal.
+long lk_ttycheck(int id, int op, int shielded);
+long lx_tty_check_local(int id, int caller, int op, int shielded);  // server
+long lx_kproc_tty_check(int caller, int sid, int fg, int sig, int shielded);
+long lx_kproc_tty_setpgrp(int caller, int sid, int pgrp);  // TIOCSPGRP's rules
+long lx_tty_write_check(int id);
 long lk_setpgid(int pid, int pgid);
 long lk_getpgid(int pid);
 long lk_setsid(void);
@@ -462,6 +470,12 @@ void lx_signal_remote(int sig);
 void lx_signal_fork_resumed(void);
 void lx_signal_fini(void);
 int lx_signal_deliverable(struct lx_thread *t);
+void lx_signal_cont_gen(uint32_t gen);  // before a SIGCONT from the server is raised
+int lx_signal_nocldstop(void);
+int lx_signal_shielded(int sig);
+void lx_check_exiting(struct lx_thread *t);   // thread.c: leaves if the guest is ending
+void lx_threads_discard(uint64_t sigs);
+void lx_threads_kick(void);
 // Temporary sigmask of ppoll / pselect6 / epoll_pwait: begin returns 0 to go on waiting, else the result
 // (-EINTR: a signal it unblocks is pending); end(mask, result of the wait) returns the syscall result.
 long lx_sigmask_begin(const uint64_t *mask, uint64_t size);

@@ -33,6 +33,7 @@ enum { VINTR = 0, VQUIT = 1, VERASE = 2, VKILL = 3, VEOF = 4, VTIME = 5, VMIN = 
 #define ECHONL 0x40
 #define NOFLSH 0x80
 #define ECHOCTL 0x200
+#define TOSTOP 0x100
 
 #define NTTY 32  // 0: the console (the app's terminal view), 1..: ptys (/dev/pts/<id - 1>)
 
@@ -220,11 +221,12 @@ static void *pump(void *arg) {
 	T->pgrp = T->sid = 0;
 	T->used = 0;
 	pthread_mutex_unlock(&tlock);
-	if (pg > 0) lk_tty_signal(pg, 1);
+	if (pg > 0) { lk_tty_signal(pg, 1); lk_tty_signal(pg, 18); }  // SIGHUP, SIGCONT
 	return NULL;
 }
 
-// A session leader exited (server side). Linux (disassociate_ctty): for a pty only SIGHUP to its foreground group;
+// A session leader exited (server side). Linux (disassociate_ctty): for a pty only SIGHUP + SIGCONT to its
+// foreground group;
 // no vhangup, the pty stays usable (a new session can take it). Master EOF/EIO comes from the last slave close.
 // shortcut: lxk can't see the last slave close (dups live in other processes), so that EIO never comes; readers that
 // wait for it rather than for SIGCHLD hang
@@ -238,7 +240,17 @@ void lx_tty_session_exit(int sid) {
 			ttys[i].sid = ttys[i].pgrp = 0;
 		}
 	pthread_mutex_unlock(&tlock);
-	for (int i = 0; i < n; i++) lk_tty_signal(pg[i], 1);
+	for (int i = 0; i < n; i++) { lk_tty_signal(pg[i], 1); lk_tty_signal(pg[i], 18); }
+}
+
+// Server side of lk_ttycheck
+long lx_tty_check_local(int id, int caller, int op, int shielded) {
+	if (!okid(id)) return 0;
+	pthread_mutex_lock(&tlock);
+	int sid = ttys[id].used ? ttys[id].sid : 0, fg = ttys[id].pgrp, tostop = ttys[id].t.lflag & TOSTOP;
+	pthread_mutex_unlock(&tlock);
+	if (!sid || (op == 1 && !tostop)) return 0;
+	return lx_kproc_tty_check(caller, sid, fg, op ? 22 : 21, shielded);
 }
 
 // K_PTY (server). op 0: new pty -> its id, *fd_out = the master end. op 1: open pty `id`'s slave -> *fd_out.
@@ -293,9 +305,15 @@ void lx_tty_eof_local(int id) {
 	if (r) lx_kick_thread(r);
 }
 
+// Job control (process side): may the caller read (op 0), write (1) or change (2) tty id from where it is?
+static long job_check(int id, int op) { return lk_ttycheck(id, op, lx_signal_shielded(op ? 22 : 21)); }
+long lx_tty_write_check(int id) { return job_check(okid(id) ? id : 0, 1); }
+
 // read() on a tty fd: ^D on an empty line ends one read with 0.
 long lx_tty_read(int id, int fd, void *buf, size_t n) {
 	if (!okid(id)) id = 0;
+	long j = job_check(id, 0);
+	if (j) return j;
 	if (atomic_exchange(&eof_pending[id], 0)) return 0;
 	atomic_store(&reader[id], lx_self());
 	ssize_t k = read(fd, buf, n);
@@ -307,6 +325,8 @@ long lx_tty_read(int id, int fd, void *buf, size_t n) {
 
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt) {
 	if (!okid(id)) id = 0;
+	long j = job_check(id, 0);
+	if (j) return j;
 	if (atomic_exchange(&eof_pending[id], 0)) return 0;
 	atomic_store(&reader[id], lx_self());
 	ssize_t k = readv(fd, iov, cnt);
@@ -319,6 +339,11 @@ long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt) {
 // tty ioctls on tty `id` (a slave, or with master set a pty master): FIONREAD is about this process's socket;
 // the rest is the kernel server's tty state.
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
+	// TCSETS*, TCFLSH, TCSBRK, TCXONC, TIOCSPGRP from the background: SIGTTOU
+	if (!master && ((req >= 0x5402 && req <= 0x5404) || (req >= 0x5409 && req <= 0x540b) || req == 0x5410)) {
+		long j = job_check(id, 2);
+		if (j) return j == -5 && req == 0x5410 ? -25 : j;  // TIOCSPGRP says ENOTTY for that EIO
+	}
 	switch (req) {
 	case 0x541b: { int v = 0; ioctl(fd, FIONREAD, &v); *(int32_t *)arg = v; return 0; }  // FIONREAD
 	case 0x5421: {  // FIONBIO
@@ -361,7 +386,11 @@ long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller) {
 	}
 	case 0x540f: *(int32_t *)arg = T->pgrp; return 0;  // TIOCGPGRP
 	case 0x5429: *(int32_t *)arg = T->sid; return 0;   // TIOCGSID
-	case 0x5410: T->pgrp = *(int32_t *)arg; return 0;  // TIOCSPGRP (shortcut: no SIGTTOU / same-session check)
+	case 0x5410: {  // TIOCSPGRP
+		long e = lx_kproc_tty_setpgrp(caller, T->sid, *(int32_t *)arg);
+		if (!e) T->pgrp = *(int32_t *)arg;
+		return e;
+	}
 	case 0x540e:  // TIOCSCTTY: a pty becomes the caller's controlling tty (it just called setsid: pgrp = sid = it)
 		if (lxk_cfg->strace) LOG("[lxk] pty %d: TIOCSCTTY by %d", id, caller);
 		if (id > 0 && caller > 0) T->pgrp = T->sid = caller;
