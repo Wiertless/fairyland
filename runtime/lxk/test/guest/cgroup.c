@@ -1,9 +1,11 @@
 // mount(2), umount2(2), /proc/mounts, /proc/self/mountinfo, /proc/cgroups, /proc/PID/cgroup,
-// and unified cgroup v2 (mkdir, cgroup.procs, cgroup.events + inotify, cgroup.kill, rmdir).
+// and unified cgroup v2 (mkdir, cgroup.procs, cgroup.events + inotify, cgroup.kill, rmdir,
+// controllers, cgroup.threads, cpu.stat, memory.current, pids.current).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,7 +62,98 @@ static int wait_event(int ino, const char *evpath, const char *want) {
 	return 0;
 }
 
-int main(void) {
+static void *idle(void *arg) { (void)!read(*(int *)arg, &(char){0}, 1); return NULL; }
+
+// cgroup.subtree_control, cgroup.threads, cpu.stat, memory.current, pids.current below cgroup base (this process is
+// not in it unless it is the root cgroup)
+static int controllers(const char *base, int root) {
+	char b[4096], a[256], c[300], p[400], q[400], id[32];
+	if (root) {
+		snprintf(p, sizeof p, "%s/cgroup.controllers", base);
+		CHECK(slurp(p, b, sizeof b) > 0);
+		CHECK(strstr(b, "cpuset") && strstr(b, "cpu ") && strstr(b, "io") && strstr(b, "memory") && strstr(b, "pids"));
+	}
+	snprintf(q, sizeof q, "%s/cgroup.subtree_control", base);
+	CHECK(write_str(q, "+cpu +memory +pids\n") == 0);
+	CHECK(slurp(q, b, sizeof b) > 0 && strstr(b, "cpu") && strstr(b, "memory pids"));
+	snprintf(a, sizeof a, "%s/ctl", base);
+	snprintf(c, sizeof c, "%s/sub", a);
+	CHECK(mkdir(a, 0755) == 0);
+	snprintf(p, sizeof p, "%s/cgroup.controllers", a);
+	CHECK(slurp(p, b, sizeof b) > 0 && !strcmp(b, "cpu memory pids\n"));
+	snprintf(q, sizeof q, "%s/cgroup.subtree_control", a);
+	CHECK(slurp(q, b, sizeof b) == 0);
+	CHECK(write_str(q, "+nonsense") == -1 && errno == EINVAL);
+	CHECK(write_str(q, "memory") == -1 && errno == EINVAL);
+	CHECK(write_str(q, "+io") == -1 && errno == ENOENT);  // not in this cgroup's cgroup.controllers
+	CHECK(mkdir(c, 0755) == 0);
+	snprintf(p, sizeof p, "%s/memory.current", c);
+	CHECK(access(p, F_OK) == -1 && errno == ENOENT);
+	CHECK(write_str(q, "+memory +pids -pids +pids") == 0);
+	CHECK(slurp(q, b, sizeof b) > 0 && !strcmp(b, "memory pids\n"));
+	CHECK(slurp(p, b, sizeof b) > 0 && !strcmp(b, "0\n"));
+	snprintf(p, sizeof p, "%s/cgroup.controllers", c);
+	CHECK(slurp(p, b, sizeof b) > 0 && !strcmp(b, "memory pids\n"));
+	snprintf(p, sizeof p, "%s/cgroup.type", c);
+	CHECK(slurp(p, b, sizeof b) > 0 && !strcmp(b, "domain\n"));
+	snprintf(p, sizeof p, "%s/cgroup.subtree_control", base);
+	CHECK(write_str(p, "-memory") == -1 && errno == EBUSY);  // a child still passes it on
+
+	// a process with two threads
+	int rdy[2], gate[2], ws;
+	CHECK(!pipe(rdy) && !pipe(gate));
+	pid_t k = fork();
+	CHECK(k >= 0);
+	if (!k) {
+		pthread_t th;
+		close(gate[1]);
+		if (pthread_create(&th, NULL, idle, &gate[0])) _exit(1);
+		(void)!write(rdy[1], "r", 1);
+		pthread_join(th, NULL);
+		_exit(0);
+	}
+	CHECK(read(rdy[0], b, 1) == 1);
+	snprintf(id, sizeof id, "%d", k);
+	snprintf(p, sizeof p, "%s/cgroup.procs", a);
+	CHECK(write_str(p, id) == -1 && errno == EBUSY);  // it hands memory to its children: no processes of its own
+	snprintf(p, sizeof p, "%s/cgroup.threads", c);
+	CHECK(write_str(p, id) == -1 && errno == EOPNOTSUPP);  // a thread cannot leave its process's domain
+	CHECK(write_str(p, "999999999") == -1 && errno == ESRCH);
+	snprintf(p, sizeof p, "%s/cgroup.procs", c);
+	CHECK(write_str(p, id) == 0);
+	snprintf(p, sizeof p, "%s/cgroup.threads", c);
+	CHECK(write_str(p, id) == 0);  // already there
+	FILE *f = fopen(p, "r");       // stdio (readv in musl)
+	int t, n = 0, seen = 0;
+	CHECK(f);
+	while (fscanf(f, "%d", &t) == 1) { n++; seen |= t == k; }
+	fclose(f);
+	CHECK(n == 2 && seen);
+	snprintf(p, sizeof p, "%s/pids.current", a);  // counts the whole subtree
+	CHECK(slurp(p, b, sizeof b) > 0 && !strcmp(b, "2\n"));
+	CHECK(write_str(p, "1") == -1);
+	snprintf(p, sizeof p, "%s/memory.current", a);
+	CHECK(slurp(p, b, sizeof b) > 0 && b[0] >= '0' && b[0] <= '9');
+	snprintf(p, sizeof p, "%s/cpu.stat", a);
+	unsigned long long us, usr, sys;
+	CHECK(slurp(p, b, sizeof b) > 0 && sscanf(b, "usage_usec %llu user_usec %llu system_usec %llu", &us, &usr, &sys) == 3);
+	snprintf(p, sizeof p, "%s/cgroup.subtree_control", c);
+	CHECK(write_str(p, "+memory") == -1 && errno == EBUSY);  // it holds a process
+	close(gate[1]);
+	CHECK(waitpid(k, &ws, 0) == k && WIFEXITED(ws) && !WEXITSTATUS(ws));
+	close(rdy[0]); close(rdy[1]); close(gate[0]);
+
+	CHECK(write_str(q, "-memory -pids") == 0 && slurp(q, b, sizeof b) == 0);
+	snprintf(p, sizeof p, "%s/pids.current", c);
+	CHECK(access(p, F_OK) == -1 && errno == ENOENT);
+	CHECK(rmdir(c) == 0 && rmdir(a) == 0);
+	snprintf(q, sizeof q, "%s/cgroup.subtree_control", base);
+	CHECK(write_str(q, "-cpu -memory -pids") == 0);
+	return 0;
+}
+
+int main(int argc, char **argv) {
+	if (argc > 1) return controllers(argv[1], 0);  // on Linux: a delegated cgroup without processes
 	char b[4096];
 	struct statfs sfs;
 	struct stat s1, s2;
@@ -196,6 +289,8 @@ int main(void) {
 	CHECK(wait_event(ino, ev, "populated 0\n"));
 	close(ino);
 	CHECK(rmdir(cg) == 0);
+
+	if (controllers("/sys/fs/cgroup", 1)) return 1;
 
 	puts("cgroup ok");
 	return 0;

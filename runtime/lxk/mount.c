@@ -5,7 +5,8 @@
 // - cgroup.events is rewritten IN PLACE (O_WRONLY|O_TRUNC, same inode) whenever `populated` flips 0<->1, so
 //   events.c's inotify (O_EVTONLY + NOTE_WRITE) wakes watchers such as elogind automatically.
 // - cgroup.procs / cgroup.threads / cgroup.kill / cgroup.subtree_control are tagged LX_DEV_CGROUP on open so
-//   reads return live PIDs and writes route to the kernel server (attach / kill subtree).
+//   reads return live PIDs and writes route to the kernel server (attach / kill subtree). cpu.stat, memory.current
+//   and pids.current are tagged too and computed on each read. Controllers are only recorded: nothing is limited.
 // - Host modes are 0644 so the server can always rewrite them; guest stat masks read-only files to 0444.
 #include "lxk.h"
 #include <dirent.h>
@@ -65,6 +66,7 @@ struct mnt {
 struct cgrp {
 	int used, id, parent;
 	int nprocs;     // live processes directly in this cgroup
+	unsigned subtree;  // controllers enabled for children (cgroup.subtree_control), bits of cg_ctls
 	int populated;  // last written value of cgroup.events `populated` (live procs in self or descendants)
 	char path[256]; // relative to cgroup2 mount: "/" or "/c1" or "/user/c1"
 };
@@ -74,6 +76,12 @@ static pthread_mutex_t ml = PTHREAD_MUTEX_INITIALIZER;
 static struct mnt srv_mnts[MAX_MOUNTS];
 static int next_mnt_id = 1;
 static struct cgrp cgrps[MAX_CGROUPS];
+static const char *const cg_ctls[] = {"cpuset", "cpu", "io", "memory", "pids"};  // in Linux's print order
+#define NCTL 5
+#define CTL_ALL ((1u << NCTL) - 1)
+#define CTL_MEMORY (1u << 3)
+#define CTL_PIDS (1u << 4)
+#define CTL_DOMAIN (1u << 2 | CTL_MEMORY)  // io, memory: not usable in threaded cgroups
 static int next_cg_id = 1;
 static char srv_root[1024];
 // Cgroup hierarchy roots (guest mount points). [0] is the unified v2 mount; [1..] are cgroup v1 "name=X" mounts
@@ -233,6 +241,31 @@ static void cg_write_inplace(const char *dir, const char *name, const char *text
 	close(fd);
 }
 
+static struct cgrp *cg_by_id_locked(int id);
+static struct cgrp *cg_by_path_locked(const char *rel);
+
+// Writes c's controller state into its v2 directory: cgroup.controllers, cgroup.subtree_control, and the files that
+// exist only while the parent has that controller enabled.
+static void cg_sync_ctls_locked(int r, struct cgrp *c) {
+	struct cgrp *p = c->id ? cg_by_id_locked(c->parent) : NULL;
+	unsigned sets[2] = {p ? p->subtree : CTL_ALL, c->subtree};
+	char hp[1300], f[1400];
+	host_cg_path_r(r, c->path, hp, sizeof hp);
+	for (int k = 0; k < 2; k++) {
+		char t[64] = "";
+		for (int i = 0; i < NCTL; i++) if (sets[k] & 1u << i) { if (*t) strcat(t, " "); strcat(t, cg_ctls[i]); }
+		if (*t) strcat(t, "\n");
+		cg_write_inplace(hp, k ? "cgroup.subtree_control" : "cgroup.controllers", t);
+	}
+	if (!c->id) return;  // the root cgroup has no memory.current / pids.current
+	static const struct { unsigned ctl; const char *name; } files[] = {{CTL_MEMORY, "memory.current"}, {CTL_PIDS, "pids.current"}};
+	for (int i = 0; i < 2; i++) {
+		if (sets[0] & files[i].ctl) { cg_write_inplace(hp, files[i].name, ""); continue; }
+		snprintf(f, sizeof f, "%s/%s", hp, files[i].name);
+		unlink(f);
+	}
+}
+
 static void cg_create_files_r(int r, const char *rel, int populated) {
 	char hp[1300], ev[64];
 	host_cg_path_r(r, rel, hp, sizeof hp);
@@ -248,8 +281,9 @@ static void cg_create_files_r(int r, const char *rel, int populated) {
 	snprintf(ev, sizeof ev, "populated %d\nfrozen 0\n", populated ? 1 : 0);
 	cg_write_inplace(hp, "cgroup.events", ev);
 	cg_write_inplace(hp, "cgroup.threads", "");
-	cg_write_inplace(hp, "cgroup.controllers", "");
-	cg_write_inplace(hp, "cgroup.subtree_control", "");
+	struct cgrp *c = cg_by_path_locked(rel);
+	if (c) cg_sync_ctls_locked(r, c);
+	cg_write_inplace(hp, "cpu.stat", "");
 	cg_write_inplace(hp, "cgroup.type", "domain\n");
 	cg_write_inplace(hp, "cgroup.max.depth", "max\n");
 	cg_write_inplace(hp, "cgroup.max.descendants", "max\n");
@@ -270,7 +304,7 @@ static void cg_remove_files_r(int r, const char *rel) {
 	static const char *const files[] = {
 		"cgroup.events", "cgroup.procs", "cgroup.threads", "cgroup.controllers",
 		"cgroup.subtree_control", "cgroup.type", "cgroup.kill", "cgroup.max.depth", "cgroup.max.descendants",
-		"cgroup.stat", "tasks", "notify_on_release", "cgroup.clone_children", "release_agent"
+		"cgroup.stat", "cpu.stat", "memory.current", "pids.current", "tasks", "notify_on_release", "cgroup.clone_children", "release_agent"
 	};
 	char hp[1300], p[1400];
 	host_cg_path_r(r, rel, hp, sizeof hp);
@@ -318,6 +352,33 @@ static void cg_update_events_locked(int id) {
 		if (id == 0) break;
 		id = c->parent;
 	}
+}
+
+// Linux's "no internal processes" rule: a non-root cgroup that hands controllers ctl to its children may not hold
+// processes itself, unless they are all threaded ones and no child is populated.
+// shortcut: threaded cgroups (cgroup.type "threaded") do not exist here, upgrade if a guest writes that type
+static int cg_no_tasks_locked(struct cgrp *c, unsigned ctl) {
+	if (!c->id || !ctl) return 0;
+	if (ctl & CTL_DOMAIN) return 1;
+	for (int i = 0; i < MAX_CGROUPS; i++) if (cgrps[i].used && cgrps[i].parent == c->id && cgrps[i].populated) return 1;
+	return 0;
+}
+
+// cgroup.subtree_control write: controllers to enable / disable for c's children
+static long cg_set_subtree_locked(struct cgrp *c, unsigned en, unsigned dis) {
+	struct cgrp *p = c->id ? cg_by_id_locked(c->parent) : NULL;
+	en &= ~c->subtree;
+	dis &= c->subtree;
+	if (en & ~(p ? p->subtree : CTL_ALL)) return -2;  // ENOENT: not in cgroup.controllers
+	for (int i = 0; i < MAX_CGROUPS; i++)
+		if (cgrps[i].used && cgrps[i].parent == c->id && cgrps[i].subtree & dis) return -16;  // EBUSY: a child passes it on
+	if (en && c->nprocs > 0 && cg_no_tasks_locked(c, c->subtree | en)) return -16;
+	if (!en && !dis) return 0;
+	c->subtree = (c->subtree | en) & ~dis;
+	if (!root_used(0)) return 0;
+	cg_sync_ctls_locked(0, c);
+	for (int i = 0; i < MAX_CGROUPS; i++) if (cgrps[i].used && cgrps[i].parent == c->id) cg_sync_ctls_locked(0, &cgrps[i]);
+	return 0;
 }
 
 static int cg_is_descendant_locked(int id, int anc) {
@@ -616,19 +677,34 @@ long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 	struct cgrp *c = cg_by_path_locked(rel);
 	if (!c) { pthread_mutex_unlock(&ml); return -2; }
 	int cid = c->id;
-	if (op == LX_CG_PROCS) {
-		int fd = lx_proc_tmp();
-		if (fd < 0) { pthread_mutex_unlock(&ml); return fd; }
-		FILE *f = fdopen(dup(fd), "w");
+	if (op == LX_CG_SUBTREE) {
+		long r = cg_set_subtree_locked(c, (unsigned)pid & CTL_ALL, (unsigned)pid >> 8 & CTL_ALL);
 		pthread_mutex_unlock(&ml);
-		if (f) { lx_kproc_write_cg_pids(cid, f); fclose(f); }
+		return r;
+	}
+	int ids[MAX_CGROUPS], nids = 0;
+	if (op == LX_CG_KILL || (op == LX_CG_PROCS && pid)) {
+		for (int i = 0; i < MAX_CGROUPS; i++)
+			if (cgrps[i].used && cg_is_descendant_locked(cgrps[i].id, cid)) ids[nids++] = cgrps[i].id;
+	} else ids[nids++] = cid;
+	if (op == LX_CG_PROCS) {  // pid != 0: with all descendants' processes
+		pthread_mutex_unlock(&ml);
+		int fd = lx_proc_tmp();
+		if (fd < 0) return fd;
+		FILE *f = fdopen(dup(fd), "w");
+		if (f) {
+			for (int i = 0; i < nids; i++) lx_kproc_write_cg_pids(ids[i], f);
+			fclose(f);
+		}
 		lseek(fd, 0, SEEK_SET);
 		*fd_out = fd;
 		return 0;
 	}
 	if (op == LX_CG_ATTACH) {
+		int full = cg_no_tasks_locked(c, c->subtree);
 		pthread_mutex_unlock(&ml);
 		int target = pid ? pid : caller;
+		if (full && lx_kproc_get_cg(target) >= 0) return -16;  // EBUSY
 		int old_id = lx_kproc_set_cg(target, cid);
 		if (old_id < 0) return -3;  // ESRCH
 		if (old_id != cid) {
@@ -644,9 +720,6 @@ long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 		return 0;
 	}
 	if (op == LX_CG_KILL) {
-		int ids[MAX_CGROUPS], nids = 0;
-		for (int i = 0; i < MAX_CGROUPS; i++)
-			if (cgrps[i].used && cg_is_descendant_locked(cgrps[i].id, cid)) ids[nids++] = cgrps[i].id;
 		pthread_mutex_unlock(&ml);
 		lx_kproc_kill_cg_pids(ids, nids, 9 /* SIGKILL */);
 		return 0;
@@ -736,9 +809,13 @@ static int cg_ctl_kind(const char *g) {
 	if (!is_cg_path(g, NULL, &sub) || !*sub) return 0;
 	const char *b = strrchr(sub, '/');
 	b = b ? b + 1 : sub;
-	if (!strcmp(b, "cgroup.procs") || !strcmp(b, "cgroup.threads") || !strcmp(b, "tasks")) return 1;
+	if (!strcmp(b, "cgroup.procs") || !strcmp(b, "tasks")) return 1;
 	if (!strcmp(b, "cgroup.kill")) return 2;
 	if (!strcmp(b, "cgroup.subtree_control")) return 3;
+	if (!strcmp(b, "cgroup.threads")) return 4;
+	if (!strcmp(b, "cpu.stat")) return 5;
+	if (!strcmp(b, "memory.current")) return 6;
+	if (!strcmp(b, "pids.current")) return 7;
 	return 0;
 }
 
@@ -747,7 +824,8 @@ static int cg_ro_file(const char *g) {
 	if (!is_cg_path(g, NULL, &sub) || !*sub) return 0;
 	const char *b = strrchr(sub, '/');
 	b = b ? b + 1 : sub;
-	return !strcmp(b, "cgroup.events") || !strcmp(b, "cgroup.controllers") || !strcmp(b, "cgroup.stat");
+	return !strcmp(b, "cgroup.events") || !strcmp(b, "cgroup.controllers") || !strcmp(b, "cgroup.stat") ||
+	       cg_ctl_kind(g) >= 5;
 }
 
 int lx_cg_is_ctl(const char *g) { return cg_ctl_kind(g) != 0; }
@@ -794,6 +872,47 @@ long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg) {
 	return fd;
 }
 
+// Text of cgroup.threads (kind 4: the cgroup's own thread ids, 0: its subtree's), or cpu.stat, memory.current, pids.current (5..7, over
+// the whole subtree) of guest directory dir, in a temp file. Runs in the reader: the threads of a process are asked
+// from that process, which the kernel server must not wait for.
+// shortcut: cpu.stat has no time of exited processes, so it can go down; upgrade by reporting it to the server at exit
+static long cg_live(int kind, char *dir) {
+	int pfd = -1;
+	long r = lk_cg(LX_CG_PROCS, kind != 4, dir, &pfd);
+	if (r < 0 || pfd < 0) { if (pfd >= 0) close(pfd); return r < 0 ? r : -5; }
+	FILE *in = fdopen(pfd, "r");
+	if (!in) { close(pfd); return -12; }
+	int fd = lx_proc_tmp();
+	FILE *f = fd < 0 ? NULL : fdopen(dup(fd), "w");
+	if (!f) { fclose(in); if (fd >= 0) close(fd); return fd < 0 ? fd : -12; }
+	uint64_t use[3] = {0};  // user ns, system ns, rss
+	int pid, nthr = 0;
+	while (fscanf(in, "%d", &pid) == 1) {
+		if (kind == 5 || kind == 6) lx_proc_usage(pid, use);
+		else nthr += lx_proc_tids(pid, kind == 7 ? NULL : f);
+	}
+	fclose(in);
+	if (kind == 5)
+		fprintf(f, "usage_usec %llu\nuser_usec %llu\nsystem_usec %llu\n", (unsigned long long)(use[0] / 1000 + use[1] / 1000),
+		        (unsigned long long)(use[0] / 1000), (unsigned long long)(use[1] / 1000));
+	else if (kind == 6) fprintf(f, "%llu\n", (unsigned long long)use[2]);
+	else if (kind == 7) fprintf(f, "%d\n", nthr);
+	fclose(f);
+	return fd;
+}
+
+static int cg_has_tid(char *dir, int kind, int tid) {  // tid is in cg_live's list; -errno on failure
+	long fd = cg_live(kind, dir);
+	if (fd < 0) return (int)fd;
+	lseek((int)fd, 0, SEEK_SET);
+	FILE *f = fdopen((int)fd, "r");
+	if (!f) { close((int)fd); return -12; }
+	int t, hit = 0;
+	while (!hit && fscanf(f, "%d", &t) == 1) hit = t == tid;
+	fclose(f);
+	return hit;
+}
+
 long lx_cg_read(int hfd, void *buf, size_t n) {
 	char hp[1200];
 	if (fcntl(hfd, F_GETPATH, hp) < 0) return lx_err(errno);
@@ -801,11 +920,15 @@ long lx_cg_read(int hfd, void *buf, size_t n) {
 	if (!g) return -22;
 	int kind = cg_ctl_kind(g);
 	if (kind == 2) return -13;  // cgroup.kill
-	if (kind == 3) return 0;    // cgroup.subtree_control: empty
+	if (kind == 3) {            // cgroup.subtree_control: the server keeps the file current
+		ssize_t k = read(hfd, buf, n);
+		return k < 0 ? lx_err(errno) : (long)k;
+	}
 	char dir[256];
 	cg_parent_guest(g, dir, sizeof dir);
 	int tfd = -1;
-	long r = lk_cg(LX_CG_PROCS, 0, dir, &tfd);
+	long r = kind >= 4 ? cg_live(kind, dir) : lk_cg(LX_CG_PROCS, 0, dir, &tfd);
+	if (kind >= 4) tfd = (int)r;
 	if (r < 0 || tfd < 0) { if (tfd >= 0) close(tfd); return r < 0 ? r : -5; }
 	off_t cur = lseek(hfd, 0, SEEK_CUR);
 	if (cur < 0) cur = 0;
@@ -816,22 +939,34 @@ long lx_cg_read(int hfd, void *buf, size_t n) {
 	return (long)k;
 }
 
+// A thread can only move within its process's threaded subtree; there is none here, so only its own cgroup accepts it.
+static long cg_thread_write(char *dir, int tid, size_t n) {
+	if (!tid) tid = lx_self()->tid;
+	int r = cg_has_tid(dir, 4, tid);
+	if (r) return r < 0 ? r : (long)n;
+	struct mnt m;
+	if (!is_cg_path(dir, &m, NULL)) return -22;
+	r = cg_has_tid(m.target, 0, tid);
+	return r < 0 ? r : r ? -95 : -3;  // EOPNOTSUPP: it runs in another cgroup; ESRCH
+}
+
 long lx_cg_write(int hfd, const void *buf, size_t n) {
 	char hp[1200];
 	if (fcntl(hfd, F_GETPATH, hp) < 0) return lx_err(errno);
 	const char *g = lx_guest_of_host(hp);
 	if (!g) return -22;
 	int kind = cg_ctl_kind(g);
-	char dir[256], s[64];
+	char dir[256], s[256];
 	cg_parent_guest(g, dir, sizeof dir);
 	size_t l = n < sizeof s - 1 ? n : sizeof s - 1;
 	memcpy(s, buf, l);
 	s[l] = 0;
 	while (l && (s[l - 1] == '\n' || s[l - 1] == ' ' || s[l - 1] == '\t' || s[l - 1] == '\r')) s[--l] = 0;
-	if (kind == 1) {  // cgroup.procs / cgroup.threads
+	if (kind == 1 || kind == 4) {  // cgroup.procs / cgroup.threads
 		char *end;
 		long pid = strtol(s, &end, 10);
 		if (!*s || *end || pid < 0 || pid > INT_MAX) return -22;  // EINVAL
+		if (kind == 4) return cg_thread_write(dir, (int)pid, n);
 		long r = lk_cg(LX_CG_ATTACH, (int)pid, dir, NULL);
 		return r < 0 ? r : (long)n;
 	}
@@ -840,8 +975,18 @@ long lx_cg_write(int hfd, const void *buf, size_t n) {
 		long r = lk_cg(LX_CG_KILL, 0, dir, NULL);
 		return r < 0 ? r : (long)n;
 	}
-	if (kind == 3) {  // cgroup.subtree_control: no controllers advertised
-		return !*s ? (long)n : -2;  // ENOENT
+	if (kind == 3) {  // cgroup.subtree_control: "+cpu -memory ...", a later word wins
+		unsigned en = 0, dis = 0;
+		if (n >= sizeof s) return -22;
+		char *sv = NULL;
+		for (char *w = strtok_r(s, " \n", &sv); w; w = strtok_r(NULL, " \n", &sv)) {
+			int i = 0;
+			while (i < NCTL && strcmp(w + 1, cg_ctls[i])) i++;
+			if (i == NCTL || (*w != '+' && *w != '-')) return -22;
+			if (*w == '+') en |= 1u << i, dis &= ~(1u << i); else dis |= 1u << i, en &= ~(1u << i);
+		}
+		long r = lk_cg(LX_CG_SUBTREE, (int)(en | dis << 8), dir, NULL);
+		return r < 0 ? r : (long)n;
 	}
 	return -22;
 }

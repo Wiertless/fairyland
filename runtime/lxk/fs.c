@@ -256,13 +256,24 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		RET(read(H(0), (void *)A(1), A(2)));
 	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
 		RET(write(H(0), (const void *)A(1), A(2)));
-	case 65: if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
+	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
+			const struct iovec *iv = (const struct iovec *)A(1);
+			long tot = 0;
+			for (int i = 0; i < (int)A(2); i++) {
+				long k = lx_cg_read(H(0), iv[i].iov_base, iv[i].iov_len);
+				if (k < 0) return tot ? tot : k;
+				tot += k;
+				if ((size_t)k < iv[i].iov_len) break;
+			}
+			return tot;
+		}
+		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {
 			const struct iovec *iv = (const struct iovec *)A(1);
 			int cnt = (int)A(2);
 			long tot = 0;
-			char tmp[64];
+			char tmp[256];
 			for (int i = 0; i < cnt && (size_t)tot < sizeof tmp - 1; i++) {
 				size_t take = iv[i].iov_len;
 				if (take > sizeof tmp - 1 - (size_t)tot) take = sizeof tmp - 1 - (size_t)tot;

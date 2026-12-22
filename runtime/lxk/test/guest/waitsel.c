@@ -1,5 +1,6 @@
 // wait4/waitid selection (values per wait4(2)/waitid(2); valid on Linux too): pid 0 / -pgid / pid, setpgid children,
-// waitid P_PID (id <= 0 is EINVAL) / P_PGID / P_ALL, WNOHANG, WNOWAIT, WEXITED|WSTOPPED|WCONTINUED.
+// waitid P_PID (id <= 0 is EINVAL) / P_PGID / P_ALL, WNOHANG, WNOWAIT, WEXITED|WSTOPPED|WCONTINUED,
+// WSTOPPED or WCONTINUED without WEXITED, invalid options.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -49,10 +50,21 @@ int main(void) {
 	si.si_pid = 77;
 	CHECK(waitid(P_PID, d, &si, WEXITED | WSTOPPED | WCONTINUED | WNOHANG) == 0 && si.si_pid == 0);
 
+	// WSTOPPED / WCONTINUED alone are valid; no event kind, or an unknown option, is not
+	si.si_pid = 77;
+	CHECK(waitid(P_ALL, 0, &si, WSTOPPED | WNOHANG) == 0 && si.si_pid == 0);
+	CHECK(waitid(P_PID, d, &si, WCONTINUED | WNOHANG) == 0 && si.si_pid == 0);
+	CHECK(waitid(P_ALL, 0, &si, WNOHANG) == -1 && errno == EINVAL);
+	CHECK(waitid(P_ALL, 0, &si, WEXITED | 0x100) == -1 && errno == EINVAL);
+	CHECK(waitid(P_PGID, (id_t)-1, &si, WEXITED | WNOHANG) == -1 && errno == EINVAL);
+	CHECK(waitpid(-1, &ws, WNOHANG | WUNTRACED | WCONTINUED) == 0);
+	CHECK(waitpid(-1, &ws, WNOHANG | WEXITED) == -1 && errno == EINVAL);  // WEXITED is waitid's only
+
 	// d exits: -pb finds it (not pb itself, not a); WNOWAIT leaves it waitable
 	CHECK(write(gd[1], "g", 1) == 1);
 	CHECK(waitid(P_PID, d, &si, WEXITED | WNOWAIT) == 0 && si.si_pid == d && si.si_code == CLD_EXITED && si.si_status == 3);
 	CHECK(waitid(P_PGID, pb, &si, WEXITED | WSTOPPED | WCONTINUED | WNOWAIT) == 0 && si.si_pid == d);
+	CHECK(waitid(P_PID, d, &si, WSTOPPED) == -1 && errno == ECHILD);  // a zombie will never stop
 	CHECK(waitpid(-pb, &ws, 0) == d && WIFEXITED(ws) && WEXITSTATUS(ws) == 3);
 	CHECK(waitpid(d, &ws, WNOHANG) == -1 && errno == ECHILD);  // reaped
 	CHECK(waitpid(-pb, &ws, WNOHANG) == 0);  // pb still runs

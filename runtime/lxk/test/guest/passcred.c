@@ -9,6 +9,20 @@
 
 #define CHECK(c) do { if (!(c)) { printf("passcred: FAIL %s (line %d, errno %d)\n", #c, __LINE__, errno); return 1; } } while (0)
 
+// recvmsg into len bytes with ctl bytes of control room; *u: the SCM_CREDENTIALS, pid -1 if there is none
+static ssize_t rx(int s, size_t len, size_t ctl, struct msghdr *m, struct ucred *u) {
+	static char b[8], cb[CMSG_SPACE(sizeof(struct ucred))];
+	static struct iovec iov;
+	iov = (struct iovec){b, len};
+	*m = (struct msghdr){.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl ? cb : NULL, .msg_controllen = ctl};
+	*u = (struct ucred){-1, -1, -1};
+	ssize_t r = recvmsg(s, m, 0);
+	struct cmsghdr *c = CMSG_FIRSTHDR(m);
+	if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len == CMSG_LEN(sizeof *u))
+		memcpy(u, CMSG_DATA(c), sizeof *u);
+	return r;
+}
+
 static int getpc(int s) { int v = -1; socklen_t l = sizeof v; return getsockopt(s, SOL_SOCKET, SO_PASSCRED, &v, &l) ? -1 : v; }
 
 int main(void) {
@@ -21,15 +35,29 @@ int main(void) {
 		CHECK(getpc(sv[0]) == 1);
 		close(sv[0]); close(sv[1]);
 	}
-	// EOF on a SO_PASSCRED socket is a plain 0 return (Linux attaches an empty-peer cred cmsg here, lxk none: not compared)
+	// stream: data carries the sender's credentials (also for a zero-length read), end of file all-zero ones
+	struct msghdr m;
+	struct ucred u;
+	const size_t room = CMSG_SPACE(sizeof u);
 	CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
 	CHECK(!setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+	CHECK(send(sv[1], "ab", 2, 0) == 2);
+	CHECK(rx(sv[0], 0, room, &m, &u) == 0 && u.pid == getpid() && u.uid == getuid());
+	CHECK(rx(sv[0], 1, room, &m, &u) == 1 && u.pid == getpid() && u.uid == getuid() && !(m.msg_flags & MSG_CTRUNC));
+	CHECK(rx(sv[0], 1, 0, &m, &u) == 1 && (m.msg_flags & MSG_CTRUNC));  // no control buffer
+	CHECK(send(sv[1], "ab", 2, 0) == 2);
+	CHECK(rx(sv[0], 1, 20, &m, &u) == 1 && (m.msg_flags & MSG_CTRUNC));  // room for the pid only
+	CHECK(m.msg_controllen == 20 && ((struct cmsghdr *)m.msg_control)->cmsg_len == 20);
+	CHECK(rx(sv[0], 1, 8, &m, &u) == 1 && (m.msg_flags & MSG_CTRUNC) && m.msg_controllen == 0);
 	close(sv[1]);
-	char b, cb[CMSG_SPACE(sizeof(struct ucred))] = {0};
-	struct iovec iov = {&b, 1};
-	struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb};
-	CHECK(recvmsg(sv[0], &m, 0) == 0);
+	CHECK(rx(sv[0], 1, room, &m, &u) == 0 && u.pid == 0 && u.uid == 0 && u.gid == 0 && m.msg_controllen == room);
 	close(sv[0]);
+	// datagram: an empty message carries the sender's credentials
+	CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, sv));
+	CHECK(!setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+	CHECK(send(sv[1], "", 0, 0) == 0);
+	CHECK(rx(sv[0], 1, room, &m, &u) == 0 && u.pid == getpid() && u.uid == getuid());
+	close(sv[0]); close(sv[1]);
 
 	// SCM_RIGHTS: three fds of one pipe's read end, received with room for one, then for none, then for all
 	int pp[2];
