@@ -40,12 +40,14 @@ split -l $size -a 3 "$w/list" "$w/todo/b"
 cut -d' ' -f1 "$w/list" > "$out/names"
 echo "ltp: $(wc -l < "$w/list" | tr -d ' ') tests, $jobs at a time"
 
-# watched NOW-FILE LOG CMD...: ends CMD and its process group once NOW-FILE has not changed for $idle seconds
+# watched NOW-FILE LOG CMD...: ends CMD and its process group once NOW-FILE has not changed for $idle seconds (counted,
+# not told by the clock: some test may set that)
 watched() {
   now=$1; log=$2; shift 2
-  perl -MPOSIX=:sys_wait_h -e '$f = shift; $idle = shift; $t = time; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
-    while (waitpid($p, WNOHANG) == 0) { select(undef, undef, undef, 0.2); $m = (stat $f)[9]; $t = $m if defined $m && $m > $t;
-      if (time - $t > $idle) { kill "KILL", -$p; waitpid($p, 0); exit 124 } } exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' \
+  perl -MPOSIX=:sys_wait_h -e '$f = shift; $idle = 5 * shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    for ($n = 0; waitpid($p, WNOHANG) == 0; $n++) { select(undef, undef, undef, 0.2);
+      if (open F, $f) { $t = <F>; close F; if ($t ne $was) { $was = $t; $n = 0 } }
+      if ($n > $idle) { kill "KILL", -$p; waitpid($p, 0); exit 124 } } exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' \
     "$now" $idle "$@" </dev/null >>"$log" 2>&1
 }
 

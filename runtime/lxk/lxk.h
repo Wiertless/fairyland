@@ -661,7 +661,7 @@ int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
 #define LK_INFO_MAX 16384
 struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
-	int32_t pid, ppid, pgid, sid, starting, state;  // state: 'Z', 'T', 0 running or sleeping
+	int32_t pid, ppid, pgid, sid, starting, state;  // state: 'Z', 'T', 'R', 'S', 0 not known
 	uint64_t start_ns, utime_ns, stime_ns, rss;  // start: CLOCK_MONOTONIC; utime..rss: 0 if the host would not say
 	char comm[16];
 	uint32_t len[4];

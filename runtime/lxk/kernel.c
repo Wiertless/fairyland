@@ -789,6 +789,7 @@ static void host_stats(int hpid, struct lk_pinfo *o) {
 	o->utime_ns = ti.total_user * tb.numer / tb.denom;  // Mach ticks on Apple silicon (1:1 ns on Intel)
 	o->stime_ns = ti.total_system * tb.numer / tb.denom;
 	o->rss = ti.resident_size;
+	if (!o->state) o->state = ti.numrunning > 0 ? 'R' : 'S';
 }
 
 // Records of process pid (0: every process) into a temp file; full: with the strings. Returns the count.
@@ -803,7 +804,7 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 		struct kproc *p = i < 0 ? &init_proc : &procs[i];
 		if (pid && p->pid != pid) continue;
 		struct lk_pinfo o = {.pid = p->pid, .ppid = p->ppid, .pgid = p->pgid, .sid = p->sid, .starting = p->conn == -2,
-		                     .state = p->zombie ? 'Z' : p->stopped ? 'T' : 0, .start_ns = p->start_ns};
+		                     .state = p->zombie ? 'Z' : p->stopped ? 'T' : p->conn == -2 ? 'R' : 0, .start_ns = p->start_ns};
 		memcpy(o.comm, p->comm, sizeof o.comm);
 		o.ngroups = p->ngroups;
 		memcpy(o.u, p->u, sizeof o.u);
