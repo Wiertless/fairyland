@@ -14,9 +14,11 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -143,8 +145,24 @@ static void norm_guest(const char *in, char *out, size_t cap) {
 	while (n > 1 && out[n - 1] == '/') out[--n] = 0;
 }
 
+// <cache>/.mntgen, mapped by every process and counted up at each publish: whether the table changed is read from
+// memory, not asked of the host at every stat. NULL: it could not be mapped (then the file's mtime is looked at)
+static _Atomic uint64_t *mnt_gen;
+static void mnt_gen_map(void) {
+	static _Atomic int tried;
+	if (mnt_gen || !lxk_cfg || !lxk_cfg->cache || atomic_exchange(&tried, 1)) return;
+	char p[1200];
+	snprintf(p, sizeof p, "%s/.mntgen", lxk_cfg->cache);
+	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	void *m = ftruncate(fd, 8) ? MAP_FAILED : mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (m != MAP_FAILED) mnt_gen = m;
+}
+
 static void mnt_publish_locked(void) {
 	if (!lxk_cfg || !lxk_cfg->cache) return;
+	mnt_gen_map();
 	char p[1200], tmp[1220];
 	snprintf(p, sizeof p, "%s/.mounts", lxk_cfg->cache);
 	snprintf(tmp, sizeof tmp, "%s.tmp.%d", p, getpid());
@@ -156,6 +174,7 @@ static void mnt_publish_locked(void) {
 	}
 	close(fd);
 	rename(tmp, p);
+	if (mnt_gen) atomic_fetch_add(mnt_gen, 1);  // after the rename: whoever sees the count finds the new table
 }
 
 static int find_parent_mnt_locked(const char *target) {
@@ -730,11 +749,16 @@ long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 
 // ---- client mount cache ----
 static void cli_refresh_locked(void) {
+	static uint64_t seen;
+	mnt_gen_map();
+	uint64_t g = mnt_gen ? atomic_load(mnt_gen) : 0;  // before the table is read: a change after that is seen next time
+	if (mnt_gen && cli_n && g == seen) return;
 	if (lk_is_server()) {
 		pthread_mutex_lock(&ml);
 		memcpy(cli_mnts, srv_mnts, sizeof cli_mnts);
 		cli_n = MAX_MOUNTS;
 		pthread_mutex_unlock(&ml);
+		seen = g;
 		return;
 	}
 	if (lxk_cfg && lxk_cfg->cache) {
@@ -742,7 +766,7 @@ static void cli_refresh_locked(void) {
 		struct stat st;
 		snprintf(p, sizeof p, "%s/.mounts", lxk_cfg->cache);
 		if (!stat(p, &st)) {
-			if (cli_n && st.st_mtimespec.tv_sec == cli_mt.tv_sec && st.st_mtimespec.tv_nsec == cli_mt.tv_nsec) return;
+			if (!mnt_gen && cli_n && st.st_mtimespec.tv_sec == cli_mt.tv_sec && st.st_mtimespec.tv_nsec == cli_mt.tv_nsec) return;
 			int fd = open(p, O_RDONLY | O_CLOEXEC);
 			if (fd >= 0) {
 				ssize_t k = read(fd, cli_mnts, sizeof cli_mnts);
@@ -750,6 +774,7 @@ static void cli_refresh_locked(void) {
 				if (k > 0) {
 					cli_n = (int)((size_t)k / sizeof cli_mnts[0]);
 					cli_mt = st.st_mtimespec;
+					seen = g;
 					return;
 				}
 			}
@@ -767,7 +792,7 @@ static void cli_refresh_locked(void) {
 	}
 }
 
-void lx_mnt_client_refresh(void) {
+void lx_mnt_client_refresh(void) {  // after this process's mount or umount: the count has moved
 	pthread_mutex_lock(&cl_ml);
 	cli_mt.tv_sec = cli_mt.tv_nsec = 0;
 	cli_refresh_locked();
