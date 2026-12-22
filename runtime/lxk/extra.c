@@ -1,5 +1,5 @@
 // Syscalls beyond the core set: memfd, close_range, copy_file_range/sendfile, statx, statfs, fallocate, flock,
-// pselect6, preadv/pwritev, rusage/times, scheduler/priority/capability/id stubs, xattr (unsupported).
+// pselect6, preadv/pwritev, rusage/times, scheduler/priority/capability/id stubs.
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -152,7 +152,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 127: if (A(1)) memset((void *)A(1), 0, 16); return 0;  // sched_rr_get_interval
 	case 92: return 0;    // personality: PER_LINUX
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
-		return -95;  // xattr calls: ENOTSUP, as on a filesystem without xattrs
+		return lx_sys_xattr(nr, r);
 	// privileged or unsupported-by-design calls: EPERM (settimeofday, adjtimex, ptrace, clock_settime, clock_adjtime,
 	// syslog, reboot, swapon/off, vhangup, acct, module/kexec loading)
 	case 170: case 171: case 117: case 112: case 266: case 116: case 142: case 224: case 225:

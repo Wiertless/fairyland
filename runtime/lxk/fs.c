@@ -197,6 +197,7 @@ int lx_fs_set_cwd(const char *g) {
 }
 
 int lx_path(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 1, host, cap); }
+int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 0, host, cap); }
 
 const char *lx_guest_of_host(const char *hp) {
 	if (strncmp(hp, root, rootlen)) return NULL;

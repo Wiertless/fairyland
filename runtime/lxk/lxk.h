@@ -121,6 +121,8 @@ void lx_stat_out(const struct stat *st, void *linux_stat);  // -> struct stat (a
 
 // fs.c: guest paths -> host paths (root prefix). Returns 0 or -ENAMETOOLONG.
 int lx_path(long dirfd, const char *guest, char *host, size_t cap);
+int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap);  // a symlink at the end stays
+long lx_sys_xattr(long nr, struct lx_regs *r);  // xattr.c
 long sys_fs(long nr, struct lx_regs *r, int *handled);
 
 // mem.c / load.c
