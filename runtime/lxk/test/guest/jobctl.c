@@ -97,7 +97,7 @@ static void handle_chld(int flags) {
 static pid_t job(void) {  // fork into an own process group (both sides, as shells do)
 	pid_t p = fork();
 	CHECK(p >= 0);
-	if (!p) { setpgid(0, 0); return 0; }
+	if (!p) { alarm(30); setpgid(0, 0); return 0; }  // a failed test leaves no job behind
 	setpgid(p, p);
 	return p;
 }

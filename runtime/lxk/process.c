@@ -140,6 +140,7 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 	struct lx_thread *t = lx_self();
 	for (;;) {
 		unsigned gen = atomic_load(&chld_gen);
+		int sig = lx_signal_deliverable(t);  // before asking: a child or ECHILD goes first
 		struct lk_wstat w;
 		long r = lk_wait(pid, options, lx_signal_nocldwait(), &w);
 		if (r > 0) {
@@ -148,12 +149,9 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 			lx_rusage_put(rusage, w.cpu, NULL);
 		}
 		if (r || (options & 1)) return r;  // or WNOHANG
-		// sleep until a child event; the second is only a backstop
-		for (int i = 0; i < 50 && atomic_load(&chld_gen) == gen; i++) {
-			if (lx_signal_deliverable(t)) {
-				if (atomic_load(&chld_gen) != gen) break;  // it was this child's SIGCHLD: report the child
-				return -4;  // EINTR
-			}
+		if (sig) return -4;  // EINTR: pending before the server said there is nothing to report
+		// sleep until a child event or a signal; the second is only a backstop
+		for (int i = 0; i < 50 && atomic_load(&chld_gen) == gen && !lx_signal_deliverable(t); i++) {
 			struct timespec ts;
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_nsec += 20 * 1000000;
