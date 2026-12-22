@@ -25,12 +25,57 @@ static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : g
 // unix socket names) keep the prefix; only getcwd strips it
 static char gjail_[1024];
 static char *jailp(void) { struct lx_vview *v = lx_vview(); return v ? v->jail : gjail_; }
+// XNU can refuse a path with any symlink in it (AT_SYMLINK_NOFOLLOW_ANY): one call then tells resolve that it has no
+// links to splice in, instead of a readlink per component. Tried once per host process; 0 if the host ignores the flag
+// (resolve would let the host follow guest symlinks against its own root). [VERIFY] iOS honours it
+static int nofollow_any = -1;
+static void nofollow_probe(void) {
+	char c[PATH_MAX], l[PATH_MAX + 32];
+	struct stat st;
+	nofollow_any = 0;
+	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
+	snprintf(l, sizeof l, "%s/.nofollow", c);
+	if (symlink(".", l) && errno != EEXIST) return;
+	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
+	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
+}
+
+// Is guest path `work` (absolute, lexical "." and "//" allowed) free of symlinks to follow? host: root + work then.
+// A component that is missing or no directory ends the lookup: nothing after it can be a link. ".." is left to the
+// walk, which resolves what is before it first.
+static int plain_path(const char *work, int follow, char *host, size_t cap) {
+	if (nofollow_any <= 0) return 0;
+	size_t n = rootlen;
+	if (rootlen >= cap) return 0;
+	memcpy(host, root, rootlen);
+	for (const char *p = work; *p;) {
+		while (*p == '/') p++;
+		size_t k = strcspn(p, "/");
+		if (!k) break;
+		if (k == 2 && p[0] == '.' && p[1] == '.') return 0;
+		if (k != 1 || p[0] != '.') {
+			if (k >= 256 || n + 1 + k >= cap || n - rootlen + 1 + k >= 1024) return 0;  // the walk reports it
+			host[n++] = '/';
+			memcpy(host + n, p, k);
+			n += k;
+		}
+		p += k;
+	}
+	if (n == rootlen) { if (n + 1 >= cap) return 0; host[n++] = '/'; }
+	host[n] = 0;
+	struct stat st;
+	if (!fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) return !follow || !S_ISLNK(st.st_mode);
+	return errno == ENOENT || errno == ENOTDIR;
+}
+
 static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
+	if (nofollow_any < 0) nofollow_probe();
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;
@@ -85,6 +130,12 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 	const char *walked = work + strlen(g[0] == '/' ? jail : base);  // the jail and cwd before this are not walked again
 	int checked = !lx_privileged();
 	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
+	int plain = plain_path(work, follow, host, cap);
+	if (plain && !checked) {
+		const char *g = host + rootlen;
+		if (host_dev(g)) memmove(host, g, strlen(g) + 1);  // an unclean path
+		return 0;
+	}
 	int links = 0;
 	const char *p = work;
 	while (*p) {
@@ -106,7 +157,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		size_t ol = strlen(out);
 		if (ol + 1 + n >= sizeof out) return -36;
 		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
-		if (last && !follow) break;
+		if ((last && !follow) || plain) continue;  // plain: only the search permissions were left to check
 		char hp[1200], tgt[1024];
 		snprintf(hp, sizeof hp, "%s%s", root, out);
 		ssize_t k = readlink(hp, tgt, sizeof tgt - 1);

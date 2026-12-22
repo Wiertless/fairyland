@@ -118,6 +118,7 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^locks ok$'       /opt/lxtest/locks
+t '^pathcache ok$'   /opt/lxtest/pathcache
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
 t '^mmsg ok$'        /opt/lxtest/mmsg
