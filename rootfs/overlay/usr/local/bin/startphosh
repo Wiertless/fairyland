@@ -13,7 +13,7 @@ if [ "$1" = --session ]; then
   exec /usr/libexec/phosh
 fi
 mkdir -p /tmp/xdg && chmod 700 /tmp/xdg
-export GLYCIN_DISABLE_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput \
+export GLYCIN_DISABLE_SANDBOX=1 MOZ_FAKE_NO_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput \
   WLR_RENDERER=${WLR_RENDERER:-gles2} WLR_NO_HARDWARE_CURSORS=1 HOME=/root GDK_BACKEND=wayland \
   XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh NO_AT_BRIDGE=1 GTK_A11Y=none
 dbus-uuidgen --ensure=/etc/machine-id
