@@ -1,15 +1,17 @@
-// System V shared memory and semaphores. Both live in the kernel server (the root process), which every guest
-// process reaches: a segment is an unlinked file whose fd an shmat gets; attach counts and SEM_UNDO adjustments are
-// per guest pid, dropped when the server forgets the process. A blocked semop never blocks the server: the caller
-// sends a socket, the server writes to it when the set changes, and the caller tries again.
-// shortcut: no message queues (msgget: ENOSYS), no *_INFO / *_STAT_ANY commands (ipcs), at most 32 operations in one
-// semop (E2BIG; Linux 500), SHM_RDONLY is not enforced against a later mprotect.
+// System V shared memory, semaphores and message queues. All live in the kernel server (the root process), which
+// every guest process reaches: a segment is an unlinked file whose fd an shmat gets; attach counts and SEM_UNDO
+// adjustments are per guest pid, dropped when the server forgets the process. A blocked semop, msgsnd or msgrcv never
+// blocks the server: the caller sends a socket, the server writes to it when the object changes, and the caller tries
+// again. Message texts travel in a file. For ipcs, the index of the *_STAT commands is the id.
+// shortcut: at most 32 operations in one semop (E2BIG; Linux 500), SHM_RDONLY is not enforced against a later
+// mprotect, no MSG_COPY (ENOSYS, as a kernel without checkpoint/restore).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -25,6 +27,21 @@
 #define IPC_RMID_ 0
 #define IPC_SET_ 1
 #define IPC_STAT_ 2
+#define IPC_INFO_ 3
+enum { MSG_STAT_ = 11, MSG_INFO_, MSG_STAT_ANY_ };
+enum { SHM_LOCK_ = 11, SHM_UNLOCK_, SHM_STAT_, SHM_INFO_, SHM_STAT_ANY_ };
+enum { SEM_STAT_ = 18, SEM_INFO_, SEM_STAT_ANY_ };
+#define MSG_NOERROR_ 010000
+#define MSG_EXCEPT_ 020000
+#define MSG_COPY_ 040000
+#define MSGMAX 8192
+#define MSGMNB 16384
+#define MSGMNI 32000
+#define SHMMAX (1ull << 34)
+#define SHMMNI 4096
+#define SEMMNI 32000
+#define SEMOPM 500
+#define MSG_WAIT_ (-1000)  // server -> caller: nothing yet (no errno has this value)
 enum { GETPID_ = 11, GETVAL_, GETALL_, GETNCNT_, GETZCNT_, SETVAL_, SETALL_ };
 #define SHM_RDONLY_ 010000
 #define SHM_RND_ 020000
@@ -33,7 +50,8 @@ enum { GETPID_ = 11, GETVAL_, GETALL_, GETNCNT_, GETZCNT_, SETVAL_, SETALL_ };
 #define SEMMSL 1024
 #define NSOPS 32
 
-enum { OP_SHMGET, OP_SHMFD, OP_SHMCOUNT, OP_SHMFORK, OP_SHMCTL, OP_SEMGET, OP_SEMOP, OP_SEMCANCEL, OP_SEMCTL };
+enum { OP_SHMGET, OP_SHMFD, OP_SHMCOUNT, OP_SHMFORK, OP_SHMCTL, OP_SEMGET, OP_SEMOP, OP_SEMCANCEL, OP_SEMCTL,
+       OP_MSGGET, OP_MSGSND, OP_MSGRCV, OP_MSGWAIT, OP_MSGCTL, OP_PROC };
 
 struct sop { uint16_t num; int16_t op, flg; };  // struct sembuf
 _Static_assert(NSOPS * sizeof(struct sop) <= sizeof ((struct lx_ipc *)0)->d, "ops");
@@ -42,7 +60,14 @@ _Static_assert(NSOPS * sizeof(struct sop) <= sizeof ((struct lx_ipc *)0)->d, "op
 struct l_perm { int32_t key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq, pad; uint32_t pad2; uint64_t unused[2]; };
 struct l_shmid { struct l_perm perm; uint64_t segsz; int64_t atime, dtime, ctime; int32_t cpid, lpid; uint64_t nattch, unused[2]; };
 struct l_semid { struct l_perm perm; int64_t otime, ctime; uint64_t nsems, unused[2]; };
+struct l_msqid { struct l_perm perm; int64_t stime, rtime, ctime; uint64_t cbytes, qnum, qbytes; int32_t lspid, lrpid; uint64_t unused[2]; };
+struct l_shminfo { uint64_t shmmax, shmmin, shmmni, shmseg, shmall, unused[4]; };
+struct l_shm_info { int32_t used_ids, pad; uint64_t tot, rss, swp, attempts, successes; };
+struct l_seminfo { int32_t map, mni, mns, mnu, msl, opm, ume, usz, vmx, aem; };
+struct l_msginfo { int32_t pool, map, max, mnb, mni, ssz, tql; uint16_t seg, pad; };
 _Static_assert(sizeof(struct l_perm) == 48 && sizeof(struct l_shmid) == 112 && sizeof(struct l_semid) == 88, "abi");
+_Static_assert(sizeof(struct l_msqid) == 120 && sizeof(struct l_shminfo) == 72 && sizeof(struct l_shm_info) == 48 &&
+               sizeof(struct l_seminfo) == 40 && sizeof(struct l_msginfo) == 32, "abi");
 
 // ---- server ----
 struct ipcobj { int id, removed; struct l_perm perm; int64_t ctime; };
@@ -50,7 +75,11 @@ struct shmseg { struct ipcobj i; int fd; uint64_t size; int32_t cpid, lpid; int6
 struct semset { struct ipcobj i; int nsems; int64_t otime; struct { int val, pid; } *s; struct semset *next; };
 struct att { int pid, id, n; struct att *next; };
 struct undo { int pid, id; struct undo *next; short adj[]; };
-struct waiter { int pid, tid, id, num, zero, fd; struct waiter *next; };
+struct waiter { int pid, tid, id, num, zero, fd; struct waiter *next; };  // num -1: of a message queue
+struct msgm { struct msgm *next; int64_t type; uint32_t len; char text[]; };
+struct msgq { struct ipcobj i; struct msgm *first; uint64_t cbytes, qnum, qbytes; int32_t lspid, lrpid; int64_t stime, rtime;
+              struct msgq *next; };
+static struct msgq *msgs;
 static struct shmseg *shms;
 static struct semset *sems;
 static struct att *atts;
@@ -71,6 +100,8 @@ static int owner(const struct l_perm *p, const struct lx_ipc *q) { return !q->ui
 
 static struct shmseg *shm_id(int id) { struct shmseg *s = shms; while (s && s->i.id != id) s = s->next; return s; }
 static struct semset *sem_id(int id) { struct semset *s = sems; while (s && s->i.id != id) s = s->next; return s; }
+
+static struct msgq *msg_id(int id) { struct msgq *s = msgs; while (s && s->i.id != id) s = s->next; return s; }
 
 static void ipc_init(struct ipcobj *i, int key, int flags, const struct lx_ipc *q) {
 	i->id = next_id++;
@@ -221,10 +252,29 @@ static long semop_(int pid, struct lx_ipc *q, int fd) {
 	return 0;
 }
 
+static struct l_semid sem_stat(const struct semset *s) {
+	return (struct l_semid){.perm = s->i.perm, .otime = s->otime, .ctime = s->i.ctime, .nsems = (uint64_t)s->nsems};
+}
+
 static long semctl_(int pid, struct lx_ipc *q, int fd) {  // a: semnum, b: cmd, c: value
-	struct semset *s = sem_id(q->id);
 	int num = (int)q->a, cmd = (int)q->b;
+	if (cmd == IPC_INFO_ || cmd == SEM_INFO_) {
+		struct l_seminfo d = {.map = SEMMNI, .mni = SEMMNI, .mns = SEMMNI * SEMMSL, .mnu = SEMMNI * SEMMSL, .msl = SEMMSL,
+		                      .opm = SEMOPM, .ume = SEMOPM, .usz = 20, .vmx = SEMVMX, .aem = SEMVMX};
+		int max = 0, used = 0, total = 0;
+		for (struct semset *s = sems; s; s = s->next) { max = s->i.id > max ? s->i.id : max; used++; total += s->nsems; }
+		if (cmd == SEM_INFO_) d.usz = used, d.aem = total;
+		memcpy(q->d, &d, sizeof d);
+		return max;
+	}
+	struct semset *s = sem_id(q->id);
 	if (!s) return -22;
+	if (cmd == SEM_STAT_ || cmd == SEM_STAT_ANY_) {
+		if (cmd == SEM_STAT_ && !allowed(&s->i.perm, q, 4)) return -13;
+		struct l_semid d = sem_stat(s);
+		memcpy(q->d, &d, sizeof d);
+		return s->i.id;
+	}
 	if (cmd == IPC_RMID_ || cmd == IPC_SET_) {
 		if (!owner(&s->i.perm, q)) return -1;
 		if (cmd == IPC_SET_) {
@@ -243,7 +293,7 @@ static long semctl_(int pid, struct lx_ipc *q, int fd) {  // a: semnum, b: cmd, 
 	}
 	if (!allowed(&s->i.perm, q, cmd == SETVAL_ || cmd == SETALL_ ? 2 : 4)) return -13;
 	if (cmd == IPC_STAT_) {
-		struct l_semid d = {.perm = s->i.perm, .otime = s->otime, .ctime = s->i.ctime, .nsems = (uint64_t)s->nsems};
+		struct l_semid d = sem_stat(s);
 		memcpy(q->d, &d, sizeof d);
 		return 0;
 	}
@@ -282,6 +332,143 @@ static long semctl_(int pid, struct lx_ipc *q, int fd) {  // a: semnum, b: cmd, 
 	return -22;
 }
 
+static struct l_shmid shm_stat(const struct shmseg *s) {
+	struct l_shmid d = {.perm = s->i.perm, .segsz = s->size, .atime = s->atime, .dtime = s->dtime, .ctime = s->i.ctime,
+	                    .cpid = s->cpid, .lpid = s->lpid, .nattch = (uint64_t)nattch(s->i.id)};
+	if (s->i.removed) d.perm.mode |= 01000;  // SHM_DEST
+	return d;
+}
+
+static struct l_msqid msg_stat(const struct msgq *m) {
+	return (struct l_msqid){.perm = m->i.perm, .stime = m->stime, .rtime = m->rtime, .ctime = m->i.ctime,
+	                        .cbytes = m->cbytes, .qnum = m->qnum, .qbytes = m->qbytes, .lspid = m->lspid, .lrpid = m->lrpid};
+}
+
+static long msgsnd_(int caller, struct lx_ipc *q, int fd) {  // a: size, b: type, c: flags
+	struct msgq *m = msg_id(q->id);
+	uint64_t n = (uint64_t)q->a;
+	if (!m || n > MSGMAX) return -22;
+	if (!allowed(&m->i.perm, q, 2)) return -13;
+	if (m->cbytes + n > m->qbytes || m->qnum + 1 > m->qbytes) return q->c & IPC_NOWAIT_ ? -11 : MSG_WAIT_;
+	struct msgm *x = malloc(sizeof *x + n);
+	if (!x || pread(fd, x->text, n, 0) != (ssize_t)n) { free(x); return -12; }
+	*x = (struct msgm){.type = q->b, .len = (uint32_t)n};
+	struct msgm **at = &m->first;
+	while (*at) at = &(*at)->next;
+	*at = x;
+	m->cbytes += n;
+	m->qnum++;
+	m->lspid = caller;
+	m->stime = now_s();
+	wake(q->id);
+	return 0;
+}
+
+// a: room, b: msgtyp (out: the message's type), c: flags; the text goes to fd. -> its length
+static long msgrcv_(int caller, struct lx_ipc *q, int fd) {
+	struct msgq *m = msg_id(q->id);
+	if (!m) return -22;
+	if (!allowed(&m->i.perm, q, 4)) return -13;
+	int64_t typ = q->b;
+	struct msgm **pick = NULL;
+	for (struct msgm **p = &m->first; *p; p = &(*p)->next) {
+		int64_t t = (*p)->type;
+		if (typ < 0) {  // the first of the lowest type up to -typ
+			if ((uint64_t)t <= -(uint64_t)typ && (!pick || t < (*pick)->type)) pick = p;
+		} else if (!typ || (q->c & MSG_EXCEPT_ ? t != typ : t == typ)) {
+			pick = p;
+			break;
+		}
+	}
+	if (!pick) return q->c & IPC_NOWAIT_ ? -42 : MSG_WAIT_;  // ENOMSG
+	struct msgm *x = *pick;
+	uint64_t room = (uint64_t)q->a, n = x->len < room ? x->len : room;
+	if (x->len > room && !(q->c & MSG_NOERROR_)) return -7;  // E2BIG
+	if (pwrite(fd, x->text, n, 0) != (ssize_t)n) return -12;
+	q->b = x->type;
+	*pick = x->next;
+	m->cbytes -= x->len;
+	m->qnum--;
+	m->lrpid = caller;
+	m->rtime = now_s();
+	free(x);
+	wake(q->id);
+	return (long)n;
+}
+
+static long msgctl_(struct lx_ipc *q) {  // a: cmd
+	int cmd = (int)q->a;
+	if (cmd == IPC_INFO_ || cmd == MSG_INFO_) {
+		struct l_msginfo d = {.pool = MSGMNI * MSGMNB / 1024, .map = MSGMNB, .max = MSGMAX, .mnb = MSGMNB, .mni = MSGMNI,
+		                      .ssz = 16, .tql = MSGMNB, .seg = 0xffff};
+		int max = 0, used = 0, hdrs = 0, bytes = 0;
+		for (struct msgq *m = msgs; m; m = m->next) {
+			max = m->i.id > max ? m->i.id : max;
+			used++; hdrs += (int)m->qnum; bytes += (int)m->cbytes;
+		}
+		if (cmd == MSG_INFO_) d.pool = used, d.map = hdrs, d.tql = bytes;
+		memcpy(q->d, &d, sizeof d);
+		return max;
+	}
+	struct msgq *m = msg_id(q->id);
+	if (!m) return -22;
+	if (cmd == IPC_STAT_ || cmd == MSG_STAT_ || cmd == MSG_STAT_ANY_) {
+		if (cmd != MSG_STAT_ANY_ && !allowed(&m->i.perm, q, 4)) return -13;
+		struct l_msqid d = msg_stat(m);
+		memcpy(q->d, &d, sizeof d);
+		return cmd == IPC_STAT_ ? 0 : m->i.id;
+	}
+	if (cmd != IPC_SET_ && cmd != IPC_RMID_) return -22;
+	if (!owner(&m->i.perm, q)) return -1;
+	if (cmd == IPC_SET_) {
+		const struct l_msqid *d = (const void *)q->d;
+		if (d->qbytes > MSGMNB && q->uid) return -1;  // only root raises it
+		m->i.perm.uid = d->perm.uid; m->i.perm.gid = d->perm.gid;
+		m->i.perm.mode = d->perm.mode & 0777;
+		m->qbytes = d->qbytes;
+		m->i.ctime = now_s();
+		wake(q->id);
+		return 0;
+	}
+	for (struct msgq **p = &msgs; *p; p = &(*p)->next) if (*p == m) { *p = m->next; break; }
+	while (m->first) { struct msgm *x = m->first; m->first = x->next; free(x); }
+	free(m);
+	wake(q->id);  // they find it gone: EIDRM
+	return 0;
+}
+
+// /proc/sysvipc/{shm,sem,msg}, written to fd
+static long proc_text(int which, int fd) {
+	int d = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	FILE *f = d < 0 ? NULL : fdopen(d, "w");
+	if (!f) { if (d >= 0) close(d); return -12; }
+#define PERM(p) (p).uid, (p).gid, (p).cuid, (p).cgid
+	if (which == 0) {
+		fputs("       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime"
+		      "      ctime                   rss                  swap\n", f);
+		for (struct shmseg *s = shms; s; s = s->next) {
+			struct l_shmid x = shm_stat(s);
+			fprintf(f, "%10d %10d  %4o %21llu %5d %5d  %5llu %5u %5u %5u %5u %10lld %10lld %10lld %21llu %21llu\n", x.perm.key,
+			        s->i.id, x.perm.mode, (unsigned long long)x.segsz, x.cpid, x.lpid, (unsigned long long)x.nattch, PERM(x.perm),
+			        (long long)x.atime, (long long)x.dtime, (long long)x.ctime, 0ull, 0ull);
+		}
+	} else if (which == 1) {
+		fputs("       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n", f);
+		for (struct semset *s = sems; s; s = s->next)
+			fprintf(f, "%10d %10d  %4o %10d %5u %5u %5u %5u %10lld %10lld\n", s->i.perm.key, s->i.id, s->i.perm.mode, s->nsems,
+			        PERM(s->i.perm), (long long)s->otime, (long long)s->i.ctime);
+	} else {
+		fputs("       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime"
+		      "      ctime\n", f);
+		for (struct msgq *m = msgs; m; m = m->next)
+			fprintf(f, "%10d %10d  %4o  %10llu %10llu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n", m->i.perm.key, m->i.id,
+			        m->i.perm.mode, (unsigned long long)m->cbytes, (unsigned long long)m->qnum, m->lspid, m->lrpid,
+			        PERM(m->i.perm), (long long)m->stime, (long long)m->rtime, (long long)m->i.ctime);
+	}
+#undef PERM
+	return fclose(f) ? -28 : 0;
+}
+
 static long serve_(int caller, struct lx_ipc *q, int fd_in, int *fd_out) {
 	switch (q->op) {
 	case OP_SHMGET: {  // a: key, b: size, c: flags
@@ -293,7 +480,7 @@ static long serve_(int caller, struct lx_ipc *q, int fd_in, int *fd_out) {
 				return size > s->size ? -22 : found(&s->i, flags, q);
 			}
 		if (key && !(flags & IPC_CREAT_)) return -2;
-		if (!size || size > 1ull << 34) return -22;
+		if (!size || size > SHMMAX) return -22;
 		int fd = lx_proc_tmp();
 		if (fd < 0) return fd;
 		struct shmseg *s = calloc(1, sizeof *s);
@@ -316,17 +503,32 @@ static long serve_(int caller, struct lx_ipc *q, int fd_in, int *fd_out) {
 		for (struct att *a = atts; a; a = a->next) if (a->pid == caller) set_count((int)q->a, a->id, a->n);
 		return 0;
 	case OP_SHMCTL: {  // a: cmd
+		if (q->a == IPC_INFO_ || q->a == SHM_INFO_) {
+			int max = 0, used = 0;
+			uint64_t pages = 0;
+			for (struct shmseg *s = shms; s; s = s->next) {
+				max = s->i.id > max ? s->i.id : max;
+				used++;
+				pages += (s->size + PG - 1) / PG;
+			}
+			if (q->a == IPC_INFO_) {
+				struct l_shminfo d = {.shmmax = SHMMAX, .shmmin = 1, .shmmni = SHMMNI, .shmseg = SHMMNI, .shmall = SHMMAX / PG};
+				memcpy(q->d, &d, sizeof d);
+			} else {
+				struct l_shm_info d = {.used_ids = used, .tot = pages, .rss = pages};
+				memcpy(q->d, &d, sizeof d);
+			}
+			return max;
+		}
 		struct shmseg *s = shm_id(q->id);
 		if (!s) return -22;
-		if (q->a == IPC_STAT_) {
-			if (!allowed(&s->i.perm, q, 4)) return -13;
-			struct l_shmid d = {.perm = s->i.perm, .segsz = s->size, .atime = s->atime, .dtime = s->dtime, .ctime = s->i.ctime,
-			                    .cpid = s->cpid, .lpid = s->lpid, .nattch = (uint64_t)nattch(q->id)};
-			if (s->i.removed) d.perm.mode |= 01000;  // SHM_DEST
+		if (q->a == IPC_STAT_ || q->a == SHM_STAT_ || q->a == SHM_STAT_ANY_) {
+			if (q->a != SHM_STAT_ANY_ && !allowed(&s->i.perm, q, 4)) return -13;
+			struct l_shmid d = shm_stat(s);
 			memcpy(q->d, &d, sizeof d);
-			return 0;
+			return q->a == IPC_STAT_ ? 0 : s->i.id;
 		}
-		if (q->a == 11 || q->a == 12) return 0;  // SHM_LOCK, SHM_UNLOCK
+		if (q->a == SHM_LOCK_ || q->a == SHM_UNLOCK_) return 0;
 		if (q->a != IPC_SET_ && q->a != IPC_RMID_) return -22;
 		if (!owner(&s->i.perm, q)) return -1;
 		if (q->a == IPC_SET_) {
@@ -362,6 +564,36 @@ static long serve_(int caller, struct lx_ipc *q, int fd_in, int *fd_out) {
 	case OP_SEMOP: return semop_(caller, q, fd_in);
 	case OP_SEMCANCEL: cancel(caller, (int)q->a); return 0;
 	case OP_SEMCTL: return semctl_(caller, q, fd_in);
+	case OP_MSGGET: {  // a: key, c: flags
+		int key = (int)q->a, flags = (int)q->c, n = 0;
+		if (key)
+			for (struct msgq *m = msgs; m; m = m->next)
+				if (m->i.perm.key == key) return found(&m->i, flags, q);
+		if (key && !(flags & IPC_CREAT_)) return -2;
+		for (struct msgq *m = msgs; m; m = m->next) n++;
+		if (n >= MSGMNI) return -28;
+		struct msgq *m = calloc(1, sizeof *m);
+		if (!m) return -12;
+		ipc_init(&m->i, key, flags, q);
+		m->qbytes = MSGMNB;
+		m->next = msgs;
+		msgs = m;
+		return m->i.id;
+	}
+	case OP_MSGSND: return msgsnd_(caller, q, fd_in);
+	case OP_MSGRCV: return msgrcv_(caller, q, fd_in);
+	case OP_MSGWAIT: {  // a: tid; tell fd_in when the queue changes
+		cancel(caller, (int)q->a);
+		if (!msg_id(q->id)) return -22;
+		struct waiter *w = malloc(sizeof *w);
+		int d = w ? fcntl(fd_in, F_DUPFD_CLOEXEC, 3) : -1;
+		if (d < 0) { free(w); return -12; }
+		*w = (struct waiter){caller, (int)q->a, q->id, -1, 0, d, waiters};
+		waiters = w;
+		return 0;
+	}
+	case OP_MSGCTL: return msgctl_(q);
+	case OP_PROC: return proc_text((int)q->a, fd_in);
 	}
 	return -38;
 }
@@ -409,6 +641,105 @@ static long shmat_(int id, uint64_t addr, int flags) {
 	return r;
 }
 
+// The socket a blocked caller waits on
+static long wait_socket(int sv[2]) {
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
+	int one = 1;
+	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+	return 0;
+}
+
+// msgsnd, msgrcv: sends req (with the text's file) until it need not wait. Registers for a change first and then tries
+// once more, so none is missed.
+static long msg_call(struct lx_ipc *req, int fd) {
+	struct lx_thread *t = lx_self();
+	int sv[2] = {-1, -1}, armed = 0, waited = 0;
+	long r;
+	for (;;) {
+		struct lx_ipc q = *req;
+		r = ask(&q, fd, NULL);
+		if (r != MSG_WAIT_) {
+			if (r == -22 && waited) r = -43;  // EIDRM
+			else *req = q;
+			break;
+		}
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(t)) { r = -4; break; }
+		if (!armed) {
+			if (sv[0] < 0 && (r = wait_socket(sv))) break;
+			struct lx_ipc w = {.op = OP_MSGWAIT, .id = req->id, .a = t->tid};
+			if ((r = ask(&w, sv[1], NULL))) { if (r == -22) r = -43; break; }
+			armed = waited = 1;
+			continue;
+		}
+		struct pollfd p = {.fd = sv[0], .events = POLLIN};  // in slices, as semop
+		char c;
+		if (poll(&p, 1, 50) > 0 && recv(sv[0], &c, 1, MSG_DONTWAIT) == 1) armed = 0;
+	}
+	if (armed) {
+		struct lx_ipc q = {.op = OP_SEMCANCEL, .a = t->tid};
+		ask(&q, -1, NULL);
+	}
+	if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
+	return r;
+}
+
+static long msgsnd_call(int id, const void *msg, uint64_t n, int flags) {
+	if (id < 0 || n > MSGMAX) return -22;
+	if (!msg) return -14;
+	int64_t type = *(const int64_t *)msg;
+	if (type < 1) return -22;
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	struct lx_ipc q = {.op = OP_MSGSND, .id = id, .a = (int64_t)n, .b = type, .c = flags};
+	long r = pwrite(fd, (const char *)msg + 8, n, 0) == (ssize_t)n ? msg_call(&q, fd) : -14;
+	close(fd);
+	return r;
+}
+
+static long msgrcv_call(int id, void *msg, uint64_t room, int64_t type, int flags) {
+	if (id < 0 || (int64_t)room < 0) return -22;
+	if (flags & MSG_COPY_) return -38;
+	if (!msg) return -14;
+	int fd = lx_proc_tmp();
+	if (fd < 0) return fd;
+	struct lx_ipc q = {.op = OP_MSGRCV, .id = id, .a = (int64_t)room, .b = type, .c = flags};
+	long r = msg_call(&q, fd);
+	if (r >= 0) {
+		*(int64_t *)msg = q.b;
+		if (pread(fd, (char *)msg + 8, (size_t)r, 0) != r) r = -14;
+	}
+	close(fd);
+	return r;
+}
+
+static long msgctl_call(int id, int cmd, void *buf) {
+	cmd &= ~0x100;  // IPC_64
+	struct lx_ipc q = {.op = OP_MSGCTL, .id = id, .a = cmd};
+	if (cmd == IPC_SET_) memcpy(q.d, buf, sizeof(struct l_msqid));
+	long r = ask(&q, -1, NULL);
+	if (r >= 0 && (cmd == IPC_STAT_ || cmd == MSG_STAT_ || cmd == MSG_STAT_ANY_)) memcpy(buf, q.d, sizeof(struct l_msqid));
+	if (r >= 0 && (cmd == IPC_INFO_ || cmd == MSG_INFO_)) memcpy(buf, q.d, sizeof(struct l_msginfo));
+	return r;
+}
+
+int lx_sysv_proc(const char *name, FILE *f) {
+	static const char *const t[] = {"shm", "sem", "msg"};
+	int k = 0;
+	while (k < 3 && strcmp(name, t[k])) k++;
+	if (k == 3) return 0;
+	int fd = lx_proc_tmp();
+	if (fd < 0) return 1;  // an empty file
+	struct lx_ipc q = {.op = OP_PROC, .a = k};
+	char b[4096];
+	ssize_t n;
+	if (!ask(&q, fd, NULL))
+		for (off_t at = 0; (n = pread(fd, b, sizeof b, at)) > 0; at += n) fwrite(b, 1, (size_t)n, f);
+	close(fd);
+	return 1;
+}
+
 static long semop_call(int id, const struct sop *ops, size_t n, const struct timespec *timeout) {
 	if (!n || id < 0) return -22;
 	if (n > NSOPS) return -7;  // E2BIG
@@ -427,13 +758,7 @@ static long semop_call(int id, const struct sop *ops, size_t n, const struct tim
 	for (;;) {
 		struct lx_ipc q = {.op = OP_SEMOP, .id = id, .a = t->tid, .b = (int64_t)n};
 		memcpy(q.d, ops, n * sizeof *ops);
-		if (sv[0] < 0) {
-			if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
-			int one = 1;
-			setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-			fcntl(sv[0], F_SETFD, FD_CLOEXEC);
-			fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-		}
+		if (sv[0] < 0 && (r = wait_socket(sv))) return r;
 		r = ask(&q, sv[1], NULL);
 		if (r == -22 && waited) r = -43;  // EIDRM
 		if (r != 1) break;
@@ -464,6 +789,11 @@ static long semop_call(int id, const struct sop *ops, size_t n, const struct tim
 static long semctl_call(int id, int num, int cmd, uint64_t arg) {
 	cmd &= ~0x100;  // IPC_64
 	struct lx_ipc q = {.op = OP_SEMCTL, .id = id, .a = num, .b = cmd, .c = (int32_t)arg};
+	if (cmd == IPC_INFO_ || cmd == SEM_INFO_ || cmd == SEM_STAT_ || cmd == SEM_STAT_ANY_) {
+		long r = ask(&q, -1, NULL);
+		if (r >= 0) memcpy((void *)arg, q.d, cmd == IPC_INFO_ || cmd == SEM_INFO_ ? sizeof(struct l_seminfo) : sizeof(struct l_semid));
+		return r;
+	}
 	if (cmd == IPC_SET_) memcpy(q.d, (const void *)arg, sizeof(struct l_semid));
 	if (cmd != GETALL_ && cmd != SETALL_) {
 		long r = ask(&q, -1, NULL);
@@ -489,6 +819,13 @@ long sys_sysv(long nr, struct lx_regs *r, int *handled) {
 	uint64_t *a = r->x;
 	*handled = 1;
 	switch (nr) {
+	case 186: {  // msgget(key, flags)
+		struct lx_ipc q = {.op = OP_MSGGET, .a = (int32_t)a[0], .c = (int32_t)a[1]};
+		return ask(&q, -1, NULL);
+	}
+	case 187: return msgctl_call((int)a[0], (int)a[1], (void *)a[2]);
+	case 188: return msgrcv_call((int)a[0], (void *)a[1], a[2], (int64_t)a[3], (int)a[4]);  // msgrcv(id, msg, size, type, flags)
+	case 189: return msgsnd_call((int)a[0], (const void *)a[1], a[2], (int)a[3]);
 	case 190: {  // semget(key, nsems, flags)
 		struct lx_ipc q = {.op = OP_SEMGET, .a = (int32_t)a[0], .b = (int32_t)a[1], .c = (int32_t)a[2]};
 		return ask(&q, -1, NULL);
@@ -505,7 +842,9 @@ long sys_sysv(long nr, struct lx_regs *r, int *handled) {
 		struct lx_ipc q = {.op = OP_SHMCTL, .id = (int)a[0], .a = cmd};
 		if (cmd == IPC_SET_) memcpy(q.d, (const void *)a[2], sizeof(struct l_shmid));
 		long v = ask(&q, -1, NULL);
-		if (!v && cmd == IPC_STAT_) memcpy((void *)a[2], q.d, sizeof(struct l_shmid));
+		if (v >= 0 && (cmd == IPC_STAT_ || cmd == SHM_STAT_ || cmd == SHM_STAT_ANY_)) memcpy((void *)a[2], q.d, sizeof(struct l_shmid));
+		if (v >= 0 && cmd == IPC_INFO_) memcpy((void *)a[2], q.d, sizeof(struct l_shminfo));
+		if (v >= 0 && cmd == SHM_INFO_) memcpy((void *)a[2], q.d, sizeof(struct l_shm_info));
 		return v;
 	}
 	case 196: return shmat_((int)a[0], a[1], (int)a[2]);

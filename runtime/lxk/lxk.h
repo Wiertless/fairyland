@@ -165,8 +165,9 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
 int lx_vm_has_shm(void);
 long lx_vm_shmdt(uint64_t addr);
-// sysv.c: System V shared memory and semaphores, held by the kernel server
+// sysv.c: System V shared memory, semaphores and message queues, held by the kernel server
 long sys_sysv(long nr, struct lx_regs *r, int *handled);
+int lx_sysv_proc(const char *name, FILE *f);  // /proc/sysvipc/<name>: 0 if there is none
 void lx_sysv_count(int id, int n);  // this process now has n attachments of segment id
 void lx_sysv_fork(int child);       // a fork child starts with this process's attachments
 void lx_sysv_exit(int pid);         // server: process gone (detach, SEM_UNDO)

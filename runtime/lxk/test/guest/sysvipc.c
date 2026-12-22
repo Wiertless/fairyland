@@ -1,4 +1,4 @@
-// System V shared memory and semaphores across processes: keys and IPC_PRIVATE, IPC_STAT (attach counts through
+// System V shared memory, semaphores and message queues across processes: keys and IPC_PRIVATE, IPC_STAT (attach counts through
 // fork, munmap, exit), IPC_RMID, atomic semop, blocking with wakeup / timeout / signal / removal, SEM_UNDO on exit and
 // on SIGKILL. Every wait has a timeout. Prints "sysvipc ok".
 #define _GNU_SOURCE
@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
@@ -21,10 +22,11 @@
 
 union semun { int val; struct semid_ds *buf; unsigned short *array; };
 
-static int shmid = -1, semid = -1;
+static int shmid = -1, semid = -1, msqid = -1;
 static void cleanup(void) {
 	if (shmid >= 0) shmctl(shmid, IPC_RMID, NULL);
 	if (semid >= 0) semctl(semid, 0, IPC_RMID);
+	if (msqid >= 0) msgctl(msqid, IPC_RMID, NULL);
 }
 
 static void reap(pid_t p) {
@@ -243,11 +245,224 @@ static void sem_tests(void) {
 	semid = -1;
 }
 
+struct msg { long type; char text[8192]; };
+static struct msg m;
+
+static void send_msg(long type, const char *text) {
+	m.type = type;
+	strcpy(m.text, text);
+	CHECK(!msgsnd(msqid, &m, strlen(text), IPC_NOWAIT));
+}
+static void want(long type, int flags, long got, const char *text) {
+	memset(&m, 0, sizeof m);
+	CHECK(msgrcv(msqid, &m, sizeof m.text, type, flags | IPC_NOWAIT) == (ssize_t)strlen(text));
+	CHECK(m.type == got && !memcmp(m.text, text, strlen(text)));
+}
+static unsigned long qnum(void) {
+	struct msqid_ds ds;
+	CHECK(!msgctl(msqid, IPC_STAT, &ds));
+	return ds.msg_qnum;
+}
+// a child blocked in msgrcv or msgsnd: a moment to get there
+static void blocked(pid_t c) {
+	int st;
+	usleep(150000);
+	CHECK(waitpid(c, &st, WNOHANG) == 0);
+}
+
+static void msg_tests(void) {
+	msqid = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+	CHECK(msqid >= 0);
+	struct msqid_ds ds;
+	CHECK(!msgctl(msqid, IPC_STAT, &ds));
+	CHECK(!ds.msg_qnum && ds.msg_qbytes == 16384 && !ds.msg_stime && ds.msg_ctime && (ds.msg_perm.mode & 0777) == 0600);
+	FAILS(msgrcv(msqid, &m, sizeof m.text, 0, IPC_NOWAIT), ENOMSG);
+	m.type = 0;
+	FAILS(msgsnd(msqid, &m, 1, 0), EINVAL);
+	m.type = 1;
+	FAILS(msgsnd(msqid, &m, 8193, 0), EINVAL);
+	FAILS(msgrcv(msqid, &m, (size_t)-1, 0, 0), EINVAL);
+	FAILS(msgsnd(-1, &m, 1, 0), EINVAL);
+
+	// selection by type
+	send_msg(3, "three");
+	send_msg(1, "one");
+	send_msg(2, "two");
+	send_msg(1, "uno");
+	send_msg(5, "five");
+	CHECK(!msgctl(msqid, IPC_STAT, &ds) && ds.msg_qnum == 5 && ds.msg_lspid == getpid() && ds.msg_stime);
+	want(2, 0, 2, "two");
+	want(3, MSG_EXCEPT, 1, "one");
+	want(-4, 0, 1, "uno");     // the lowest type up to 4
+	want(-4, 0, 3, "three");
+	FAILS(msgrcv(msqid, &m, sizeof m.text, -4, IPC_NOWAIT), ENOMSG);
+	FAILS(msgrcv(msqid, &m, 3, 0, IPC_NOWAIT), E2BIG);  // stays queued
+	CHECK(qnum() == 1);
+	memset(&m, 0, sizeof m);
+	CHECK(msgrcv(msqid, &m, 3, 0, MSG_NOERROR | IPC_NOWAIT) == 3 && m.type == 5 && !strcmp(m.text, "fiv"));
+	CHECK(qnum() == 0 && !msgctl(msqid, IPC_STAT, &ds) && ds.msg_lrpid == getpid() && ds.msg_rtime);
+	m.type = 9;
+	CHECK(!msgsnd(msqid, &m, 0, 0) && msgrcv(msqid, &m, 0, 9, 0) == 0);  // empty text
+
+	// a receiver blocks until its type arrives
+	fflush(stdout);
+	pid_t c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		alarm(10);
+		CHECK(msgrcv(msqid, &m, sizeof m.text, 7, 0) == 5 && !memcmp(m.text, "seven", 5));
+		_exit(0);
+	}
+	blocked(c);
+	send_msg(8, "eight");
+	blocked(c);
+	send_msg(7, "seven");
+	reap(c);
+	want(0, 0, 8, "eight");
+
+	// a sender blocks while the queue is full
+	m.type = 1;
+	memset(m.text, 'x', sizeof m.text);
+	CHECK(!msgsnd(msqid, &m, 8192, 0) && !msgsnd(msqid, &m, 8192, 0));
+	FAILS(msgsnd(msqid, &m, 1, IPC_NOWAIT), EAGAIN);
+	c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		alarm(10);
+		m.type = 2;
+		CHECK(!msgsnd(msqid, &m, 100, 0));
+		_exit(0);
+	}
+	blocked(c);
+	CHECK(msgrcv(msqid, &m, sizeof m.text, 1, 0) == 8192 && m.text[8191] == 'x');
+	reap(c);
+	CHECK(msgrcv(msqid, &m, sizeof m.text, 2, IPC_NOWAIT) == 100 && msgrcv(msqid, &m, sizeof m.text, 1, IPC_NOWAIT) == 8192);
+
+	// a signal interrupts, even with SA_RESTART; a stop without a handler does not
+	struct sigaction sa = {.sa_handler = on_usr1, .sa_flags = SA_RESTART};
+	sigaction(SIGUSR1, &sa, NULL);
+	c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		alarm(10);
+		FAILS(msgrcv(msqid, &m, sizeof m.text, 0, 0), EINTR);
+		_exit(0);
+	}
+	blocked(c);
+	CHECK(!kill(c, SIGUSR1));
+	reap(c);
+	c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		alarm(10);
+		CHECK(msgrcv(msqid, &m, sizeof m.text, 0, 0) == 4);
+		_exit(0);
+	}
+	blocked(c);
+	CHECK(!kill(c, SIGSTOP));
+	usleep(100000);
+	CHECK(!kill(c, SIGCONT));
+	blocked(c);
+	send_msg(1, "cont");
+	reap(c);
+
+	// limits: anyone may lower the queue's size, only root raise it
+	ds.msg_qbytes = 10;
+	CHECK(!msgctl(msqid, IPC_SET, &ds));
+	FAILS(msgsnd(msqid, &m, 11, IPC_NOWAIT), EAGAIN);
+	ds.msg_qbytes = 16385;
+	if (geteuid()) FAILS(msgctl(msqid, IPC_SET, &ds), EPERM);
+	ds.msg_qbytes = 16384;
+	CHECK(!msgctl(msqid, IPC_SET, &ds));
+
+	// removal wakes the blocked
+	c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		alarm(10);
+		FAILS(msgrcv(msqid, &m, sizeof m.text, 0, 0), EIDRM);
+		_exit(0);
+	}
+	blocked(c);
+	CHECK(!msgctl(msqid, IPC_RMID, NULL));
+	reap(c);
+	FAILS(msgctl(msqid, IPC_STAT, &ds), EINVAL);
+	msqid = -1;
+
+	key_t key = 0x66770000 | (getpid() & 0xffff);
+	FAILS(msgget(key, 0600), ENOENT);
+	msqid = msgget(key, IPC_CREAT | IPC_EXCL | 0600);
+	CHECK(msqid >= 0);
+	FAILS(msgget(key, IPC_CREAT | IPC_EXCL | 0600), EEXIST);
+	CHECK(msgget(key, 0) == msqid);
+	CHECK(!msgctl(msqid, IPC_RMID, NULL));
+	msqid = -1;
+}
+
+// /proc/sysvipc/<name> has a line whose second column is id
+static int listed(const char *name, int id) {
+	char path[64], line[512];
+	snprintf(path, sizeof path, "/proc/sysvipc/%s", name);
+	FILE *f = fopen(path, "r");
+	CHECK(f && fgets(line, sizeof line, f) && strstr(line, "perms"));
+	int found = 0, key, i;
+	while (fgets(line, sizeof line, f)) found |= sscanf(line, "%d %d", &key, &i) == 2 && i == id;
+	fclose(f);
+	return found;
+}
+
+// ipcs: the *_INFO commands give the highest index, *_STAT on an index gives the id there
+static void info_tests(void) {
+	shmid = shmget(IPC_PRIVATE, U, IPC_CREAT | 0600);
+	semid = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+	msqid = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+	CHECK(shmid >= 0 && semid >= 0 && msqid >= 0);
+	send_msg(1, "abc");
+	struct shm_info si;
+	struct shminfo sl;
+	struct shmid_ds shm;
+	int max = shmctl(0, SHM_INFO, (struct shmid_ds *)&si), found = 0;
+	CHECK(max >= 0 && si.used_ids >= 1 && si.shm_tot >= 1);
+	CHECK(shmctl(0, IPC_INFO, (struct shmid_ds *)&sl) >= 0 && sl.shmmax >= U && sl.shmmin == 1);
+	for (int i = 0; i <= max; i++)
+		if (shmctl(i, SHM_STAT, &shm) == shmid) found = shm.shm_segsz == U;
+	CHECK(found);
+
+	struct seminfo se;
+	struct semid_ds sem;
+	union semun a = {.buf = (void *)&se};
+	max = semctl(0, 0, SEM_INFO, a);
+	CHECK(max >= 0 && se.semusz >= 1 && se.semaem >= 2 && se.semvmx == 32767);
+	CHECK(semctl(0, 0, IPC_INFO, a) >= 0 && se.semopm >= 32 && se.semmsl >= 250);
+	a.buf = &sem;
+	found = 0;
+	for (int i = 0; i <= max; i++)
+		if (semctl(i, 0, SEM_STAT, a) == semid) found = sem.sem_nsems == 2;
+	CHECK(found);
+
+	struct msginfo mi;
+	struct msqid_ds q;
+	max = msgctl(0, MSG_INFO, (struct msqid_ds *)&mi);
+	CHECK(max >= 0 && mi.msgpool >= 1 && mi.msgmap >= 1 && mi.msgtql >= 3);  // queues, messages, bytes
+	CHECK(msgctl(0, IPC_INFO, (struct msqid_ds *)&mi) >= 0 && mi.msgmax == 8192 && mi.msgmnb == 16384);
+	found = 0;
+	for (int i = 0; i <= max; i++)
+		if (msgctl(i, MSG_STAT, &q) == msqid) found = q.msg_qnum == 1;
+	CHECK(found);
+
+	CHECK(listed("shm", shmid) && listed("sem", semid) && listed("msg", msqid));
+	CHECK(!shmctl(shmid, IPC_RMID, NULL) && !semctl(semid, 0, IPC_RMID) && !msgctl(msqid, IPC_RMID, NULL));
+	CHECK(!listed("shm", shmid) && !listed("sem", semid) && !listed("msg", msqid));
+	shmid = semid = msqid = -1;
+}
+
 int main(void) {
-	alarm(30);
+	alarm(60);
 	atexit(cleanup);
 	shm_tests();
 	sem_tests();
+	msg_tests();
+	info_tests();
 	puts("sysvipc ok");
 	return 0;
 }

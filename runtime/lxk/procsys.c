@@ -22,6 +22,13 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"sys/kernel/pid_max", "4194304\n"},
 	{"sys/kernel/threads-max", "65536\n"},
 	{"sys/kernel/ngroups_max", "65536\n"},
+	{"sys/kernel/msgmax", "8192\n"},  // System V limits: sysv.c
+	{"sys/kernel/msgmnb", "16384\n"},
+	{"sys/kernel/msgmni", "32000\n"},
+	{"sys/kernel/sem", "1024\t32768000\t500\t32000\n"},
+	{"sys/kernel/shmmax", "17179869184\n"},
+	{"sys/kernel/shmmni", "4096\n"},
+	{"sys/kernel/shmall", "1048576\n"},
 	{"sys/kernel/random/entropy_avail", "256\n"},
 	{"sys/kernel/random/poolsize", "256\n"},
 	{"sys/fs/file-max", "1048576\n"},
