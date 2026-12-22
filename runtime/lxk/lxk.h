@@ -424,7 +424,17 @@ void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio; };  // aio: events.c, 0 = never asked for
+#define LX_NAIOSAVE 16
+struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
+// events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
+long lx_aio_fcntl(int g, int cmd, uint64_t arg);  // F_SETOWN, GETOWN, SETSIG, GETSIG, SETOWN_EX, GETOWN_EX
+long lx_aio_set(int g, int on);                   // O_ASYNC / FIOASYNC
+int lx_aio_on(int g);
+void lx_aio_full(int g);                // a write to it found no room: tell its owner when there is
+void lx_aio_closing(struct lx_file *f);  // fd.c: an fd of the process's table goes away
+int lx_aio_save(struct lx_aiosave *out, int max);
+void lx_aio_restore(const struct lx_aiosave *in, int n);
 // tty: 0 a plain fd; 1..63 a tty (id + 1: 0 console, 1.. ptys); -(id + 1) a pty master; LX_DEV_DRM /dev/dri/card0
 #define LX_DEV_DRM 64
 // A vfork child runs on its parent's thread (process.c) but has its own fd table, signal actions and cwd. They

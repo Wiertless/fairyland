@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -834,6 +835,189 @@ long lx_inotify_read(int host, void *buf, size_t n) {
 		k = recv(host, e, sizeof e, MSG_PEEK | MSG_DONTWAIT);
 	}
 	return (long)got;
+}
+
+// ---- O_ASYNC (SIGIO) ----
+// The owner, signal and flag belong to the open file: an entry here that dups of the fd point to. The process that
+// set them watches its fd with a kqueue on one thread and sends the signals; nothing exists until one asks.
+// shortcut: the watching process's copy only: once it has closed the file (or exited), others that share it get no
+// signals, unless they are the owner (fork and exec images of the owner watch for themselves).
+enum { OWN_TID, OWN_PID, OWN_PGRP };
+#define NAIO 32
+static struct aio { int on, type, pid, sig, skip; } aios[NAIO];  // skip: bytes there when watching began, -1: none
+static int akq = -1;
+static pthread_mutex_t aiolock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct aio *aio_of(int g) { int i = g >= 0 && g < LX_MAXFD ? lx_files[g].aio : 0; return i ? &aios[i - 1] : NULL; }
+
+static struct aio *aio_new(int g) {
+	struct aio *a = aio_of(g);
+	if (a) return a;
+	for (int i = 0; i < NAIO; i++) {
+		int used = 0;
+		for (int f = 0; f < LX_MAXFD && !used; f++) used = lx_files[f].host >= 0 && lx_files[f].aio == i + 1;
+		if (used) continue;
+		aios[i] = (struct aio){.skip = -1, .type = OWN_PID};
+		lx_files[g].aio = i + 1;
+		return &aios[i];
+	}
+	return NULL;  // shortcut: 32 such files per process
+}
+
+static void aio_send(struct aio a, int fd, int code, int band) {
+	int sig = a.sig ? a.sig : 29;  // SIGIO; only with F_SETSIG does the siginfo name the fd
+	struct lk_sinfo si = {.code = a.sig ? code : 0x80, .a = a.sig ? (uint32_t)band : 0, .b = a.sig ? (uint32_t)fd : 0};
+	struct lx_thread *t = a.type == OWN_TID ? lx_find_thread(a.pid) : NULL;
+	if (t) lx_signal_send(t, sig, &si);
+	else if (a.type != OWN_PGRP && a.pid == lx_pid) lx_signal_send(NULL, sig, &si);
+	else lk_sigqueue(a.type == OWN_PGRP ? -a.pid : a.pid, sig, &si);
+}
+
+static void *aio_main(void *arg) {
+	(void)arg;
+	for (;;) {
+		struct kevent ev;
+		if (kevent(akq, NULL, 0, &ev, 1, NULL) < 1) continue;
+		int i = (int)(intptr_t)ev.udata, fd = -1;
+		for (int f = 0; f < LX_MAXFD && fd < 0; f++)
+			if (lx_files[f].host == (int)ev.ident && lx_files[f].aio == i + 1) fd = f;
+		if (fd < 0) continue;
+		pthread_mutex_lock(&aiolock);
+		struct aio a = aios[i];
+		if (ev.filter == EVFILT_READ) aios[i].skip = -1;
+		pthread_mutex_unlock(&aiolock);
+		if (!a.on || !a.pid) continue;
+		if (ev.filter == EVFILT_WRITE) aio_send(a, fd, 2 /* POLL_OUT */, 0x304);
+		else if (ev.flags & EV_EOF) aio_send(a, fd, 6 /* POLL_HUP */, 0x18);
+		else if (a.skip < 0 || ev.data > a.skip) aio_send(a, fd, 1 /* POLL_IN */, 0x41);
+	}
+	return NULL;
+}
+
+// Watches guest fd g for input, if its entry wants signals.
+static void aio_arm(int g) {
+	struct aio *a = aio_of(g);
+	int h = lx_fd_host(g);
+	if (!a || h < 0 || !a->on || !a->pid) return;
+	pthread_mutex_lock(&aiolock);
+	if (akq < 0 && (akq = kqueue()) >= 0) {
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&th, &at, aio_main, NULL)) close(akq), akq = -1;
+		pthread_attr_destroy(&at);
+	}
+	int n = 0;
+	a->skip = ioctl(h, FIONREAD, &n) || !n ? -1 : n;  // what is there already is no news
+	struct kevent ev;
+	EV_SET(&ev, h, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(intptr_t)(a - aios));
+	kevent(akq, &ev, 1, NULL, 0, NULL);
+	pthread_mutex_unlock(&aiolock);
+}
+
+static void aio_disarm(int g) {
+	int i = lx_files[g].aio;
+	for (int f = 0; akq >= 0 && i && f < LX_MAXFD; f++) {
+		if (lx_files[f].host < 0 || lx_files[f].aio != i) continue;
+		struct kevent ev;
+		EV_SET(&ev, lx_files[f].host, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+		kevent(akq, &ev, 1, NULL, 0, NULL);
+		EV_SET(&ev, lx_files[f].host, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+		kevent(akq, &ev, 1, NULL, 0, NULL);
+	}
+}
+
+void lx_aio_full(int g) {
+	struct aio *a = aio_of(g);
+	if (!a || akq < 0 || !a->on || !a->pid) return;
+	struct kevent ev;
+	EV_SET(&ev, lx_fd_host(g), EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, (void *)(intptr_t)(a - aios));
+	kevent(akq, &ev, 1, NULL, 0, NULL);
+}
+
+void lx_aio_closing(struct lx_file *f) {  // its knotes go with the fd; watch a dup of it instead
+	int g = (int)(f - lx_files), i = f->aio;
+	for (int k = 0; k < LX_MAXFD; k++)
+		if (k != g && lx_files[k].host >= 0 && lx_files[k].aio == i) { aio_arm(k); return; }
+}
+
+int lx_aio_on(int g) { struct aio *a = aio_of(g); return a && a->on; }
+
+long lx_aio_set(int g, int on) {
+	struct stat st;
+	int h = lx_fd_host(g);
+	if (h < 0) return -9;
+	if (fstat(h, &st) || !(S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) return -25;
+	struct aio *a = on ? aio_new(g) : aio_of(g);
+	if (!a) return on ? -12 : 0;
+	if (a->on == !!on) return 0;
+	a->on = !!on;
+	if (on) aio_arm(g);
+	else aio_disarm(g);
+	return 0;
+}
+
+static long aio_owner(int g, int type, int pid) {
+	if (pid && type != OWN_PGRP && !lx_find_thread(pid) && lk_getpgid(pid) < 0) return -3;
+	struct aio *a = aio_new(g);
+	if (!a) return -12;
+	pthread_mutex_lock(&aiolock);
+	int had = a->pid;
+	a->type = type, a->pid = pid;
+	pthread_mutex_unlock(&aiolock);
+	if (!had) aio_arm(g);
+	return 0;
+}
+
+long lx_aio_fcntl(int g, int cmd, uint64_t arg) {
+	struct aio *a = aio_of(g);
+	switch (cmd) {
+	case 8: {  // F_SETOWN: a pid, or -pgrp
+		int v = (int)arg;
+		if (v == INT32_MIN) return -22;
+		return aio_owner(g, v < 0 ? OWN_PGRP : OWN_PID, v < 0 ? -v : v);
+	}
+	case 9: return !a ? 0 : a->type == OWN_PGRP ? -a->pid : a->pid;  // F_GETOWN
+	case 10: {  // F_SETSIG
+		if (arg > 64) return -22;
+		if (!(a = aio_new(g))) return -12;
+		a->sig = (int)arg;
+		return 0;
+	}
+	case 11: return a ? a->sig : 0;
+	case 15: case 16: {  // F_SETOWN_EX, F_GETOWN_EX: struct f_owner_ex {type, pid}
+		int32_t *o = (int32_t *)arg;
+		if (!o) return -14;
+		if (cmd == 16) { o[0] = a ? a->type : OWN_TID; o[1] = a ? a->pid : 0; return 0; }
+		if (o[0] < OWN_TID || o[0] > OWN_PGRP || o[1] < 0) return -22;
+		return aio_owner(g, o[0], o[1]);
+	}
+	}
+	return -22;
+}
+
+int lx_aio_save(struct lx_aiosave *out, int max) {
+	int n = 0;
+	for (int g = 0; g < LX_MAXFD && n < max; g++) {
+		struct aio *a = lx_fd_host(g) >= 0 ? aio_of(g) : NULL;
+		if (a) out[n++] = (struct lx_aiosave){g, lx_files[g].aio, a->type, a->pid, a->sig, a->on};
+	}
+	return n;
+}
+
+// A new process: it keeps what F_GETOWN and F_GETFL show, and watches only the files it owns itself.
+void lx_aio_restore(const struct lx_aiosave *in, int n) {
+	pthread_mutex_lock(&aiolock);
+	if (akq >= 0) close(akq), akq = -1;  // never in a fresh process; a reused one has no thread to lose here
+	pthread_mutex_unlock(&aiolock);
+	memset(aios, 0, sizeof aios);
+	for (int i = 0; i < n; i++) {
+		if (lx_fd_host(in[i].fd) < 0 || in[i].id < 1 || in[i].id > NAIO) continue;
+		lx_files[in[i].fd].aio = in[i].id;
+		aios[in[i].id - 1] = (struct aio){in[i].on, in[i].type, in[i].pid, in[i].sig, -1};
+		if (in[i].pid == lx_pid && in[i].type != OWN_PGRP) aio_arm(in[i].fd);
+	}
 }
 
 // ---- syscalls ----

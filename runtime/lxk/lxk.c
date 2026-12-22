@@ -189,6 +189,7 @@ long lxk_syscall(struct lx_regs *r) {
 	if (!h) v = sys_extra(nr, r, &h);
 	if (!h) v = sys_extra2(nr, r, &h);
 	if (!h) v = -38;
+	if (v == -11 && (nr == 64 || nr == 66 || nr == 206 || nr == 211)) lx_aio_full((int)r->x[0]);  // O_ASYNC: POLL_OUT
 	// strace 2: only memory calls (mmap, munmap, mremap, mprotect, brk, madvise, ftruncate, memfd_create)
 	int traced = lx_strace == 2 ? nr == 222 || nr == 215 || nr == 216 || nr == 226 || nr == 214 || nr == 233 ||
 	                                        nr == 46 || nr == 279
