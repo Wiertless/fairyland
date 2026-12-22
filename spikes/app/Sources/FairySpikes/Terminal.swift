@@ -17,6 +17,10 @@ final class TermController: NSObject, TerminalViewDelegate {
         started = true
         view.terminalDelegate = self
         view.font = UIFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        // SwiftTerm's iOS default background is .clear, and draw() "clears" dirty cells by filling with it: a
+        // transparent fill erases nothing, so overwritten text (\r progress lines, redraws) piled up on screen.
+        view.nativeBackgroundColor = .black
+        view.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)
         let ui = spike_term_open()
         let reader = Thread {
             var inb = [CChar](repeating: 0, count: 16384)

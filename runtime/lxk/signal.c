@@ -4,7 +4,7 @@
 //  A. host signal while the thread runs guest code (fault, or the KICK signal another thread sent): the host
 //     handler builds the frame and rewrites its own ucontext so the kernel "returns" into the guest handler.
 //  B. at syscall return (lxk_syscall): the interrupted state is "just returned from the svc stub's call", i.e.
-//     pc = the stub's `ldp x16, x30` with sp 16 below the guest sp; lx_restore jumps into the handler.
+//     pc = the stub's `ldp x16, x30` with sp lx_stub_push below the guest sp; lx_restore jumps into the handler.
 //  C. rt_sigreturn with more signals pending: chain into the next handler instead of resuming.
 // Async signals reach a thread inside lxk only at syscall return (blocking host calls return EINTR on KICK).
 #include "lxk.h"
@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -32,7 +33,11 @@ struct l_sigaction { uint64_t handler, flags, restorer, mask; };
 static struct l_sigaction acts[65];
 static pthread_mutex_t act_lock = PTHREAD_MUTEX_INITIALIZER;
 _Static_assert(sizeof acts == LX_SIGACTS_SIZE, "fork image layout");
-void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts, sizeof acts); pthread_mutex_unlock(&act_lock); }
+// Thread t's actions: a vfork child running on t has its own (lxk.h struct lx_vview), the process's otherwise.
+static struct l_sigaction *acts_of(struct lx_thread *t) {
+	return t && t->vfork ? (struct l_sigaction *)((struct lx_vview *)t->vfork)->acts : acts;
+}
+void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts_of(lx_self()), sizeof acts); pthread_mutex_unlock(&act_lock); }
 // A fork child here starts ~100-200 ms after fork returned in the parent (Linux: microseconds), and with the
 // parent's dispositions. A signal the parent sends right after fork (`sleep 30 & kill $!` in interactive ash, which
 // ignores SIGTERM until its child resets it) would always find the inherited SIG_IGN and be dropped. So for a short
@@ -50,6 +55,7 @@ static int in_fork_window(void) {
 	fork_resumed.tv_sec = 0;
 	return 0;
 }
+void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; }
 void lx_signal_fork_resumed(void) { clock_gettime(CLOCK_MONOTONIC, &fork_resumed); }
 
 void lx_signal_remote(int sig) {  // a signal from another process (kernel server)
@@ -62,13 +68,14 @@ void lx_signal_remote(int sig) {  // a signal from another process (kernel serve
 
 void lx_signal_exec(void) {
 	pthread_mutex_lock(&act_lock);
-	held = 0;
-	fork_resumed.tv_sec = 0;
+	struct lx_thread *t = lx_self();
+	if (!t || !t->vfork) { held = 0; fork_resumed.tv_sec = 0; }  // a vfork child's exec leaves the parent's
+	struct l_sigaction *a = acts_of(t);
 	for (int i = 0; i < 65; i++)
-		if (acts[i].handler != 1) acts[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
+		if (a[i].handler != 1) a[i] = (struct l_sigaction){0};  // SIG_IGN stays, handlers go
 	pthread_mutex_unlock(&act_lock);
 }
-void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts, in, sizeof acts); pthread_mutex_unlock(&act_lock); }
+void lx_signal_load(const void *in) { pthread_mutex_lock(&act_lock); memcpy(acts_of(lx_self()), in, sizeof acts); pthread_mutex_unlock(&act_lock); }
 
 struct l_fpsimd { uint32_t magic, size, fpsr, fpcr; uint8_t v[512]; };
 struct l_sigcontext {
@@ -98,8 +105,49 @@ static void fill_fpsimd(struct l_sigcontext *sc, const void *v, uint32_t fpsr, u
 	memcpy(sc->fp.v, v, 512);  // the zeroed header after it terminates the record list
 }
 
+// Also true once the guest is ending: every wait that polls this (wait4, sigsuspend...) ends with EINTR and the
+// thread leaves at lxk_syscall's lx_check_exiting.
 int lx_signal_deliverable(struct lx_thread *t) {
-	return t && (atomic_load(&t->pending) & ~t->blocked) != 0;
+	return t && ((atomic_load(&t->pending) & ~t->blocked) != 0 || atomic_load(&lx_exiting));
+}
+
+// The mask is swapped in before the wait and back after it, unless the wait ends in EINTR with a signal to
+// deliver: then the handler frame records the old mask (saved_mask, as rt_sigsuspend) and sigreturn restores it.
+// shortcut: not atomic: a signal sent after the pending check but before the host call blocks only kicks the
+// thread (KICK lands outside the host call), so the wait runs to its timeout or next event. Upgrade (e.g. a
+// self-pipe per thread in the wait set) if a loop that relies on pselect/ppoll/epoll_pwait masks stalls.
+long lx_sigmask_begin(const uint64_t *mask, uint64_t size) {
+	if (!mask) return 0;
+	if (size != 8) return -22;
+	struct lx_thread *t = lx_self();
+	t->saved_mask = t->blocked;
+	t->saved_mask_valid = 1;
+	t->blocked = *mask & ~UNBLOCKABLE;
+	return lx_signal_deliverable(t) ? -4 : 0;
+}
+
+long lx_sigmask_end(const uint64_t *mask, long rc) {
+	if (!mask) return rc;
+	struct lx_thread *t = lx_self();
+	if (rc == -4 && lx_signal_deliverable(t)) return rc;  // lx_on_syscall_return runs the handler
+	t->blocked = t->saved_mask;
+	t->saved_mask_valid = 0;
+	return rc;
+}
+
+// si_code and payload of a pending signal raised with lx_signal_info (timers: SI_TIMER); else SI_USER from this pid.
+// shortcut: one slot per signal for the process, as pending signals are not queued here (a later plain kill of the
+// same signal still reports the timer's info); per-thread queues if a guest tells them apart.
+static struct { int code; uint64_t a, b; } sinfo[65];
+void lx_signal_info(int sig, int code, uint64_t a, uint64_t b) {
+	if (sig < 1 || sig > 64) return;
+	sinfo[sig].a = a; sinfo[sig].b = b; sinfo[sig].code = code;
+}
+static void fill_info(struct l_siginfo *i, int sig) {
+	memset(i, 0, sizeof *i);
+	i->signo = sig;
+	i->a = (uint64_t)lx_getpid();
+	if (sinfo[sig].code) { i->code = sinfo[sig].code; i->a = sinfo[sig].a; i->b = sinfo[sig].b; sinfo[sig].code = 0; }
 }
 
 static int take_signal(struct lx_thread *t) {
@@ -120,28 +168,22 @@ static int default_terminates(int sig) {
 static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *in, int code, uint64_t addr,
                        struct l_sigcontext *out) {
 	pthread_mutex_lock(&act_lock);
-	struct l_sigaction a = acts[sig];
-	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts[sig].handler = SIG_DFL_;
+	struct l_sigaction a = acts_of(t)[sig];
+	if (a.handler > SIG_IGN_ && (a.flags & L_SA_RESETHAND)) acts_of(t)[sig].handler = SIG_DFL_;
 	pthread_mutex_unlock(&act_lock);
 	if (a.handler == SIG_IGN_ || (a.handler == SIG_DFL_ && !default_terminates(sig))) return 0;
 	if (a.handler == SIG_DFL_) {
 		LOG("[lxk] tid %d: fatal signal %d (pc %#llx)", t->tid, sig, (unsigned long long)in->pc);
 		lx_exit_group(-1000 - sig);
 	}
-	if (!(a.flags & L_SA_RESTORER)) { LOG("[lxk] signal %d handler without SA_RESTORER", sig); lx_exit_group(-1000 - sig); }
+	uint64_t restorer = a.flags & L_SA_RESTORER ? a.restorer : lx_vdso_sigreturn();  // Linux arm64: the vDSO's
+	if (!restorer) { LOG("[lxk] signal %d handler without SA_RESTORER and no vDSO", sig); lx_exit_group(-1000 - sig); }
 	uint64_t sp = in->sp;
 	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
 	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
-	// Paths B/C run this on the guest stack itself (lxk's C frames sit just below the guest sp): the frame must
-	// go below them, or writing it overwrites the code that is writing it.
-	uint64_t here = (uint64_t)__builtin_frame_address(0);
-	if (here < sp && sp - here < (64ull << 20) && lx_vm_find(here) == lx_vm_find(sp - 1)) sp = here - 1024;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
-	memset(&f->info, 0, sizeof f->info);
-	f->info.signo = sig;
-	f->info.code = code;
-	f->info.a = addr;  // si_addr for faults; si_pid/si_uid (0) for kill
-	if (code <= 0) f->info.a = (uint64_t)lx_getpid();
+	fill_info(&f->info, sig);  // si_pid/si_uid (0) for kill, timer fields for SI_TIMER
+	if (code > 0) { f->info.code = code; f->info.a = addr; f->info.b = 0; }  // fault: si_addr
 	f->uc.uc_flags = 0;
 	f->uc.uc_link = 0;
 	f->uc.uc_stack.sp = t->ss_sp;
@@ -160,10 +202,42 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	out->regs[1] = (uint64_t)&f->info;
 	out->regs[2] = (uint64_t)&f->uc;
 	out->regs[29] = (uint64_t)&f->fp;
-	out->regs[30] = a.restorer;
+	out->regs[30] = restorer;
 	out->sp = (uint64_t)f;
 	out->pc = a.handler;
 	return 1;
+}
+
+// Jumps into guest context sc (all registers, nzcv, fpsimd) through Darwin's own signal return: KICK to this
+// thread, whose handler copies sc into the host ucontext. Loading the registers by hand needs a base register
+// that survives the loads, and only x18 is free then, which XNU may change at any context switch (to 0, which
+// restore_fixup repaired, but also to other values: registers from elsewhere, phosh's GTK loops ran off their
+// buffers; test/guest/sigweb.c).
+static __thread const struct l_sigcontext *resume_req;
+static __attribute__((noreturn)) void resume(struct lx_thread *t, const struct l_sigcontext *sc) {
+	t->pad[1] = 0;
+	resume_req = sc;
+	sigset_t k;
+	sigemptyset(&k);
+	sigaddset(&k, KICK);
+	pthread_sigmask(SIG_UNBLOCK, &k, NULL);
+	pthread_kill(pthread_self(), KICK);
+	LOG("[lxk] signal return: KICK to self did not arrive");
+	abort();
+}
+
+static void to_darwin_full(ucontext_t *uc, const struct l_sigcontext *sc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	struct __darwin_arm_neon_state64 *ns = &uc->uc_mcontext->__ns;
+	for (int i = 0; i < 29; i++) ss->__x[i] = sc->regs[i];
+	ss->__fp = sc->regs[29];
+	ss->__lr = sc->regs[30];
+	ss->__sp = sc->sp;
+	ss->__pc = sc->pc;
+	ss->__cpsr = (ss->__cpsr & ~0xf0000000u) | ((uint32_t)sc->pstate & 0xf0000000u);
+	memcpy(ns->__v, sc->fp.v, sizeof ns->__v);
+	ns->__fpsr = sc->fp.fpsr;
+	ns->__fpcr = sc->fp.fpcr;
 }
 
 // Path B (and syscall-time synchronous signals): called at the end of every lxk_syscall.
@@ -175,8 +249,8 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	in.fault_address = 0;
 	memcpy(in.regs, r->x, sizeof in.regs);
 	in.regs[0] = (uint64_t)v;
-	in.sp = r->sp - 16;  // stub still has the guest's x16/x30 pushed
-	in.pc = r->pad;      // the stub's `ldp x16, x30, [sp], #16`
+	in.sp = r->sp - lx_stub_push(r);  // stub still has the guest's x16/x30 pushed
+	in.pc = r->pad;                   // the stub's `ldp x16, x30, [sp], #push`
 	uint64_t fpsr, fpcr;
 	__asm__ volatile("mrs %0, fpsr\n mrs %1, fpcr" : "=r"(fpsr), "=r"(fpcr));
 	in.pstate = r->nzcv;
@@ -186,7 +260,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 		if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
 	}
 	t->in_sys = 0;
-	if (ran) lx_restore(&out);
+	if (ran) resume(t, &out);
 }
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
@@ -199,10 +273,15 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	while ((sig = take_signal(t)))
 		if (setup_frame(t, sig, cur, 0, 0, &out)) cur = &out;
 	t->in_sys = 0;
-	lx_restore(cur);
+	resume(t, cur);
 }
 
 void lx_signal_thread(struct lx_thread *t, int sig) {
+	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
+	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
+	uint64_t h = acts_of(t)[sig].handler;
+	if (!(t->blocked & BIT(sig)) && (h == SIG_IGN_ || (h == SIG_DFL_ && !default_terminates(sig)))) return;
+	if ((t->blocked & BIT(sig)) && lx_signalfd_take(sig)) return;  // shortcut: signalfd consumes it at once
 	atomic_fetch_or(&t->pending, BIT(sig));
 	if (t != lx_self() && t->host) {
 		pthread_kill((pthread_t)t->host, KICK);
@@ -260,6 +339,67 @@ static int linux_sig(int host) {
 static struct sigaction old[6];
 static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2};
 
+// XNU zeroed x18 while lx_restore was using it (lxk.c): put the frame back and retry the load, or, if the zeroed
+// value was the jump target, go to the frame's pc. Guest x18 lives in t->x18, so the real x18 is ours.
+static int restore_fixup(struct lx_thread *t, ucontext_t *uc, uint64_t pc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	const struct l_sigcontext *f = (const struct l_sigcontext *)t->pad[1];
+	if (pc >= (uint64_t)lx_restore_x18 && pc < (uint64_t)lx_restore_x18_end && ss->__x[18] == 0) {
+		ss->__x[18] = t->pad[1];
+		return 1;
+	}
+	// shortcut: a guest jump to 0 after a signal return and before its next syscall is taken for this case
+	if (pc == 0 && f->pc) { ss->__pc = f->pc; ss->__x[18] = f->pc; return 1; }
+	return 0;
+}
+
+// Guest code may leave sp unaligned while it addresses memory through other registers (pixman's NEON asm:
+// sub sp, sp, #0xe8). Linux code never touches memory through such an sp, but lxconv's stubs push scratch
+// registers there and Darwin enforces sp alignment (SIGBUS). Emulate that one sp-based ldr/str/ldp/stp (64-bit,
+// offset, pre- or post-index) and step over it. Returns 1 if it did.
+// shortcut: a signal per stub access on those paths (slow); lxconv could track sp mod 16 per site instead.
+static int sp_align_fixup(ucontext_t *uc) {
+	struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+	uint64_t sp = ss->__sp;
+	if (!(sp & 15)) return 0;
+	uint32_t w = *(const uint32_t *)ss->__pc;
+	if (((w >> 5) & 31) != 31) return 0;  // base register must be sp
+#define XR(n) ((n) == 31 ? 0 : (n) == 29 ? ss->__fp : (n) == 30 ? ss->__lr : ss->__x[n])
+#define XW(n, v) do { uint64_t v_ = (v); if ((n) == 29) ss->__fp = v_; else if ((n) == 30) ss->__lr = v_; \
+                      else if ((n) < 29) ss->__x[n] = v_; } while (0)
+	int rt = w & 31, rt2 = (w >> 10) & 31, pair = 0, load, wb = 0, post = 0;
+	int64_t imm;
+	uint32_t op = w & 0xFFC00000u;
+	if (op == 0xA8800000u || op == 0xA8C00000u || op == 0xA9000000u || op == 0xA9400000u || op == 0xA9800000u ||
+	    op == 0xA9C00000u) {  // stp/ldp x: post, offset, pre
+		pair = 1; load = (w >> 22) & 1;
+		imm = (int64_t)((uint64_t)((w >> 15) & 0x7f) << 57) >> 54;  // imm7 * 8
+		post = (op & 0x01800000u) == 0x00800000u; wb = post || (op & 0x01800000u) == 0x01800000u;
+	} else if (op == 0xF9000000u || op == 0xF9400000u) {  // str/ldr x, [sp, #imm12*8]
+		load = (w >> 22) & 1; imm = (int64_t)((w >> 10) & 0xfff) * 8;
+	} else if ((w & 0xFFA00400u) == 0xF8000400u) {  // str/ldr x, [sp, #imm9]! / [sp], #imm9 (bit 11: pre)
+		load = (w >> 22) & 1; imm = (int64_t)((uint64_t)((w >> 12) & 0x1ff) << 55) >> 55;
+		wb = 1; post = !((w >> 11) & 1);
+	} else {
+		return 0;
+	}
+	uint64_t a = post ? sp : sp + (uint64_t)imm;
+	if (load) {
+		uint64_t v[2];
+		memcpy(v, (const void *)a, pair ? 16 : 8);
+		XW(rt, v[0]);
+		if (pair) XW(rt2, v[1]);
+	} else {
+		uint64_t v[2] = {XR(rt), pair ? XR(rt2) : 0};
+		memcpy((void *)a, v, pair ? 16 : 8);
+	}
+	if (wb) ss->__sp = sp + (uint64_t)imm;
+	ss->__pc += 4;
+	return 1;
+#undef XR
+#undef XW
+}
+
 static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	ucontext_t *uc = ucv;
 	struct lx_thread *t = pthread_getspecific(LX_IOS_TSD_SLOT);
@@ -269,21 +409,57 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	}
 	uint64_t pc = uc->uc_mcontext->__ss.__pc;
 	static __thread struct l_sigcontext in, out;
+	if (hs == KICK && resume_req) {  // resume(): this thread's own KICK, from lxk code
+		to_darwin_full(uc, resume_req);
+		resume_req = NULL;
+		return;
+	}
 	if (hs == KICK) {
-		if (!in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
+		if (atomic_load(&lx_exiting)) return;  // the guest is ending: the EINTR was all KICK had to do
+		// pc must be guest memory too: lx_on_syscall_return clears in_sys while still in lxk's C code (a frame
+		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
+		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
+		if (!guest_pc || !in_guest_code(t, pc) || !lx_signal_deliverable(t)) return;  // inside lxk: syscall return delivers
 		from_darwin(uc, t, &in);
 		int sig, ran = 0;
-		while ((sig = take_signal(t)))
+		while ((sig = take_signal(t))) {
 			if (setup_frame(t, sig, ran ? &out : &in, 0, 0, &out)) ran = 1;
+		}
 		if (ran) to_darwin(uc, &out);
+		return;
+	}
+	if (t && t->pad[1] && (hs == SIGSEGV || hs == SIGBUS) && restore_fixup(t, uc, pc)) return;
+	if ((hs == SIGSEGV || hs == SIGBUS) && lx_jit_on && in_guest_code(t, pc) && lx_jit_fault(uc, (uint64_t)si->si_addr)) return;
+	if (hs == SIGBUS && in_guest_code(t, pc) && sp_align_fixup(uc)) return;
+	// iOS traps EL0 reads of CTR_EL0 (S11 step 6: SIGILL); Linux allows them (libgcc __clear_cache, JITs). Emulate:
+	// 64-byte I/D lines and granules, PIPT, IDC=DIC=0. Lines smaller than the real ones are safe for maintenance loops.
+	if (hs == SIGILL && t && in_guest_code(t, pc) && (*(const uint32_t *)pc & 0xffffffe0u) == 0xd53b0020u) {
+		unsigned rt = *(const uint32_t *)pc & 31;
+		struct __darwin_arm_thread_state64 *ss = &uc->uc_mcontext->__ss;
+		// shortcut: an x18 destination isn't routed to the guest's x18 slot, add it if a guest ever does that
+		if (rt < 29) ss->__x[rt] = 0x8444c004u;
+		else if (rt == 29) ss->__fp = 0x8444c004u;
+		else if (rt == 30) ss->__lr = 0x8444c004u;
+		uc->uc_mcontext->__ss.__pc = pc + 4;
 		return;
 	}
 	int sig = linux_sig(hs);
 	if (t && sig && in_guest_code(t, pc)) {
 		pthread_mutex_lock(&act_lock);
-		uint64_t h = acts[sig].handler;
+		uint64_t h = acts_of(t)[sig].handler;
 		pthread_mutex_unlock(&act_lock);
 		if (h > SIG_IGN_ && !(t->blocked & BIT(sig))) {
+			if (lx_strace)
+				LOG("[lxk] tid %d: signal %d to guest handler: addr %p pc %#llx insn %08x sp %#llx", t->tid, sig, si->si_addr,
+				    (unsigned long long)pc, *(const uint32_t *)pc, (unsigned long long)uc->uc_mcontext->__ss.__sp);
+			const struct lx_vma *fv = lx_strace ? lx_vm_find((uint64_t)si->si_addr) : NULL;
+			if (fv) LOG("[lxk]   in mapping %#llx-%#llx kind %d prot %d %s+%#llx", (unsigned long long)fv->start,
+			            (unsigned long long)fv->end, fv->kind, fv->prot, fv->path ? fv->path : "(anon)",
+			            (unsigned long long)((uint64_t)si->si_addr - fv->start + (uint64_t)fv->off));
+			const struct lx_vma *pcv = lx_strace ? lx_vm_find(pc) : NULL;
+			if (pcv) LOG("[lxk]   pc in %s+%#llx, lr %#llx, x14 %#llx x12 %#llx", pcv->path ? pcv->path : "(anon)",
+			             (unsigned long long)(pc - pcv->start + (uint64_t)pcv->off), (unsigned long long)uc->uc_mcontext->__ss.__lr,
+			             (unsigned long long)uc->uc_mcontext->__ss.__x[14], (unsigned long long)uc->uc_mcontext->__ss.__x[12]);
 			from_darwin(uc, t, &in);
 			in.fault_address = (uint64_t)si->si_addr;
 			setup_frame(t, sig, &in, 1 /* SEGV_MAPERR etc. */, (uint64_t)si->si_addr, &out);
@@ -295,6 +471,23 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 	    hs, si->si_addr, t ? t->tid : -1, (unsigned long long)pc, (long long)(pc - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__lr, (long long)(uc->uc_mcontext->__ss.__lr - (uint64_t)lx_asm_begin),
 	    (unsigned long long)uc->uc_mcontext->__ss.__sp);
+	const struct lx_vma *v = lx_vm_find((uint64_t)si->si_addr);
+	if (v) LOG("[lxk]   fault address in mapping %#llx-%#llx kind %d prot %d %s+%#llx", (unsigned long long)v->start,
+	           (unsigned long long)v->end, v->kind, v->prot, v->path ? v->path : "(anon)",
+	           (unsigned long long)((uint64_t)si->si_addr - v->start + (uint64_t)v->off));
+	const struct lx_vma *pv = lx_vm_find(uc->uc_mcontext->__ss.__pc);
+	if (pv && (pv->prot & 1)) LOG("[lxk]   insn at pc %08x, pc in %s+%#llx", *(const uint32_t *)uc->uc_mcontext->__ss.__pc,
+	                              pv->path ? pv->path : "(anon)",
+	                              (unsigned long long)(uc->uc_mcontext->__ss.__pc - pv->start + (uint64_t)pv->off));
+	else LOG("[lxk]   fault address outside every mapping");
+	{
+		const uint64_t *x = uc->uc_mcontext->__ss.__x;
+		char b[640];
+		int k = 0;
+		for (int i = 0; i < 29; i++) k += snprintf(b + k, sizeof b - (size_t)k, " x%d %#llx", i, (unsigned long long)x[i]);
+		LOG("[lxk]  %s x18slot %#llx", b, (unsigned long long)(t ? t->x18 : 0));
+	}
+	lx_vm_history((uint64_t)si->si_addr);
 	lx_exit_group(-1000 - (sig ? sig : hs));
 }
 
@@ -321,8 +514,11 @@ void lx_signal_init(void) {
 	signal(SIGPIPE, SIG_IGN);  // EPIPE comes back from the host call; lxk raises the guest's SIGPIPE itself
 }
 
+// KICK keeps lxk's handler: other host threads (kernel connection reader, child watchers, timers, a thread's
+// exit_group) may still send it to a thread of the ending guest, and Darwin's default for SIGUSR2 terminates the
+// process (a child died with signal 31 instead of its exit status). The handler ignores it once lx_exiting is set.
 void lx_signal_fini(void) {
-	for (int i = 0; i < 6; i++) sigaction(hosts[i], &old[i], NULL);
+	for (int i = 0; i < 6; i++) if (hosts[i] != KICK) sigaction(hosts[i], &old[i], NULL);
 }
 
 long sys_signal(long nr, struct lx_regs *r, int *handled) {
@@ -335,9 +531,10 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (sig < 1 || sig > 64) return -22;
 		if (a[1] && (sig == 9 || sig == 19)) return -22;
 		pthread_mutex_lock(&act_lock);
-		if (a[2]) memcpy((void *)a[2], &acts[sig], sizeof acts[sig]);
-		if (a[1]) { memcpy(&acts[sig], (const void *)a[1], sizeof acts[sig]); acts[sig].mask &= ~UNBLOCKABLE; }
-		int raise_held = (held & BIT(sig)) && acts[sig].handler != SIG_IGN_;
+		struct l_sigaction *ac = acts_of(t);
+		if (a[2]) memcpy((void *)a[2], &ac[sig], sizeof ac[sig]);
+		if (a[1]) { memcpy(&ac[sig], (const void *)a[1], sizeof ac[sig]); ac[sig].mask &= ~UNBLOCKABLE; }
+		int raise_held = !t->vfork && (held & BIT(sig)) && ac[sig].handler != SIG_IGN_;
 		if (raise_held) held &= ~BIT(sig);
 		if (!in_fork_window()) held = 0;
 		pthread_mutex_unlock(&act_lock);
@@ -370,6 +567,32 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 			nanosleep(&ts, NULL);
 		}
 		return -4;
+	}
+	case 137: {  // rt_sigtimedwait(set, info, timeout, sigsetsize): take a pending signal of set without its handler
+		if (a[3] != 8) return -22;
+		uint64_t set = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
+		const struct timespec *to = (const struct timespec *)a[2];
+		struct timespec now, end = {0, 0};
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (to) { end.tv_sec = now.tv_sec + to->tv_sec; end.tv_nsec = now.tv_nsec + to->tv_nsec; }
+		// shortcut: 1 ms polling as rt_sigsuspend (KICK cuts the sleep short); signals sent to the process go to
+		// a thread that does not block them or the main thread (lx_signal_process), so only a waiter there sees them
+		for (;;) {
+			uint64_t p = atomic_load(&t->pending) & set;
+			if (p) {
+				int sig = __builtin_ctzll(p) + 1;
+				atomic_fetch_and(&t->pending, ~BIT(sig));
+				struct l_siginfo i;
+				fill_info(&i, sig);
+				if (a[1]) memcpy((void *)a[1], &i, sizeof i);
+				return sig;
+			}
+			if (lx_signal_deliverable(t)) return -4;  // another signal: EINTR, its handler runs
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (to && (now.tv_sec - end.tv_sec) * 1000000000LL + (now.tv_nsec - end.tv_nsec) >= 0) return -11;
+			struct timespec ts = {0, 1000000};
+			nanosleep(&ts, NULL);
+		}
 	}
 	case 132: {  // sigaltstack(ss, old_ss)
 		if (a[1]) {

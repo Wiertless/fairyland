@@ -1,0 +1,2 @@
+# Non-PIE Go executables cannot be rebased reliably by lxconv (no relocations): build PIE.
+GOFLAGS=-buildmode=pie
