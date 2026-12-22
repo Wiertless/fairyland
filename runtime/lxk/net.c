@@ -216,11 +216,8 @@ static int msg_in(long f) {
 	if (f & 0x4000) o |= MSG_NOSIGNAL;
 	return o;
 }
-// Darwin's send waits on a blocking socket in spite of MSG_DONTWAIT (XNU sosendcheck asks for SS_NBIO or this flag of
-// the kernel's sys/socket.h, which sendto and sendmsg pass on). libwayland sends so: a compositor would hang on one
-// client that does not read.
-#define SEND_NOW (MSG_DONTWAIT | 0x20000)  // MSG_NBIO [VERIFY] on iOS
-static int send_in(long f) { return msg_in(f) | (f & 0x40 ? SEND_NOW : 0); }
+// libwayland sends with MSG_DONTWAIT on blocking sockets: a compositor would hang on one client that does not read
+static int send_in(long f) { return msg_in(f) | (f & 0x40 ? LX_SEND_NOW : 0); }
 static int msg_out(int f) {
 	int o = f & 7;
 	if (f & MSG_TRUNC) o |= 0x20;
@@ -336,7 +333,7 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	memcpy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v);
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
-	ssize_t k = sendmsg(h, &o, now ? SEND_NOW : 0);
+	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
 	if (k < 0) return lx_err(errno);
 	iov_skip(&vp, &cnt, (size_t)k);
 	long e = seq_rest(h, vp, cnt, 1);

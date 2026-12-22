@@ -406,16 +406,15 @@ static void set_readable(struct file *f, int on, int fd) {  // fd: the guest's e
 		if (!f->ready) (void)!send(f->w, "", 1, MSG_DONTWAIT), f->ready = 1;
 	} else if (f->ready && fd >= 0) drain_sock(fd), f->ready = 0;
 }
-// Darwin's send() blocks on a blocking socket whatever MSG_DONTWAIT says (XNU sosend looks at SS_NBIO only), and
-// the guest's end may be blocking: one send of exactly the buffer's size into an empty socket never waits.
-// [VERIFY] on macOS and iOS: that send fits whole, and leaves the socket unwritable until the server reads it
+// The guest's end may be blocking: LX_SEND_NOW. [VERIFY] on macOS and iOS: one send of the buffer's size fits whole
+// into an empty socket, and leaves it unwritable until the server reads it
 #define FILL 4096
 static void set_writable(struct file *f, int on, int fd) {
 	if (on) {
 		if (!f->ready) drain_sock(f->w), f->ready = 1;
 	} else if (f->ready && fd >= 0) {
 		static const char junk[FILL];
-		(void)!send(fd, junk, sizeof junk, MSG_DONTWAIT);
+		(void)!send(fd, junk, sizeof junk, LX_SEND_NOW);
 		f->ready = 0;
 	}
 }

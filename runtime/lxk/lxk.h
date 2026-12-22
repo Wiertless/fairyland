@@ -234,6 +234,9 @@ void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
+// For sends that must not wait on a socket that may be a blocking one: Darwin's send ignores MSG_DONTWAIT there (XNU
+// sosendcheck asks for SS_NBIO or this flag of the kernel's sys/socket.h, which sendto and sendmsg pass on)
+#define LX_SEND_NOW (MSG_DONTWAIT | 0x20000)  // MSG_NBIO [VERIFY] on iOS
 #define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
 int lx_seq_next(int host);
