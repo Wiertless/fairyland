@@ -44,6 +44,7 @@ t '^net ok$'               /opt/lxtest/net
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
+t '^snd ok$'               /opt/lxtest/snd
 t '^events ok$'            /opt/lxtest/events
 t '^inotify ok$'           /opt/lxtest/inotify
 t '^spalign ok$'           /opt/lxtest/spalign
