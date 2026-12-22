@@ -196,8 +196,10 @@ static void write_mounts_from(FILE *f, const struct mnt *arr, int n, int mountin
 			fprintf(f, "%s %s %s %s 0 0\n", m->source, m->target, m->fstype, m->opts);
 		} else {
 			uint32_t dm = m->dev_minor ? m->dev_minor : 1;
-			fprintf(f, "%d %d 0:%u / %s %s - %s %s %s\n",
-			        m->id, m->parent, dm, m->target, m->opts, m->fstype, m->source, m->opts);
+			char dev[24];  // the root is the virtual disk's partition (sysfs_block.c): 254:1
+			snprintf(dev, sizeof dev, m->builtin && !strcmp(m->target, "/") ? "254:1" : "0:%u", dm);
+			fprintf(f, "%d %d %s / %s %s - %s %s %s\n",
+			        m->id, m->parent, dev, m->target, m->opts, m->fstype, m->source, m->opts);
 		}
 	}
 }
@@ -426,7 +428,7 @@ void lx_mnt_server_init(const char *root) {
 	next_mnt_id = 1;
 	memset(croots, 0, sizeof croots);
 	// Built-in mounts (order matches parent-child hierarchy).
-	add_mnt_locked("/", "ext4", "/dev/root", LX_MS_RELATIME, NULL, 1, 1);
+	add_mnt_locked("/", "ext4", "/dev/vda1", LX_MS_RELATIME, NULL, 1, 1);
 	srv_mnts[0].dev_minor = 0;  // keep host st_dev for root
 	add_mnt_locked("/proc", "proc", "proc", LX_MS_NOSUID | LX_MS_NODEV | LX_MS_NOEXEC, NULL, 4, 1);
 	add_mnt_locked("/sys", "sysfs", "sysfs", LX_MS_NOSUID | LX_MS_NODEV | LX_MS_NOEXEC, NULL, 6, 1);
@@ -683,7 +685,7 @@ static void cli_refresh_locked(void) {
 	if (!cli_n) {  // fallback defaults if cache/.mounts isn't reachable
 		memset(cli_mnts, 0, sizeof cli_mnts);
 		cli_mnts[0] = (struct mnt){.used = 1, .id = 1, .dev_minor = 0, .magic = LX_EXT4_MAGIC, .flags = LX_MS_RELATIME,
-		                           .target = "/", .fstype = "ext4", .source = "/dev/root", .opts = "rw,relatime"};
+		                           .target = "/", .fstype = "ext4", .source = "/dev/vda1", .opts = "rw,relatime"};
 		cli_mnts[1] = (struct mnt){.used = 1, .id = 2, .dev_minor = 9, .magic = LX_CGROUP2_MAGIC,
 		                           .flags = LX_MS_NOSUID | LX_MS_NODEV | LX_MS_NOEXEC,
 		                           .target = "/sys/fs/cgroup", .fstype = "cgroup2", .source = "cgroup2",
@@ -882,8 +884,8 @@ void lx_mnt_write_mounts(FILE *f, int mountinfo) {
 		return;
 	}
 	if (fd >= 0) close(fd);
-	fprintf(f, mountinfo ? "1 0 0:1 / / rw,relatime - ext4 /dev/root rw,relatime\n"
-	                     : "/dev/root / ext4 rw,relatime 0 0\n");
+	fprintf(f, mountinfo ? "1 0 254:1 / / rw,relatime - ext4 /dev/vda1 rw,relatime\n"
+	                     : "/dev/vda1 / ext4 rw,relatime 0 0\n");
 }
 
 // ---- syscalls: umount2 (39), mount (40) ----

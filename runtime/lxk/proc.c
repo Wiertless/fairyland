@@ -359,7 +359,7 @@ enum { P_NONE, P_FILE, P_DIR, P_LINK };
 static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "statm", "environ", "mounts", "mountinfo",
                                          "cgroup", "auxv", "syscall", "wchan"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
-                                         "cgroups", "filesystems", "stat"};
+                                         "cgroups", "filesystems", "stat", "partitions", "diskstats"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -702,6 +702,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 		lx_mnt_write_mounts(f, 0);
 	else if (!strcmp(p, "mountinfo") || !strcmp(p, "self/mountinfo"))
 		lx_mnt_write_mounts(f, 1);
+	else if (!strcmp(p, "partitions") || !strcmp(p, "diskstats")) lx_blk_proc(f, *p == 'd');
 	else if (!strcmp(p, "cgroups"))
 		fprintf(f, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
 	else if (!strcmp(p, "filesystems"))
