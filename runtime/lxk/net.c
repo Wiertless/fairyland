@@ -389,6 +389,25 @@ static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp)
 	return 0;
 }
 
+// A stream socket with nothing left at the other end: the attempt to connect failed, or the peer reset it. Peeking
+// leaves SO_ERROR for the guest.
+static int cut_off(int h) {
+	struct sockaddr_storage ss;
+	socklen_t sl = sizeof ss, tl = sizeof(int);
+	int ty = 0;
+	char c;
+	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_STREAM || !getpeername(h, (struct sockaddr *)&ss, &sl)) return 0;
+	return recv(h, &c, 1, MSG_PEEK | MSG_DONTWAIT) >= 0 || (errno != ENOTCONN && errno != EAGAIN);
+}
+
+// Darwin refuses options (EINVAL) on such a socket; Linux takes them, and callers (redis-cli, nginx) want to hear
+// about the connection from the next read instead.
+static long sso(int h, int level, int name, const void *v, socklen_t n) {
+	if (!setsockopt(h, level, name, v, n)) return 0;
+	int e = errno;
+	return e == EINVAL && cut_off(h) ? 0 : lx_err(e);
+}
+
 static long setsockopt_(int h, long level, long name, const void *val, uint32_t len) {
 	struct opt o = opt_of(level, name);
 	switch (o.kind) {
@@ -398,20 +417,20 @@ static long setsockopt_(int h, long level, long name, const void *val, uint32_t 
 		if (len < 4 && !(level == IPPROTO_IP && len == 1)) return -22;
 		int iv = 0;
 		memcpy(&iv, val, len < 4 ? len : 4);
-		return setsockopt(h, o.level, o.name, &iv, sizeof iv) ? lx_err(errno) : 0;
+		return sso(h, o.level, o.name, &iv, sizeof iv);
 	}
 	case OPT_TV: {
 		if (len < 16) return -22;
 		int64_t in[2];
 		memcpy(in, val, 16);
 		struct timeval tv = {.tv_sec = in[0], .tv_usec = (int)in[1]};
-		return setsockopt(h, o.level, o.name, &tv, sizeof tv) ? lx_err(errno) : 0;
+		return sso(h, o.level, o.name, &tv, sizeof tv);
 	}
 	case OPT_LINGER: {
 		if (len < 8) return -22;
 		struct linger lg;
 		memcpy(&lg, val, 8);
-		return setsockopt(h, o.level, o.name, &lg, sizeof lg) ? lx_err(errno) : 0;
+		return sso(h, o.level, o.name, &lg, sizeof lg);
 	}
 	case OPT_PASSCRED: {
 		if (len < 4) return -22;
@@ -633,6 +652,14 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			return r2;
 		}
 		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
+		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
+		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
+		    (v ? errno == EINVAL || errno == EISCONN : fcntl(h, F_GETFL) & O_NONBLOCK)) {
+			int e2 = v ? errno : 0, pend = 0;
+			socklen_t pl = sizeof pend;
+			if (cut_off(h)) return !getsockopt(h, SOL_SOCKET, SO_ERROR, &pend, &pl) && pend ? lx_err(pend) : -103;  // ECONNABORTED
+			errno = e2;
+		}
 		return v ? lx_err(errno) : 0;
 	}
 	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;

@@ -32,3 +32,6 @@ jobs:
         with: {name: root-apps}
       - run: brew install capstone pkg-config
       - run: make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/apps.sh "$PWD/root-apps.tar"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: apps-logs, path: apps-logs, retention-days: 3, if-no-files-found: ignore}

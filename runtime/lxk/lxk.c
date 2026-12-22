@@ -258,6 +258,7 @@ int lxk_child_recycle(void) {
 	lx_kernel_client_fini();
 	lx_tty_recycle();
 	lx_signal_recycle();
+	lx_plk_recycle();
 	lx_itimer_reset();
 	lx_vm_reset(0, 0);
 	return 0;

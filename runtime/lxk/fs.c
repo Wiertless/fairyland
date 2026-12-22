@@ -381,8 +381,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (k == 0) break;
 			ssize_t w = write(out, buf, (size_t)k);
 			if (w < 0) {
-				if (!offp && done == 0) return lx_err(errno);
-				break;  // shortcut: bytes read but not written are lost from a non-seekable input
+				int e = errno;
+				if (!offp) lseek(in, -(off_t)k, SEEK_CUR);  // shortcut: lost from a non-seekable input
+				if (!done) return lx_err(e);  // not 0: nginx takes that for a truncated file
+				break;
 			}
 			done += (size_t)w;
 			left -= (size_t)w;
@@ -675,6 +677,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 25: {  // fcntl
 		int g = (int)A(0), fd = H(0);
+		if (fd < 0) return -9;
 		switch ((int)A(1)) {
 		case 0: case 1030:  // F_DUPFD, F_DUPFD_CLOEXEC
 			if ((long)A(2) < 0 || A(2) >= LX_MAXFD) return -22;
@@ -695,21 +698,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return l;
 		}
 		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
-		case 5: case 6: case 7: case 36: case 37: case 38: {  // F_GETLK/SETLK/SETLKW, OFD variants
-			// Linux struct flock: short type, whence; off_t start, len; pid_t pid. Types RD 0, WR 1, UN 2.
-			// shortcut: OFD locks are taken as process (POSIX) locks; lock holders' pids are host pids.
-			struct { int16_t type, whence; int32_t pad; int64_t start, len; int32_t pid, pad2; } *l = (void *)A(2);
-			static const short to_d[3] = {F_RDLCK, F_WRLCK, F_UNLCK};
-			if (l->type < 0 || l->type > 2) return -22;
-			struct flock d = {.l_start = l->start, .l_len = l->len, .l_type = to_d[l->type], .l_whence = l->whence};
-			long c = A(1), cmd = c == 5 || c == 36 ? F_GETLK : c == 6 || c == 37 ? F_SETLK : F_SETLKW;
-			if (fcntl(fd, (int)cmd, &d)) return lx_err(errno);
-			if (cmd == F_GETLK) {
-				l->type = d.l_type == F_RDLCK ? 0 : d.l_type == F_WRLCK ? 1 : 2;
-				l->whence = d.l_whence; l->start = d.l_start; l->len = d.l_len; l->pid = d.l_pid;
-			}
-			return 0;
-		}
+		case 5: case 6: case 7: case 36: case 37: case 38: return lx_fcntl_lock(fd, (int)A(1), (void *)A(2));
 		default: return -22;
 		}
 	}

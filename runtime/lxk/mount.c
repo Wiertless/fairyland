@@ -866,8 +866,8 @@ long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg) {
 	if (!kind) return 1;  // not a special cgroup control file
 	if (kind == 2 && (fl & 3) == 0) return -13;  // cgroup.kill is write-only (EACCES)
 	int dfl = lx_open_flags(fl & ~01000L);  // ignore O_TRUNC on virtual files
-	int fd = open(hp, dfl, 0644);
-	if (fd < 0) return lx_err(errno);
+	long fd = lx_above_std(open(hp, dfl, 0644));
+	if (fd < 0) return fd;
 	*is_cg = 1;
 	return fd;
 }

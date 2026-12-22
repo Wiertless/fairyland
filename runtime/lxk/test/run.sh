@@ -113,6 +113,7 @@ t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 t '^shmfork ok$'     /opt/lxtest/shmfork
+t '^locks ok$'       /opt/lxtest/locks
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
@@ -140,6 +141,8 @@ $x
 E
 ); echo $a $b'
 s '^one one piped$' 'echo one > /tmp/df3; exec 3</tmp/df3; read a <&3; echo $a $(cat /dev/fd/3) $(echo piped | cat /dev/stdin)'
+# two of them open at once
+s '^p1 p2$' 'echo p1 > /tmp/a1; echo p2 > /tmp/a2; exec 4</tmp/a1 5</tmp/a2; paste -d" " /dev/fd/4 /dev/fd/5'
 s '^access$' '[ -r /dev/stdin ] && [ -x /proc/self/exe ] && [ -e /dev/fd/2 ] && [ ! -e /dev/fd/77 ] && echo access'
 s '^hi bye t 4 rc=4$' 'echo $(sh -c '\''trap "echo bye" EXIT; echo hi'\'') $(sh -c '\''trap "echo t \$?" EXIT; exit 4'\''; echo rc=$?)'
 s '^held free$' 'echo $(flock /tmp/lk -c '\''flock -n /tmp/lk -c true || echo held'\''; flock -n /tmp/lk -c '\''echo free'\'')'

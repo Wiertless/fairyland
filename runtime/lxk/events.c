@@ -526,6 +526,7 @@ void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl)
 		if (k < i) { lx_fd_dup(in[k].fd, 0, in[i].fd, fdfl[in[i].fd] & 1); continue; }
 		int old = lx_fd_host(in[i].fd), fl = old < 0 ? -1 : fcntl(old, F_GETFL);
 		long h = fl < 0 ? -9 : sigfd_new(in[i].mask);
+		if (fl < 0) continue;  // close-on-exec, and this is an exec image
 		if (h < 0) { LOG("[lxk] signalfd %d: %ld", in[i].fd, h); continue; }
 		fcntl((int)h, F_SETFL, fl & O_NONBLOCK);
 		lx_fd_install((int)h, 0, in[i].fd, fdfl[in[i].fd] & 1, LX_DEV_SIGNALFD);

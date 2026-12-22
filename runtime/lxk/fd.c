@@ -42,6 +42,7 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 	int g = at;
 	if (at < 0) for (g = min < 0 ? 0 : min; g < LX_MAXFD && lx_files[g].host >= 0; g++) {}
 	if (g < 0 || g >= LX_MAXFD) { pthread_mutex_unlock(&lock); close(h); return at < 0 ? -24 : -9; }
+	if (lx_files[g].host >= 0) lx_plk_closed(lx_files[g].host);
 	release(&lx_files[g]);
 	lx_files[g] = (struct lx_file){.host = h, .cloexec = cloexec, .tty = tty};
 	pthread_mutex_unlock(&lock);
@@ -51,6 +52,7 @@ long lx_fd_install(int h, int min, int at, int cloexec, int tty) {
 long lx_fd_close(int g) {
 	pthread_mutex_lock(&lock);
 	if (lx_fd_host(g) < 0) { pthread_mutex_unlock(&lock); return -9; }
+	lx_plk_closed(lx_files[g].host);
 	release(&lx_files[g]);
 	pthread_mutex_unlock(&lock);
 	return 0;
@@ -67,7 +69,7 @@ void lx_fd_exec(void) {  // execve: close O_CLOEXEC fds, forget directory stream
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < LX_MAXFD; i++) {
 		if (lx_files[i].host < 0) continue;
-		if (lx_files[i].cloexec) release(&lx_files[i]);
+		if (lx_files[i].cloexec) { lx_plk_closed(lx_files[i].host); release(&lx_files[i]); }
 		else if (lx_files[i].dir) { closedir(lx_files[i].dir); lx_files[i].dir = NULL; }
 	}
 	pthread_mutex_unlock(&lock);

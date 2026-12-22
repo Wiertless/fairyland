@@ -86,7 +86,9 @@ static int in_fork_window(void) {
 	return 0;
 }
 // ---- stop and continue ----
-static _Atomic int stop_sig;       // the stop signal in effect: every guest thread parks
+static _Atomic uint32_t stop_sig;  // the stop in effect, 0: none; every guest thread parks. A ticket (count << 8 | signal), so
+                                   // that a thread whose stop the server refuses ends that one, not a newer one
+static _Atomic uint32_t post_gen;  // cont_gen when the latest stop signal was sent to us
 static _Atomic uint32_t cont_gen;  // the server's SIGCONT count, as of the last one that reached us
 static __thread unsigned stops;    // stops this thread went through (its interrupted syscall restarts)
 void lx_signal_cont_gen(uint32_t gen) { atomic_store(&cont_gen, gen); }
@@ -100,13 +102,14 @@ void lx_park_wake(void) {  // after the change
 		os_sync_wake_by_address_all((void *)&park_word, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
 }
 
-// Waits out a stop. SIGKILL and the guest ending get the thread out.
-static void park(struct lx_thread *t) {
+// Waits out a stop (only: that one, or any if 0). SIGKILL and the guest ending get the thread out.
+static void park(struct lx_thread *t, uint32_t only) {
 	stops++;
 	int e = errno;
 	for (;;) {
 		uint32_t w = atomic_load(&park_word);  // before the checks: a change after them ends the wait at once
-		if (!atomic_load(&stop_sig) || atomic_load(&lx_exiting) || atomic_load(&t->pending) & BIT(9)) break;
+		uint32_t s = atomic_load(&stop_sig);
+		if (!s || (only && s != only) || atomic_load(&lx_exiting) || atomic_load(&t->pending) & BIT(9)) break;
 		if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
 			if (os_sync_wait_on_address((void *)&park_word, w, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE) >= 0 || errno == EINTR) continue;
 		}
@@ -118,22 +121,31 @@ static void park(struct lx_thread *t) {
 }
 
 // The default action of a stop signal. The server has the last word: not in an orphaned process group (except
-// SIGSTOP), and not if a SIGCONT was sent that has not reached us yet.
+// SIGSTOP), and not if a SIGCONT was sent after it.
 static void stop(struct lx_thread *t, int sig) {
-	uint32_t gen = atomic_load(&cont_gen);  // before stop_sig: a SIGCONT from here on clears it or outdates gen
-	int running = 0;
-	if (!atomic_compare_exchange_strong(&stop_sig, &running, sig)) { park(t); return; }  // another thread's stop
-	if (lk_stopped(sig, gen)) {
-		atomic_store(&stop_sig, 0);
-		lx_park_wake();  // threads that joined this stop
-		stops++;
-		return;
+	static _Atomic uint32_t count;
+	uint32_t gen = atomic_load(&post_gen);
+	for (;;) {
+		uint32_t now = 0, mine = atomic_fetch_add(&count, 1) << 8 | (uint32_t)sig;
+		if (atomic_compare_exchange_strong(&stop_sig, &now, mine)) {
+			if (!lk_stopped(sig, gen)) {
+				lx_threads_kick();  // the others park too
+				park(t, 0);
+				return;
+			}
+			atomic_compare_exchange_strong(&stop_sig, &mine, 0);
+			lx_park_wake();  // threads that joined this stop
+			stops++;
+			return;
+		}
+		// Another thread's stop: wait it out, then ask for ours, as that one may have been older and refused. If it was
+		// ended by a SIGCONT, ours is older than that and refused itself.
+		park(t, now);
+		if (atomic_load(&lx_exiting) || atomic_load(&t->pending) & BIT(9)) return;
 	}
-	lx_threads_kick();  // the others park too
-	park(t);
 }
 
-void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; stop_sig = 0; cont_gen = 0; }
+void lx_signal_recycle(void) { held = 0; fork_resumed.tv_sec = 0; stop_sig = 0; cont_gen = post_gen = 0; }
 void lx_signal_fork_resumed(void) { clock_gettime(CLOCK_MONOTONIC, &fork_resumed); }
 
 void lx_signal_remote(int sig) {  // a signal from another process (kernel server)
@@ -380,7 +392,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	if (!again && !lx_signal_deliverable(t) && !atomic_load(&stop_sig)) return;
 	t->in_sys = 1;
 	unsigned before = stops;
-	if (atomic_load(&stop_sig)) park(t);
+	if (atomic_load(&stop_sig)) park(t, 0);
 	static __thread struct l_sigcontext in, out;
 	in.fault_address = 0;
 	uint64_t fpsr, fpcr;
@@ -440,7 +452,10 @@ static void post(struct lx_thread *t, int sig) {
 void lx_signal_thread(struct lx_thread *t, int sig) {
 	// generating SIGCONT discards pending stops and the reverse; SIGCONT resumes even if blocked or ignored
 	if (sig == 18) lx_threads_discard(STOPS);
-	else if (STOPS & BIT(sig)) lx_threads_discard(BIT(18));
+	else if (STOPS & BIT(sig)) {
+		lx_threads_discard(BIT(18));
+		atomic_store(&post_gen, atomic_load(&cont_gen));
+	}
 	post(t, sig);
 	if (sig == 18) {
 		atomic_store(&stop_sig, 0);  // after post: a parked thread wakes to find SIGCONT pending
@@ -584,7 +599,7 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		// built there ran the guest handler on the host stack: storm in test/guest/exitgroup.c)
 		int guest_pc = (pc >= lx_arena_lo && pc < lx_arena_hi) || lx_jit_owns(pc, 4);
 		int guest = guest_pc && in_guest_code(t, pc);
-		if (guest && atomic_load(&stop_sig)) park(t);
+		if (guest && atomic_load(&stop_sig)) park(t, 0);
 		if (atomic_load(&lx_exiting)) {  // the guest is ending or execs: the EINTR, or out of guest code
 			if (guest && !t->vfork) leave_guest(t, uc);
 			return;
@@ -672,7 +687,7 @@ void lx_signal_unblock_host(void) {
 	pthread_sigmask(SIG_UNBLOCK, &s, NULL);
 }
 
-void lx_signal_reset(void) { memset(acts, 0, sizeof acts); stop_sig = 0; cont_gen = 0; }  // a new guest tree (lxk_run); fork keeps its table
+void lx_signal_reset(void) { memset(acts, 0, sizeof acts); stop_sig = 0; cont_gen = post_gen = 0; }  // a new guest tree (lxk_run); fork keeps its table
 
 void lx_signal_init(void) {
 	lx_signal_unblock_host();

@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -294,7 +294,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 		if (!seen && !orphaned(c->pgid)) grp[ng++] = c->pgid;
 	}
 	p->zombie = 1;
-	lx_sysv_exit(pid);  // detach, SEM_UNDO
+	lx_sysv_exit(pid), lx_plk_exit(pid);  // detach, SEM_UNDO
 	p->stopped = p->stop_report = p->cont_report = 0;
 	p->ws = ws;
 	if (cpu) memcpy(p->cpu, cpu, sizeof p->cpu);
@@ -331,7 +331,7 @@ static void srv_forget(int pid) {  // a process that never ran (failed fork): no
 	int cg_id = -1;
 	if (p && p != &init_proc) {
 		int conn = p->conn;
-		if (!p->zombie) { cg_id = p->cg_id; lx_sysv_exit(pid); }  // fork counted its attachments
+		if (!p->zombie) { cg_id = p->cg_id; lx_sysv_exit(pid), lx_plk_exit(pid); }  // fork counted its attachments
 		reap(p);
 		conn_release(conn);
 	}
@@ -710,6 +710,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_UEVENT: return lx_uevent_local((int)m->a, fd_out);
 	case K_NLKICK: lx_nl_kick(); return 0;
 	case K_SYSV: return lx_sysv_server(caller, (struct lx_ipc *)m->d, fd_in, fd_out);
+	case K_PLK: return lx_plk_server(caller, (struct lx_ipc *)m->d, fd_in);
 	case K_EVENTS: return lx_events_server((struct lx_ipc *)m->d, fd_in, fd_out);
 	case K_DRMSIZE: return lx_drm_size_local();
 	case K_PEERPID: {  // host pid -> guest pid of the process running there (newest if several)
@@ -843,7 +844,7 @@ void lx_kernel_server_init(void) {
 	memset(uts, 0, sizeof uts);
 	strcpy(uts[0], "fairyland");
 	strcpy(uts[1], "(none)");
-	for (int i = 0; i < nprocs; i++) { if (!procs[i].zombie) lx_sysv_exit(procs[i].pid); kfree(&procs[i]); }
+	for (int i = 0; i < nprocs; i++) { if (!procs[i].zombie) lx_sysv_exit(procs[i].pid), lx_plk_exit(procs[i].pid); kfree(&procs[i]); }
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	kfree(&init_proc);
 	init_proc = (struct kproc){.pid = 1, .pgid = 1, .sid = 1, .conn = -3, .comm = "init", .start_ns = mono_ns()};
@@ -1100,6 +1101,7 @@ static long call_ipc(int type, struct lx_ipc *q, int fd_in, int *fd_out) {
 	return r;
 }
 long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_SYSV, q, fd_in, fd_out); }
+long lk_plk(struct lx_ipc *q, int fd_in) { return call_ipc(K_PLK, q, fd_in, NULL); }
 long lk_events(struct lx_ipc *q, int fd_in, int *fd_out) { return call_ipc(K_EVENTS, q, fd_in, fd_out); }
 
 long lk_uevent(int route, int *fd_out) { struct kmsg m = {.type = K_UEVENT, .a = route}; return request(&m, fd_out); }

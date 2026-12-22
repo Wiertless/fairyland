@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <signal.h>
 #include <spawn.h>
 #include <dlfcn.h>
 
@@ -148,10 +149,11 @@ static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, in
 	while (n) close(hi[--n]);
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&at);
-	return r ? -r : pid;  // shortcut: Darwin and Linux errno values agree for posix_spawn's failures
+	return r ? (int)lx_err(r) : pid;
 }
 
 int main(int argc, char **argv) {
+	signal(SIGCHLD, SIG_IGN);  // guest processes report over pipes: host zombies would only fill the process table
 	uint32_t sl = sizeof self;
 	if (_NSGetExecutablePath(self, &sl)) return 2;
 	static struct lx_signer adhoc_;

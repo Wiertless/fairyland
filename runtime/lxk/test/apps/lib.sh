@@ -15,5 +15,5 @@ is() {
 # wait_for SECONDS CMD...: until CMD succeeds
 wait_for() { i=$(($1 * 10)); shift; until "$@" >/dev/null 2>&1; do i=$((i - 1)); [ $i -gt 0 ] || return 1; sleep 0.1; done; }
 # alive PID: running (a zombie nobody has reaped yet is not)
-alive() { [ -e /proc/$1/status ] && ! grep -q '^State:.Z' /proc/$1/status; }
+alive() { [ -e /proc/$1/status ] && ! grep -qs '^State:.Z' /proc/$1/status && [ -e /proc/$1/status ]; }
 finish() { exit $fails; }

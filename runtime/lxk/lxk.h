@@ -177,6 +177,13 @@ struct lx_ipc { int32_t op, id; int64_t a, b, c; uint32_t uid, gid; uint8_t d[21
 _Static_assert(sizeof(struct lx_ipc) == 256, "kmsg.d");
 long lk_sysv(struct lx_ipc *q, int fd_in, int *fd_out);
 long lx_sysv_server(int caller, struct lx_ipc *q, int fd_in, int *fd_out);
+// locks.c: POSIX record locks, held by the kernel server
+long lx_fcntl_lock(int host, int cmd, void *flock);
+void lx_plk_closed(int host);  // before the guest closes an fd
+void lx_plk_exit(int pid);     // server: process gone
+void lx_plk_recycle(void);
+long lx_plk_server(int caller, struct lx_ipc *q, int fd_in);
+long lk_plk(struct lx_ipc *q, int fd_in);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there
@@ -487,6 +494,7 @@ int lx_proc_tids(int pid, FILE *f);           // writes pid's thread ids to f (u
 void lx_proc_usage(int pid, uint64_t use[3]);  // adds pid's user ns, system ns, resident bytes
 long lx_proc_getdents(int host, uint8_t *buf, size_t cap);
 int lx_proc_dirpath(int host, char *out, size_t cap);  // guest path of a LX_DEV_PROCDIR fd
+long lx_above_std(int fd);  // fd, moved above 2 if need be, or -errno
 int lx_proc_tmp(void);  // an unlinked temp file (in cfg->cache), or -errno
 // Process info /proc shows for other processes, held by the kernel server: a process pushes it at exec (also as
 // the first thing after connecting, for an exec image), chdir and PR_SET_NAME; fork copies the parent's.

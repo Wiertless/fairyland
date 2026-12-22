@@ -107,13 +107,15 @@ static void gen_maps(FILE *f, int smaps) {
 		if (!smaps) continue;
 		unsigned long kb = (unsigned long)((v->end - v->start) >> 10), rss = v->prot ? kb : 0;
 		int ro = v->kind != LX_VMA_SHARED && !(v->prot & 2);
+		// a fork child shares its private memory until it writes (shortcut: also after that). redis looks for this
+		unsigned long cow = v->sparse == LX_SPARSE_IMG && !ro ? rss : 0;
 		fprintf(f, "Size:           %8lu kB\nKernelPageSize: %8d kB\nMMUPageSize:    %8d kB\nRss:            %8lu kB\n"
-		           "Pss:            %8lu kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:  %8lu kB\n"
+		           "Pss:            %8lu kB\nShared_Clean:          0 kB\nShared_Dirty:   %8lu kB\nPrivate_Clean:  %8lu kB\n"
 		           "Private_Dirty:  %8lu kB\nReferenced:     %8lu kB\nAnonymous:      %8lu kB\nLazyFree:              0 kB\n"
 		           "AnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\nFilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\n"
 		           "Private_Hugetlb:       0 kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\n"
 		           "THPeligible:           0\nVmFlags: %s%s%s%s\n",
-		        kb, 16, 16, rss, rss, ro ? rss : 0, ro ? 0 : rss, rss, v->path ? 0 : rss,
+		        kb, 16, 16, rss, rss, cow, ro ? rss : 0, ro || cow ? 0 : rss, rss, v->path ? 0 : rss,
 		        v->prot & 1 ? "rd " : "", v->prot & 2 ? "wr " : "", v->prot & 4 ? "ex " : "", v->kind == LX_VMA_SHARED ? "sh mr mw me ms" : "mr mw me");
 	}
 }
@@ -748,6 +750,15 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 
 // Returns an fd with the content of /proc path `g`, -2 (ENOENT) if lxk does not provide it, or 1 if `g` is not
 // under /proc (the caller opens the real file). A directory (*dir set) is a temp file for lx_proc_getdents.
+// An opened host fd for a function whose result 1 means "not mine": host 0-2 can be free (spawned children)
+long lx_above_std(int fd) {
+	if (fd < 0) return lx_err(errno);
+	if (fd > 2) return fd;
+	int d = fcntl(fd, F_DUPFD_CLOEXEC, 3), e = errno;
+	close(fd);
+	return d < 0 ? lx_err(e) : d;
+}
+
 static long proc_open(const char *g, long fl, int *dir) {
 	int pid, tid;
 	const char *p;
@@ -767,18 +778,15 @@ static long proc_open(const char *g, long fl, int *dir) {
 			char path[1024];
 			if (!fstat(h, &a) && S_ISREG(a.st_mode) && !fcntl(h, F_GETPATH, path) && !stat(path, &b) && a.st_dev == b.st_dev &&
 			    a.st_ino == b.st_ino && lx_guest_of_host(path)) {
-				int f = open(path, lx_open_flags(fl & ~0100L));
-				return f < 0 ? lx_err(errno) : f;
+				return lx_above_std(open(path, lx_open_flags(fl & ~0100L)));
 			}
-			int d = fcntl(h, F_DUPFD_CLOEXEC, 0);
-			return d < 0 ? lx_err(errno) : d;
+			return lx_above_std(fcntl(h, F_DUPFD_CLOEXEC, 3));
 		}
 		if (!strncmp(p, "ns/", 3)) return lx_proc_tmp();  // only its identity matters (setns is EPERM)
 		char t[1200], hp[1200];
 		long e = link_target(pid, p, t, sizeof t);
 		if (e || (e = lx_path(-100, t, hp, sizeof hp))) return e;
-		int fd = open(hp, lx_open_flags(fl & ~0100L));  // never O_CREAT
-		return fd < 0 ? lx_err(errno) : fd;
+		return lx_above_std(open(hp, lx_open_flags(fl & ~0100L)));  // never O_CREAT
 	}
 	if (k == P_FILE && (fl & 040000)) return -20;  // O_DIRECTORY
 	if (k == P_FILE && !strncmp(p, "fdinfo/", 7) && is_self(pid) && lx_fd_host(atoi(p + 7)) < 0) return -2;

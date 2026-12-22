@@ -97,10 +97,16 @@ static void proc_net(int in) {
 	unsigned long long a[16], b[16];
 	dev_line("/proc/net/dev", "lo", a);
 	struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-	CHECK(sendto(in, "count me", 8, 0, (struct sockaddr *)&to, sizeof to) == 8);
-	usleep(100000);
-	dev_line("/proc/self/net/dev", "lo", b);
-	CHECK(b[0] > a[0] && b[1] > a[1] && b[8] > a[8] && b[9] > a[9]);  // rx and tx, bytes and packets
+	static char big[1400];
+	int up = 0;
+	for (int i = 0; i < 60 && !up; i++) {  // rx and tx, bytes and packets; a host may round or batch them
+		for (int k = 0; k < 20; k++) (void)!sendto(in, big, sizeof big, 0, (struct sockaddr *)&to, sizeof to);
+		usleep(50000);
+		dev_line("/proc/self/net/dev", "lo", b);
+		up = b[0] > a[0] && b[1] > a[1] && b[8] > a[8] && b[9] > a[9];
+	}
+	if (!up) printf("netif: lo rx %llu+%llu %llu+%llu tx %llu+%llu %llu+%llu\n", a[0], b[0] - a[0], a[1], b[1] - a[1], a[8], b[8] - a[8], a[9], b[9] - a[9]);
+	CHECK(up);
 	struct if_nameindex *ni = if_nameindex();
 	CHECK(ni);
 	for (int i = 0; ni[i].if_index; i++) dev_line("/proc/net/dev", ni[i].if_name, a);

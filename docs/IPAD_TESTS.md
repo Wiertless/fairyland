@@ -26,6 +26,7 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 16 | Shared memory, eventfd, timerfd, inotify across fork; System V shm and semaphores | c97f962 | guest tests `shmfork`, `sysvipc`, `eventfork`; `bench sys`: `eventfd-rt` (each read and write is a request to the kernel server); Phosh and Firefox feel no slower | |
 | 17 | execve, `#!` scripts, exec from threads, thread names, groups | merge of exec-threads | guest tests `execs`, `threadexec`, `exitgroup`; `su`, `nohup`, `xargs -P` in a terminal; Firefox starts and quits cleanly (exit_group now pulls threads out of guest code) | |
 | 18 | Process tree and job control in the kernel server | merge of proc-tree | guest tests `proctree`, `jobctl`, `waitpg`; in a terminal: `sleep 30`, ^Z, `jobs`, `bg`, `fg`, ^C; `ps` shows PID 1 init and no lasting zombies after closing apps | |
+| 19 | Record locks in the kernel server, chroot, real packages | merge of real-apps + locks.c | guest tests `locks`, `chroot`; `sqlite3`, `ssh localhost`, nginx, postgres, redis in the guest | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).

@@ -52,6 +52,14 @@ t() {
     tail -150 "$w/out" | cut -c1-300
     echo "-- stderr"; grep -v 'lxconv: converted' "$w/err" | tail -40 | cut -c1-300
     echo "FAIL $name (rc $rc)"; nfail=$((nfail+1)); failed="$failed $name"; fail=1
+    # CI keeps these: everything the test wrote, then what it asks lxk for (trace.sh)
+    if [ -n "${GITHUB_WORKSPACE:-}" ] && [ "$arg" != --native ]; then
+      l=$GITHUB_WORKSPACE/apps-logs; mkdir -p "$l"; cp "$w/out" "$l/$name.out"; cp "$w/err" "$l/$name.err"
+      if grep -q "^$name)" "$here/apps/trace.sh"; then
+        cp "$w/err" "$w/err1"; limited 40 "$run" "$root" "$cache" /bin/sh /opt/apps/trace.sh $name; pkill -9 -f lxkrun 2>/dev/null
+        cp "$w/out" "$l/$name.trace.out"; head -c 30000000 "$w/err" > "$l/$name.trace.err"; mv "$w/err1" "$w/err"
+      fi
+    fi
   fi
   # lxk's own complaints, passing or not: missing syscalls, faults, files lxconv refused
   grep '(unimplemented)' "$w/err" | sed -E 's/^\[lxk [0-9/]+\] ([^(]*\([0-9]+\)).* = (-?[0-9]+).*/unimplemented \1/' | sort | uniq -c | sort -rn | head -10
