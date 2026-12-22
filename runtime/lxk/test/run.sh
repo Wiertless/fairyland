@@ -141,8 +141,8 @@ s '^access$' '[ -r /dev/stdin ] && [ -x /proc/self/exe ] && [ -e /dev/fd/2 ] && 
 s '^hi bye t 4 rc=4$' 'echo $(sh -c '\''trap "echo bye" EXIT; echo hi'\'') $(sh -c '\''trap "echo t \$?" EXIT; exit 4'\''; echo rc=$?)'
 s '^held free$' 'echo $(flock /tmp/lk -c '\''flock -n /tmp/lk -c true || echo held'\''; flock -n /tmp/lk -c '\''echo free'\'')'
 s '^env fallback$' 'printf '\''#!/usr/bin/env sh\necho env\n'\'' > /tmp/se; printf '\''echo fallback\n'\'' > /tmp/nf; chmod +x /tmp/se /tmp/nf; echo $(/tmp/se) $(/tmp/nf)'
-# a script is found by its own name (comm), not its interpreter's
-s '^lxscript\.sh ok ok$' 'printf '\''#!/bin/sh\ntrap "kill \\$p; exit 0" TERM\nsleep 20 >/dev/null 2>&1 & p=$!\nwait\n'\'' > /tmp/lxscript.sh; chmod +x /tmp/lxscript.sh; /tmp/lxscript.sh & p=$!; i=0; until [ "$(cat /proc/$p/comm)" = lxscript.sh ] || [ $i = 100 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.5; a=; b=; [ "$(pidof lxscript.sh)" = $p ] && a=ok; [ "$(pgrep -x lxscript.sh)" = $p ] && b=ok; echo $(cat /proc/$p/comm) $a $b; kill $p; wait'
+# a script is found by its own name (comm), not its interpreter's (procps-ng's pidof wants -x for that)
+s '^lxscript\.sh ok ok$' 'printf '\''#!/bin/sh\ntrap "kill \\$p; exit 0" TERM\nsleep 20 >/dev/null 2>&1 & p=$!\nwait\n'\'' > /tmp/lxscript.sh; chmod +x /tmp/lxscript.sh; /tmp/lxscript.sh & p=$!; i=0; until [ "$(cat /proc/$p/comm)" = lxscript.sh ] || [ $i = 100 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.5; a=; b=; [ "$(busybox pidof lxscript.sh)" = $p ] && a=ok; [ "$(pgrep -x lxscript.sh)" = $p ] && b=ok; echo $(cat /proc/$p/comm) $a $b; kill $p; wait'
 s '^rc=143$' 'timeout 1 sleep 10; echo rc=$?'
 s '^123$' 'printf '\''1\n2\n3\n'\'' | timeout 30 xargs -P3 -n1 echo | sort | tr -d '\''\n'\''; echo'
 s '^600$' 'rm -rf /tmp/fe; mkdir /tmp/fe; cd /tmp/fe; i=0; while [ $i -lt 600 ]; do : > a-rather-long-file-name-$i; i=$((i+1)); done; find . -type f -exec sh -c '\''echo $#'\'' sh {} +'
@@ -210,8 +210,9 @@ tt 'after-int' 'sleep 30\r|\x03|echo after-int\r|exit\r' /bin/sh -i
 tt 'stty-ok'   'stty -echo; stty -a | grep -q -- " -echo " && echo stty-ok; stty echo\r|exit\r' /bin/sh -i
 tt 'killed=143' 'sleep 30 & kill $!; wait $!; echo killed=$?\r|exit\r' /bin/sh -i
 tt 'got abc'   'cat > /tmp/c\r|abc\r|\x04|echo got $(cat /tmp/c)\r|exit\r' /bin/sh -i
-# job control: ^Z stops the foreground job, jobs shows it, bg and fg resume it, ^C then kills it
-tt 'Stopped.*sleep 30' 'sleep 30\r|\x1a|jobs\r|kill %1\r|exit\r' /bin/sh -i
+# job control: ^Z stops the foreground job, jobs shows it, bg and fg resume it, ^C then kills it. A stopped job gets
+# its SIGTERM only once continued; until then ash refuses to exit (as on Linux)
+tt 'Stopped.*sleep 30' 'sleep 30\r|\x1a|jobs\r|kill %1; kill -CONT %1; wait\r|exit\r' /bin/sh -i
 tt '^fg-done 130$' 'sleep 30\r|\x1a|bg\r|fg\r|\x03|echo fg-done $?\r|exit\r' /bin/sh -i
 tt '^hello vi$' 'vi /tmp/v\r|ihello vi\x1b|:wq\r|cat /tmp/v\r|exit\r' /bin/sh -i
 # Desktop smoke (when the rootfs has labwc: CI's FAIRY_PKGS): labwc on lxk's DRM (legacy KMS), libseat noop,

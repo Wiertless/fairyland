@@ -93,7 +93,9 @@ int main(void) {
 	CHECK(msync(m, pg, MS_SYNC) == 0, "msync");
 	CHECK(msync(m, pg, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL, "msync both");
 	CHECK(mlock(m, pg) == 0 && munlock(m, pg) == 0, "mlock");
-	CHECK(mlock(m + 100 * pg, pg) == -1 && errno == ENOMEM, "mlock unmapped");
+	char *un = mmap(0, pg, RW, ANON, -1, 0);
+	munmap(un, pg);
+	CHECK(mlock(un, pg) == -1 && errno == ENOMEM, "mlock unmapped");
 
 	// memfd + shared mapping + maps/smaps
 	int fd = syscall(SYS_memfd_create, "t", 3);
