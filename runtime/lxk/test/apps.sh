@@ -18,7 +18,7 @@ else
   else echo "apps: no case-sensitive volume, using $w"; fi
   mkdir "$root"; tar -xpf "$arg" -C "$root" || exit 1
   mkdir -p "$root/opt" && cp -R "$here/apps" "$root/opt/apps"
-  cache=${root%/root}/cache
+  cache=$w/cache
 fi
 fail=0; npass=0; nfail=0; failed=; start=$(date +%s)
 # limited SECONDS CMD...: as in run.sh: output to $w/out, stderr to $w/err, the process group killed after SECONDS
