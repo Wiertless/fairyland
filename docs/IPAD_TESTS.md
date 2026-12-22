@@ -16,6 +16,7 @@ Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`ru
 | 7 | Signal fixes (sigqueueinfo, sigaltstack, SIG_IGN, SA_NOCLDWAIT, timerfd overruns, ppoll 1024 fds) | 2cb1d46 | guest test `signals2` | |
 | 8 | New syscalls (extra.c: statx, copy_file_range, preadv/pwritev, rlimit, sched, xattr ENOTSUP) | 7072597 | guest test `extra` | |
 | 9 | brk, mremap, MAP_FIXED_NOREPLACE, mprotect holes, madvise, /proc/self/maps+smaps. Risk: JIT window and luajit (`sh spikes/jit/run_jit.sh`) must still work | 70017c9 | guest test `mem`; luajit JIT run |
+| 11 | SA_RESTART: syscalls restart after a handler (stub pc rewind) | 6beccc7 | guest test `restart` | |
 | 10 | Regression: smoke 65/65, M2 36/36, go build, Settings on GPU | e0390bf | devloop smoke | |
 | 11 | SA_RESTART: interrupted syscalls re-enter their svc stub | see `git log runtime/lxk/test/guest/restart.c` | guest test `restart`; ^C and window resize in ash/vi still work | |
 
