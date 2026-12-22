@@ -287,6 +287,7 @@ static void test_mmap(void) {
 	// a second client: the same substream
 	int fd2 = open("/dev/snd/pcmC0D0p", O_RDWR | O_APPEND | O_NONBLOCK);
 	CHECK(fd2 >= 0 && status(fd2).state == RUNNING);
+	CHECK(fcntl(fd2, F_GETFL) & O_APPEND && !(fcntl(fd, F_GETFL) & O_APPEND));
 	close(fd);
 	CHECK(status(fd2).state == RUNNING);
 	CHECK(!ioctl(fd2, PCM_DROP));

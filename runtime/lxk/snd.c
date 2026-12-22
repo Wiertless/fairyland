@@ -1217,7 +1217,8 @@ long lx_snd_open(int which, long flags) {
 		long r = lk_snd(&q, -1, &fd);
 		if (!r && fd < 0) return -24;
 		if (!r) {
-			if (flags & 04000) fcntl(fd, F_SETFL, O_NONBLOCK);
+			// alsa-lib reads both back (F_GETFL): an appending open leaves the stream's pointers alone
+			fcntl(fd, F_SETFL, (flags & 04000 ? O_NONBLOCK : 0) | (flags & 02000 ? O_APPEND : 0));
 			return lx_fd_install(fd, 0, -1, (flags & 02000000) != 0, LX_DEV_SND + which);
 		}
 		if (r != -11) return r;
