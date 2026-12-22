@@ -146,6 +146,9 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 long lx_vm_unmap(uint64_t addr, uint64_t len);
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
 long lx_vm_dontneed(uint64_t addr, uint64_t len);  // madvise(MADV_DONTNEED) on private anonymous memory
+int lx_vm_covered(uint64_t s, uint64_t e);   // [s,e) entirely mapped
+int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too) in [s,e), or outside the arena
+long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 void lx_vm_history(uint64_t addr);  // fault report: recent map calls near addr, and the records there

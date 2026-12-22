@@ -209,6 +209,7 @@ static uint64_t find(uint64_t len) {
 long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
                const char *path) {
 	if (!len) return -22;
+	if (len > lx_arena_hi - lx_arena_lo) return -12;  // also keeps ROUND() from wrapping
 	len = ROUND(len);
 	if (fixed && (addr & (PG - 1))) return -22;
 	pthread_mutex_lock(&lock);
@@ -262,9 +263,11 @@ int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, 
 }
 
 long lx_vm_unmap(uint64_t addr, uint64_t len) {
-	if ((addr & (PG - 1)) || !len) return -22;
+	if ((addr & (PG - 1)) || !len || addr + len < addr || addr + len > -PG) return -22;
 	uint64_t e = ROUND(addr + len);
-	if (addr < lx_arena_lo || e > lx_arena_hi) return 0;  // nothing of the guest's there
+	if (addr < lx_arena_lo) addr = lx_arena_lo;  // only the part inside the arena is the guest's
+	if (e > lx_arena_hi) e = lx_arena_hi;
+	if (addr >= e) return 0;
 	pthread_mutex_lock(&lock);
 	int r = unmap_range(addr, e);
 	note('u', addr, e - addr, 0, r);
@@ -272,10 +275,87 @@ long lx_vm_unmap(uint64_t addr, uint64_t len) {
 	return r;
 }
 
+// True if [s,e) is entirely covered by live records. Caller holds lock.
+static int covered(uint64_t s, uint64_t e) {
+	uint64_t cur = s;
+	for (int i = 0; i < lx_nvma && cur < e; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if (v->end <= cur) continue;
+		if (v->start > cur || v->kind == LX_VMA_DEAD) return 0;
+		cur = v->end;
+	}
+	return cur >= e;
+}
+
+int lx_vm_covered(uint64_t s, uint64_t e) {
+	pthread_mutex_lock(&lock);
+	int r = covered(s, e);
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+int lx_vm_overlaps(uint64_t s, uint64_t e) {
+	pthread_mutex_lock(&lock);
+	int r = !range_free(s, e);
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+// mremap (Linux flags: MAYMOVE 1, FIXED 2, DONTUNMAP 4). Only private anonymous, non-code mappings can move.
+// shortcut: not atomic against other threads' mmap/munmap; file-backed private tails read as zero.
+long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
+	if ((old & (PG - 1)) || !nlen || !olen || (flags & ~7) || ((flags & 2) && !(flags & 1)) ||
+	    ((flags & 4) && (!(flags & 1) || nlen != olen)) || ((flags & 2) && (naddr & (PG - 1))))
+		return -22;
+	if (nlen > lx_arena_hi - lx_arena_lo || olen > lx_arena_hi - lx_arena_lo) return -12;
+	olen = ROUND(olen); nlen = ROUND(nlen);
+	pthread_mutex_lock(&lock);
+	const struct lx_vma *v = NULL;
+	for (int i = 0; i < lx_nvma; i++) if (old >= lx_vmas[i].start && old < lx_vmas[i].end) v = &lx_vmas[i];
+	if (!v || old + olen > v->end) { pthread_mutex_unlock(&lock); return -14; }  // EFAULT
+	int prot = v->prot, kind = v->kind;
+	pthread_mutex_unlock(&lock);
+	if (kind != LX_VMA_ANON) return -12;
+	if (!(flags & 6)) {
+		if (nlen == olen) return (long)old;
+		if (nlen < olen) { long r = lx_vm_unmap(old + nlen, olen - nlen); return r ? r : (long)old; }
+		// grow in place when the space after it is free
+		pthread_mutex_lock(&lock);
+		int fr = old + nlen <= lx_arena_hi && range_free(old + olen, old + nlen);
+		pthread_mutex_unlock(&lock);
+		if (fr) {
+			long r = lx_vm_map(old + olen, nlen - olen, prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
+			return r < 0 ? r : (long)old;
+		}
+		if (!(flags & 1)) return -12;
+	}
+	uint64_t dst;
+	if (flags & 2) {
+		if (naddr < old + olen && old < naddr + nlen) return -22;  // overlaps the old range
+		dst = naddr;
+	} else {
+		pthread_mutex_lock(&lock);
+		dst = find(nlen);
+		pthread_mutex_unlock(&lock);
+		if (!dst) return -12;
+	}
+	long r = lx_vm_map(dst, nlen, prot | PROT_READ | PROT_WRITE, 0, -1, 0, 1, LX_VMA_ANON, NULL);
+	if (r < 0) return r;
+	memcpy((void *)dst, (void *)old, olen < nlen ? olen : nlen);
+	if (prot != (prot | PROT_READ | PROT_WRITE)) lx_vm_protect(dst, nlen, prot);
+	if (flags & 4) mmap((void *)old, olen, prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+	else lx_vm_unmap(old, olen);
+	return (long)dst;
+}
+
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	if (addr & (PG - 1)) return -22;
+	if (!len) return 0;
+	if (addr + len < addr || addr + len > -PG) return -12;
 	uint64_t e = ROUND(addr + len);
 	pthread_mutex_lock(&lock);
+	if (!covered(addr, e)) { pthread_mutex_unlock(&lock); return -12; }  // ENOMEM: a hole (or dead code range) inside
+	if (!covered(addr, e)) { pthread_mutex_unlock(&lock); return -12; }  // ENOMEM: a hole (or dead code range) inside
 	// only signed code may run: PROT_EXEC on anything else is refused (macOS would run it: raw Linux svc on XNU)
 	for (int i = 0; i < lx_nvma && (prot & PROT_EXEC); i++)
 		if (lx_vmas[i].start < e && lx_vmas[i].end > addr && lx_vmas[i].kind != LX_VMA_EXEC) { pthread_mutex_unlock(&lock); return -13; }
