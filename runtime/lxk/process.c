@@ -24,6 +24,7 @@
 _Atomic int lx_ppid = 1;
 int lx_xsig = 17;  // lxk.h
 
+#define NEPS 4096  // shortcut: registrations past this many are lost in a fork child
 struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
 	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, nice_;  // exec: no memory; start `exe` with the argv/envp blob
@@ -35,16 +36,17 @@ struct img_hdr {
 	int16_t fdfl[LX_MAXFD];  // tty * 2 + cloexec (lx_file.tty: -63..LX_DEV_DRM)
 	uint8_t acts[LX_SIGACTS_SIZE];
 	uint8_t regs[784];       // struct lx_regs + q0-q31, as at the fork syscall
-	int32_t neps, pad_;
+	int32_t neps, pad_;            // entries of eps
 	struct lx_cred cred;
 	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, tries;      // tries: processes that had no room for this fork's arena (lxk_image_place)
-	struct lx_epsave eps[4096];  // shortcut: registrations past this many are lost in a fork child  // fork: epoll fds and their entries (kqueues cannot be passed)
 	int32_t naio, pad4_;
 	struct lx_aiosave aio[LX_NAIOSAVE];
 	int32_t nsfd, pad3_;
 	struct lx_sfsave sfd[64];   // signalfds: the new process makes its own
+	// fork: epoll fds and their entries (kqueues cannot be passed). Last, as only the used ones are written and read
+	struct lx_epsave eps[NEPS];
 };
 struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, nowrite; };  // slot: in fds
 
@@ -246,7 +248,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
 		}
 	}
-	if (r) h->neps = lx_epoll_save(h->eps, 4096);
+	if (r) h->neps = lx_epoll_save(h->eps, NEPS);
 	h->nsfd = lx_signalfd_save(h->sfd, 64);
 	h->naio = lx_aio_save(h->aio, LX_NAIOSAVE);
 	// one slot per distinct shared file (and access mode): records split by mprotect or munmap share it
@@ -302,7 +304,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 		}
 	}
 	if (r) e = e || ftruncate(img, (off_t)data);  // trailing holes: mapped by the child, so inside the file
-	e = e || write_all(img, h, sizeof *h, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
+	e = e || write_all(img, h, offsetof(struct img_hdr, eps) + (size_t)h->neps * sizeof *h->eps, 0) || (nv && write_all(img, v, sizeof *v * (size_t)nv, sizeof *h));
 	int nfd = h->nfd, xsig = h->xsig;
 	free(h);
 	free(v);
@@ -549,9 +551,18 @@ out:
 	return r;
 }
 
+static struct img_hdr *read_hdr(int img) {  // NULL: no image
+	struct img_hdr *h = malloc(sizeof *h);
+	size_t n = offsetof(struct img_hdr, eps);
+	if (h && !read_all(img, h, n, 0) && h->magic == MAGIC && h->neps >= 0 && h->neps <= NEPS &&
+	    !read_all(img, h->eps, (size_t)h->neps * sizeof *h->eps, (off_t)n)) return h;
+	free(h);
+	return NULL;
+}
+
 int lxk_image_is_exec(int img) {
-	struct img_hdr *h = malloc(sizeof *h);  // large: not on the stack
-	int r = h && !read_all(img, h, sizeof *h, 0) && h->magic == MAGIC && h->exec;
+	struct img_hdr *h = read_hdr(img);
+	int r = h && h->exec;
 	free(h);
 	return r;
 }
@@ -559,8 +570,8 @@ int lxk_image_is_exec(int img) {
 // For a new process (iOS): can it take this image? Reserves the arena a fork needs. 0: something of the host's is in
 // the way here, another process has another layout. After some tries 1, so that the fork fails instead of going round.
 int lxk_image_place(int img) {
-	struct img_hdr *h = malloc(sizeof *h);
-	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); return 1; }  // the restore reports it
+	struct img_hdr *h = read_hdr(img);
+	if (!h) return 1;  // the restore reports it
 	int ok = h->exec || !lx_vm_init(h->arena_lo, h->arena_hi - h->arena_lo);
 	if (!ok) {
 		LOG("[lxk] arena %#llx not available here (try %d)", (unsigned long long)h->arena_lo, h->tries + 1);
@@ -572,8 +583,8 @@ int lxk_image_place(int img) {
 }
 
 int lxk_image_fits(int img) {
-	struct img_hdr *h = malloc(sizeof *h);
-	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); return 0; }
+	struct img_hdr *h = read_hdr(img);
+	if (!h) return 0;
 	int ok = h->exec || (lx_arena_lo == h->arena_lo && lx_arena_hi == h->arena_hi);
 	struct img_vma *v = ok && !h->exec ? calloc((size_t)h->nvma + 1, sizeof *v) : NULL;
 	if (v && read_all(img, v, sizeof *v * (size_t)h->nvma, sizeof *h)) ok = 0;
@@ -600,8 +611,8 @@ int lxk_image_fits(int img) {
 }
 
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs) {
-	struct img_hdr *h = malloc(sizeof *h);
-	if (!h || read_all(img, h, sizeof *h, 0) || h->magic != MAGIC) { free(h); LOG("[lxk] fork image: bad header"); return -1; }
+	struct img_hdr *h = read_hdr(img);
+	if (!h) { LOG("[lxk] fork image: bad header"); return -1; }
 	if (h->exec) return exec_restore(img, h, fds, nfds, t, regs);
 	if (lx_vm_init(h->arena_lo, h->arena_hi - h->arena_lo)) {
 		LOG("[lxk] fork child: arena %#llx not available", (unsigned long long)h->arena_lo);
