@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -105,6 +106,53 @@ static void abstract_reap(const struct haddr *h) {
 	if (v && (errno == EPERM || errno == EACCES) && !lk_is_server()) v = (int)lk_sockop(1, s, &h->ss, h->len), errno = v == -111 ? ECONNREFUSED : 0;
 	if (v && errno == ECONNREFUSED) unlink(p);
 	close(s);
+}
+
+// ---- connections waiting for a unix server ----
+// Darwin refuses a connection (ECONNREFUSED) when the server's queue is full; Linux lets a blocking connect wait and
+// says EAGAIN to others. Darwin does not tell a full queue from a socket that does not listen, so listen() leaves a
+// mark on the socket's file. shortcut: the waiting is polling, up to 10 ms apart.
+#define LISTENS "lxk.listens"
+static void mark_listening(int h) {
+	union hsa u;
+	socklen_t l = sizeof u;
+	const char *p = (const char *)u.big + offsetof(struct sockaddr_un, sun_path);
+	if (getsockname(h, (struct sockaddr *)&u.ss, &l) || u.ss.ss_family != AF_UNIX || l <= offsetof(struct sockaddr_un, sun_path)) return;
+	u.big[l < sizeof u ? l : sizeof u - 1] = 0;
+	if (*p) setxattr(p, LISTENS, "", 0, 0, XATTR_NOFOLLOW);  // [VERIFY] on iOS from an extension
+}
+
+static long unix_connect_once(int h, const struct haddr *a) {
+	long r = connect(h, (const struct sockaddr *)&a->ss, a->len) ? lx_err(errno) : 0;
+	// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in the
+	// app connects the same socket for it
+	if ((r == -1 || r == -13) && !lk_is_server()) r = lk_sockop(1, h, &a->ss, a->len);
+	return r;
+}
+static int queue_full(const struct haddr *a) {  // refused: is the server there, and listening?
+	if (getxattr((const char *)a->big + offsetof(struct sockaddr_un, sun_path), LISTENS, NULL, 0, 0, XATTR_NOFOLLOW) < 0) return 0;
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+	long r = s < 0 ? 0 : unix_connect_once(s, a);  // the wrong type (EPROTOTYPE), unless its socket is gone
+	if (s >= 0) close(s);
+	return r == -91;
+}
+static long unix_connect(int h, const struct haddr *a) {
+	struct timeval to = {0};
+	socklen_t tl = sizeof to;
+	uint64_t end = 0;
+	for (useconds_t us = 100;; us = us < 10000 ? us * 2 : us) {
+		long r = unix_connect_once(h, a);
+		if (r != -111 || !queue_full(a)) return r;
+		if (fcntl(h, F_GETFL) & O_NONBLOCK) return -11;
+		uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		if (!end) {
+			getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl);
+			end = to.tv_sec || to.tv_usec ? now + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u : ~0ull;
+		}
+		if (now >= end) return -11;
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+		usleep(us);
+	}
 }
 
 static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
@@ -1321,13 +1369,15 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (nr == 200 && A(2) == 2 && A(1) && *(const uint16_t *)A(1) == L_AF_UNIX) return bind_auto(h);
 		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
 		if (e < 0) return e;
+		if (nr == 203 && a.ss.ss_family == AF_UNIX) {
+			long r2 = unix_connect(h, &a);
+			if (!r2) sock_register(h);
+			return r2;
+		}
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
-		// an extension's sandbox denies unix sockets in the app's container (the guest root): the kernel server in
-		// the app binds/connects the same socket for it
-		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {
-			long r2 = lk_sockop(nr == 203, h, &a.ss, a.len);
-			if (!r2 && nr == 203) sock_register(h);
-			if (!r2 && nr == 200) {  // and with its own umask: the caller's, which decides who may connect
+		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {  // as unix_connect_once
+			long r2 = lk_sockop(0, h, &a.ss, a.len);
+			if (!r2) {  // and with its own umask: the caller's, which decides who may connect
 				mode_t um = umask(0);
 				umask(um);
 				chmod((const char *)a.big + offsetof(struct sockaddr_un, sun_path), 0777 & ~um);
@@ -1351,7 +1401,6 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 			interrupted = err == EINTR ? h + 1 : 0;
 			errno = err;
 		}
-		if (!v && nr == 203 && a.ss.ss_family == AF_UNIX) sock_register(h);
 		if (!v && nr == 200 && a.ss.ss_family == AF_UNIX) own_socket(&a);
 		// asked again after a non-blocking attempt that failed (hiredis does): Linux answers with the attempt's error
 		if (nr == 203 && (a.ss.ss_family == AF_INET || a.ss.ss_family == AF_INET6) &&
@@ -1363,7 +1412,12 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		}
 		return v ? lx_err(errno) : 0;
 	}
-	case 201: return listen(h, (int)A(1)) ? lx_err(errno) : 0;
+	case 201: {
+		int n = (int)A(1);  // Linux lets one connection more wait than asked for (Darwin: 0 and less mean its maximum)
+		if (listen(h, n > 0 && n < SOMAXCONN ? n + 1 : n)) return lx_err(errno);
+		mark_listening(h);
+		return 0;
+	}
 	case 202: case 242: {  // accept, accept4(fd, addr, len, flags)
 		union hsa ss;
 		socklen_t sl = sizeof ss;

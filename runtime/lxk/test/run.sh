@@ -44,6 +44,7 @@ t '^net ok$'               /opt/lxtest/net
 t '^seqpacket ok$'         /opt/lxtest/seqpacket
 t '^dontwait ok$'          /opt/lxtest/dontwait
 t '^scmsock ok$'           /opt/lxtest/scmsock
+t '^backlog ok$'           /opt/lxtest/backlog
 t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^ptyhup ok$'            /opt/lxtest/ptyhup
