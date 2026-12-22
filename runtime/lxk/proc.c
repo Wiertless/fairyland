@@ -92,12 +92,40 @@ static void gen_cpuinfo(FILE *f) {
 	fprintf(f, "Model\t\t: %s%s%s%s\n", brand, *machine ? " (" : "", machine, *machine ? ")" : "");
 }
 
+// /proc/self/maps and smaps from the vma records (dead code ranges are not shown). Dev/inode are 0: only the path is known.
+static void gen_maps(FILE *f, int smaps) {
+	for (int i = 0; i < lx_nvma; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if (v->kind == LX_VMA_DEAD) continue;
+		const char *pt = v->path ? v->path : "";
+		fprintf(f, "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s%s\n", (unsigned long long)v->start, (unsigned long long)v->end,
+		        v->prot & 1 ? 'r' : '-', v->prot & 2 ? 'w' : '-', v->prot & 4 ? 'x' : '-', v->kind == LX_VMA_SHARED ? 's' : 'p',
+		        (unsigned long long)(v->off < 0 ? 0 : v->off), *pt ? "                          " : "", pt);
+		if (!smaps) continue;
+		unsigned long kb = (unsigned long)((v->end - v->start) >> 10), rss = v->prot ? kb : 0;
+		int ro = v->kind != LX_VMA_SHARED && !(v->prot & 2);
+		fprintf(f, "Size:           %8lu kB\nKernelPageSize: %8d kB\nMMUPageSize:    %8d kB\nRss:            %8lu kB\n"
+		           "Pss:            %8lu kB\nShared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:  %8lu kB\n"
+		           "Private_Dirty:  %8lu kB\nReferenced:     %8lu kB\nAnonymous:      %8lu kB\nLazyFree:              0 kB\n"
+		           "AnonHugePages:         0 kB\nShmemPmdMapped:        0 kB\nFilePmdMapped:         0 kB\nShared_Hugetlb:        0 kB\n"
+		           "Private_Hugetlb:       0 kB\nSwap:                  0 kB\nSwapPss:               0 kB\nLocked:                0 kB\n"
+		           "THPeligible:           0\nVmFlags: %s%s%s%s\n",
+		        kb, 16, 16, rss, rss, ro ? rss : 0, ro ? 0 : rss, rss, v->file || v->path ? 0 : rss,
+		        v->prot & 1 ? "rd " : "", v->prot & 2 ? "wr " : "", v->prot & 4 ? "ex " : "", v->kind == LX_VMA_SHARED ? "sh mr mw me ms" : "mr mw me");
+	}
+}
+
 static void gen_meminfo(FILE *f) {
 	uint64_t total, avail;
 	lx_meminfo(&total, &avail);
 	fprintf(f, "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
-	           "Cached:                0 kB\nSwapCached:            0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
-	        (unsigned long long)total / 1024, (unsigned long long)avail / 1024, (unsigned long long)avail / 1024);
+	           "Cached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\n"
+	           "SwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:                 0 kB\nWriteback:             0 kB\n"
+	           "AnonPages:             0 kB\nMapped:                0 kB\nShmem:                 0 kB\nSlab:                  0 kB\n"
+	           "CommitLimit:    %8llu kB\nCommitted_AS:          0 kB\nVmallocTotal:   %8llu kB\n"
+	           "HugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:      32768 kB\n",
+	        (unsigned long long)total / 1024, (unsigned long long)avail / 1024, (unsigned long long)avail / 1024,
+	        (unsigned long long)total / 1024, 1ull << 28);
 }
 
 // Returns an fd with the content of /proc path `g`, -2 (ENOENT) if lxk does not provide it, or 1 if `g` is not
@@ -116,6 +144,8 @@ long lx_proc_open(const char *g) {
 	extern char lx_exe_path[];
 	if (!strcmp(p, "cpuinfo")) gen_cpuinfo(f);
 	else if (!strcmp(p, "meminfo")) gen_meminfo(f);
+	else if (!strcmp(p, "self/maps")) gen_maps(f, 0);
+	else if (!strcmp(p, "self/smaps")) gen_maps(f, 1);
 	else if (!strcmp(p, "version")) fprintf(f, "Linux version 6.6.0-fairyland (lxk) #1 SMP\n");
 	else if (!strcmp(p, "uptime")) fprintf(f, "%ld.%02ld 0.00\n", (long)ts.tv_sec, ts.tv_nsec / 10000000);
 	else if (!strcmp(p, "loadavg")) {

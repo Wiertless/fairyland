@@ -272,6 +272,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return l;
 		}
 		case 4: RET(fcntl(fd, F_SETFL, lx_open_flags((long)A(2)) & (O_APPEND | O_NONBLOCK)));
+		case 1033: return 0;  // F_ADD_SEALS: memfd sealing is not enforced (libwayland/GTK only need it to succeed)
+		case 1034: return 0;  // F_GET_SEALS
 		default: return -22;
 		}
 	}

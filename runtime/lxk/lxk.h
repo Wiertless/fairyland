@@ -98,7 +98,7 @@ int lx_load(const char *guest_path, char *const argv[], char *const envp[], uint
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; int file; };  // file: private mapping of a file
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
 extern int lx_nvma;
@@ -107,6 +107,10 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
                const char *path);  // -> address or -errno
 long lx_vm_unmap(uint64_t addr, uint64_t len);
 long lx_vm_protect(uint64_t addr, uint64_t len, int prot);
+int lx_vm_covered(uint64_t s, uint64_t e);   // [s,e) entirely mapped
+int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too) in [s,e), or outside the arena
+long lx_vm_zero(uint64_t s, uint64_t e);
+long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi);
 const struct lx_vma *lx_vm_find(uint64_t addr);
 int lx_thread_count(void);
