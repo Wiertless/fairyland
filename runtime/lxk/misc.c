@@ -56,6 +56,12 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 static int ms_of(struct timespec t) {  // for poll; rounded up: 0.5 ms must not poll once
 	return t.tv_sec > 2000000 ? 2000000000 : (int)(t.tv_sec * 1000 + (t.tv_nsec + 999999) / 1000000);
 }
+// Linux's POLLWRNORM (0x100) and POLLWRBAND (0x200) are other things on Darwin; both mean POLLOUT here
+static short ev_in(short e) { return (short)((e & 0x20ff) | (e & 0x300 ? POLLOUT : 0)); }  // 0x2000: POLLRDHUP, lx_poll_fix's
+static short ev_out(short asked, short re) {
+	if (re & POLLOUT && asked & 0x300) re = (short)((re & (asked & POLLOUT ? ~0 : ~POLLOUT)) | (asked & 0x300));
+	return re;
+}
 // poll() until there is something Linux would report. hp[i] is guest fd gfd[i * step]'s; until: the deadline that ms
 // stands for, NULL: none. -> how many have events, or -errno
 static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until) {
@@ -812,7 +818,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return itimer((int)a[0], nr == 103 ? (const uint64_t *)a[1] : NULL, out);
 	}
 	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
-	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
+	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd's layout and the POLL* bits up to 0x80 match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		if (t && !ts_valid(t)) return -22;
 		int ms = t ? ms_of(*t) : -1;
@@ -823,7 +829,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		int shut = 0;  // fds that are not open: an event each
 		if (n > 1024 || n > lx_rlim_cur(7)) return -22;
 		for (nfds_t i = 0; i < n; i++) {
-			hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+			hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = ev_in(g[i].events)};
 			shut += g[i].fd >= 0 && hp[i].fd < 0;
 		}
 		if (shut) ms = 0;
@@ -843,7 +849,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		put_left(a[2], dl, !err && !v && !shut);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
-		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
+		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : ev_out(g[i].events, hp[i].revents);
 		return v + shut;
 	}
 	case 283: case 293: return -38;  // membarrier, rseq
