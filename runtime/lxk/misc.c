@@ -449,20 +449,20 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		uint64_t *set[3] = {(uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3]};
 		if (n < 0 || n > 1024) return -22;
 		static const short ev[3] = {POLLIN, POLLOUT, POLLPRI};
-		struct pollfd hp[256];
-		int gfd[256], k = 0;
+		struct pollfd hp[1024];
+		int gfd[1024], k = 0;
 		for (int fd = 0; fd < n; fd++) {
 			short e = 0;
 			for (int i = 0; i < 3; i++) if (set[i] && (set[i][fd / 64] >> (fd % 64) & 1)) e |= ev[i];
 			if (!e) continue;
-			if (k == 256) return -22;
+			if (k == 1024) return -22;
 			int h = lx_fd_host(fd);
 			if (h < 0) return -9;
 			hp[k] = (struct pollfd){.fd = h, .events = e};
 			gfd[k++] = fd;
 		}
 		const struct timespec *t = (const struct timespec *)a[4];
-		int ms = t ? (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
+		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
 		const uint64_t *sm = a[5] ? *(const uint64_t **)a[5] : NULL;
 		long rc = lx_sigmask_begin(sm, a[5] ? ((const uint64_t *)a[5])[1] : 8);
 		int v = rc ? -1 : poll(hp, (nfds_t)k, ms);
@@ -491,10 +491,10 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
 	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
-		int ms = t ? (int)(t->tv_sec * 1000 + t->tv_nsec / 1000000) : -1;
-		struct pollfd *g = (struct pollfd *)a[0], hp[256];
+		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
+		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // RLIMIT_NOFILE as reported
 		nfds_t n = (nfds_t)a[1];
-		if (n > 256) return -22;
+		if (n > 1024) return -22;
 		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
 		if (lx_strace) {
 			char d[512]; size_t o = 0;

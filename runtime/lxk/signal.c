@@ -37,6 +37,13 @@ _Static_assert(sizeof acts == LX_SIGACTS_SIZE, "fork image layout");
 static struct l_sigaction *acts_of(struct lx_thread *t) {
 	return t && t->vfork ? (struct l_sigaction *)((struct lx_vview *)t->vfork)->acts : acts;
 }
+// SIGCHLD set to SIG_IGN or with SA_NOCLDWAIT: children are reaped at exit, wait4 gives ECHILD once none is left.
+int lx_signal_nocldwait(void) {
+	pthread_mutex_lock(&act_lock);
+	struct l_sigaction a = acts[17];
+	pthread_mutex_unlock(&act_lock);
+	return a.handler == SIG_IGN_ || (a.flags & 2);
+}
 void lx_signal_save(void *out) { pthread_mutex_lock(&act_lock); memcpy(out, acts_of(lx_self()), sizeof acts); pthread_mutex_unlock(&act_lock); }
 // A fork child here starts ~100-200 ms after fork returned in the parent (Linux: microseconds), and with the
 // parent's dispositions. A signal the parent sends right after fork (`sleep 30 & kill $!` in interactive ash, which
@@ -261,6 +268,8 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	}
 	t->in_sys = 0;
 	if (ran) resume(t, &out);
+	// rt_sigsuspend woken by a signal that needed no frame (ignored meanwhile): the old mask comes back now
+	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }
 }
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
@@ -534,6 +543,8 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		struct l_sigaction *ac = acts_of(t);
 		if (a[2]) memcpy((void *)a[2], &ac[sig], sizeof ac[sig]);
 		if (a[1]) { memcpy(&ac[sig], (const void *)a[1], sizeof ac[sig]); ac[sig].mask &= ~UNBLOCKABLE; }
+		if (a[1] && (ac[sig].handler == SIG_IGN_ || (ac[sig].handler == SIG_DFL_ && !default_terminates(sig))))
+			atomic_fetch_and(&t->pending, ~BIT(sig));  // an ignored disposition discards pending
 		int raise_held = !t->vfork && (held & BIT(sig)) && ac[sig].handler != SIG_IGN_;
 		if (raise_held) held &= ~BIT(sig);
 		if (!in_fork_window()) held = 0;
@@ -598,11 +609,13 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (a[1]) {
 			uint64_t *o = (uint64_t *)a[1];
 			o[0] = t->ss_sp;
-			((int32_t *)o)[2] = t->ss_size ? 0 : 2;
+			int on = t->ss_size && r->sp > t->ss_sp && r->sp <= t->ss_sp + t->ss_size;
+			((int32_t *)o)[2] = t->ss_size ? on : 2;  // SS_ONSTACK / SS_DISABLE
 			o[2] = t->ss_size;
 		}
 		if (a[0]) {
 			const uint64_t *n = (const uint64_t *)a[0];
+			if (t->ss_size && r->sp > t->ss_sp && r->sp <= t->ss_sp + t->ss_size) return -1;  // EPERM: on the stack
 			int fl = ((const int32_t *)n)[2];
 			if (fl & 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; }
 			else { if (n[2] < 2048) return -12; t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0; }
@@ -617,7 +630,9 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (pid != lx_getpid()) return lk_kill((int)pid, sig);  // other processes / groups: kernel server
 		if (!sig) return 0;
 		// Process-directed: the calling thread unless it blocks it, else the main thread.
-		lx_signal_thread(!(t->blocked & BIT(sig)) ? t : lx_main_thread, sig);
+		struct lx_thread *u = t;
+		if (t->blocked & BIT(sig)) { u = lx_find_first_unblocked(BIT(sig)); if (!u) u = lx_main_thread; }
+		lx_signal_thread(u, sig);
 		return 0;
 	}
 	case 130: case 131: {  // tkill(tid, sig), tgkill(tgid, tid, sig)
@@ -625,7 +640,18 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (sig < 0 || sig > 64) return -22;
 		struct lx_thread *d = lx_find_thread(tid);
 		if (!d) return -3;
-		if (sig) lx_signal_thread(d, sig);
+		if (sig) { lx_signal_info(sig, -6 /* SI_TKILL */, (uint64_t)lx_getpid(), 0); lx_signal_thread(d, sig); }
+		return 0;
+	}
+	case 138: case 240: {  // rt_sigqueueinfo(tgid, sig, uinfo), rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
+		int sig = (int)(nr == 138 ? a[1] : a[2]);
+		const struct l_siginfo *ui = (const struct l_siginfo *)(nr == 138 ? a[2] : a[3]);
+		if (sig < 0 || sig > 64) return -22;
+		if (nr == 138 && (long)(int)a[0] != lx_getpid()) return -38;  // shortcut: payload cannot cross processes yet
+		if (ui->code >= 0) return -1;  // EPERM: only negative (SI_QUEUE-style) codes may be forged
+		struct lx_thread *d = nr == 138 ? (t->blocked & BIT(sig) ? lx_main_thread : t) : lx_find_thread((int)a[1]);
+		if (!d) return -3;
+		if (sig) { lx_signal_info(sig, ui->code, ui->a, ui->b); lx_signal_thread(d, sig); }
 		return 0;
 	}
 	}
