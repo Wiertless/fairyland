@@ -140,7 +140,7 @@ static int prepare(char **file, const char *name, char ***av, int inaccessible) 
 }
 
 // The execve the main thread is to carry out (filled before lx_exiting becomes LX_EXECING).
-static struct { char *file, *execfn, **av, **ev; uint64_t blocked; } req;
+static struct { char *file, *execfn, **av, **ev; uint64_t blocked; struct lx_sched sched; struct lx_filter *filter; uint8_t seccomp; } req;
 static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void drop(char *file, char *execfn, char **av, char **ev) { free(file); free(execfn); free(av); free(ev); }
@@ -155,6 +155,8 @@ void lx_exec_take(struct lx_thread *t) {
 	}
 	lx_robust_release(t);
 	t->blocked = req.blocked;
+	t->sched = req.sched, t->seccomp = req.seccomp;
+	atomic_store(&t->filter, req.filter);
 	t->saved_mask_valid = 0;
 	atomic_store(&lx_main_leaving, 0);
 	atomic_store(&lx_exiting, 0);
@@ -200,6 +202,7 @@ long lx_execve(const char *path, const char *execfn, char *const argv[], char *c
 	if (!atomic_load(&lx_exiting)) {
 		req.file = file; req.execfn = name; req.av = av; req.ev = ev;
 		req.blocked = t->blocked;
+		req.sched = t->sched, req.filter = atomic_load(&t->filter), req.seccomp = t->seccomp;
 		won = atomic_compare_exchange_strong(&lx_exiting, &none, LX_EXECING);
 		if (won && t != lx_main_thread) lx_signal_move(t, lx_main_thread);
 	}

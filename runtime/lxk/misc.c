@@ -373,6 +373,7 @@ void lx_nice_set(int v) {
 struct lx_cred lx_cred;  // all 0: root
 
 enum { P_NODUMP = 1, P_KEEPCAPS = 2, P_NNP = 4, P_THP = 8, P_MCE = 4 };  // lx_sched.prctl (P_MCE: 2 bits there)
+int lx_prctl_nnp(const struct lx_thread *t) { return !!(t->sched.prctl & P_NNP); }
 
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
@@ -415,9 +416,10 @@ void lx_cred_exec(const char *hp) {
 	uint32_t uid, gid, setid;
 	lx_fs_owner(hp, &uid, &gid, &setid);
 	struct lx_cred was = lx_cred;
+	struct lx_thread *t = lx_self();
+	if (t && lx_prctl_nnp(t)) setid = 0;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
-	struct lx_thread *t = lx_self();
 	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS);  // execve resets both
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
@@ -495,7 +497,8 @@ static long prctl_(const uint64_t *a) {
 		memcpy((char *)a2, name, 16);
 		return 0;
 	}
-	case 21: return 0;  // GET_SECCOMP: none (SET_SECCOMP: EINVAL, as without CONFIG_SECCOMP)
+	case 21: return t->seccomp;              // GET_SECCOMP (in strict mode this call is the end)
+	case 22: return a2 == 1 ? lx_seccomp(0, 0, NULL) : a2 == 2 ? lx_seccomp(1, 0, (const void *)a[2]) : -22;  // SET_SECCOMP
 	case 23: return a2 > 40 ? -22 : !(s->capdrop >> a2 & 1);  // CAPBSET_READ
 	case 24: if (a2 > 40) return -22; if (lx_cred.u[1]) return -1; s->capdrop |= 1ull << a2; return 0;
 	case 27: return s->securebits;
@@ -555,6 +558,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 167: return prctl_(a);
+	case 277: return lx_seccomp((uint32_t)a[0], (uint32_t)a[1], (const void *)a[2]);
 	case 172: return lx_getpid();
 	case 174: return lx_cred.u[0];  // getuid
 	case 175: return lx_cred.u[1];  // geteuid

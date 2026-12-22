@@ -45,6 +45,8 @@ struct lx_thread {
 	_Atomic int parked;         // waits out a stop (signal.c)
 	int restarted;              // number of the syscall being made again after an EINTR nobody may see, else 0 (signal.c)
 	struct timespec deadline;   // of the relative sleep or epoll wait (monotonic) or futex wait (realtime) in flight: kept over that
+	struct lx_filter *_Atomic filter;  // seccomp.c: the newest one; new threads, forks and execs inherit them
+	uint8_t seccomp;            // 0 none, 1 strict, 2 filters
 	struct lx_sched {           // what the thread was told (extra.c); new threads and processes inherit it
 		uint64_t affinity;      // 0: every CPU
 		int32_t policy, rtprio, ioprio;
@@ -361,7 +363,7 @@ long lk_getpgid(int pid);
 long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
-struct lk_sinfo { int32_t code, set; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24; set: sent
+struct lk_sinfo { int32_t code, set; uint64_t a, b; int32_t err, pad; };  // siginfo si_code, the 8 bytes at offsets 16 and 24, si_errno; set: sent
 long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si);  // kill carrying that
 #define LX_PIDFD_MAGIC 434
 long lk_pidfd(int pid, int *fd_out);  // a socket that reads EOF once pid is gone, or -ESRCH
@@ -708,6 +710,16 @@ void lx_signal_unblock_host(void);
 struct lk_sinfo;
 void lx_signal_remote(int sig, const struct lk_sinfo *si);
 long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si);  // t NULL: to the process
+void lx_signal_force(struct lx_thread *t, int sig, const struct lk_sinfo *si);  // or the end, if t would not take it
+// seccomp.c
+int lx_seccomp_check(struct lx_thread *t, struct lx_regs *r, long *v);
+long lx_seccomp(uint32_t op, uint32_t flags, const void *arg);
+int lx_seccomp_filters(const struct lx_thread *t);
+void *lx_seccomp_save(const struct lx_thread *t, size_t *len);
+int lx_seccomp_load(struct lx_thread *t, const void *b, size_t len);
+int lx_threads_filter(struct lx_thread *self, const struct lx_filter *base, struct lx_filter *set,
+                      int (*fits)(const struct lx_filter *, const struct lx_filter *));  // thread.c
+int lx_prctl_nnp(const struct lx_thread *t);  // misc.c: PR_SET_NO_NEW_PRIVS was called
 int lx_signal_take(uint64_t want, struct lk_sinfo *si);  // consumes a pending signal of the calling thread
 uint64_t lx_signal_pending(void);
 void lx_signal_discard(uint64_t sigs);

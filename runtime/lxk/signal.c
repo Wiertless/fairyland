@@ -134,7 +134,7 @@ static int take(struct lx_thread *t, uint64_t want, struct lk_sinfo *si) {
 	if (!(pending_of(t) & want)) return 0;
 	pthread_mutex_lock(&ql);
 	uint64_t p = pending_of(t) & want;
-	int sig = p ? __builtin_ctzll(p) + 1 : 0;
+	int sig = p & BIT(31) ? 31 : p ? __builtin_ctzll(p) + 1 : 0;  // SIGSYS first: its handler answers for the syscall in its frame
 	if (sig) {
 		struct lx_thread *of = atomic_load(&t->pending) & BIT(sig) ? t : NULL;
 		int found = 0, more = 0;
@@ -356,6 +356,7 @@ long lx_sigmask_end(const uint64_t *mask, long rc) {
 static void fill_info(struct l_siginfo *i, int sig, const struct lk_sinfo *si) {
 	memset(i, 0, sizeof *i);
 	i->signo = sig;
+	i->errno_ = si->err;
 	i->code = si->code;
 	i->a = si->a;
 	i->b = si->b;
@@ -603,6 +604,14 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		lx_park_wake();
 	}
 	return e;
+}
+
+void lx_signal_force(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
+	pthread_mutex_lock(&act_lock);
+	uint64_t h = acts_of(t)[sig].handler;
+	pthread_mutex_unlock(&act_lock);
+	if (h == SIG_DFL_ || h == SIG_IGN_ || t->blocked & BIT(sig)) lx_exit_group(-1000 - sig);
+	lx_signal_send(t, sig, si);
 }
 
 void lx_signal_thread(struct lx_thread *t, int sig) {  // lxk's own for a thread (SIGPIPE, SIGXFSZ)
