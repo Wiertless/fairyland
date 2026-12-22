@@ -75,6 +75,7 @@ void lx_sysfs_init(const char *root) {
 	mkdirs("/sys/dev/block");  // empty, but libudev-zero's enumerate fails without it
 	mkdirs("/sys/fs/cgroup");  // unified cgroup v2 mount point (mount.c)
 	cpu_sysfs();
+	lx_blk_init(root);
 	lx_input_sysfs();
 }
 

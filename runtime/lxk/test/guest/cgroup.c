@@ -67,10 +67,10 @@ int main(void) {
 
 	// /proc/mounts, /proc/self/mountinfo, /proc/cgroups, /proc/self/cgroup, /proc/1/cgroup
 	CHECK(slurp("/proc/mounts", b, sizeof b) > 0);
-	CHECK(strstr(b, "/dev/root / ext4 ") != NULL);
+	CHECK(strstr(b, "/dev/vda1 / ext4 ") != NULL);
 	CHECK(strstr(b, " /sys/fs/cgroup cgroup2 ") != NULL);
 	CHECK(slurp("/proc/self/mountinfo", b, sizeof b) > 0);
-	CHECK(strstr(b, " / / ") && strstr(b, " - ext4 /dev/root "));
+	CHECK(strstr(b, " / / ") && strstr(b, " - ext4 /dev/vda1 "));
 	CHECK(strstr(b, " /sys/fs/cgroup ") && strstr(b, " - cgroup2 cgroup2 "));
 	CHECK(slurp("/proc/cgroups", b, sizeof b) > 0);
 	CHECK(strstr(b, "#subsys_name") != NULL);

@@ -93,6 +93,7 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 # /proc for processes (kernel server records): ps/top/pgrep/pkill/pidof/killall from busybox (procps-ng may own ps)
 t '^procfs ok$'      /opt/lxtest/procfs
+t '^blockdev ok$'   /opt/lxtest/blockdev
 t '^ *[0-9]+ ps$'    /bin/sh -c 'ps -o pid,comm'
 t '^ *[0-9]+ +[0-9]+ +ps +ps -o pid,ppid,comm,args$' /bin/sh -c 'ps -o pid,ppid,comm,args'
 t '^top-ok$'         /bin/sh -c 'busybox top -b -n 1 > /tmp/top; grep -q "PID" /tmp/top && grep -qE "^ *[0-9]+ +[0-9]+ " /tmp/top && grep -q "^CPU:" /tmp/top && echo top-ok || cat /tmp/top'

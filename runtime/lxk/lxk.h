@@ -255,6 +255,8 @@ void lx_sysfs_init(const char *root);  // sysfs.c: the static /sys tree (root pr
 void lx_sysfs_put(const char *guest_path, const char *text);
 void lx_sysfs_link(const char *guest_path, const char *target);
 void lx_sysfs_touch(const char *guest_path);
+void lx_blk_init(const char *root);  // sysfs_block.c: the virtual disk vda (+ vda1) in /sys, /run/udev, /dev
+void lx_blk_proc(FILE *f, int diskstats);  // /proc/partitions, /proc/diskstats
 // Feeds host battery state into /sys/class/power_supply/{BAT0,AC} (status: 0 Unknown, 1 Charging, 2 Discharging, 3 Full).
 void lxk_battery_update(int capacity, int status);
 // input.c
