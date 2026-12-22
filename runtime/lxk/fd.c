@@ -42,7 +42,7 @@ static void release(struct lx_file *f) {  // caller holds lock
 	// vfork child's closes are not)
 	if (f->host >= 0 && !f->tty && !lx_vview() && !ofd_elsewhere(f)) lx_inotify_closed(f->host);
 	if (f->dir) closedir(f->dir);  // owns a dup of host
-	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f->host); close(f->host); }
+	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f); close(f->host); }
 	*f = (struct lx_file){.host = -1};
 }
 

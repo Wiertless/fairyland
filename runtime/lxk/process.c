@@ -40,7 +40,7 @@ struct img_hdr {
 	struct lx_sched sched;
 	struct lx_rlim rlim[LX_RLIM_N];
 	int32_t strace, pad2_;
-	struct lx_epsave eps[512];  // fork: epoll fds and their entries (kqueues cannot be passed)
+	struct lx_epsave eps[4096];  // shortcut: registrations past this many are lost in a fork child  // fork: epoll fds and their entries (kqueues cannot be passed)
 	int32_t naio, pad4_;
 	struct lx_aiosave aio[LX_NAIOSAVE];
 	int32_t nsfd, pad3_;
@@ -246,7 +246,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 			h->fdfl[i] = (int16_t)(lx_files[i].tty * 2 + (lx_files[i].cloexec ? 1 : 0));
 		}
 	}
-	if (r) h->neps = lx_epoll_save(h->eps, 512);
+	if (r) h->neps = lx_epoll_save(h->eps, 4096);
 	h->nsfd = lx_signalfd_save(h->sfd, 64);
 	h->naio = lx_aio_save(h->aio, LX_NAIOSAVE);
 	// one slot per distinct shared file (and access mode): records split by mprotect or munmap share it
@@ -529,8 +529,10 @@ out:
 }
 
 int lxk_image_is_exec(int img) {
-	struct img_hdr h;
-	return !read_all(img, &h, sizeof h, 0) && h.magic == MAGIC && h.exec;
+	struct img_hdr *h = malloc(sizeof *h);  // large: not on the stack
+	int r = h && !read_all(img, h, sizeof *h, 0) && h->magic == MAGIC && h->exec;
+	free(h);
+	return r;
 }
 
 int lxk_image_fits(int img) {
