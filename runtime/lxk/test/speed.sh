@@ -12,21 +12,21 @@ limited() {  # limited CMD...: its process group is killed after 300 s
   rc=$?; [ $rc = 0 ] || { echo "FAILED ($rc): $*"; tail -20 "$w/err"; fail=1; }
   pkill -9 -f lxkrun 2>/dev/null
 }
-for b in base new; do
-  eval "bin=\$$b"
-  mkdir "$w/$b"; "$bin" --untar "$tar" "$w/$b" || exit 1
-  limited "$bin" "$w/$b" "$w/$b.cache" /bin/sh -c '/opt/lxtest/bench cmd'  # sign the wrappers, make the files
+# base2 is base again: how far apart the two come out is what this machine's noise is. The binaries run from
+# directories of equal name length, and who goes first rotates
+for b in base base2 new; do
+  bin=$base; [ $b = new ] && bin=$new
+  mkdir "$w/$b" "$w/$b.bin"; cp "$bin" "$w/$b.bin/lxkrun"
+  "$w/$b.bin/lxkrun" --untar "$tar" "$w/$b" || exit 1
+  limited "$w/$b.bin/lxkrun" "$w/$b" "$w/$b.cache" /bin/sh -c '/opt/lxtest/bench cmd'  # sign the wrappers, make the files
 done
-for rep in 1 2 3 4 5 6; do
-  # who goes first alternates: the second of a pair was seen to be slower
-  if [ $((rep % 2)) = 1 ]; then order="base new"; else order="new base"; fi
+for order in "base base2 new" "base2 new base" "new base base2" "new base2 base" "base2 base new" "base new base2"; do
   for b in $order; do
-    eval "bin=\$$b"
-    limited "$bin" "$w/$b" "$w/$b.cache" /opt/lxtest/bench sys fs ipc cmd proc
+    limited "$w/$b.bin/lxkrun" "$w/$b" "$w/$b.cache" /opt/lxtest/bench sys fs ipc cmd proc
     grep '^bench ' "$w/out" | sed "s/^/$b /" | tee -a "$w/all"
   done
 done
-echo "== medians (base, new)"
+echo "== medians (base, base again, new)"
 python3 -I - "$w/all" <<'PY'
 import statistics, sys
 v, order = {}, []
@@ -37,11 +37,11 @@ for line in open(sys.argv[1]):
         order.append((name, unit))
     v.setdefault((b, name, unit), []).append(float(value))
 for name, unit in order:
-    row = [statistics.median(v.get((b, name, unit), [float("nan")])) for b in ("base", "new")]
-    print(f"{name:22} {row[0]:10.2f} {row[1]:10.2f} {unit}")
+    row = [statistics.median(v.get((b, name, unit), [float("nan")])) for b in ("base", "base2", "new")]
+    print(f"{name:22} {row[0]:10.2f} {row[1]:10.2f} {row[2]:10.2f} {unit}")
 PY
 echo "== phases of process creation (new, medians)"
-limited "$new" "$w/new" "$w/new.cache" /bin/sh -c 'export LXK_TIMING=1; /opt/lxtest/bench proc; [ -x /usr/bin/python3 ] && python3 -c pass'
+limited "$w/new.bin/lxkrun" "$w/new" "$w/new.cache" /bin/sh -c 'export LXK_TIMING=1; /opt/lxtest/bench proc; [ -x /usr/bin/python3 ] && python3 -c pass'
 python3 -I - "$w/err" <<'PY'
 import re, statistics, sys
 groups = {}

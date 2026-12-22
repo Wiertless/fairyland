@@ -275,12 +275,12 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
-// What the mount an open file is on makes of its stat. That it is the root's (nothing to change) is remembered for
-// the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
+// What the mount an open file is on makes of its stat. That there is nothing to change (on the root mount, or no
+// guest path at all: pipes, sockets) is remembered for the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
 static void fd_mnt_stat(int g, struct stat *st) {
 	if (lx_files[g].onroot) return;
 	char gbuf[1200];
-	if (!lx_fd_guest_path(g, gbuf, sizeof gbuf) && gbuf[0] == '/' && lx_mnt_stat(gbuf, st)) lx_files[g].onroot = 1;
+	if (!lx_fd_guest_path(g, gbuf, sizeof gbuf) && (gbuf[0] != '/' || lx_mnt_stat(gbuf, st))) lx_files[g].onroot = 1;
 }
 
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file

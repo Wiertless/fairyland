@@ -155,7 +155,8 @@ static void mnt_gen_map(void) {
 	snprintf(p, sizeof p, "%s/.mntgen", lxk_cfg->cache);
 	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
 	if (fd < 0) return;
-	void *m = ftruncate(fd, 8) ? MAP_FAILED : mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	struct stat st;  // grown once: truncating in every process would write the inode each time
+	void *m = (fstat(fd, &st) || st.st_size < 8) && ftruncate(fd, 8) ? MAP_FAILED : mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	close(fd);
 	if (m != MAP_FAILED) mnt_gen = m;
 }
