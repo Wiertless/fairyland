@@ -86,14 +86,20 @@ static int exec_path(char **file, char *hp, size_t cap) {
 	if (*t != '/') return -13;  // shortcut: a memfd or another file without a path cannot be run
 	free(*file);
 	*file = strdup(t);
-	return lx_path(-100, *file, hp, cap);
+	lx_perm_off(1);  // a magic link: no walk along the file's path
+	int r = lx_path(-100, *file, hp, cap);
+	lx_perm_off(0);
+	return r;
 }
 
-// Guest is root: any x bit will do (not access(X_OK): EPERM inside the iOS sandbox).
+// Not access(X_OK): EPERM inside the iOS sandbox.
 int lx_exec_stat(const char *hp) {
 	struct stat st;
 	if (stat(hp, &st)) return (int)lx_err(errno);
-	return !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ? -13 : 0;
+	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return -13;
+	if (lx_privileged()) return 0;
+	lx_meta_apply(&st, -1, hp, 0);
+	return (int)lx_may(&st, 1);
 }
 
 // Checks the file to run and turns a script into interp [arg] name argv[1..] (Linux drops the script's argv[0]),

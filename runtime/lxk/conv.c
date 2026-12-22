@@ -7,6 +7,7 @@
 // never run: exec and PROT_EXEC mmap of it fail with ENOEXEC (unconverted code crashes later in confusing ways).
 #include "lxk.h"
 #include "lxconv.h"
+#include "meta.h"
 #include "lx_abi.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -98,6 +99,8 @@ int lx_conv_maybe(const char *hp) {
 		int w = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 07777);
 		int ok = w >= 0 && write(w, out, outn) == (ssize_t)outn;
 		if (w >= 0) { fchmod(w, st.st_mode & 07777); ok = !close(w) && ok; }
+		struct lx_meta meta;  // owner and set-id bits (sudo installed by the guest's apk)
+		if (ok && lx_meta_read(-1, hp, 0, &meta)) ok = !lx_meta_write(-1, tmp, 0, &meta);
 		if (ok && !rename(tmp, hp)) {
 			mark(hp, "ok");
 			LOG("[lxk] lxconv: converted %s (svc %zu, tpidr %zu, x18 %zu, renamed %zu%s)", guest ? guest : hp, s.svc,

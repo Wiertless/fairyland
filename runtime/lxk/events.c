@@ -782,6 +782,7 @@ static long inotify_add_call(int host, const char *gpath, uint32_t mask) {
 	long e = lx_path(-100, gpath, hp, sizeof hp);
 	if (e) return e;
 	if (stat(hp, &st)) return lx_err(errno);
+	if ((e = lx_may_path(hp, 4))) return e;
 	if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -20;
 	if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -22;
 	int id = id_of(host, TAG_INOTIFY);

@@ -457,6 +457,18 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 	return P_NONE;
 }
 
+// Linux's ptrace access check, which guards what /proc tells about a process's insides: root, or all of its ids are
+// the caller's. shortcut: no dumpable flag (Linux also shuts a process that changed ids without exec)
+static int may_inspect(int pid) {
+	if (is_self(pid) || !lx_cred.u[1]) return 1;
+	struct pinfo p;
+	if (pget(pid, &p)) return 1;  // gone: the caller reports that
+	uint32_t u = lx_cred.u[3], g = lx_cred.g[3];
+	int ok = p.i.u[0] == u && p.i.u[1] == u && p.i.u[2] == u && p.i.g[0] == g && p.i.g[1] == g && p.i.g[2] == g;
+	pfree(&p);
+	return ok;
+}
+
 static long link_target(int pid, const char *rest, char *t, size_t cap) {
 	int self = lx_getpid();
 	if (!pid) {  // self, thread-self
@@ -465,6 +477,7 @@ static long link_target(int pid, const char *rest, char *t, size_t cap) {
 		else snprintf(t, cap, "%d", self);
 		return 0;
 	}
+	if (!may_inspect(pid)) return -13;
 	if (!strncmp(rest, "fd/", 3)) {
 		if (pid == self) return lx_fd_guest_path(atoi(rest + 3), t, cap) ? -2 : 0;
 		char *b = dbg_get(pid);
@@ -711,7 +724,11 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 			char t[1200], hp[1200];
 			long e = link_target(pid, rest, t, sizeof t);
 			if (e) return e;
-			if (!strncmp(rest, "fd/", 3) && is_self(pid)) return fstat(lx_fd_host(atoi(rest + 3)), st) ? lx_err(errno) : 0;
+			if (!strncmp(rest, "fd/", 3) && is_self(pid)) {
+				if (fstat(lx_fd_host(atoi(rest + 3)), st)) return lx_err(errno);
+				lx_meta_apply(st, lx_fd_host(atoi(rest + 3)), NULL, 0);
+				return 0;
+			}
 			if (*t != '/') {  // another process's pipe:[N], socket:[N], anon_inode:[...]
 				const char *br = strchr(t, '[');
 				st->st_mode = !strncmp(t, "pipe:", 5) ? S_IFIFO | 0600 : !strncmp(t, "socket:", 7) ? S_IFSOCK | 0777 : S_IFREG | 0600;
@@ -720,8 +737,13 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 				st->st_dev = makedev(0, 4);
 				return 0;
 			}
-			if ((e = lx_path(-100, t, hp, sizeof hp))) return e;
-			return stat(hp, st) ? lx_err(errno) : 0;
+			lx_perm_off(1);  // a magic link: Linux goes to the file, not along its path
+			e = lx_path(-100, t, hp, sizeof hp);
+			lx_perm_off(0);
+			if (e) return e;
+			if (stat(hp, st)) return lx_err(errno);
+			lx_meta_apply(st, -1, hp, 0);
+			return 0;
 		}
 	}
 	if (k == P_FILE) {
@@ -767,6 +789,9 @@ static long proc_open(const char *g, long fl, int *dir) {
 	if (k < 0) return 1;
 	if (k == P_NONE || !exists(pid, tid)) return -2;
 	if (k == P_LINK && !pid) { pid = lx_getpid(); p = ""; k = P_DIR; }  // self, thread-self
+	if (pid && k != P_LINK && (!strcmp(p, "environ") || !strcmp(p, "auxv") || !strcmp(p, "syscall") || !strcmp(p, "fd") ||
+	                           !strcmp(p, "fdinfo") || !strncmp(p, "fdinfo/", 7) || !strcmp(p, "maps") || !strcmp(p, "smaps")) &&
+	    !may_inspect(pid)) return -13;
 	if (k == P_LINK) {  // exe, cwd, root, fd/N: the file itself
 		if (!strncmp(p, "fd/", 3)) {
 			if (!is_self(pid)) return -13;
@@ -778,6 +803,8 @@ static long proc_open(const char *g, long fl, int *dir) {
 			char path[1024];
 			if (!fstat(h, &a) && S_ISREG(a.st_mode) && !fcntl(h, F_GETPATH, path) && !stat(path, &b) && a.st_dev == b.st_dev &&
 			    a.st_ino == b.st_ino && lx_guest_of_host(path)) {
+				long e = lx_may_path(path, (fl & 3) == 0 ? 4 : (fl & 3) == 1 ? 2 : 6);
+				if (e) return e;
 				return lx_above_std(open(path, lx_open_flags(fl & ~0100L)));
 			}
 			return lx_above_std(fcntl(h, F_DUPFD_CLOEXEC, 3));
@@ -785,7 +812,11 @@ static long proc_open(const char *g, long fl, int *dir) {
 		if (!strncmp(p, "ns/", 3)) return lx_proc_tmp();  // only its identity matters (setns is EPERM)
 		char t[1200], hp[1200];
 		long e = link_target(pid, p, t, sizeof t);
-		if (e || (e = lx_path(-100, t, hp, sizeof hp))) return e;
+		if (e) return e;
+		lx_perm_off(1);
+		e = lx_path(-100, t, hp, sizeof hp);
+		lx_perm_off(0);
+		if (e) return e;
 		return lx_above_std(open(hp, lx_open_flags(fl & ~0100L)));  // never O_CREAT
 	}
 	if (k == P_FILE && (fl & 040000)) return -20;  // O_DIRECTORY

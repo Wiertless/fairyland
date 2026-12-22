@@ -1033,6 +1033,21 @@ void lx_mnt_write_mounts(FILE *f, int mountinfo) {
 	                     : "/dev/vda1 / ext4 rw,relatime 0 0\n");
 }
 
+// A new tmpfs's root belongs to uid= and gid= with mode= (root, 1777): elogind's /run/user/N is its user's.
+// shortcut: set on the directory underneath, which keeps them after umount
+static void tmpfs_root(const char *hp, const char *data) {
+	uint32_t uid = 0, gid = 0;
+	mode_t mode = 01777;
+	for (const char *o = data; o && *o; o = strchr(o, ','), o = o ? o + 1 : NULL) {
+		if (!strncmp(o, "uid=", 4)) uid = (uint32_t)strtoul(o + 4, NULL, 10);
+		if (!strncmp(o, "gid=", 4)) gid = (uint32_t)strtoul(o + 4, NULL, 10);
+		if (!strncmp(o, "mode=", 5)) mode = (mode_t)strtoul(o + 5, NULL, 8) & 07777;
+	}
+	long e = lx_chown(-1, hp, 0, uid, gid);
+	if (!e) e = lx_chmod(-1, hp, mode);
+	if (e) LOG("[lxk] tmpfs %s: %ld", hp, e);
+}
+
 // ---- syscalls: umount2 (39), mount (40) ----
 long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	if (nr != 39 && nr != 40) { *handled = 0; return 0; }
@@ -1060,6 +1075,7 @@ long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	const char *g = lx_guest_of_host(hp);
 	if (!g) return -22;
 	long v = lk_mount(src ? src : "", g, fst ? fst : "", fl, data ? data : "");
+	if (!v && fst && !strcmp(fst, "tmpfs") && !(fl & (LX_MS_REMOUNT | LX_MS_BIND | LX_MS_MOVE))) tmpfs_root(hp, data);
 	if (!v) lx_mnt_client_refresh();
 	return v;
 }

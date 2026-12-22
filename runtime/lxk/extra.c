@@ -108,7 +108,8 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 45: {  // truncate
 		char hp[1200];
 		long rc = lx_path(-100, (const char *)A(0), hp, sizeof hp);
-		if (rc) return rc;
+		if (rc || (rc = lx_may_path(hp, 2))) return rc;
+		if (!lx_privileged()) lx_drop_setid(-1, hp);
 		return truncate(hp, (off_t)A(1)) ? lx_err(errno) : 0;
 	}
 	case 84: return H(0) < 0 ? -9 : 0;  // sync_file_range
