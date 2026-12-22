@@ -204,8 +204,10 @@ int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, 
 // netlink.c
 long lx_nl_socket(long type, long proto);
 long lx_nl_call(long nr, struct lx_regs *r, int host, int route, int *handled);
-long lx_uevent_local(int *fd_out);  // K_UEVENT, server side: a new uevent socket's end
-long lk_uevent(int *fd_out);
+long lx_uevent_local(int route, int *fd_out);  // K_UEVENT, server side: a new uevent (or route monitor) socket's end
+long lk_uevent(int route, int *fd_out);
+void lx_nl_kick(void);  // K_NLKICK, server side: route monitors sent requests
+void lk_nl_kick(void);
 void lx_uevent_change(const char *devpath, const char *subsystem, const char *props);  // server: to every listener
 // netif.c: the host's interfaces, for netlink, the SIOCGIF* ioctls and /sys/class/net
 #define LX_NETIF_MAX 32
@@ -215,6 +217,10 @@ struct lx_netif { char name[16]; uint32_t idx, flags, mtu; int hw, v4, v6; uint8
 struct lx_ifaddr { int ifc; uint8_t fam, plen, has_brd, addr[16], peer[16], brd[4]; };  // ifc: into f; fam 2 / 10
 struct lx_netlist { int n, na; struct lx_netif f[LX_NETIF_MAX]; struct lx_ifaddr a[LX_IFADDR_MAX]; };
 void lx_netlist(struct lx_netlist *l);
+struct lx_route { uint32_t up, oif, has_gw; uint8_t gw[16]; };  // a default route
+void lx_default_routes(const struct lx_netlist *l, struct lx_route out[2]);  // IPv4, IPv6
+void lx_nl_changes(const struct lx_netlist *a, const struct lx_netlist *b, const struct lx_route ra[2],
+                   const struct lx_route rb[2]);  // netlink.c, server: the events of a change
 long lx_if_ioctl(int host, unsigned long req, void *arg);
 void lx_sysfs_net_init(const char *root);
 // procsys.c: constant /proc files; the FILE versions return 0 if the name is not one
@@ -436,6 +442,7 @@ long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // len
 #define LX_DEV_PROCDIR 105  // lx_file.tty of an open /proc directory (a temp file of linux_dirent64 records)
 #define LX_DEV_CGROUP 106   // lx_file.tty of a cgroup v2 control file (mount.c cg_ctl_kind)
 #define LX_DEV_NLROUTE 109  // a NETLINK_ROUTE socket (netlink.c)
+#define LX_DEV_NLMON 114    // one that subscribed to multicast groups: its requests go to the kernel server
 #define LX_DEV_COMM 111     // /proc/PID/comm open for writing: a temp file holding the thread id
 #define LX_DEV_HOSTNAME 112    // /proc/sys/kernel/hostname open for writing: a temp file, its offset the one written at
 #define LX_DEV_DOMAINNAME 113  // /proc/sys/kernel/domainname, the same

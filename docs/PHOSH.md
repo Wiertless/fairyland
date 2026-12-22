@@ -182,7 +182,7 @@ Closed by this audit (guest tests `netlink`, `sysenv`, `sysfs`):
 | `/run` emptied at start (files; directories stay) | every daemon with a pid file or socket | stale ones survived app restarts |
 | Interface ioctls (`SIOCGIF*`; `SIOCSIF*` give EPERM), one enumeration with netlink and sysfs (`netif.c`; guest test `netif`) | musl `if_nametoindex`/`if_indextoname`, `ifconfig` | ENOTTY |
 | rtnetlink gets of one link and of the route to a destination | `ip link show dev X`, `ip route get` | EOPNOTSUPP |
-| `/sys/class/net` for the host's interfaces (as at start) | libudev, tools | `lo` only |
+| `/sys/class/net` for the host's interfaces, following their changes | libudev, tools | `lo` only |
 
 Remaining, most important first:
 
@@ -190,8 +190,8 @@ Remaining, most important first:
 |---|---|
 | Uevents only for battery, mains and backlight | no display hotplug |
 | eudev's and systemd's libudev join group 2 only if `/run/udev/control` exists (no udevd runs here) | their `udev` monitors stay silent; with libudev-zero, as installed, events arrive |
-| No rtnetlink change events, no gateway | GNetworkMonitor always says online; `ip route` shows no `via` |
-| `/sys/class/net` is written at start only; no `/proc/net/dev`, no interface statistics | an interface that comes up later is missing there; busybox `ifconfig` warns and lists only IPv4 interfaces |
+| Network change events and the default gateway rest on the host's `notify` post and routing sysctl inside the iOS sandbox [VERIFY] | without the post, a change shows within 5 s; without the sysctl, `ip route` shows no `via` |
+| No `/proc/net/dev`, no interface statistics | busybox `ifconfig` warns and lists only IPv4 interfaces |
 | No `/dev/snd` | no sound through ALSA; wireplumber finds no device |
 | No VTs (`/dev/tty0`, `/sys/class/tty/tty0/active`) | elogind runs seat0 without VTs; phoc keeps `LIBSEAT_BACKEND=noop` |
 | `/proc/sys` cannot be listed, writes there are accepted and dropped | `sysctl -a` is empty, `sysctl -w` has no effect |

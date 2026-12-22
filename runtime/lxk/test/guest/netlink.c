@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("netlink: FAIL %s (line %d, errno %d)\n", #c, __LINE__, errno); return 1; } } while (0)
@@ -60,6 +61,44 @@ int main(void) {
 	q.h = (struct nlh){sizeof q, 25, 5, 8, 0};  // RTM_DELROUTE, REQUEST | ACK
 	CHECK(send(s, &q, sizeof q, 0) == sizeof q);
 	CHECK(recv(s, &er, sizeof er, 0) >= 36 && er.h.type == 2 && er.h.seq == 8 && er.e < 0 && er.q.seq == 8);
+	close(s);
+
+	// a member by NETLINK_ADD_MEMBERSHIP (ip monitor, libnl) dumps on the same socket; no events without a change
+	s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+	CHECK(s >= 0);
+	a = (struct snl){.fam = AF_NETLINK};
+	al = sizeof a;
+	CHECK(!bind(s, (struct sockaddr *)&a, sizeof a) && !getsockname(s, (struct sockaddr *)&a, &al));
+	int group = 1;  // RTNLGRP_LINK
+	CHECK(!setsockopt(s, 270 /* SOL_NETLINK */, 1 /* NETLINK_ADD_MEMBERSHIP */, &group, sizeof group));
+	int again = fork() == 0;  // a forked child shares the socket: one request and reply at a time
+	if (!again) {
+		int ws;
+		CHECK(wait(&ws) > 0 && WIFEXITED(ws) && !WEXITSTATUS(ws));
+	}
+	q = (struct req){.h = {sizeof q, 18, 0x301, again ? 9u : 10u, 0}};  // RTM_GETLINK dump
+	CHECK(send(s, &q, sizeof q, 0) == sizeof q);
+	static char big[32768];
+	int links = 0;
+	for (done = 0; !done;) {
+		struct pollfd pf = {s, POLLIN, 0};
+		CHECK(poll(&pf, 1, 2000) == 1);
+		ssize_t n = recv(s, big, sizeof big, 0);
+		CHECK(n >= 16);
+		for (ssize_t o = 0; o + 16 <= n;) {
+			struct nlh h;
+			memcpy(&h, big + o, sizeof h);
+			CHECK(h.len >= 16 && h.len <= (size_t)(n - o));
+			if (h.seq) {  // 0: an event of a real change
+				CHECK(h.seq == (again ? 9u : 10u));
+				if (h.type == 3) done = 1;
+				else links += h.type == 16;
+			}
+			o += (h.len + 3) & ~3u;
+		}
+	}
+	CHECK(links >= 1);
+	if (again) _exit(0);
 	close(s);
 
 	struct ifaddrs *l;

@@ -594,8 +594,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (h < 0) return -9;
 	}
 	int ty = h >= 0 ? lx_fd_tty((int)A(0)) : 0;
-	if (ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE) {
-		long v = lx_nl_call(nr, r, h, ty == LX_DEV_NLROUTE, handled);
+	if (ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON) {
+		long v = lx_nl_call(nr, r, h, ty == LX_DEV_NLMON ? 2 : ty == LX_DEV_NLROUTE, handled);
 		if (*handled) return v;
 		*handled = 1;
 	}

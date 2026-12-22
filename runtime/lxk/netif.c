@@ -7,6 +7,12 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <netinet/in.h>
+#include <notify.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -80,6 +86,63 @@ void lx_netlist(struct lx_netlist *out) {
 	if (l) freeifaddrs(l);
 	if (!have_lo && out->n < LX_NETIF_MAX)  // every Linux has one
 		out->f[out->n++] = (struct lx_netif){.name = "lo", .idx = 1, .flags = 0x10049, .mtu = 65536, .hw = 772};
+}
+
+// ---- default routes ----
+// Darwin's routing socket message header (net/route.h is not in the iOS SDK)
+struct rtmsg_hdr { uint16_t len; uint8_t version, type; uint16_t index; int32_t flags, addrs, pid, seq, err, use;
+                   uint32_t inits, metrics[14]; };
+_Static_assert(sizeof(struct rtmsg_hdr) == 92, "rt_msghdr");
+
+// The host's default gateway of one family, from its routing table. An unscoped route wins over the per-interface
+// ones. [VERIFY] on iOS: the sandbox may refuse the sysctl; routes have no gateway then.
+static void gateway(const struct lx_netlist *l, int v6, struct lx_route *out) {
+	int mib[6] = {CTL_NET, PF_ROUTE, 0, v6 ? AF_INET6 : AF_INET, 2 /* NET_RT_FLAGS */, 2 /* RTF_GATEWAY */};
+	size_t n = 0;
+	if (sysctl(mib, 6, NULL, &n, NULL, 0) || !n || n > 1 << 20) return;
+	uint8_t *b = malloc(n += 4096);  // the table may grow in between
+	if (!b || sysctl(mib, 6, b, &n, NULL, 0)) { free(b); return; }
+	size_t off = v6 ? offsetof(struct sockaddr_in6, sin6_addr) : offsetof(struct sockaddr_in, sin_addr), al = v6 ? 16 : 4;
+	for (size_t at = 0; at + sizeof(struct rtmsg_hdr) <= n;) {
+		struct rtmsg_hdr h;
+		memcpy(&h, b + at, sizeof h);
+		if (h.len < sizeof h || h.len > n - at) break;
+		const uint8_t *p = b + at + sizeof h, *end = b + at + h.len;
+		at += h.len;
+		uint8_t dst[16] = {1}, gw[16] = {0}, mask = 0;
+		int has_gw = 0;
+		for (int i = 0; i < 8 && p < end; i++) {  // RTAX_DST, GATEWAY, NETMASK, ...
+			if (!(h.addrs >> i & 1)) continue;
+			size_t len = p[0], step = len ? (len + 3) & ~(size_t)3 : 4;
+			if (len > (size_t)(end - p)) break;
+			if (i == 0 && len >= off + al) memcpy(dst, p + off, al);
+			if (i == 1 && len >= off + al && p[1] == mib[3]) memcpy(gw, p + off, al), has_gw = 1;
+			if (i == 2) for (size_t k = off; k < len && k < off + al; k++) mask |= p[k];
+			p += step;
+		}
+		int zero = !mask;
+		for (size_t k = 0; k < al; k++) zero &= !dst[k];
+		if (!(h.flags & 1) || !has_gw || !zero) continue;  // RTF_UP
+		int k = 0;
+		while (k < l->n && !(l->f[k].idx == h.index && (v6 ? l->f[k].v6 : l->f[k].v4))) k++;
+		if (k == l->n || (out->has_gw && h.flags & 0x1000000)) continue;  // RTF_IFSCOPE
+		if (v6 && gw[0] == 0xfe && (gw[1] & 0xc0) == 0x80) gw[2] = gw[3] = 0;  // scope id
+		*out = (struct lx_route){.up = 1, .oif = h.index, .has_gw = 1};
+		memcpy(out->gw, gw, al);
+		if (!(h.flags & 0x1000000)) break;
+	}
+	free(b);
+}
+
+// One default route per family that has an interface with a usable address (the first, unless the host's gateway
+// says another one): without one GNetworkMonitor calls the system offline.
+void lx_default_routes(const struct lx_netlist *l, struct lx_route out[2]) {
+	for (int v6 = 0; v6 < 2; v6++) {
+		memset(&out[v6], 0, sizeof out[v6]);
+		for (int i = l->n - 1; i >= 0; i--)
+			if (v6 ? l->f[i].v6 : l->f[i].v4) out[v6].up = 1, out[v6].oif = l->f[i].idx;
+		if (out[v6].up) gateway(l, v6, &out[v6]);
+	}
 }
 
 // ---- SIOCGIF* (Linux numbers and layouts) ----
@@ -172,43 +235,111 @@ static int rm(const char *p, const struct stat *st, int type, struct FTW *f) {
 	return 0;
 }
 
-// shortcut: written once at start (netlink and the ioctls are live): an interface that comes up later is missing
-// here until the next start; rewrite on open once there are change events
-void lx_sysfs_net_init(const char *root) {
-	char p[1300];
-	const char *const old[] = {"/sys/class/net", "/sys/devices/virtual/net"};  // an earlier run's
-	for (int i = 0; i < 2; i++) {
-		snprintf(p, sizeof p, "%s%s", root, old[i]);
-		nftw(p, rm, 8, FTW_PHYS | FTW_DEPTH);
-	}
-	struct lx_netlist l;
-	lx_netlist(&l);
-	for (int i = 0; i < l.n; i++) {
-		const struct lx_netif *f = &l.f[i];
-		char d[96], t[96], v[64];
-		snprintf(d, sizeof d, "/sys/devices/virtual/net/%s", f->name);
+static void sysfs_put_if(const struct lx_netif *f) {
+	char p[128], d[96], t[96], v[64];
+	snprintf(d, sizeof d, "/sys/devices/virtual/net/%s", f->name);
 #define F(name, ...) do { snprintf(p, sizeof p, "%s/" name, d); snprintf(v, sizeof v, __VA_ARGS__); lx_sysfs_put(p, v); } while (0)
-		const uint8_t *m = f->mac;
-		if (f->hw == 65534) { F("address", "\n"); F("broadcast", "\n"); F("addr_len", "0\n"); }
-		else {
-			F("address", "%02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
-			F("broadcast", "%s\n", f->hw == 1 ? "ff:ff:ff:ff:ff:ff" : "00:00:00:00:00:00");
-			F("addr_len", "6\n");
-		}
-		F("mtu", "%u\n", f->mtu);
-		F("type", "%d\n", f->hw);
-		F("flags", "0x%x\n", f->flags & ~0x10040u);  // Linux keeps RUNNING and LOWER_UP out of this file
-		F("ifindex", "%u\n", f->idx);
-		F("iflink", "%u\n", f->idx);
-		F("tx_queue_len", "%d\n", LX_TXQLEN);
-		F("operstate", "%s\n", f->hw == 772 ? "unknown" : "up");
-		F("carrier", "%d\n", !!(f->flags & 0x10000));
-		F("uevent", "INTERFACE=%s\nIFINDEX=%u\n", f->name, f->idx);
-#undef F
-		snprintf(p, sizeof p, "%s/subsystem", d);
-		lx_sysfs_link(p, "../../../../class/net");
-		snprintf(p, sizeof p, "/sys/class/net/%s", f->name);
-		snprintf(t, sizeof t, "../../devices/virtual/net/%s", f->name);
-		lx_sysfs_link(p, t);
+	const uint8_t *m = f->mac;
+	if (f->hw == 65534) { F("address", "\n"); F("broadcast", "\n"); F("addr_len", "0\n"); }
+	else {
+		F("address", "%02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+		F("broadcast", "%s\n", f->hw == 1 ? "ff:ff:ff:ff:ff:ff" : "00:00:00:00:00:00");
+		F("addr_len", "6\n");
 	}
+	F("mtu", "%u\n", f->mtu);
+	F("type", "%d\n", f->hw);
+	F("flags", "0x%x\n", f->flags & ~0x10040u);  // Linux keeps RUNNING and LOWER_UP out of this file
+	F("ifindex", "%u\n", f->idx);
+	F("iflink", "%u\n", f->idx);
+	F("tx_queue_len", "%d\n", LX_TXQLEN);
+	F("operstate", "%s\n", f->hw == 772 ? "unknown" : "up");
+	F("carrier", "%d\n", !!(f->flags & 0x10000));
+	F("uevent", "INTERFACE=%s\nIFINDEX=%u\n", f->name, f->idx);
+#undef F
+	snprintf(p, sizeof p, "%s/subsystem", d);
+	lx_sysfs_link(p, "../../../../class/net");
+	snprintf(p, sizeof p, "/sys/class/net/%s", f->name);
+	snprintf(t, sizeof t, "../../devices/virtual/net/%s", f->name);
+	lx_sysfs_link(p, t);
+}
+
+static const char *sys_root;
+static void sysfs_drop(const char *sub) {
+	char p[1300];
+	snprintf(p, sizeof p, "%s%s", sys_root, sub);
+	struct stat st;
+	if (!lstat(p, &st)) nftw(p, rm, 8, FTW_PHYS | FTW_DEPTH);
+}
+
+// ---- changes ----
+// The server watches the host: woken by configd's notification ([VERIFY] delivered to a sandboxed iOS app), and
+// every 5 s in case it is not. A change rewrites /sys/class/net and becomes rtnetlink events (netlink.c).
+static struct { struct lx_netlist l; struct lx_route r[2]; } seen;
+static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;  // over seen and /sys/class/net
+
+static void check(void) {
+	static struct lx_netlist now;  // the watcher's
+	struct lx_route r[2];
+	lx_netlist(&now);
+	lx_default_routes(&now, r);
+	pthread_mutex_lock(&seen_lock);
+	lx_nl_changes(&seen.l, &now, seen.r, r);
+	for (int pass = 0; pass < 2; pass++) {  // gone ones leave, new and changed ones are written
+		const struct lx_netlist *a = pass ? &now : &seen.l, *b = pass ? &seen.l : &now;
+		for (int i = 0; i < a->n; i++) {
+			const struct lx_netif *f = &a->f[i];
+			int k = 0;
+			while (k < b->n && strcmp(b->f[k].name, f->name)) k++;
+			const struct lx_netif *g = k < b->n ? &b->f[k] : NULL;
+			if (pass) {
+				if (!g || g->idx != f->idx || g->flags != f->flags || g->mtu != f->mtu || memcmp(g->mac, f->mac, 6)) sysfs_put_if(f);
+			} else if (!g) {
+				char p[96];
+				snprintf(p, sizeof p, "/sys/class/net/%s", f->name);
+				sysfs_drop(p);
+				snprintf(p, sizeof p, "/sys/devices/virtual/net/%s", f->name);
+				sysfs_drop(p);
+			}
+		}
+	}
+	seen.l = now;
+	memcpy(seen.r, r, sizeof r);
+	pthread_mutex_unlock(&seen_lock);
+}
+
+static void *watch(void *arg) {
+	(void)arg;
+	int fd = -1, token;
+	if (notify_register_file_descriptor("com.apple.system.config.network_change", &fd, 0, &token) != NOTIFY_STATUS_OK) fd = -1;
+	for (;;) {
+		struct pollfd p = {.fd = fd, .events = POLLIN};
+		if (poll(&p, fd >= 0, 5000) > 0) {
+			int t;
+			(void)!read(fd, &t, sizeof t);
+			usleep(200000);  // addresses and routes follow the link
+		}
+		check();
+	}
+	return NULL;
+}
+
+void lx_sysfs_net_init(const char *root) {
+	pthread_mutex_lock(&seen_lock);
+	static int watching;
+	free((char *)sys_root);
+	sys_root = strdup(root);
+	sysfs_drop("/sys/class/net");  // an earlier run's
+	sysfs_drop("/sys/devices/virtual/net");
+	lx_netlist(&seen.l);
+	lx_default_routes(&seen.l, seen.r);
+	for (int i = 0; i < seen.l.n; i++) sysfs_put_if(&seen.l.f[i]);
+	if (!watching) {
+		pthread_t th;
+		pthread_attr_t at;
+		pthread_attr_init(&at);
+		pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		watching = !pthread_create(&th, &at, watch, NULL);
+		pthread_attr_destroy(&at);
+	}
+	pthread_mutex_unlock(&seen_lock);
 }
