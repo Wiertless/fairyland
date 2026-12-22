@@ -77,6 +77,7 @@ void lx_sysfs_init(const char *root) {
 	cpu_sysfs();
 	lx_blk_init(root);
 	lx_input_sysfs();
+	lx_sysfs_power_init();
 }
 
 // /sys/devices/system/cpu as on Apple silicon Linux (Asahi), matching /proc/cpuinfo (proc.c): efficiency cores

@@ -257,6 +257,10 @@ void lx_sysfs_link(const char *guest_path, const char *target);
 void lx_sysfs_touch(const char *guest_path);
 void lx_blk_init(const char *root);  // sysfs_block.c: the virtual disk vda (+ vda1) in /sys, /run/udev, /dev
 void lx_blk_proc(FILE *f, int diskstats);  // /proc/partitions, /proc/diskstats
+struct lx_power { int capacity, charging, ac_online, temp_mc, brightness; };  // sysfs_power.c
+int lx_power_hook(struct lx_power *p);  // weak default; the app overrides it with real battery/thermal data
+void lx_sysfs_power_init(void);
+void lx_sysfs_power_refresh(const char *guest_path);
 // Feeds host battery state into /sys/class/power_supply/{BAT0,AC} (status: 0 Unknown, 1 Charging, 2 Discharging, 3 Full).
 void lxk_battery_update(int capacity, int status);
 // input.c
