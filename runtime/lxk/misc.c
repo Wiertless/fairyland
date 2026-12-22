@@ -780,8 +780,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // LX_MAXFD
 		nfds_t n = (nfds_t)a[1];
+		int shut = 0;  // fds that are not open: an event each
 		if (n > 1024 || n > lx_rlim_cur(7)) return -22;
-		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+		for (nfds_t i = 0; i < n; i++) {
+			hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+			shut += g[i].fd >= 0 && hp[i].fd < 0;
+		}
+		if (shut) ms = 0;
 		if (lx_strace) {
 			char d[512]; size_t o = 0;
 			for (nfds_t i = 0; i < n && o < sizeof d - 40; i++)
@@ -794,7 +799,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			put_left(a[2], dl, 0);
 			return lx_sigmask_end(sm, rc);
 		}
-		int v;
+		int v, rounds = 0;
+		long err = 0;
+	again:
 		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
 			while ((v = poll(hp, n, 2000)) == 0) {
 				char d[512]; size_t o = 0;
@@ -809,16 +816,29 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else {
 			v = poll(hp, n, ms);
 		}
-		long err = v < 0 ? lx_err(errno) : 0;
-		put_left(a[2], dl, !v);
+		if (v < 0) err = lx_err(errno);
+		if (v > 0) {
+			for (nfds_t i = 0; i < n; i++) {
+				if (hp[i].fd < 0 || !hp[i].revents) continue;
+				int kind = lx_fd_tty(g[i].fd);
+				hp[i].revents = lx_poll_fix(hp[i].fd, kind, hp[i].events, hp[i].revents);
+				if (kind == LX_DEV_EPOLL && hp[i].revents & POLLIN && !lx_epoll_ready(g[i].fd)) hp[i].revents &= ~POLLIN;
+				v -= !hp[i].revents;
+			}
+			if (!v && ms) {  // all of it was nothing Linux would report: go on waiting
+				if (dl) {
+					struct timespec l = mono_left(dls);
+					ms = l.tv_sec > 2000000 ? 2000000000 : (int)(l.tv_sec * 1000 + (l.tv_nsec + 999999) / 1000000);
+				}
+				if (lx_signal_deliverable(lx_self())) err = -4;
+				else if (ms) { if (rounds++) usleep(1000); goto again; }
+			}
+		}
+		put_left(a[2], dl, !err && !v && !shut);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
-		for (nfds_t i = 0; i < n; i++) {
-			short re = hp[i].fd >= 0 && hp[i].revents ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
-			if (!re && hp[i].revents) v--;
-			g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : re;
-		}
-		return v;
+		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : hp[i].revents;
+		return v + shut;
 	}
 	case 283: case 293: return -38;  // membarrier, rseq
 	}

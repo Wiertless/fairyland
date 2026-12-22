@@ -57,18 +57,14 @@ int lx_sock_shut(int h) {
 
 // Darwin's poll says HUP when either direction is over, Linux only when both are (a half-closed connection reads
 // the end, POLLRDHUP, and still writes). Also drops the news of a unix datagram peer's end, which Linux has not.
-short lx_poll_fix(int h, short events, short re) {
-	if (!(re & (POLLIN | POLLHUP | POLLERR))) return re;
-	int n = 0, ty = 0;
+// kind: lx_file.tty
+short lx_poll_fix(int h, int kind, short events, short re) {
+	int ty = 0;
 	socklen_t tl = sizeof ty;
 	if (!(re & POLLHUP)) {
-		if (ioctl(h, FIONREAD, &n) || n || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || ty != SOCK_DGRAM) return re;
-		int err = 0;
-		tl = sizeof err;
-		struct sockaddr_storage ss;
-		socklen_t sl = sizeof ss;
-		if (getsockname(h, (struct sockaddr *)&ss, &sl) || ss.ss_family != AF_UNIX) return re;
-		if (getsockopt(h, SOL_SOCKET, SO_ERROR, &err, &tl) || err != ECONNRESET) return re;
+		int n = 0, err = 0;
+		if (kind != LX_DEV_DGRAM || !(re & (POLLIN | POLLERR)) || ioctl(h, FIONREAD, &n) || n ||
+		    getsockopt(h, SOL_SOCKET, SO_ERROR, &err, &tl) || err != ECONNRESET) return re;
 		lx_dgram_reset(h);
 		return (short)(re & ~(POLLIN | POLLERR));
 	}
@@ -90,7 +86,8 @@ short lx_poll_fix(int h, short events, short re) {
 // the file: when the registered fd closes and a dup stays open, it moves to a private copy of the descriptor.
 // shortcut: other processes holding the file (fork) do not keep it.
 // Own lock: fd.c calls lx_epoll_closed with its lock held.
-static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan; uint64_t data; } *regs;
+static struct reg { int kq, fd; uint32_t ep, ofd, events; uint8_t flt, orphan, kind; uint64_t data; } *regs;  // kind: lx_file.tty
+_Static_assert(LX_DEV_MQ + 5 < 256, "reg.kind");
 static int nregs, capregs;
 static pthread_mutex_t eplock = PTHREAD_MUTEX_INITIALIZER;
 #define RD(e) ((e) & (EPOLLIN | EPOLLPRI | EPOLLRDHUP))
@@ -102,14 +99,15 @@ static struct reg *find_reg(uint32_t ep, int fd) {  // caller holds eplock
 
 // Adds or removes r's filters on r->fd. -> 0 / -errno of an add
 static long filters(const struct reg *r, int add) {
-	// shortcut: a registration wanting neither IN nor OUT watches for the end with a low-water mark no data reaches
-	int idle = !RD(r->events) && !(r->events & EPOLLOUT);
+	// shortcut: a registration wanting neither IN nor OUT watches for the end with a low-water mark no data reaches (a
+	// full buffer does: EV_CLEAR, or it would fire on and on)
+	int idle = !(r->events & (EPOLLIN | EPOLLOUT));
 	uint16_t fl = (uint16_t)((r->events & EPOLLET ? EV_CLEAR : 0) | (r->events & EPOLLONESHOT ? EV_DISPATCH : 0));
 	long rc = 0;
 	for (int f = 0; f < 2; f++) {  // one at a time: a failed delete must not drop the add
 		if (!(r->flt & 1 << f)) continue;
 		struct kevent ch;
-		EV_SET(&ch, r->fd, f ? EVFILT_WRITE : EVFILT_READ, add ? EV_ADD | EV_ENABLE | fl | (idle && f ? EV_CLEAR : 0) : EV_DELETE,
+		EV_SET(&ch, r->fd, f ? EVFILT_WRITE : EVFILT_READ, add ? EV_ADD | EV_ENABLE | fl | (idle ? EV_CLEAR : 0) : EV_DELETE,
 		       add && idle ? NOTE_LOWAT : 0, add && idle ? INT32_MAX : 0, NULL);
 		if (kevent(r->kq, &ch, 1, NULL, 0, NULL) < 0 && add) rc = lx_err(errno);
 	}
@@ -178,12 +176,12 @@ int lx_epoll_save(struct lx_epsave *out, int max) {
 }
 
 void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl) {
+	for (int i = 0; i < n; i++) {  // the instances first: they may watch each other
+		int kq = in[i].fd < 0 ? kqueue() : -1;
+		if (kq >= 0) lx_fd_install(kq, 0, in[i].ep, fdfl[in[i].ep] & 1, LX_DEV_EPOLL);
+	}
 	for (int i = 0; i < n; i++) {
-		if (in[i].fd < 0) {
-			int kq = kqueue();
-			if (kq >= 0) lx_fd_install(kq, 0, in[i].ep, fdfl[in[i].ep] & 1, LX_DEV_EPOLL);
-			continue;
-		}
+		if (in[i].fd < 0) continue;
 		struct l_epoll_event ev = {in[i].events & ~EPOLLEXCLUSIVE, 0, in[i].data};
 		if (lx_fd_host(in[i].ep) >= 0 && lx_fd_host(in[i].fd) >= 0) epoll_ctl_(in[i].ep, 1, in[i].fd, &ev);
 	}
@@ -212,14 +210,74 @@ static long epoll_ctl_(int epg, int op, int fdg, const struct l_epoll_event *ev)
 	if (op == 2) *g = regs[--nregs];
 	else {
 		uint8_t flt = (uint8_t)((RD(want) ? 1 : 0) | (want & EPOLLOUT ? 2 : 0));
+		if (nest) flt = 1;  // never writable (and kqueue refuses to watch one for that)
 		if (!flt) flt = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY ? 2 : 1;
-		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, ev->data};
-		if ((rc = filters(&nr_, 1))) { if (g) *g = regs[--nregs]; }
+		struct reg nr_ = {kq, fd, ep, ofd, want, flt, 0, (uint8_t)lx_fd_tty(fdg), ev->data};
+		if ((rc = filters(&nr_, 1))) { filters(&nr_, 0); if (g) *g = regs[--nregs]; }
 		else if (g) *g = nr_;
 		else regs[nregs++] = nr_;
 	}
 	pthread_mutex_unlock(&eplock);
 	return rc;
+}
+
+static int ep_ready(int kq, uint32_t ep, int depth);
+
+// What kqueue's event k means to registration g: 0, nothing it wants to hear of. Caller holds eplock.
+static uint32_t ep_events(const struct reg *g, const struct kevent *k, int depth) {
+	int fd = g->fd, eof = (k->flags & EV_EOF) != 0;
+	struct stat st;
+	int sock = eof && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
+	uint32_t e;
+	// (edge-triggered: looking would make the next edge)
+	if (g->kind == LX_DEV_EPOLL && !(g->events & EPOLLET) && !ep_ready(fd, g->ofd, depth + 1)) return 0;
+	if (g->kind == LX_DEV_DGRAM && !k->data && !eof && k->filter == EVFILT_READ && !lx_poll_fix(fd, g->kind, POLLIN, POLLIN)) return 0;
+	// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
+	// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
+	uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
+	if (k->filter == EVFILT_READ)
+		e = (!eof || sock || k->data > 0 ? EPOLLIN : 0) |
+		    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && k->fflags ? EPOLLERR : 0) : 0);
+	else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
+	return e & (g->events | EPOLLHUP | EPOLLERR);  // HUP and ERR are always reported
+}
+
+// Has epoll instance ep (its kqueue: kq) anything to report? A kqueue also counts events whose condition has passed
+// since they were queued, until someone takes them: this does. Caller holds eplock.
+static int ep_ready(int kq, uint32_t ep, int depth) {
+	static const struct timespec zero;
+	struct kevent kev[8];
+	int n = depth > 5 ? 0 : kevent(kq, NULL, 0, kev, 8, &zero), ready = 0;
+	for (int i = 0; i < n; i++) {
+		struct reg *g = find_reg(ep, (int)kev[i].ident);
+		if (!g) continue;
+		ready |= ep_events(g, &kev[i], depth) != 0;
+		if (g->events & (EPOLLET | EPOLLONESHOT)) {  // it is the guest's to take: put it back
+			struct reg one = *g;
+			one.flt = kev[i].filter == EVFILT_READ ? 1 : 2;
+			filters(&one, 0);
+			filters(&one, 1);
+		}
+	}
+	return ready;
+}
+
+int lx_epoll_ready(int g) {
+	pthread_mutex_lock(&eplock);
+	int r = ep_ready(lx_fd_host(g), lx_files[g].ofd, 0);
+	pthread_mutex_unlock(&eplock);
+	return r;
+}
+
+// A wait ended with its (small) array full: kqueue may still hold the other filter's event of an fd in it. Caller
+// holds eplock.
+static void other_half(uint32_t ep, struct l_epoll_event *out, int m) {
+	for (int j = 0; j < m; j++) {
+		struct reg *g = find_reg(ep, (int)out[j].pad);
+		if (!g || g->flt != 3 || (RD(out[j].events) && out[j].events & EPOLLOUT)) continue;
+		struct pollfd p = {.fd = g->fd, .events = (short)(g->events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP))};  // the same bits
+		if (poll(&p, 1, 0) > 0) out[j].events |= (uint32_t)lx_poll_fix(g->fd, g->kind, p.events, p.revents) & (g->events | EPOLLHUP | EPOLLERR);
+	}
 }
 
 // One result per fd per wait: the READ and WRITE filters' events are OR'ed into it (kqueue returns them apart).
@@ -236,9 +294,9 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 		if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
 	}
 	struct kevent kev[64];
-	int m = 0;
+	int m = 0, rounds = 0;
 	for (int block = 1;;) {  // after the first batch, poll for the rest without blocking
-		int want = max - m < 64 ? max - m : 64;
+		int want = max - m < 64 ? max - m : 64, had = m;
 		int n = kevent(kq, NULL, 0, kev, want, block ? ts : &zero);
 		block = 0;
 		if (n < 0) {
@@ -254,21 +312,18 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 		}
 		pthread_mutex_lock(&eplock);
 		for (int i = 0; i < n; i++) {
-			int fd = (int)kev[i].ident, eof = (kev[i].flags & EV_EOF) != 0;
+			int fd = (int)kev[i].ident;
 			struct reg *g = find_reg(ep, fd);
 			if (!g) continue;  // deleted or closed since the event was queued
-			struct stat st;
-			int sock = eof && !fstat(fd, &st) && S_ISSOCK(st.st_mode);
-			uint32_t e;
-			// As Linux: a pipe whose writer closed is HUP (+IN while data is left), one whose reader closed is
-			// OUT|ERR; a socket whose peer shut down or closed is IN|RDHUP, and HUP once both directions are over.
-			uint32_t hup = sock && lx_sock_shut(fd) != 3 ? 0 : EPOLLHUP;
-			if (kev[i].filter == EVFILT_READ)
-				e = (!eof || sock || kev[i].data > 0 ? EPOLLIN : 0) |
-				    (eof ? hup | (sock ? EPOLLRDHUP : 0) | (sock && kev[i].fflags ? EPOLLERR : 0) : 0);
-			else e = EPOLLOUT | (eof ? (sock ? hup : EPOLLERR) : 0);
-			e &= g->events | EPOLLHUP | EPOLLERR;  // HUP and ERR are always reported
-			if (!e) continue;
+			uint32_t e = ep_events(g, &kev[i], 0);
+			if (!e) {
+				if (g->events & EPOLLONESHOT && g->events & (EPOLLIN | EPOLLOUT)) {  // it has not had its shot: on again
+					struct kevent on;
+					EV_SET(&on, fd, kev[i].filter, EV_ENABLE | EV_DISPATCH, 0, 0, NULL);
+					kevent(kq, &on, 1, NULL, 0, NULL);
+				}
+				continue;
+			}
 			int j = 0;
 			while (j < m && out[j].pad != (uint32_t)fd) j++;
 			if (j == m) out[m++] = (struct l_epoll_event){0, (uint32_t)fd, g->data};
@@ -282,12 +337,15 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 				}
 			}
 		}
+		if (m == max && max <= 8) other_half(ep, out, m);
 		pthread_mutex_unlock(&eplock);
-		if (m == max) break;
-		if (n < want) {
-			if (m || !n || (ts && !ts->tv_sec && !ts->tv_nsec)) break;
+		// full, or everything there was: kqueue hands level-triggered events out again and again, so a batch without a
+		// new fd (64 of them are ready) is the end as well
+		if (m == max || (m && (n < want || m == had))) break;
+		if (!m) {
+			if (!n || (ts && !ts->tv_sec && !ts->tv_nsec)) break;
 			// everything that fired was filtered away: go on waiting for what is left of the timeout
-			usleep(1000);
+			if (rounds++) usleep(1000);
 			if (ts) {
 				struct timespec now;
 				clock_gettime(CLOCK_MONOTONIC, &now);

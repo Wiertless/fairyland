@@ -237,12 +237,14 @@ long sys_net(long nr, struct lx_regs *r, int *handled);
 // For sends that must not wait on a socket that may be a blocking one: Darwin's send ignores MSG_DONTWAIT there (XNU
 // sosendcheck asks for SS_NBIO or this flag of the kernel's sys/socket.h, which sendto and sendmsg pass on)
 #define LX_SEND_NOW (MSG_DONTWAIT | 0x20000)  // MSG_NBIO [VERIFY] on iOS
+#define LX_DEV_DGRAM 119      // an AF_UNIX SOCK_DGRAM socket (net.c)
 #define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
-int lx_seq_next(int host);
-int lx_dgram_reset(int host);
+int lx_msg_next(int host, int kind);  // FIONREAD: the next message's size
+void lx_dgram_reset(int host);  // a receive on a LX_DEV_DGRAM socket gave ECONNRESET
 int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing
-short lx_poll_fix(int host, short events, short revents);  // events.c: poll() results as Linux gives them
+short lx_poll_fix(int host, int kind, short events, short revents);  // events.c: poll() results as Linux gives them
+int lx_epoll_ready(int g);                               // events.c: is there anything in epoll fd g?
 void lx_net_resolv_conf(void);
 int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
 // netlink.c
@@ -679,7 +681,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
 long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 #define LX_DEV_PIDFD 107     // lx_file.tty of a pidfd; a pidfd received over a socket is a plain fd (see lx_pidfd_pid)
 #define LX_DEV_PIDFD_NB 108  // opened with PIDFD_NONBLOCK
-_Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_SEQPACKET && LX_DEV_SEQPACKET < LX_DEV_MQ,
+_Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_DGRAM && LX_DEV_SEQPACKET < LX_DEV_MQ,
                "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno

@@ -10,10 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("seqpacket FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -206,6 +208,11 @@ static void dgram(void) {
 	int n = 0;
 	while (n < 100000 && send(sv[0], big, 4000, MSG_DONTWAIT) == 4000) n++;
 	CHECK(n > 0 && n < 100000 && errno == EAGAIN);
+	// full for every size, and poll says so
+	ERR(send(sv[0], "x", 1, MSG_DONTWAIT), EAGAIN);
+	CHECK(events_of(sv[0], POLLOUT) == 0);
+	int next = 0;
+	CHECK(!ioctl(sv[1], FIONREAD, &next) && next == 4000);
 	pid_t k = fork();
 	CHECK(k >= 0);
 	if (!k) {
@@ -225,6 +232,23 @@ static void dgram(void) {
 	ERR(send(sv[1], "x", 1, 0), ECONNREFUSED);
 	ERR(send(sv[1], "x", 1, 0), ENOTCONN);
 	close(sv[1]);
+	// the same when the send is the first to hear of it; a poll or epoll that waits does not end early
+	for (int how = 0; how < 3; how++) {
+		CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, sv));
+		int ep = epoll_create1(0);
+		struct epoll_event ev = {.events = EPOLLIN}, out;
+		CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &ev) && !close(sv[0]));
+		struct timespec a, b;
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		struct pollfd p = {sv[1], POLLIN, 0};
+		if (how == 1) CHECK(poll(&p, 1, 200) == 0);
+		if (how == 2) CHECK(epoll_wait(ep, &out, 1, 200) == 0);
+		clock_gettime(CLOCK_MONOTONIC, &b);
+		CHECK(!how || (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 >= 190);
+		ERR(how == 2 ? write(sv[1], "x", 1) : send(sv[1], "x", 1, 0), ECONNREFUSED);
+		ERR(send(sv[1], "x", 1, 0), ENOTCONN);
+		close(sv[1]); close(ep);
+	}
 	int u = socket(AF_UNIX, SOCK_DGRAM, 0);
 	ERR(send(u, "x", 1, 0), ENOTCONN);
 	close(u);
