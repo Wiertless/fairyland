@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define INF ~0ull
@@ -90,8 +91,14 @@ static long too_big(void) {
 	return -27;                       // EFBIG
 }
 
+// ---- memfd seals: enforced where the file is written, resized or mapped (fcntl: fs.c) ----
+int lx_seals(int h) {
+	uint32_t s;
+	return fgetxattr(h, LX_SEALS, &s, sizeof s, 0, 0) == sizeof s ? (int)s : -1;
+}
+
 // Is there anything to check before writing to guest fd g?
-int lx_write_limited(int g) { return lx_rlim_cur(1) != INF; }
+int lx_write_limited(int g) { return lx_rlim_cur(1) != INF || (g >= 0 && g < LX_MAXFD && lx_files[g].host >= 0 && lx_files[g].anon); }
 
 // A write of *n bytes at pos (-1: the fd's position) to guest fd g: may cut *n. -> 0 / -errno
 long lx_write_check(int g, int64_t pos, size_t *n) {
@@ -102,6 +109,9 @@ long lx_write_check(int g, int64_t pos, size_t *n) {
 	int fl = fcntl(h, F_GETFL);
 	if (fl < 0 || (fl & O_ACCMODE) == O_RDONLY) return 0;  // the write reports EBADF
 	if (pos < 0) pos = fl & O_APPEND ? st.st_size : lseek(h, 0, SEEK_CUR);
+	int seals = lx_files[g].anon ? lx_seals(h) : -1;
+	// F_SEAL_WRITE, FUTURE_WRITE; GROW: shortcut, a write that only starts inside the file fails whole
+	if (seals > 0 && (seals & (8 | 0x10) || (seals & 4 && (uint64_t)pos + *n > (uint64_t)st.st_size))) return -1;
 	if (lim != INF) {
 		if ((uint64_t)pos >= lim) return too_big();
 		if (*n > lim - (uint64_t)pos) *n = (size_t)(lim - (uint64_t)pos);
@@ -113,6 +123,8 @@ long lx_write_check(int g, int64_t pos, size_t *n) {
 long lx_size_check(int h, int64_t size) {
 	struct stat st;
 	if (size < 0 || fstat(h, &st) || !S_ISREG(st.st_mode)) return 0;
+	int seals = st.st_nlink ? -1 : lx_seals(h);
+	if (seals > 0 && ((seals & 2 && size < st.st_size) || (seals & 4 && size > st.st_size))) return -1;  // SHRINK, GROW
 	if ((uint64_t)size > lx_rlim_cur(1) && size > st.st_size) return too_big();
 	return 0;
 }

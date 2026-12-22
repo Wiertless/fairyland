@@ -309,7 +309,20 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 	return map(addr, len, prot, shared, fd, off, fixed, kind, path, 0);
 }
 
-static void set_nowrite(uint64_t addr) {  // the record just mapped at addr
+int lx_vm_shared_writable(uint64_t dev, uint64_t ino) {
+	int hit = 0;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < lx_nvma && !hit; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		struct stat st;
+		hit = v->kind == LX_VMA_SHARED && !v->nowrite && v->fd >= 0 && (fcntl(v->fd, F_GETFL) & O_ACCMODE) == O_RDWR &&
+		      !fstat(v->fd, &st) && (uint64_t)st.st_dev == dev && (uint64_t)st.st_ino == ino;
+	}
+	pthread_mutex_unlock(&lock);
+	return hit;
+}
+
+void lx_vm_set_nowrite(uint64_t addr) {  // the record just mapped at addr
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].start == addr) lx_vmas[i].nowrite = 1;
 	pthread_mutex_unlock(&lock);
@@ -317,7 +330,7 @@ static void set_nowrite(uint64_t addr) {  // the record just mapped at addr
 
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id) {
 	long r = map(addr, len, prot, 1, fd, 0, fixed, LX_VMA_SHARED, NULL, id + 1);
-	if (r >= 0 && !(prot & PROT_WRITE)) set_nowrite((uint64_t)r);
+	if (r >= 0 && !(prot & PROT_WRITE)) lx_vm_set_nowrite((uint64_t)r);
 	return r;
 }
 
@@ -393,7 +406,7 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 	if (kind != LX_VMA_ANON && fd < 0) return -12;
 	long res = remap(old, olen, nlen, flags, naddr, prot, fd, off, shm);
 	if (fd >= 0) close(fd);
-	if (res >= 0 && nowrite) set_nowrite((uint64_t)res);
+	if (res >= 0 && nowrite) lx_vm_set_nowrite((uint64_t)res);
 	return res;
 }
 

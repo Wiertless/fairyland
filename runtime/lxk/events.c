@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1071,13 +1072,16 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		return v;
 	}
 	case 74: return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
-	case 279: {  // memfd_create(name, flags): an unlinked file (sealing calls are accepted: F_ADD_SEALS)
+	case 279: {  // memfd_create(name, flags): an unlinked file, its seals in an attribute
 		// CLOEXEC 1, ALLOW_SEALING 2, NOEXEC_SEAL 8, EXEC 0x10 (not both). shortcut: no huge pages (HUGETLB 4)
 		if ((A(1) & ~0x1bull) || (A(1) & 0x18) == 0x18) return -22;
 		if (!A(0)) return -14;
 		if (strnlen((const char *)A(0), 250) == 250) return -22;
 		int fd = lx_proc_tmp();
 		if (fd < 0) return fd;
+		uint32_t seals = (A(1) & 2 ? 0 : 1) | (A(1) & 8 ? 0x20 : 0);  // F_SEAL_SEAL unless ALLOW_SEALING; EXEC
+		fchmod(fd, 0600);  // a new file is 0444, and setting an attribute wants write access
+		if (fsetxattr(fd, LX_SEALS, &seals, sizeof seals, 0, 0)) LOG("[lxk] memfd: no seals (errno %d)", errno);
 		fchmod(fd, A(1) & 8 ? 0666 : 0777);  // as fstat shows it on Linux
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}

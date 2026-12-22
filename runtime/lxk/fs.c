@@ -714,9 +714,26 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		case 1: return lx_files[g].cloexec;
 		case 2: lx_files[g].cloexec = A(2) & 1; return 0;
 		case 8: case 9: case 10: case 11: case 15: case 16: return lx_aio_fcntl(g, (int)A(1), A(2));  // SIGIO
-		// shortcut: seals are accepted but not enforced (foot/wayland seal their shm pools against shrinking)
-		case 1033: return 0;  // F_ADD_SEALS
-		case 1034: return 0;  // F_GET_SEALS: none
+		case 1033: {  // F_ADD_SEALS
+			int s = lx_seals(fd);
+			struct stat st;
+			if (s < 0 || A(2) & ~0x3full) return -22;
+			if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY || s & 1 /* F_SEAL_SEAL */) return -1;
+			// shortcut: only this process's mappings are seen, Linux refuses for anyone's
+			if (A(2) & 8 && !(s & 8) && (fstat(fd, &st) || lx_vm_shared_writable((uint64_t)st.st_dev, st.st_ino))) return -16;
+			uint32_t v = (uint32_t)s | (uint32_t)A(2);
+			return fsetxattr(fd, LX_SEALS, &v, sizeof v, 0, 0) ? lx_err(errno) : 0;
+		}
+		case 1034: { int s = lx_seals(fd); return s < 0 ? -22 : s; }  // F_GET_SEALS
+		case 1031: case 1032: {  // F_SETPIPE_SZ, F_GETPIPE_SZ. Darwin's pipes grow to 64 KiB and no further
+			struct stat st;
+			if (fstat(fd, &st) || !S_ISFIFO(st.st_mode)) return -9;
+			if (A(1) == 1032) return lx_files[g].pipesz ? lx_files[g].pipesz : 65536;
+			if (A(2) > 65536) return A(2) > 1u << 31 ? -22 : -1;
+			int n = 16384;  // the page, rounded up to a power of two
+			while (n < (int)A(2)) n *= 2;
+			return lx_files[g].pipesz = n;  // shortcut: told, not set, and the other end does not hear of it
+		}
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);

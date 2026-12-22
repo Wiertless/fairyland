@@ -167,6 +167,8 @@ int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too)
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
 int lx_vm_has_shm(void);
+void lx_vm_set_nowrite(uint64_t addr);  // the record mapped at addr may not become writable
+int lx_vm_shared_writable(uint64_t dev, uint64_t ino);  // is that file mapped shared through a writable fd?
 long lx_vm_shmdt(uint64_t addr);
 // sysv.c: System V shared memory, semaphores and message queues, held by the kernel server
 long sys_sysv(long nr, struct lx_regs *r, int *handled);
@@ -426,7 +428,8 @@ void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio; };  // aio: events.c, 0 = never asked for
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
+                 int anon, pipesz; };  // anon: a regular file without a name (memfd); pipesz: F_SETPIPE_SZ
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -453,7 +456,9 @@ void lx_rlimit_defaults(struct lx_rlim *l);
 void lx_rlimit_remote(int res, const struct lx_rlim *v);
 long lx_sys_rlimit(long nr, struct lx_regs *r);
 void lx_rlimit_proc(FILE *f, int pid);
-int lx_write_limited(int g);  // then writes go through the checks below
+int lx_write_limited(int g);  // then writes go through the checks below (RLIMIT_FSIZE, memfd seals)
+#define LX_SEALS "com.fairyland.seals"  // uint32 on a memfd's host file: every holder of it sees them
+int lx_seals(int host);  // F_SEAL_*, or -1: a file without seals
 long lx_write_check(int g, int64_t pos, size_t *n);
 long lx_size_check(int host, int64_t size);
 struct iovec;

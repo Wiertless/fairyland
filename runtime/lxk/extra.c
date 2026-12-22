@@ -67,7 +67,8 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		if ((fcntl(H(0), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
 		if (fstat(H(0), &st)) return lx_err(errno);
 		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -29 : -19;
-		if (!(A(1) & 1)) {  // not KEEP_SIZE
+		if (A(1) & 2 && lx_seals(H(0)) > 0 && lx_seals(H(0)) & (8 | 0x10)) return -1;  // punching a sealed memfd
+		if (!(A(1) & 1) && end > st.st_size) {  // not KEEP_SIZE
 			long e = lx_size_check(H(0), end);
 			if (e) return e;
 		}
