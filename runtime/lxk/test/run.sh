@@ -99,6 +99,7 @@ t '^madvise ok$'     /opt/lxtest/madvise
 t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
+t '^chroot ok$'      /opt/lxtest/chroot
 t '^cgroup ok$'      /opt/lxtest/cgroup
 t '^cghybrid ok$'  /opt/lxtest/cghybrid
 t '^waitpg ok$'      /opt/lxtest/waitpg

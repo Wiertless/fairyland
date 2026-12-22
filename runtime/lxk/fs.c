@@ -20,6 +20,11 @@ static char root[1024];  // realpath of cfg->root, no trailing slash
 static size_t rootlen;
 static char gcwd_[1024] = "/";  // guest cwd (the process's; a vfork child has its own, lxk.h struct lx_vview)
 static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : gcwd_; }
+// chroot: a guest directory that absolute paths and symlinks start at and ".." does not climb above ("" = none).
+// shortcut: /proc and /dev names lxk serves itself stay visible, and paths reported back (/proc/PID/cwd, fd links,
+// unix socket names) keep the prefix; only getcwd strips it
+static char gjail_[1024];
+static char *jailp(void) { struct lx_vview *v = lx_vview(); return v ? v->jail : gjail_; }
 static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
@@ -27,6 +32,7 @@ void lx_fs_init(void) {
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	strcpy(gcwd_, "/");
+	gjail_[0] = 0;
 	ctty = 0;
 }
 
@@ -72,7 +78,8 @@ static int fd_guest_dir(int fd, char *out, size_t cap) {
 static int resolve(const char *base, const char *g, int follow, char *host, size_t cap) {
 	char work[2048], comp[256];
 	char out[1024] = "";  // canonical guest path being built, "" = "/"
-	snprintf(work, sizeof work, "%s%s%s", g[0] == '/' ? "" : base, g[0] == '/' ? "" : "/", g);
+	const char *jail = jailp();
+	snprintf(work, sizeof work, "%s%s%s", g[0] == '/' ? jail : base, g[0] == '/' && !*jail ? "" : "/", g);
 	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
 	int links = 0;
 	const char *p = work;
@@ -85,7 +92,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		p += n;
 		int last = !*p || !p[strspn(p, "/")];
 		if (!strcmp(comp, ".")) continue;
-		if (!strcmp(comp, "..")) { char *s = strrchr(out, '/'); if (s) *s = 0; continue; }
+		if (!strcmp(comp, "..")) { if (*jail && !strcmp(out, jail)) continue; char *s = strrchr(out, '/'); if (s) *s = 0; continue; }
 		size_t ol = strlen(out);
 		if (ol + 1 + n >= sizeof out) return -36;
 		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
@@ -99,7 +106,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		out[ol] = 0;  // drop the link itself; splice its target in front of the rest
 		char rest[2048];
 		snprintf(rest, sizeof rest, "%s%s%s", tgt, *p ? "/" : "", p);
-		if (tgt[0] == '/') out[0] = 0;
+		if (tgt[0] == '/') snprintf(out, sizeof out, "%s", jail);
 		snprintf(work, sizeof work, "%s", rest);
 		p = work;
 	}
@@ -176,6 +183,8 @@ static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap
 }
 
 const char *lx_fs_cwd(void) { return cwdp(); }
+const char *lx_fs_jail(void) { return jailp(); }
+void lx_fs_set_jail(const char *g) { snprintf(jailp(), sizeof gjail_, "%s", g); }
 
 int lx_fs_set_cwd(const char *g) {
 	char hp[1200];
@@ -495,9 +504,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 17: {  // getcwd
-		size_t n = strlen(cwdp()) + 1;
+		const char *cwd = cwdp(), *jail = jailp();
+		size_t jl = strlen(jail);
+		if (jl && !strncmp(cwd, jail, jl) && (cwd[jl] == '/' || !cwd[jl])) cwd = cwd[jl] ? cwd + jl : "/";
+		size_t n = strlen(cwd) + 1;
 		if (n > A(1)) return -34;
-		memcpy((void *)A(0), cwdp(), n);
+		memcpy((void *)A(0), cwd, n);
 		return (long)n;
 	}
 	case 49: {  // chdir
@@ -508,6 +520,17 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_vview() && chdir(hp)) return lx_err(errno);  // host cwd is process-wide: not for a vfork child
 		const char *g = lx_guest_of_host(hp);
 		snprintf(cwdp(), sizeof gcwd_, "%s", g ? g : "/");
+		return 0;
+	}
+	case 51: {  // chroot: root only (sshd's privilege separation, start-stop-daemon --chroot)
+		struct stat st;
+		if (lx_cred.u[1]) return -1;
+		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
+		if (stat(hp, &st)) return lx_err(errno);
+		if (!S_ISDIR(st.st_mode)) return -20;
+		const char *g = lx_guest_of_host(hp);
+		if (!g) return -1;
+		lx_fs_set_jail(strcmp(g, "/") ? g : "");
 		return 0;
 	}
 	case 50: {  // fchdir

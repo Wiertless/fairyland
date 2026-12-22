@@ -144,9 +144,9 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
 		return -95;  // xattr calls: ENOTSUP, as on a filesystem without xattrs
 	// privileged or unsupported-by-design calls: EPERM (settimeofday, adjtimex, ptrace, clock_settime, clock_adjtime,
-	// syslog, reboot, sethostname, setdomainname, swapon/off, chroot, vhangup, acct, module/kexec loading)
+	// syslog, reboot, sethostname, setdomainname, swapon/off, vhangup, acct, module/kexec loading)
 	case 170: case 171: case 117: case 112: case 266: case 116: case 142: case 161: case 162: case 224: case 225:
-	case 51: case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
+	case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
 	}
 	*handled = 0;
 	return 0;
