@@ -12,7 +12,7 @@
 static const struct { const char *name, *text; } TOP[] = {
 	{"cmdline", "root=/dev/vda1 rw\n"},
 	{"swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"},
-	{"devices", "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n 13 input\n136 pts\n226 drm\n\nBlock devices:\n254 virtblk\n"},
+	{"devices", "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n 13 input\n136 pts\n116 alsa\n226 drm\n\nBlock devices:\n254 virtblk\n"},
 	{"sys/kernel/ostype", "Linux\n"},
 	{"sys/kernel/osrelease", "6.6.0-fairyland\n"},  // osrelease, version: as uname (misc.c)
 	{"sys/kernel/version", "#1 SMP\n"},

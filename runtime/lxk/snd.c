@@ -1551,3 +1551,91 @@ long lx_snd_mmap(int host, uint64_t addr, uint64_t len, int prot, uint64_t off, 
 	close(fd);
 	return r;
 }
+
+// ---- discovery: /proc/asound, /sys, udev, /dev/snd ----
+static const char *const proc_dirs[] = {"asound", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0c",
+                                        "asound/card0/pcm0p/sub0", "asound/card0/pcm0c/sub0"};
+// p: a path below /proc. The names in directory p, space separated ("/" marks a directory), or NULL
+const char *lx_snd_proc_dir(const char *p) {
+	static const char *const in[] = {"card0/ cards devices modules pcm version", "id pcm0c/ pcm0p/", "info sub0/", "info sub0/",
+	                                 "hw_params info status sw_params", "hw_params info status sw_params"};
+	for (int i = 0; i < 6; i++) if (!strcmp(p, proc_dirs[i])) return in[i];
+	return NULL;
+}
+
+int lx_snd_proc(const char *p, FILE *f) {
+	if (!strcmp(p, "asound/version")) fputs("Advanced Linux Sound Architecture Driver Version k6.6.0-fairyland.\n", f);
+	else if (!strcmp(p, "asound/cards"))
+		fprintf(f, " 0 [%-15s]: %s - %s\n                      %s\n", CARD_ID, CARD_DRIVER, CARD_NAME, CARD_NAME);
+	else if (!strcmp(p, "asound/devices"))
+		fputs("  0: [ 0]   : control\n 16: [ 0- 0]: digital audio playback\n 24: [ 0- 0]: digital audio capture\n"
+		      " 33:        : timer\n", f);
+	else if (!strcmp(p, "asound/modules")) fputs(" 0 snd_fairyland\n", f);
+	else if (!strcmp(p, "asound/pcm")) fprintf(f, "00-00: %s : %s : playback 1 : capture 1\n", PCM_NAME, PCM_NAME);
+	else if (!strcmp(p, "asound/card0/id")) fputs(CARD_ID "\n", f);
+	else if (!strncmp(p, "asound/card0/pcm0", 17) && (p[17] == 'p' || p[17] == 'c')) {
+		int s = p[17] == 'c';
+		const char *t = p + 18;
+		if (!strncmp(t, "/sub0", 5)) t += 5;
+		if (!strcmp(t, "/info"))
+			fprintf(f, "card: 0\ndevice: 0\nsubdevice: 0\nstream: %s\nid: %s\nname: %s\nsubname: subdevice #0\nclass: 0\nsubclass: 0\n"
+			           "subdevices_count: 1\nsubdevices_avail: %ld\n", s ? "CAPTURE" : "PLAYBACK", PCM_NAME, PCM_NAME,
+			        ask(SND_AVAIL, -1, s, 0, NULL, 0));
+		else {
+			int what = !strcmp(t, "/status") ? 0 : !strcmp(t, "/hw_params") ? 1 : !strcmp(t, "/sw_params") ? 2 : -1;
+			if (what < 0 || strncmp(p + 18, "/sub0", 5)) return 0;
+			int fd = lx_proc_tmp();
+			if (fd < 0) return 1;
+			struct lx_ipc q = {.op = SND_PROC, .a = what, .b = s};
+			char b[1024];
+			ssize_t n;
+			if (!lk_snd(&q, fd, NULL))
+				for (off_t at = 0; (n = pread(fd, b, sizeof b, at)) > 0; at += n) fwrite(b, 1, (size_t)n, f);
+			close(fd);
+		}
+	} else return 0;
+	return 1;
+}
+
+// Root process, at startup (sysfs.c): /sys, the udev database entries and /dev/snd
+void lx_snd_sysfs(void) {
+#define DEV "/sys/devices/platform/lxksnd"
+#define CARD DEV "/sound/card0"
+	lx_sysfs_put(DEV "/uevent", "DRIVER=lxksnd\nMODALIAS=platform:lxksnd\n");
+	lx_sysfs_put(DEV "/modalias", "platform:lxksnd\n");
+	lx_sysfs_link(DEV "/subsystem", "../../../bus/platform");
+	lx_sysfs_put(CARD "/uevent", "");
+	lx_sysfs_put(CARD "/id", CARD_ID "\n");
+	lx_sysfs_put(CARD "/number", "0\n");
+	lx_sysfs_link(CARD "/subsystem", "../../../../../class/sound");
+	lx_sysfs_link(CARD "/device", "../../../lxksnd");
+	lx_sysfs_link("/sys/class/sound/card0", "../../devices/platform/lxksnd/sound/card0");
+	lx_sysfs_put("/sys/class/sound/version", "k6.6.0-fairyland\n");
+	// SOUND_INITIALIZED: PipeWire and PulseAudio skip a card udev has not finished with
+	lx_sysfs_put("/run/udev/data/+sound:card0",
+	             "I:1\nE:SOUND_INITIALIZED=1\nE:SOUND_FORM_FACTOR=internal\nE:ID_PATH=platform-lxksnd\nE:ID_PATH_TAG=platform-lxksnd\n"
+	             "G:seat\nQ:seat\nV:1\n");
+	for (int i = 0; i < 4; i++) {
+		char p[200], t[200], dir[100];
+		int timer = i == LX_SND_TIMER;
+		snprintf(dir, sizeof dir, "%s/%s", timer ? "/sys/devices/virtual/sound" : CARD, nodes[i]);
+		snprintf(p, sizeof p, "%s/uevent", dir);
+		snprintf(t, sizeof t, "MAJOR=116\nMINOR=%d\nDEVNAME=snd/%s\n", minors[i], nodes[i]);
+		lx_sysfs_put(p, t);
+		snprintf(p, sizeof p, "%s/dev", dir);
+		snprintf(t, sizeof t, "116:%d\n", minors[i]);
+		lx_sysfs_put(p, t);
+		snprintf(p, sizeof p, "%s/subsystem", dir);
+		lx_sysfs_link(p, timer ? "../../../../class/sound" : "../../../../../../class/sound");
+		if (!timer) { snprintf(p, sizeof p, "%s/device", dir); lx_sysfs_link(p, ".."); }
+		snprintf(p, sizeof p, "/sys/class/sound/%s", nodes[i]);
+		snprintf(t, sizeof t, "../../devices/%s/%s", timer ? "virtual/sound" : "platform/lxksnd/sound/card0", nodes[i]);
+		lx_sysfs_link(p, t);
+		snprintf(p, sizeof p, "/sys/dev/char/116:%d", minors[i]);
+		lx_sysfs_link(p, t);
+		snprintf(p, sizeof p, "/run/udev/data/c116:%d", minors[i]);
+		lx_sysfs_put(p, "I:1\nG:seat\nG:uaccess\nQ:seat\nQ:uaccess\nV:1\n");
+		snprintf(p, sizeof p, "/dev/snd/%s", nodes[i]);
+		lx_sysfs_touch(p);
+	}
+}
