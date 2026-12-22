@@ -7,7 +7,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 env:
-  BASE: eb3b891
+  BASE: c20ca6e
 jobs:
   rootfs:
     runs-on: ubuntu-24.04
@@ -28,7 +28,7 @@ jobs:
 
   macos:
     needs: rootfs
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +39,9 @@ jobs:
       - run: sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"
       - run: make -C runtime/lxk test/lxkrun
       - run: sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
+      - name: how to hand memory to a child (experiment)
+        if: always()
+        run: clang -O2 -o imgexp runtime/lxk/test/imgexp.c && ./imgexp && ./imgexp
       - name: benchmarks, native macOS
         if: always()
         run: |
