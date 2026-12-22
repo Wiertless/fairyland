@@ -619,9 +619,7 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	char st = i->state ? (char)i->state : is_self(pid) ? 'R' : 'S';
 	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
-	// other processes: their effective ids in every column (shortcut: real/saved/fs ids are not shared)
-	long oc = is_self(pid) ? 0 : lk_getcred(pid);
-#define C(k, n) (is_self(pid) ? lx_cred.k[n] : oc < 0 ? 0u : #k[0] == 'u' ? (uint32_t)(oc >> 32) : (uint32_t)oc)
+#define C(k, n) (is_self(pid) ? lx_cred.k[n] : i->k[n])
 	char groups[LX_NGROUPS * 11 + 2] = "";  // "g g g " (" " when there are none, as Linux)
 	int ng = is_self(pid) ? lx_cred.ngroups : i->ngroups, gl = 0;
 	const uint32_t *gv = is_self(pid) ? lx_cred.groups : i->groups;

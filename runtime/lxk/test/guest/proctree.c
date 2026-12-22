@@ -71,7 +71,7 @@ static int slurp(const char *path, char *b, int cap) {
 	return n;
 }
 
-static volatile sig_atomic_t got_chld, got_usr1;
+static volatile sig_atomic_t got_chld, got_usr1, got_value_code, got_value_int;
 static void on_chld(int s) { (void)s; got_chld++; }
 static void on_usr1(int s) { (void)s; got_usr1++; }
 static void handle(int sig, void (*f)(int)) {
@@ -328,11 +328,95 @@ static void test_perm(void) {
 	must_exit0(victim);
 }
 
+// kill, tgkill and sigqueue between users: the sender's real or effective uid must be the target's real or saved one
+static void got_value(int s, siginfo_t *si, void *u) {
+	(void)s; (void)u;
+	got_value_code = si->si_code;
+	got_value_int = si->si_value.sival_int;
+}
+static int status_has(pid_t p, const char *line) {
+	char path[64], b[2048];
+	snprintf(path, sizeof path, "/proc/%d/status", (int)p);
+	return slurp(path, b, sizeof b) > 0 && strstr(b, line);
+}
+// signals victim as ids r, e, s: kill must give want (0 or EPERM), and tgkill and sigqueue the same
+static void as(pid_t victim, int r, int e, int s, int want) {
+	pid_t c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		CHECK(!setresuid((uid_t)r, (uid_t)e, (uid_t)s));
+		CHECK((kill(victim, 0) ? errno : 0) == want);
+		CHECK((syscall(SYS_tgkill, victim, victim, 0) ? errno : 0) == want);
+		union sigval v = {.sival_int = 0};
+		CHECK((sigqueue(victim, 0, v) ? errno : 0) == want);
+		_exit(0);
+	}
+	must_exit0(c);
+}
+
+static void test_ids(const char *self) {
+	int out[2], hold[2];
+	CHECK(!pipe(out) && !pipe(hold));
+	pid_t victim = fork();
+	CHECK(victim >= 0);
+	if (!victim) {
+		alarm(30);
+		CHECK(!setresgid(10, 20, 30) && !setresuid(100, 200, 300));
+		struct sigaction sa = {.sa_sigaction = got_value, .sa_flags = SA_SIGINFO};
+		CHECK(!sigaction(SIGUSR1, &sa, NULL));
+		put(out[1], 0);
+		while (!got_value_code) msleep(5);
+		put(out[1], got_value_code);
+		put(out[1], got_value_int);
+		while (got_value_code != -6) msleep(5);
+		put(out[1], 0);
+		get(hold[0]);
+		char a[16], b[16];
+		snprintf(a, sizeof a, "%d", out[1]);
+		snprintf(b, sizeof b, "%d", hold[0]);
+		execl(self, self, "execd", a, b, (char *)0);  // the saved id becomes the effective one
+		_exit(1);
+	}
+	get(out[0]);
+	CHECK(status_has(victim, "\nUid:\t100\t200\t300\t200\n") && status_has(victim, "\nGid:\t10\t20\t30\t20\n"));
+	as(victim, 100, 100, 100, 0);      // real = real
+	as(victim, 300, 300, 300, 0);      // = saved
+	as(victim, 400, 300, 400, 0);      // effective = saved
+	as(victim, 100, 400, 400, 0);      // real = real, another effective
+	as(victim, 200, 200, 200, EPERM);  // the target's effective id does not count
+	as(victim, 400, 400, 300, EPERM);  // nor the sender's saved one
+	pid_t c = fork();
+	CHECK(c >= 0);
+	if (!c) {
+		CHECK(!setuid(100));
+		siginfo_t si = {0};
+		si.si_code = SI_USER;  // only queued codes may be made up for another process
+		CHECK(syscall(SYS_rt_sigqueueinfo, victim, SIGUSR1, &si) == -1 && errno == EPERM);
+		si.si_code = SI_TKILL;
+		CHECK(syscall(SYS_rt_sigqueueinfo, victim, SIGUSR1, &si) == -1 && errno == EPERM);
+		union sigval v = {.sival_int = 4711};
+		CHECK(!sigqueue(victim, SIGUSR1, v));
+		_exit(0);
+	}
+	must_exit0(c);
+	CHECK(get(out[0]) == SI_QUEUE && get(out[0]) == 4711);
+	CHECK(!syscall(SYS_tgkill, victim, victim, SIGUSR1));
+	CHECK(get(out[0]) == 0);
+	put(hold[1], 0);
+	get(out[0]);  // the new image is up
+	CHECK(status_has(victim, "\nUid:\t100\t200\t200\t200\n"));
+	as(victim, 300, 300, 300, EPERM);
+	as(victim, 100, 100, 100, 0);
+	put(hold[1], 0);
+	must_exit0(victim);
+	close(out[0]); close(out[1]); close(hold[0]); close(hold[1]);
+}
+
 int main(int argc, char **argv) {
 	alarm(60);
 	if (argc > 1 && !strcmp(argv[1], "execd")) {
-		put(1, 0);
-		get(0);
+		put(argc > 3 ? atoi(argv[2]) : 1, 0);
+		get(argc > 3 ? atoi(argv[3]) : 0);
 		return 0;
 	}
 	test_reparent();
@@ -340,6 +424,8 @@ int main(int argc, char **argv) {
 	test_zombie();
 	test_session(argv[0]);
 	test_perm();
+	if (!geteuid()) test_ids(argv[0]);
+	else printf("proctree: not root, other users not checked\n");
 	puts("proctree ok");
 	return 0;
 }

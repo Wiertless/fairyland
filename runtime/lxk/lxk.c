@@ -289,7 +289,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
 	if (mode == 1) {  // exec image: lx_load could not tell the server yet
 		lx_proc_push();
-		lk_setcred(lx_cred.u[1], lx_cred.g[1]);  // a set-id image
+		lk_setcred();  // a set-id image
 	} else if (*main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {

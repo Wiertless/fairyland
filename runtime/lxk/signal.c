@@ -779,18 +779,30 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	case 130: case 131: {  // tkill(tid, sig), tgkill(tgid, tid, sig)
 		int tid = (int)(nr == 130 ? a[0] : a[1]), sig = (int)(nr == 130 ? a[1] : a[2]);
 		if (sig < 0 || sig > 64 || tid <= 0 || (nr == 131 && (int)a[0] <= 0)) return -22;
+		struct lk_sinfo si = {.code = -6 /* SI_TKILL */, .a = (uint32_t)lx_getpid() | (uint64_t)lx_cred.u[0] << 32};
 		struct lx_thread *d = lx_find_thread(tid);
-		if (!d) return -3;
-		if (sig) { lx_signal_info(sig, -6 /* SI_TKILL */, (uint64_t)lx_getpid(), 0); lx_signal_thread(d, sig); }
+		if (!d) {
+			// shortcut: of another process only the main thread is known (tid == pid), signalled as the process
+			if ((nr == 131 && (int)a[0] != tid) || tid == lx_getpid()) return -3;
+			return lk_sigqueue(tid, sig, &si);
+		}
+		if (sig) { lx_signal_info(sig, si.code, si.a, 0); lx_signal_thread(d, sig); }
 		return 0;
 	}
 	case 138: case 240: {  // rt_sigqueueinfo(tgid, sig, uinfo), rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
-		int sig = (int)(nr == 138 ? a[1] : a[2]);
+		int pid = (int)a[0], tid = (int)(nr == 138 ? a[0] : a[1]), sig = (int)(nr == 138 ? a[1] : a[2]);
 		const struct l_siginfo *ui = (const struct l_siginfo *)(nr == 138 ? a[2] : a[3]);
+		if (nr == 240 && (pid <= 0 || tid <= 0)) return -22;
+		// only queued codes may be made up for another process (not kill's, the kernel's or tgkill's)
+		if ((ui->code >= 0 || ui->code == -6) && pid != lx_getpid()) return -1;
 		if (sig < 0 || sig > 64) return -22;
-		if (nr == 138 && (long)(int)a[0] != lx_getpid()) return -38;  // shortcut: payload cannot cross processes yet
-		if (ui->code >= 0) return -1;  // EPERM: only negative (SI_QUEUE-style) codes may be forged
-		struct lx_thread *d = nr == 138 ? (t->blocked & BIT(sig) ? lx_main_thread : t) : lx_find_thread((int)a[1]);
+		if (pid <= 0) return -3;
+		if (pid != lx_getpid()) {
+			if (tid != pid) return -3;  // shortcut: as tgkill
+			struct lk_sinfo si = {.code = ui->code, .a = ui->a, .b = ui->b};
+			return lk_sigqueue(pid, sig, &si);
+		}
+		struct lx_thread *d = nr == 138 ? (t->blocked & BIT(sig ? sig : 1) ? lx_main_thread : t) : lx_find_thread(tid);
 		if (!d) return -3;
 		if (sig) { lx_signal_info(sig, ui->code, ui->a, ui->b); lx_signal_thread(d, sig); }
 		return 0;

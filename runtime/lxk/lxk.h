@@ -296,11 +296,13 @@ long lk_getpgid(int pid);
 long lk_setsid(void);
 long lk_getsid(int pid);
 long lk_kill(int pid, int sig);
+struct lk_sinfo { int32_t code, pad; uint64_t a, b; };  // siginfo si_code and the 8 bytes at offsets 16 and 24
+long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si);  // kill carrying that
 #define LX_PIDFD_MAGIC 434
 long lk_pidfd(int pid, int *fd_out);  // a socket that reads EOF once pid is gone, or -ESRCH
 long lx_pidfd_pair(int pid, int sv[2]);  // extra2.c: sv[0] is the pidfd, closing sv[1] marks the exit
 void lk_exit(int pid);
-void lk_setcred(uint32_t euid, uint32_t egid);  // this process's effective ids, for others (SO_PEERCRED, /proc)
+void lk_setcred(void);                           // this process's ids (lx_cred), for others (kill, SO_PEERCRED, /proc)
 long lk_getcred(int pid);                       // -> euid << 32 | egid, or -3
 void lk_setgroups(const uint32_t *list, int n);  // supplementary groups, for /proc
 void lk_regsock(uint64_t so);   // this process owns the unix socket with kernel id so (connect/accept)
@@ -482,6 +484,7 @@ struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ:
 	uint32_t len[4];
 	int32_t ngroups;
 	uint32_t groups[LX_NGROUPS_SHOWN];
+	uint32_t u[4], g[4];  // lx_cred's
 };
 long lk_procinfo(int pid, int full, int *fd_out);  // pid 0: every process. -> number of records in *fd_out
 long lk_setinfo(int what, const void *data, size_t len);

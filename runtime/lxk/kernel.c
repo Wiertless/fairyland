@@ -74,7 +74,7 @@ static int krecv(int s, struct kmsg *m, int *fd) {
 // -3 = gone (a zombie, pid 1, or waiting for its status)
 // hpid: host process (HELLO / root), 0 unknown. comm/str/len: what /proc shows (lk_setinfo), inherited at fork
 struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, start_ns; char comm[16]; char *str[4]; uint32_t len[4];
-               uint32_t euid, egid;  // credentials others see (SO_PEERCRED, /proc/N/status)
+               uint32_t u[4], g[4];  // credentials others see (kill, SO_PEERCRED, /proc/N/status): as lx_cred
                int ngroups; uint32_t groups[LX_NGROUPS_SHOWN];
                int pidfd[2];   // lx_pidfd_pair, made at the first pidfd_open (pidfd[1] 0: none, -1: closed, it exited)
                uint8_t zombie, dying, vfork, execed, subreaper, pdeathsig;  // vfork: runs on its parent's process until exec
@@ -131,8 +131,8 @@ static int srv_alloc(int ppid, int kind, int conn) {
 		cg_id = n.cg_id;
 		if (p) {  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
-			n.euid = p->euid;
-			n.egid = p->egid;
+			memcpy(n.u, p->u, sizeof n.u);
+			memcpy(n.g, p->g, sizeof n.g);
 			n.ngroups = p->ngroups;
 			memcpy(n.groups, p->groups, sizeof n.groups);
 			for (int i = 0; i < 4; i++)
@@ -168,7 +168,8 @@ static void notify(struct kproc *p, const struct kproc *child, int code, int sta
 #define STOP_SIGS (0xfull << 18)  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU in a signal set
 static int is_stop(int sig) { return sig >= 19 && sig <= 22; }
 
-static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
+// si: siginfo of a queued or thread-directed signal (rt_sigqueueinfo, tgkill), NULL: a plain one
+static void deliver(struct kproc *p, int type, int sig, const struct lk_sinfo *si) {  // caller holds sl
 	if (p->zombie || p == &init_proc) return;  // pid 1 ignores every signal
 	if (type == K_SIGNAL) {
 		if (sig == 18) {  // SIGCONT resumes the process whatever it does with the signal
@@ -191,9 +192,11 @@ static void deliver(struct kproc *p, int type, int sig) {  // caller holds sl
 	if (p->conn == -1) {
 		if (type == K_TTYEOF) { lx_tty_eof_local(sig); return; }
 		if (sig == 18) lx_signal_cont_gen(p->contgen);
+		if (si) lx_signal_info(sig, si->code, si->a, si->b);
 		lx_signal_process(sig);
 	} else if (p->conn >= 0) {
 		struct kmsg m = {.type = (uint32_t)type, .a = sig, .b = p->pid, .c = p->contgen};
+		if (si) memcpy(m.d, si, sizeof *si);
 		ksend(p->conn, &m, -1);
 	}
 }
@@ -215,15 +218,17 @@ static int any_stopped(int pgid) {
 }
 
 static void signal_group(int pgid, int sig) {
-	for (int i = 0; i < nprocs; i++) if (procs[i].pgid == pgid) deliver(&procs[i], K_SIGNAL, sig);
+	for (int i = 0; i < nprocs; i++) if (procs[i].pgid == pgid) deliver(&procs[i], K_SIGNAL, sig, NULL);
 }
 
-// Linux's permission rule, with the effective ids the server knows (euid 0 stands for CAP_KILL)
+// Linux's permission rule (euid 0 stands for CAP_KILL): the sender's real or effective uid is the target's real or
+// saved one, or SIGCONT within the session
 static int may_signal(const struct kproc *c, const struct kproc *p, int sig) {
-	return !c || !c->euid || c->euid == p->euid || (sig == 18 && c->sid == p->sid);
+	if (!c || c == p || !c->u[1] || (sig == 18 && c->sid == p->sid)) return 1;
+	return c->u[0] == p->u[0] || c->u[0] == p->u[2] || c->u[1] == p->u[0] || c->u[1] == p->u[2];
 }
 
-static long srv_kill(int caller, int pid, int sig, int type) {
+static long srv_kill(int caller, int pid, int sig, int type, const struct lk_sinfo *si) {
 	if (type == K_SIGNAL && (sig < 0 || sig > 64)) return -22;
 	if (pid == INT_MIN) return -3;
 	pthread_mutex_lock(&sl);
@@ -237,7 +242,7 @@ static long srv_kill(int caller, int pid, int sig, int type) {
 		if (!hit) continue;
 		if (type == K_SIGNAL && !may_signal(c, p, sig)) { if (r) r = pid == -1 ? 0 : -1; continue; }
 		r = 0;
-		if (sig || type == K_TTYEOF) deliver(p, type, sig);
+		if (sig || type == K_TTYEOF) deliver(p, type, sig, si);
 	}
 	pthread_mutex_unlock(&sl);
 	return r;
@@ -306,7 +311,7 @@ static void proc_die(int pid, int ws, const uint64_t *cpu) {
 		c->ppid = np;
 		c->xsig = 17;  // as Linux: an adopted child reports with SIGCHLD
 		push_ppid(c);
-		if (c->pdeathsig) deliver(c, K_SIGNAL, c->pdeathsig);
+		if (c->pdeathsig) deliver(c, K_SIGNAL, c->pdeathsig, NULL);
 		if (c->zombie && report_exit(c)) i--;
 	}
 	report_exit(find(pid));
@@ -574,6 +579,8 @@ static long srv_procinfo(int pid, int full, int *fd_out) {
 		                     .state = p->zombie ? 'Z' : p->stopped ? 'T' : 0, .start_ns = p->start_ns};
 		memcpy(o.comm, p->comm, sizeof o.comm);
 		o.ngroups = p->ngroups;
+		memcpy(o.u, p->u, sizeof o.u);
+		memcpy(o.g, p->g, sizeof o.g);
 		memcpy(o.groups, p->groups, sizeof o.groups);
 		if (full) {
 			host_stats(p->hpid, &o);
@@ -653,7 +660,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 			p->vfork = 0;
 			if (old != conn) conn_release(old);  // exec: the old image's connection
 			push_ppid(p);  // its parent may have died while it started
-			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s);
+			for (int s = 1; s <= 64; s++) if (p->queued & (1ull << (s - 1))) deliver(p, K_SIGNAL, s, NULL);
 			p->queued = 0;
 		}
 		pthread_mutex_unlock(&sl);
@@ -661,7 +668,11 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	}
 	case K_NEWCONN: return (*fd_out = srv_newconn()) < 0 ? -24 : 0;
 	case K_SETPGID: case K_GETPGID: case K_SETSID: case K_GETSID: return srv_pg((int)m->type, caller, (int)m->a, (int)m->b);
-	case K_KILL: return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL);
+	case K_KILL: {
+		struct lk_sinfo si;
+		memcpy(&si, m->d, sizeof si);
+		return srv_kill(caller, (int)m->a, (int)m->b, K_SIGNAL, si.code ? &si : NULL);
+	}
 	case K_WATCH: return fd_in < 0 ? -9 : srv_watch((int)m->a, (int)m->b, fd_in);
 	case K_WAIT: {
 		struct lk_wstat w = {0};
@@ -719,11 +730,15 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		pthread_mutex_lock(&sl);
 		struct kproc *p = find(m->type == K_SETCRED ? caller : (int)m->a);
 		long r = p ? 0 : -3;
-		if (p && m->type == K_SETCRED) {  // as Linux, a change of credentials drops the parent-death signal
-			if (p->euid != (uint32_t)m->a || p->egid != (uint32_t)m->b) p->pdeathsig = 0;
-			p->euid = (uint32_t)m->a, p->egid = (uint32_t)m->b;
+		if (p && m->type == K_SETCRED) {  // d: u[4], g[4]
+			uint32_t id[8];
+			memcpy(id, m->d, sizeof id);
+			// as Linux, a change of the effective or filesystem ids drops the parent-death signal
+			if (p->u[1] != id[1] || p->u[3] != id[3] || p->g[1] != id[5] || p->g[3] != id[7]) p->pdeathsig = 0;
+			memcpy(p->u, id, sizeof p->u);
+			memcpy(p->g, id + 4, sizeof p->g);
 		}
-		else if (p) r = (long)((uint64_t)(p->euid & 0x7fffffffu) << 32 | p->egid);
+		else if (p) r = (long)((uint64_t)(p->u[1] & 0x7fffffffu) << 32 | p->g[1]);
 		pthread_mutex_unlock(&sl);
 		return r;
 	}
@@ -858,6 +873,9 @@ static void *reader(void *arg) {  // arg: its connection (kfd may be replaced by
 	while (!krecv(kc, &m, &fd)) {
 		if (m.type == K_SIGNAL) {
 			if (m.a == 18) lx_signal_cont_gen((uint32_t)m.c);
+			struct lk_sinfo si;
+			memcpy(&si, m.d, sizeof si);
+			if (si.code) lx_signal_info((int)m.a, si.code, si.a, si.b);
 			lx_signal_remote((int)m.a);
 			continue;
 		}
@@ -950,12 +968,22 @@ long lk_getpgid(int pid) { struct kmsg m = {.type = K_GETPGID, .a = pid}; return
 long lk_setsid(void) { struct kmsg m = {.type = K_SETSID}; return request(&m, NULL); }
 long lk_getsid(int pid) { struct kmsg m = {.type = K_GETSID, .a = pid}; return request(&m, NULL); }
 long lk_kill(int pid, int sig) { struct kmsg m = {.type = K_KILL, .a = pid, .b = sig}; return request(&m, NULL); }
+long lk_sigqueue(int pid, int sig, const struct lk_sinfo *si) {
+	struct kmsg m = {.type = K_KILL, .a = pid, .b = sig};
+	memcpy(m.d, si, sizeof *si);
+	return request(&m, NULL);
+}
 long lk_pidfd(int pid, int *fd_out) { struct kmsg m = {.type = K_PIDFD, .a = pid}; return request(&m, fd_out); }
 void lk_pending(int pid, int exec) { struct kmsg m = {.type = K_PENDING, .a = pid, .b = exec}; request(&m, NULL); }
 long lk_peerpid(int hpid) { struct kmsg m = {.type = K_PEERPID, .a = hpid}; return request(&m, NULL); }
 void lk_regsock(uint64_t so) { struct kmsg m = {.type = K_REGSOCK, .a = (int64_t)so}; request(&m, NULL); }
 long lk_sockpid(uint64_t so) { struct kmsg m = {.type = K_SOCKPID, .a = (int64_t)so}; return request(&m, NULL); }
-void lk_setcred(uint32_t euid, uint32_t egid) { struct kmsg m = {.type = K_SETCRED, .a = euid, .b = egid}; request(&m, NULL); }
+void lk_setcred(void) {
+	struct kmsg m = {.type = K_SETCRED};
+	memcpy(m.d, lx_cred.u, sizeof lx_cred.u);
+	memcpy(m.d + sizeof lx_cred.u, lx_cred.g, sizeof lx_cred.g);
+	request(&m, NULL);
+}
 // -> euid << 32 | egid of process pid, or -3 (ESRCH)
 long lk_getcred(int pid) { struct kmsg m = {.type = K_GETCRED, .a = pid}; return request(&m, NULL); }
 void lk_setgroups(const uint32_t *list, int n) {
@@ -1069,8 +1097,8 @@ void lx_kernel_client_fini(void) {
 }
 
 // From the tty (server only): signal / EOF to the foreground process group.
-void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL); }
-void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF); }  // id rides in the signal field
+void lk_tty_signal(int pgrp, int sig) { srv_kill(0, -pgrp, sig, K_SIGNAL, NULL); }
+void lk_tty_eof(int pgrp, int id) { srv_kill(0, -pgrp, id, K_TTYEOF, NULL); }  // id rides in the signal field
 
 // ---- mount.c helpers (server-side procs[] access; never call back into mount.c while holding sl) ----
 int lx_kproc_cg_count(int cg_id) {
@@ -1109,7 +1137,7 @@ void lx_kproc_kill_cg_pids(const int *ids, int nids, int sig) {
 	pthread_mutex_lock(&sl);
 	for (int i = 0; i < nprocs; i++)
 		for (int j = 0; j < nids; j++)
-			if (procs[i].cg_id == ids[j]) { deliver(&procs[i], K_SIGNAL, sig); break; }
+			if (procs[i].cg_id == ids[j]) { deliver(&procs[i], K_SIGNAL, sig, NULL); break; }
 	pthread_mutex_unlock(&sl);
 }
 

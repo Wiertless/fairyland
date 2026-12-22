@@ -272,8 +272,7 @@ long sys_extra2(long nr, struct lx_regs *r, int *handled) {
 		if ((uint32_t)A(3)) return -22;
 		if (pid < 0) return pid;
 		if (A(2) && *(const int32_t *)A(2) != (int)A(1)) return -22;
-		if (A(2) && pid == lx_getpid()) return call(sys_signal, 138, (uint64_t)pid, A(1), A(2), 0);
-		// shortcut: a siginfo payload does not reach another process (rt_sigqueueinfo has the same limit)
+		if (A(2)) return call(sys_signal, 138, (uint64_t)pid, A(1), A(2), 0);
 		return call(sys_signal, 129, (uint64_t)pid, A(1), 0, 0);
 	}
 	case 438: {  // pidfd_getfd: EPERM, as without ptrace rights

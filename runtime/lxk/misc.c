@@ -259,9 +259,9 @@ struct lx_cred lx_cred;  // all 0: root
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
 static long set_id(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
-	uint32_t e = lx_cred.u[1], g = lx_cred.g[1];
+	struct lx_cred was = lx_cred;
 	long r = set_id_(c, mode, a0, a1, a2);
-	if (e != lx_cred.u[1] || g != lx_cred.g[1]) lk_setcred(lx_cred.u[1], lx_cred.g[1]);
+	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 	return r;
 }
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
@@ -296,11 +296,12 @@ static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2
 void lx_cred_exec(const char *hp) {
 	uint32_t uid, gid, setid;
 	lx_fs_owner(hp, &uid, &gid, &setid);
+	struct lx_cred was = lx_cred;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
-	if (setid) lk_setcred(lx_cred.u[1], lx_cred.g[1]);
+	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 }
 
 long sys_misc(long nr, struct lx_regs *r, int *handled) {
@@ -371,6 +372,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 151: case 152: {  // setfsuid, setfsgid: return the old value
 		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0];
 		if (v != 0xffffffffu && (!lx_cred.u[1] || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
+		if (c[3] != old) lk_setcred();
 		return old;
 	}
 	case 159: {  // setgroups(n, list): root only; kept sorted, as Linux
