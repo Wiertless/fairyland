@@ -3,6 +3,7 @@ on:
   push:
     branches-ignore: [ltp]  # temporary, for the LTP work
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
+  workflow_dispatch:  # temporary
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
