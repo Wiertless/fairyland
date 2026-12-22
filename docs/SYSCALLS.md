@@ -43,7 +43,6 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 270, 271 | process_vm_readv/writev | own process and stopped tracees; others EPERM | crash handlers, debuggers | low |
 | 89, 104-106, 142, 224, 225, 273, 294 | acct, kexec, modules, reboot, swap, finit_module, kexec_file | EPERM | admin tools | low |
 | 112, 170, 171, 266 | clock_settime, settimeofday, adjtimex, clock_adjtime | setting EPERM, reading works | NTP daemons | none |
-| 91 | capset | EPERM; capget reports none | capsh, daemons dropping capabilities | low |
 | 283, 293 | membarrier, rseq | ENOSYS | liburcu, .NET, jemalloc, glibc (fall back) | low |
 | 428-433, 442, 457, 458 | the new mount API | ENOSYS | util-linux, systemd (fall back to mount) | none |
 
@@ -56,29 +55,32 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 26-28 | inotify | no IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE; IN_CLOSE_WRITE at each process's last close of an inherited file; the queue holds what 512 KiB do, not 16384 events; 8192 watches, 4096 watched files (beyond: modifications show at their close) | file managers, GLib, editors | low |
 | 29 | ioctl | the tty, socket, fd and DRM/evdev ones; others ENOTTY | various | low |
 | 63-66, 73, 22 | terminals | a pty that was hung up (last slave closed) cannot be opened again; VMIN/VTIME are ignored (a read waits for one byte); no ^S/^Q, ^V, ^R; separate opens of a slave share O_NONBLOCK | editors, serial tools | mid |
-| 33 | mknodat | FIFOs and files; device nodes EPERM | apk scripts | low |
-| 40 | mount | the kinds in `mount.c`; no real filesystems | init scripts, elogind | mid |
+| 33 | mknodat | FIFOs, sockets and files; device nodes EPERM | apk scripts | low |
+| 40 | mount | the kinds in `mount.c`; no real filesystems; of the flags only MS_RDONLY has an effect (no nosuid, noexec, noatime) | init scripts, elogind | mid |
 | 47 | fallocate | punching a hole writes zeros; other modes EOPNOTSUPP | databases, qemu-img | low |
 | 50-55 | chmod, chown | owners and set-id bits kept in an attribute | everything | (other work) |
+| 58 | vhangup | allowed to root, hangs nothing up | getty | none |
 | 76, 77 | splice, tee | splice copies; tee EINVAL | coreutils, a few servers | low |
 | 98 | futex | PI operations EOPNOTSUPP; REQUEUE of shared waiters wakes them | musl PI mutexes, PipeWire | low |
 | 102, 103, 107-111 | itimers, POSIX timers | CPU-time timers are polled (1-100 ms) and signal the process, not the thread that ran; no timer on another process's CPU clock | profilers | low |
+| 90, 91 | capget, capset | the sets follow Linux's rules (set*id, exec, KEEPCAPS, securebits, ambient) and decide what root may do; files carry none; another process's are guessed from its user | capsh, daemons that keep one | low |
 | 118-127, 274, 275 | scheduler | policies, priorities and affinity kept and told back, the host schedules; other processes' cannot be changed | taskset, chrt, PipeWire, pulseaudio | low |
 | 129-138, 240 | signals | RLIMIT_SIGPENDING counted per process, not per user; a queued signal to another process that does not fit is dropped (Linux: EAGAIN); tgkill of another process's thread other than the first fails | runtimes | low |
-| 140, 141 | setpriority, getpriority | the caller only | renice | low |
+| 140, 141 | setpriority, getpriority | processes, groups and users; a thread has its process's value | renice | low |
 | 143-159 | credentials, process groups | per process; file access stays the app's | daemons | (other work) |
 | 161, 162 | sethostname, setdomainname | the guest's own names | hostname | none |
-| 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS and DATA are enforced (not STACK, NPROC, MEMLOCK); NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
-| 165 | getrusage | children have no ru_maxrss | time, make | low |
-| 167 | prctl | the ones a kernel on arm64 has; dumpable, securebits and the capability bounding set change nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
+| 163, 164, 261 | resource limits | kept per process; NOFILE, FSIZE, SIGPENDING, CPU, AS, DATA and, once lowered, NPROC are enforced (threads do not count), MEMLOCK call by call, not STACK; NOFILE tops out at 1024 (`fs.nr_open`) | shells, daemons, tests | low |
+| 165 | getrusage | ru_maxrss is the host process's, which an earlier guest may have made large | time, make | low |
+| 167 | prctl | the ones a kernel on arm64 has; dumpable changes nothing; SET_VMA names are not inherited by fork | daemons, Chromium | low |
 | 277 | seccomp | filters (checked and run as the kernel's), strict mode, TSYNC; no user notification (NEW_LISTENER EINVAL), RET_TRACE is ENOSYS, the filter sees the svc stub as instruction pointer; /proc shows it for the reader's own process only | sshd, Chromium, Firefox, GNOME's indexer | low |
 | 116 | syslog | a fixed boot log | dmesg, klogd | low |
 | 180-185 | mq_* | no SIGEV_THREAD notification, no /dev/mqueue, poll always says writable | a few daemons, LTP | low |
 | 198-212, 242, 243, 269 | sockets | AF_UNIX, INET, INET6, NETLINK (uevent, route); unix SOCK_SEQPACKET is framed over a stream (MSG_PEEK passes no fds; two processes reading one end at once are not serialised); control messages: SCM_RIGHTS, SCM_CREDENTIALS (datagrams name the connected peer), packet info, TTL/hop limit, TOS/TCLASS, timestamps (no IP_TTL on send); IP_RECVERR keeps no error queue; tuning options Darwin lacks are kept and told back (per process); TCP_INFO has the first 104 bytes; the others ENOPROTOOPT | Chromium IPC, D-Bus, avahi, QUIC | low |
 | 214 | brk | never grows; allocators use mmap | musl mallocng | none |
-| 222-233, 284 | memory | no anonymous PROT_EXEC (JIT mode aside); mlock and most madvise are no-ops; mincore says all resident | JITs, databases | (design) |
+| 222-233, 284 | memory | no anonymous PROT_EXEC (JIT mode aside); mlock locks nothing (no VmLck) and most madvise are no-ops (DONTNEED, REMOVE and WIPEONFORK work); no MAP_GROWSDOWN | JITs, databases | (design) |
+| 221, 281 | execve, execveat | no ETXTBSY: a file open for writing runs, a running one can be written | compilers | none |
 | 220, 435 | clone, clone3 | threads, fork, vfork; no CLONE_VM without CLONE_THREAD or CLONE_VFORK; CLONE_INTO_CGROUP and newer flags EINVAL | libc | low |
-| 434, 424 | pidfd_open, pidfd_send_signal | processes only, not threads | GLib, systemd | low |
+| 434, 424 | pidfd_open, pidfd_send_signal | processes only, not threads (an open /proc/PID will do for the latter) | GLib, systemd | low |
 | 436 | close_range | CLOSE_RANGE_UNSHARE ignored | libc | none |
 | 437 | openat2 | RESOLVE_* checked before opening, not atomically | systemd, container tools | low |
 | 439 | faccessat2 | root's view (any x bit); AT_EMPTY_PATH does not check X | shells | (other work) |

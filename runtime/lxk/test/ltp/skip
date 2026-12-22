@@ -2,4 +2,4 @@
 # Tests that fail or skip on the reference Linux need no entry here: they do not count.
 
 # set the machine's clock: refused by lxk (it is the iPad's), and they would upset the reference's machine
-leapsec01 adjtimex01 adjtimex03 clock_adjtime0*
+leapsec01 adjtimex01 adjtimex03 clock_adjtime0* clock_settime_*
