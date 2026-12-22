@@ -13,11 +13,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <linux/futex.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#define FUTEX_WAIT 0  // linux/futex.h is not in musl's headers
+#define FUTEX_WAIT_PRIVATE 128
 
 #define CHECK(c) do { if (!(c)) { char m_[256]; int n_ = snprintf(m_, sizeof m_, "jobctl: FAIL %s (line %d, errno %d)\n", #c, __LINE__, errno); \
 	(void)!write(report, m_, (size_t)n_); _exit(1); } } while (0)
