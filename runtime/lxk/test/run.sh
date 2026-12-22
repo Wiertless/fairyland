@@ -88,6 +88,8 @@ t '^creds ok$'       /opt/lxtest/creds
 t '^cgroup ok$'      /opt/lxtest/cgroup
 t '^cghybrid ok$'  /opt/lxtest/cghybrid
 t '^waitpg ok$'      /opt/lxtest/waitpg
+t '^waitsel ok$'     /opt/lxtest/waitsel
+t '^passcred ok$'    /opt/lxtest/passcred
 t '^exitgroup ok$'   /opt/lxtest/exitgroup
 t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
