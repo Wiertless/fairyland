@@ -101,6 +101,7 @@ t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
 t '^chroot ok$'      /opt/lxtest/chroot
 t '^fasync ok$'      /opt/lxtest/fasync
+t '^keepcaps ok$'    /opt/lxtest/keepcaps
 t '^cgroup ok$'      /opt/lxtest/cgroup
 t '^cghybrid ok$'  /opt/lxtest/cghybrid
 t '^waitpg ok$'      /opt/lxtest/waitpg

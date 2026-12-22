@@ -327,6 +327,9 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			return 0;
 		}
 		if (a[0] == 4 || a[0] == 38) return 0;  // DUMPABLE, NO_NEW_PRIVS
+		// KEEPCAPS: daemons that drop root ask for it (libcap-ng fails the drop otherwise); there are no capabilities
+		if (a[0] == 8) return a[1] > 1 ? -22 : 0;
+		if (a[0] == 7) return 0;
 		if (a[0] == 1) return a[1] > 64 ? -22 : lk_prctl(1, (int)a[1]);  // PR_SET_PDEATHSIG
 		if (a[0] == 36) return lk_prctl(36, a[1] != 0);                  // PR_SET_CHILD_SUBREAPER
 		if (a[0] == 2 || a[0] == 37) {  // the gets: into *arg2
