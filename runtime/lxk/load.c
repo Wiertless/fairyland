@@ -448,10 +448,14 @@ int lx_load(const char *guest_path, const char *execfn_, char *const argv[], cha
             uint64_t *spp) {
 	char hp[1200], ihp[1200];
 	struct image main, interp;
+	uint64_t t0 = lx_now();
 	int e = lx_path(-100, guest_path, hp, sizeof hp);
 	if (e || (e = map_image(hp, &main))) return e;
-	for (int i = 0; envp && envp[i]; i++)  // a debugging aid like strace(1): LXK_STRACE=1 or 2 traces this process
+	for (int i = 0; envp && envp[i]; i++) {  // debugging aids: LXK_STRACE=1 or 2 traces like strace(1), LXK_TIMING=1
 		if (!strncmp(envp[i], "LXK_STRACE=", 11)) lx_strace = atoi(envp[i] + 11);
+		if (!strcmp(envp[i], "LXK_TIMING=1")) lx_timing = 1;
+	}
+	uint64_t t1 = lx_now();  // main mapped
 	uint64_t at_base = 0;
 	*entry = main.entry;
 	if (main.interp[0]) {
@@ -462,10 +466,12 @@ int lx_load(const char *guest_path, const char *execfn_, char *const argv[], cha
 		at_base = interp.base;
 		*entry = interp.entry;
 	}
+	uint64_t t2 = lx_now();
 	lx_cred_exec(hp);  // only once nothing can fail for the guest: its ids change with the image
 
 	uint64_t vdso = map_vdso();  // 0: none (guests fall back to the syscall)
 	if (!vdso) LOG("[lxk] vdso not mapped");
+	uint64_t t3 = lx_now();
 
 	// Stack: 8 MiB + guard. Strings at the top, then the auxv/envp/argv vectors.
 	size_t ssz = 8 << 20;
@@ -529,6 +535,10 @@ int lx_load(const char *guest_path, const char *execfn_, char *const argv[], cha
 	AUX(AT_NULL, 0);
 #undef AUX
 	*spp = (uint64_t)sp;
+	uint64_t t4 = lx_now();
 	lx_proc_exec(guest_path, execfn_, argv, envp);
+	if (lx_timing)  // the main image's time is missing from the first exec that turns timing on
+		LOG("[lxk t] load %s: main %u us, interpreter %u us, vdso %u us, stack %u us, /proc %u us", guest_path,
+		    t0 ? lx_us(t0, t1) : 0, lx_us(t1, t2), lx_us(t2, t3), lx_us(t3, t4), lx_us(t4, lx_now()));
 	return 0;
 }

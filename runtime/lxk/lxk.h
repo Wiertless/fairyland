@@ -113,6 +113,11 @@ int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, 
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
+// LXK_TIMING=1 in the guest environment (from execve on, inherited by fork): the phases of process creation and
+// execve are logged. Times are host uptime, comparable between processes. 0 while off.
+extern int lx_timing;
+static inline uint64_t lx_now(void) { return lx_timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
+static inline unsigned lx_us(uint64_t a, uint64_t b) { return (unsigned)((b - a) / 1000); }
 #define LOG(...) (lxk_cfg && lxk_cfg->log ? lxk_cfg->log(__VA_ARGS__) : (void)0)
 
 long lxk_syscall(struct lx_regs *r);  // dispatcher (lxk.c)
@@ -280,6 +285,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, ch
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
 void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
+extern uint64_t lx_t_fork, lx_t_image;  // of the image restored: when fork or execve began, when it was written
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
 extern _Atomic int lx_ppid;  // getppid: the server says when it changes (reparenting)
 // a child ended, stopped or continued (code: CLD_*): wakes wait4, raises SIGCHLD (at exit: xsig, the child's)
