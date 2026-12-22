@@ -9,8 +9,8 @@
 #define CHECK(c) do { if (!(c)) { printf("waitpg: FAIL %s (line %d, errno %d)\n", #c, __LINE__, errno); return 1; } } while (0)
 
 int main(void) {
-	int p1[2], p2[2];
-	CHECK(!pipe(p1) && !pipe(p2));
+	int p1[2], p2[2], up[2];  // up: c2 says it is ready (over p2 it could read its own byte)
+	CHECK(!pipe(p1) && !pipe(p2) && !pipe(up));
 	// c1 stays in our process group; c2 moves to its own process group.
 	pid_t c1 = fork();
 	CHECK(c1 >= 0);
@@ -20,12 +20,12 @@ int main(void) {
 	if (!c2) {
 		setpgid(0, 0);
 		char b;
-		(void)!write(p2[1], "r", 1);
+		(void)!write(up[1], "r", 1);
 		(void)!read(p2[0], &b, 1);
 		_exit(22);
 	}
 	char b;
-	CHECK(read(p2[0], &b, 1) == 1);
+	CHECK(read(up[0], &b, 1) == 1);
 	(void)setpgid(c2, c2);  // ensure parent sees it before waiting
 
 	// c2 is not in our pgid, so waitpid(0, WNOHANG) must not reap c2.
