@@ -218,6 +218,10 @@ void lx_jit_reset(void);
 // process.c
 long sys_process(long nr, struct lx_regs *r, int *handled);
 long sys_net(long nr, struct lx_regs *r, int *handled);
+#define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
+long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
+int lx_seq_next(int host);
+int lx_dgram_reset(int host);
 void lx_net_resolv_conf(void);
 int lx_self_dgram(void);  // net.c: a host datagram socket connected to itself, or -errno
 // netlink.c

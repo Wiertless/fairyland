@@ -3,8 +3,10 @@
 // flags, msghdr and cmsg layout (SCM_RIGHTS fds go through the guest fd table), and socket option numbers.
 #include "lxk.h"
 #include <errno.h>
-#include <pthread.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stddef.h>
@@ -40,13 +42,62 @@ struct haddr {
 	socklen_t len;
 };
 
-// Linux abstract unix names (leading NUL) have no Darwin equivalent: they become files in one directory.
-// shortcut: abstract names are not freed when the socket closes (a later bind gets EADDRINUSE until unlinked
-// here, so bind removes a stale one first); fine for one guest tree.
+// Linux abstract unix names (leading NUL) have no Darwin equivalent: they become socket files in one directory,
+// named after the name so that it can be told back ('A' + escaped name; 'H' + hash where that is too long for a
+// path, then reported as unnamed). A file whose socket is gone is stale: the next bind of the name removes it.
 static int abstract_dir(char *out, size_t cap) {
 	snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache);
 	mkdir(out, 0700);
 	return 0;
+}
+
+// Case-preserving on a case-insensitive host (macOS): capitals are '^' + small letter.
+static void abstract_path(const char *name, size_t n, char *host, size_t cap) {
+	char dir[900], e[400];
+	abstract_dir(dir, sizeof dir);
+	size_t k = 0;
+	for (size_t i = 0; i < n && k < sizeof e - 4; i++) {
+		unsigned char c = (unsigned char)name[i];
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') e[k++] = (char)c;
+		else if (c >= 'A' && c <= 'Z') e[k++] = '^', e[k++] = (char)(c + 32);
+		else if (c == '/') e[k++] = ':';
+		else k += (size_t)snprintf(e + k, sizeof e - k, "%%%02x", c);
+	}
+	e[k] = 0;
+	if (strlen(dir) + k + 3 < 250) { snprintf(host, cap, "%s/A%s", dir, e); return; }
+	uint64_t hsh = 1469598103934665603ull;
+	for (size_t i = 0; i < n; i++) hsh = (hsh ^ (uint8_t)name[i]) * 1099511628211ull;
+	snprintf(host, cap, "%s/H%016llx", dir, (unsigned long long)hsh);
+}
+
+// The abstract name a host path stands for -> its length, or -1: not one (or a hashed one)
+static int abstract_name(const char *path, char *name, size_t cap) {
+	char dir[900];
+	abstract_dir(dir, sizeof dir);
+	size_t dl = strlen(dir);
+	if (strncmp(path, dir, dl) || path[dl] != '/' || path[dl + 1] != 'A') return -1;
+	size_t n = 0;
+	for (const char *p = path + dl + 2; *p && n < cap; p++) {
+		if (*p == '^' && p[1]) name[n++] = (char)(*++p - 32);
+		else if (*p == ':') name[n++] = '/';
+		else if (*p == '%' && p[1] && p[2]) {
+			char h[3] = {p[1], p[2], 0};
+			name[n++] = (char)strtoul(h, NULL, 16);
+			p += 2;
+		} else name[n++] = *p;
+	}
+	return (int)n;
+}
+
+// Removes the file of a name nobody holds: a datagram connect tells (ECONNREFUSED) whatever the socket's type.
+static void abstract_reap(const struct haddr *h) {
+	const char *p = (const char *)h->big + offsetof(struct sockaddr_un, sun_path);
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (s < 0) return;
+	int v = connect(s, (const struct sockaddr *)&h->ss, h->len);
+	if (v && (errno == EPERM || errno == EACCES) && !lk_is_server()) v = (int)lk_sockop(1, s, &h->ss, h->len), errno = v == -111 ? ECONNREFUSED : 0;
+	if (v && errno == ECONNREFUSED) unlink(p);
+	close(s);
 }
 
 static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
@@ -84,14 +135,10 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		if (n > 108) n = 108;
 		const char *p = (const char *)g + 2;
 		char host[1024];
-		if (n == 0) return -22;  // shortcut: Linux autobind (bind with only the family) unsupported
-		if (p[0] == 0) {  // abstract: name = the n-1 bytes after the NUL, any bytes
-			char dir[900];
-			abstract_dir(dir, sizeof dir);
-			uint64_t hsh = 1469598103934665603ull;
-			for (size_t i = 1; i < n; i++) hsh = (hsh ^ (uint8_t)p[i]) * 1099511628211ull;
-			snprintf(host, sizeof host, "%s/%016llx", dir, (unsigned long long)hsh);
-			if (for_bind) unlink(host);
+		if (n == 0) return -22;  // (autobind: bind_auto)
+		int abs_ = p[0] == 0;
+		if (abs_) {  // abstract: name = the n-1 bytes after the NUL, any bytes
+			abstract_path(p + 1, n - 1, host, sizeof host);
 		} else {
 			char gp[110];
 			memcpy(gp, p, n);
@@ -106,6 +153,7 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		memcpy(h->big + off, host, hl + 1);
 		s->sun_len = (unsigned char)(off + hl + 1);
 		h->len = s->sun_len;
+		if (abs_ && for_bind) abstract_reap(h);
 		return 0;
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
@@ -131,13 +179,15 @@ static void sa_out(const struct sockaddr *h, socklen_t hl, uint8_t *g, uint32_t 
 	case AF_UNIX: {
 		fam = L_AF_UNIX;
 		const struct sockaddr_un *s = (const void *)h;
-		// shortcut: only a host path that maps back into the guest root is reported; abstract names and names
+		// shortcut: only abstract names and host paths that map back into the guest root are reported; names
 		// bound relative to a directory come back unnamed.
 		char path[256];
 		size_t pl = hl > offsetof(struct sockaddr_un, sun_path) ? hl - offsetof(struct sockaddr_un, sun_path) : 0;
 		if (pl > sizeof path - 1) pl = sizeof path - 1;
 		memcpy(path, s->sun_path, pl);
 		path[pl] = 0;
+		int an = path[0] == '/' ? abstract_name(path, (char *)tmp + 3, 107) : -1;
+		if (an >= 0) { n = (uint32_t)(3 + an); break; }
 		const char *gp = path[0] == '/' ? lx_guest_of_host(path) : NULL;
 		if (gp) { size_t l = strlen(gp); if (l > 107) l = 107; memcpy(tmp + 2, gp, l); n = (uint32_t)(2 + l + 1); }
 		break;
@@ -184,12 +234,206 @@ static int is_icmp(int h) {
 	       !getsockname(h, (struct sockaddr *)&a, &l) && a.sin_family == AF_INET && a.sin_port == 0;
 }
 
-static long install(int h, long lflags) {
+static long install(int h, long lflags, int kind) {
 	if (lflags & L_SOCK_NONBLOCK) fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
 	int one = 1;
 	setsockopt(h, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);  // lxk raises the guest's SIGPIPE itself
-	long g = lx_fd_install(h, 0, -1, !!(lflags & L_SOCK_CLOEXEC), 0);
+	long g = lx_fd_install(h, 0, -1, !!(lflags & L_SOCK_CLOEXEC), kind);
 	return g;
+}
+
+// ---- AF_UNIX SOCK_SEQPACKET ----
+// Darwin has none: a stream socket carries each message as a header (length, the sender's credentials) and its
+// bytes. Connections, end of file, poll states and SCM_RIGHTS (they arrive with the header) are the stream's own.
+// The socket is marked by its send low-water mark, which travels with it (fork, exec, SCM_RIGHTS) and doubles as the
+// room POLLOUT means: a message up to that size sent after it is never cut.
+#define SEQ_LOWAT 32771
+#define SEQ_SNDBUF (256 << 10)
+struct seq_hdr { uint32_t len, pid, uid, gid; };
+
+static void big_bufs(int h, int snd) {
+	int r = 1 << 20;
+	setsockopt(h, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);
+	setsockopt(h, SOL_SOCKET, SO_RCVBUF, &r, sizeof r);
+}
+static void seq_setup(int h) {
+	int low = SEQ_LOWAT;
+	big_bufs(h, SEQ_SNDBUF);
+	setsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof low);
+}
+// lx_file.tty of a socket received from another process
+static int sock_kind(int h) {
+	int low = 0;
+	socklen_t l = sizeof low;
+	if (!getsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, &l) && low == SEQ_LOWAT) return LX_DEV_SEQPACKET;
+	return lx_events_kind(h);
+}
+
+// Two threads must not split a header from its bytes. shortcut: two processes reading one end at once could.
+static pthread_mutex_t seq_rl[8] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+	PTHREAD_MUTEX_INITIALIZER};
+
+static int iov_copy(struct iovec *out, const struct iovec *in, int cnt, size_t max) {  // the first max bytes
+	int n = 0;
+	for (int i = 0; i < cnt && max; i++) {
+		out[n] = in[i];
+		if (out[n].iov_len > max) out[n].iov_len = max;
+		max -= out[n++].iov_len;
+	}
+	return n;
+}
+static void iov_skip(struct iovec **v, int *cnt, size_t n) {
+	while (*cnt && n >= (*v)->iov_len) n -= (*v)->iov_len, (*v)++, (*cnt)--;
+	if (*cnt) (*v)->iov_base = (char *)(*v)->iov_base + n, (*v)->iov_len -= n;
+}
+
+// Moves the rest of a message that has been started: signals wait, only the guest's end stops it
+static long seq_rest(int h, struct iovec *v, int cnt, int out) {
+	while (cnt) {
+		struct msghdr m = {.msg_iov = v, .msg_iovlen = cnt};
+		ssize_t k = out ? sendmsg(h, &m, 0) : recvmsg(h, &m, 0);
+		if (k > 0) { iov_skip(&v, &cnt, (size_t)k); continue; }
+		if (!k && !out) return -104;
+		if (k < 0 && errno != EAGAIN && errno != EINTR) return lx_err(errno);
+		if (atomic_load(&lx_exiting)) return -4;
+		struct pollfd p = {.fd = h, .events = out ? POLLOUT : POLLIN};
+		poll(&p, 1, 100);
+	}
+	return 0;
+}
+
+// m: the guest's iovecs, host control buffer. lflags: Linux MSG_*. cred: SCM_CREDENTIALS to claim, NULL: the caller's
+static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred) {
+	struct seq_hdr hd = {0, (uint32_t)lx_getpid(), lx_cred.u[0], lx_cred.g[0]};
+	if (cred) hd.pid = cred[0], hd.uid = cred[1], hd.gid = cred[2];
+	size_t total = 0;
+	int cnt = (int)m->msg_iovlen, buf = 0;
+	if (cnt < 0 || cnt > 1023) return -90;
+	for (int i = 0; i < cnt; i++) total += m->msg_iov[i].iov_len;
+	socklen_t bl = sizeof buf;
+	if (getsockopt(h, SOL_SOCKET, SO_SNDBUF, &buf, &bl)) return lx_err(errno);
+	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
+	struct pollfd p = {.fd = h, .events = POLLOUT};
+	if (((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK)) && poll(&p, 1, 0) <= 0) return -11;
+	struct iovec v[1024], *vp = v;
+	hd.len = (uint32_t)total;
+	v[0] = (struct iovec){&hd, sizeof hd};
+	memcpy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v);
+	cnt++;
+	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
+	ssize_t k = sendmsg(h, &o, 0);
+	if (k < 0) return lx_err(errno);
+	iov_skip(&vp, &cnt, (size_t)k);
+	long e = seq_rest(h, vp, cnt, 1);
+	return e ? e : (long)total;
+}
+
+// -> bytes (with MSG_TRUNC in lflags: the message's), m->msg_flags, the control buffer filled; cred[0] 0: no message
+static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
+	pthread_mutex_t *lk = &seq_rl[h & 7];
+	struct seq_hdr hd;
+	cred[0] = cred[1] = cred[2] = 0;
+	socklen_t cl = m->msg_controllen;
+	m->msg_controllen = 0;
+	m->msg_flags = 0;
+	for (;;) {
+		ssize_t k = recv(h, &hd, sizeof hd, MSG_PEEK | (lflags & 0x40 ? MSG_DONTWAIT : 0));
+		if (k < 0) return lx_err(errno);
+		if (!k) return 0;
+		if (k < (ssize_t)sizeof hd) { usleep(100); continue; }
+		pthread_mutex_lock(lk);
+		if (lflags & 2) break;  // MSG_PEEK
+		struct iovec hv = {&hd, sizeof hd};
+		struct msghdr r = {.msg_iov = &hv, .msg_iovlen = 1, .msg_control = m->msg_control, .msg_controllen = m->msg_control ? cl : 0};
+		k = recvmsg(h, &r, MSG_DONTWAIT);
+		if (k < 0 && errno == EAGAIN) { pthread_mutex_unlock(lk); continue; }  // another thread took it
+		if (k != (ssize_t)sizeof hd) { pthread_mutex_unlock(lk); return k < 0 ? lx_err(errno) : -104; }
+		m->msg_controllen = r.msg_controllen;
+		m->msg_flags = r.msg_flags;
+		break;
+	}
+	cred[0] = hd.pid, cred[1] = hd.uid, cred[2] = hd.gid;
+	size_t room = 0;
+	for (int i = 0; i < (int)m->msg_iovlen; i++) room += m->msg_iov[i].iov_len;
+	size_t want = hd.len < room ? hd.len : room;
+	long e = 0;
+	struct iovec v[1024];
+	int cnt = iov_copy(v, m->msg_iov, (int)m->msg_iovlen < 1024 ? (int)m->msg_iovlen : 1024, want);
+	if (lflags & 2) {  // the whole message has to be there to look past the header. shortcut: PEEK passes no fds
+		size_t all = sizeof hd + hd.len;
+		uint8_t *t = malloc(all);
+		ssize_t k = 0;
+		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting)) usleep(1000);
+		if (!t || k < (ssize_t)all) e = -12;
+		for (size_t i = 0, at = sizeof hd; !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
+		free(t);
+	} else {
+		e = seq_rest(h, v, cnt, 0);
+		for (size_t left = hd.len - want; !e && left;) {  // the rest of a truncated message goes
+			char sink[4096];
+			struct iovec s1 = {sink, left < sizeof sink ? left : sizeof sink};
+			left -= s1.iov_len;
+			e = seq_rest(h, &s1, 1, 0);
+		}
+	}
+	pthread_mutex_unlock(lk);
+	if (e) return e;
+	if (hd.len > want) m->msg_flags |= MSG_TRUNC;
+	return (long)(lflags & 0x20 ? hd.len : want);
+}
+
+int lx_seq_next(int h) {  // FIONREAD: the next message's size
+	struct seq_hdr hd;
+	return recv(h, &hd, sizeof hd, MSG_PEEK | MSG_DONTWAIT) == (ssize_t)sizeof hd ? (int)hd.len : 0;
+}
+
+// ---- AF_UNIX SOCK_DGRAM ----
+static int unix_dgram(int h) {
+	struct sockaddr_storage ss;
+	socklen_t sl = sizeof ss, tl = sizeof(int);
+	int ty = 0;
+	return !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM &&
+	       !getsockname(h, (struct sockaddr *)&ss, &sl) && ss.ss_family == AF_UNIX;
+}
+// Sockets whose peer is known gone (a receive took Darwin's ECONNRESET): the next send is refused, as on Linux
+static _Atomic int refused[8];
+static void set_refused(int h) {
+	static _Atomic unsigned n;
+	refused[n++ % 8] = h + 1;
+}
+static int take_refused(int h) {
+	for (int i = 0; i < 8; i++) { int want = h + 1; if (atomic_compare_exchange_strong(&refused[i], &want, 0)) return 1; }
+	return 0;
+}
+
+int lx_dgram_reset(int h) {  // a read got ECONNRESET: was it only a datagram socket's peer going?
+	if (!unix_dgram(h)) return 0;
+	set_refused(h);
+	return 1;
+}
+
+// sendmsg on a unix datagram socket. Darwin says ENOBUFS where Linux waits for the receiver to take something.
+static long dgram_send(int h, const struct msghdr *m, long lflags) {
+	struct timeval to = {0};
+	socklen_t tl = sizeof to;
+	getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl);
+	uint64_t end = to.tv_sec || to.tv_usec ? clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u : 0;
+	for (useconds_t us = 50;;) {
+		ssize_t v = sendmsg(h, m, msg_in(lflags));
+		if (v >= 0) return v;
+		if (errno == ENOBUFS) {
+			if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK) || (end && clock_gettime_nsec_np(CLOCK_MONOTONIC) > end)) return -11;
+			// shortcut: polls (up to 10 ms apart) until the receiver has room
+			if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+			usleep(us);
+			if (us < 10000) us *= 2;
+			continue;
+		}
+		if (errno == ECONNRESET) return -111;
+		if (errno == ENOTCONN || errno == EDESTADDRREQ) return take_refused(h) ? -111 : -107;
+		return lx_err(errno);
+	}
 }
 
 // ---- socket options ----
@@ -216,8 +460,7 @@ static struct opt opt_of(long level, long name) {
 		case 16: return (struct opt){0, 0, OPT_PASSCRED};
 		case 17: return (struct opt){0, 0, OPT_PEERCRED};
 		case 18: return (struct opt){SOL_SOCKET, SO_RCVLOWAT, OPT_INT};
-		case 19: return (struct opt){SOL_SOCKET, SO_SNDLOWAT, OPT_INT};
-		case 20: return (struct opt){SOL_SOCKET, SO_RCVTIMEO, OPT_TV};
+				case 20: return (struct opt){SOL_SOCKET, SO_RCVTIMEO, OPT_TV};
 		case 21: return (struct opt){SOL_SOCKET, SO_SNDTIMEO, OPT_TV};
 		case 30: return (struct opt){SOL_SOCKET, SO_ACCEPTCONN, OPT_INT};
 		case 38: return (struct opt){0, 0, OPT_PROTOCOL};
@@ -339,9 +582,15 @@ static void peercred_of(int h, int32_t cred[3]) {
 	}
 }
 
-static long getsockopt_(int h, long level, long name, void *val, uint32_t *lenp) {
+static long getsockopt_(int h, int kind, long level, long name, void *val, uint32_t *lenp) {
 	struct opt o = opt_of(level, name);
 	if (!lenp) return -14;
+	if (level == L_SOL_SOCKET && ((name == 3 && kind == LX_DEV_SEQPACKET) || name == 19)) {  // SO_TYPE; SNDLOWAT is 1
+		int iv1 = name == 3 ? 5 : 1;
+		memcpy(val, &iv1, *lenp < 4 ? *lenp : 4);
+		*lenp = 4;
+		return 0;
+	}
 	int iv = 0;
 	socklen_t l = sizeof iv;
 	switch (o.kind) {
@@ -418,7 +667,7 @@ static long sso(int h, int level, int name, const void *v, socklen_t n) {
 	return e == EINVAL && cut_off(h) ? 0 : lx_err(e);
 }
 
-static long setsockopt_(int h, long level, long name, const void *val, uint32_t len) {
+static long setsockopt_(int h, int kind, long level, long name, const void *val, uint32_t len) {
 	struct opt o = opt_of(level, name);
 	switch (o.kind) {
 	case OPT_NONE: return -92;
@@ -427,6 +676,8 @@ static long setsockopt_(int h, long level, long name, const void *val, uint32_t 
 		if (len < 4 && !(level == IPPROTO_IP && len == 1)) return -22;
 		int iv = 0;
 		memcpy(&iv, val, len < 4 ? len : 4);
+		// below the seqpacket mark the host would lower it (and the socket stop being one)
+		if (kind == LX_DEV_SEQPACKET && o.level == SOL_SOCKET && o.name == SO_SNDBUF && iv < SEQ_LOWAT * 2) iv = SEQ_LOWAT * 2;
 		return sso(h, o.level, o.name, &iv, sizeof iv);
 	}
 	case OPT_TV: {
@@ -459,7 +710,7 @@ struct l_msghdr { void *name; uint32_t namelen, pad0; struct iovec *iov; uint64_
 struct l_cmsg { uint64_t len; int32_t level, type; };
 #define L_CMSG_ALIGN(n) (((n) + 7) & ~(uint64_t)7)
 
-static long sendmsg_(int h, const struct l_msghdr *lm, long lflags) {
+static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	struct haddr a;
 	struct msghdr m = {0};
 	if (lm->name && lm->namelen) {
@@ -472,6 +723,8 @@ static long sendmsg_(int h, const struct l_msghdr *lm, long lflags) {
 	m.msg_iovlen = (int)lm->iovlen;
 	uint8_t cbuf[1024];
 	socklen_t cl = 0;
+	uint32_t cred[3];
+	int have_cred = 0;
 	if (lm->control && lm->controllen >= sizeof(struct l_cmsg)) {
 		for (uint64_t off = 0; off + sizeof(struct l_cmsg) <= lm->controllen;) {
 			struct l_cmsg lc;
@@ -495,16 +748,28 @@ static long sendmsg_(int h, const struct l_msghdr *lm, long lflags) {
 				}
 				cl += CMSG_SPACE(nfd * 4);
 			}
-			// shortcut: other control messages (SCM_CREDENTIALS, IP_PKTINFO, ...) are dropped
+			if (lc.level == L_SOL_SOCKET && lc.type == 2 && dl >= 12) {  // SCM_CREDENTIALS: our own, root any
+				memcpy(cred, data, 12);
+				int own_u = cred[1] == lx_cred.u[0] || cred[1] == lx_cred.u[1] || cred[1] == lx_cred.u[2];
+				int own_g = cred[2] == lx_cred.g[0] || cred[2] == lx_cred.g[1] || cred[2] == lx_cred.g[2];
+				if (lx_cred.u[1] && (cred[0] != (uint32_t)lx_getpid() || !own_u || !own_g)) return -1;
+				have_cred = 1;
+			}
+			// shortcut: other control messages are dropped
 			off += L_CMSG_ALIGN(lc.len);
 		}
 	}
 	if (cl) { m.msg_control = cbuf; m.msg_controllen = cl; }
+	if (kind == LX_DEV_SEQPACKET) return seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
 	ssize_t v = sendmsg(h, &m, msg_in(lflags));
-	return pipe_check(v < 0 ? lx_err(errno) : v, lflags);
+	long r = v < 0 ? lx_err(errno) : v;
+	// what only unix datagrams do: a full or vanished receiver
+	if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
+		return dgram_send(h, &m, lflags);
+	return pipe_check(r, lflags);
 }
 
-static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
+static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 	union hsa ss;
 	struct msghdr m = {0};
 	if (lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
@@ -515,8 +780,28 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 		m.msg_control = cbuf;
 		m.msg_controllen = (socklen_t)(lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf);
 	}
-	ssize_t v = recvmsg(h, &m, msg_in(lflags));
-	if (v < 0) return lx_err(errno);
+	ssize_t v;
+	uint32_t from[3] = {0};
+	if (kind == LX_DEV_SEQPACKET) {
+		if (lm->name) m.msg_namelen = 0;
+		long k = seq_recv(h, &m, lflags, from);
+		if (k < 0) return k;
+		v = (ssize_t)k;
+	} else {
+		int full = -1, ty = 0;
+		socklen_t tl = sizeof ty, fl2 = sizeof full;
+		// MSG_TRUNC on a datagram socket: the datagram's length (Darwin does not take the flag)
+		if ((lflags & 0x20) && !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM) {
+			char c;
+			if (recv(h, &c, 1, msg_in(lflags) | MSG_PEEK) < 0) return lx_err(errno);
+			if (getsockopt(h, SOL_SOCKET, SO_NREAD, &full, &fl2)) full = -1;
+		}
+		while ((v = recvmsg(h, &m, msg_in(lflags))) < 0) {
+			if (errno != ECONNRESET || !unix_dgram(h)) return lx_err(errno);
+			set_refused(h);  // a datagram receiver hears nothing of its peer's end on Linux: wait on
+		}
+		if (full > v) v = full;
+	}
 	if (v >= 20 && m.msg_iovlen >= 1 && m.msg_iov[0].iov_len >= 20 && ((uint8_t *)m.msg_iov[0].iov_base)[9] == 1 &&
 	    is_icmp(h)) {  // drop the IPv4 header
 		uint8_t *b = m.msg_iov[0].iov_base;
@@ -527,20 +812,25 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 			v -= (ssize_t)hl;
 		}
 	}
-	if (lm->name) sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
+	if (lm->name) {  // a unix sender without a name: length 0, not just the family
+		struct sockaddr_un *u = (struct sockaddr_un *)&ss;
+		if (!m.msg_namelen || (u->sun_family == AF_UNIX && (m.msg_namelen <= offsetof(struct sockaddr_un, sun_path) || !u->sun_path[0])))
+			lm->namelen = 0;
+		else sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
+	}
 	int fl = msg_out(m.msg_flags);  // carries MSG_CTRUNC from the host cbuf
 	uint64_t used = 0;
 	uint64_t cap = lm->control ? (lm->controllen < sizeof cbuf ? lm->controllen : sizeof cbuf) : 0;
-	if (passcred_get(h)) {  // SCM_CREDENTIALS, before any SCM_RIGHTS
+	if (passcred_get(h) && (kind != LX_DEV_SEQPACKET || from[0])) {  // SCM_CREDENTIALS, before any SCM_RIGHTS
 		int32_t cred[3] = {0};
 		int ty = 0;
 		socklen_t tl = sizeof ty;
 		size_t want = 0;
 		for (int i = 0; i < m.msg_iovlen; i++) want += m.msg_iov[i].iov_len;
 		getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl);
-		// end of a stream: Linux still attaches one, all zero. shortcut: SOCK_SEQPACKET (a stream here) gets it too,
-		// Linux attaches none there; tell them apart when seqpacket gets framing
-		if (v || !want || ty != SOCK_STREAM) peercred_of(h, cred);
+		// end of a stream: Linux still attaches one, all zero; SOCK_SEQPACKET gets none there, and each message's own
+		if (kind == LX_DEV_SEQPACKET) memcpy(cred, from, sizeof cred);
+		else if (v || !want || ty != SOCK_STREAM) peercred_of(h, cred);
 		uint64_t need = sizeof(struct l_cmsg) + sizeof cred, room = lm->control ? lm->controllen : 0;
 		if (room < need) fl |= 0x8;  // MSG_CTRUNC, with as much of it as fits
 		if (room >= sizeof(struct l_cmsg)) {
@@ -566,7 +856,7 @@ static long recvmsg_(int h, struct l_msghdr *lm, long lflags) {
 				int32_t hf;
 				memcpy(&hf, hfds + i, 4);
 				if (i >= fit) { close(hf); continue; }
-				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), lx_events_kind(hf));
+				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), sock_kind(hf));
 				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped
 				int32_t gi = (int32_t)g;
 				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
@@ -619,11 +909,17 @@ static long mmsg(int recv_, struct lx_regs *r) {
 
 // ---- syscalls ----
 
-// Linux socket type (low bits) -> Darwin. Darwin AF_UNIX has no SOCK_SEQPACKET (glycin runs D-Bus over one).
-// shortcut: it becomes SOCK_STREAM, so message boundaries are lost; needs framing for boundary users (Chromium IPC)
+// Linux socket type (low bits) -> Darwin. AF_UNIX SOCK_SEQPACKET is framed over a stream (above).
 static int sock_type(int dom, uint64_t t) {
 	int ty = (int)(t & 0xf);
 	return dom == AF_UNIX && ty == 5 ? SOCK_STREAM : ty;
+}
+// Readies a new unix socket -> its lx_file.tty
+static int unix_setup(int s, int dom, uint64_t t) {
+	if (dom != AF_UNIX) return 0;
+	if ((t & 0xf) == 5) { seq_setup(s); return LX_DEV_SEQPACKET; }
+	if ((t & 0xf) == 2) big_bufs(s, 212992);  // Darwin's default stops datagrams at 2 KiB
+	return 0;
 }
 
 // A unix datagram socket connected to itself: what is written to it is read back from it, by any holder of the fd.
@@ -650,6 +946,22 @@ int lx_self_dgram(void) {
 	return sk;
 }
 
+// Linux autobind: an abstract name of 5 hex digits
+static long bind_auto(int h) {
+	for (int i = 0; i < 64; i++) {
+		struct { uint16_t fam; char p[7]; } g = {L_AF_UNIX, {0}};
+		snprintf(g.p + 1, 6, "%05x", arc4random() & 0xfffff);
+		struct haddr a;
+		long e = sa_in((const uint8_t *)&g, 8, &a, 1);
+		if (e) return e;
+		if (!bind(h, (struct sockaddr *)&a.ss, a.len)) return 0;
+		if ((errno == EPERM || errno == EACCES) && !lk_is_server()) return lk_sockop(0, h, &a.ss, a.len);
+		if (errno == EINVAL) return 0;  // bound already
+		if (errno != EADDRINUSE) return lx_err(errno);
+	}
+	return -28;
+}
+
 long sys_net(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	int h = -1;
@@ -671,15 +983,16 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (dom < 0) return -97;
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
 		if (s < 0) return lx_err(errno);
-		return install(s, (long)A(1));
+		return install(s, (long)A(1), unix_setup(s, dom, A(1)));
 	}
 	case 199: {  // socketpair(domain, type, protocol, sv)
 		if (A(0) != L_AF_UNIX) return -97;
 		int sv[2];
 		if (socketpair(AF_UNIX, sock_type(AF_UNIX, A(1)), (int)A(2), sv)) return lx_err(errno);
-		long a = install(sv[0], (long)A(1));
+		int k0 = unix_setup(sv[0], AF_UNIX, A(1)), k1 = unix_setup(sv[1], AF_UNIX, A(1));
+		long a = install(sv[0], (long)A(1), k0);
 		if (a < 0) { close(sv[1]); return a; }
-		long b = install(sv[1], (long)A(1));
+		long b = install(sv[1], (long)A(1), k1);
 		if (b < 0) { lx_fd_close((int)a); return b; }
 		((int32_t *)A(3))[0] = (int32_t)a;
 		((int32_t *)A(3))[1] = (int32_t)b;
@@ -687,6 +1000,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 200: case 203: {  // bind, connect
 		struct haddr a;
+		if (nr == 200 && A(2) == 2 && A(1) && *(const uint16_t *)A(1) == L_AF_UNIX) return bind_auto(h);
 		long e = sa_in((const uint8_t *)A(1), (uint32_t)A(2), &a, nr == 200);
 		if (e < 0) return e;
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
@@ -724,7 +1038,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (c < 0) return lx_err(errno);
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
 		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
-		return install(c, nr == 242 ? (long)A(3) : 0);
+		if (ty == LX_DEV_SEQPACKET) seq_setup(c);
+		return install(c, nr == 242 ? (long)A(3) : 0, ty == LX_DEV_SEQPACKET ? ty : 0);
 	}
 	case 204: case 205: {  // getsockname, getpeername
 		union hsa ss;
@@ -736,24 +1051,33 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 	case 206: {  // sendto(fd, buf, len, flags, addr, alen)
 		struct iovec iov = {(void *)A(1), A(2)};
 		struct l_msghdr lm = {.name = (void *)A(4), .namelen = (uint32_t)A(5), .iov = &iov, .iovlen = 1};
-		return sendmsg_(h, &lm, (long)A(3));
+		return sendmsg_(h, ty, &lm, (long)A(3));
 	}
 	case 207: {  // recvfrom(fd, buf, len, flags, addr, alen)
 		struct iovec iov = {(void *)A(1), A(2)};
 		struct l_msghdr lm = {.name = (void *)A(4), .namelen = A(5) ? *(uint32_t *)A(5) : 0, .iov = &iov, .iovlen = 1};
 		if (!A(5)) lm.name = NULL;
-		long v = recvmsg_(h, &lm, (long)A(3));
+		long v = recvmsg_(h, ty, &lm, (long)A(3));
 		if (v >= 0 && A(5)) *(uint32_t *)A(5) = lm.namelen;
 		return v;
 	}
-	case 208: return setsockopt_(h, (long)A(1), (long)A(2), (const void *)A(3), (uint32_t)A(4));
-	case 209: return getsockopt_(h, (long)A(1), (long)A(2), (void *)A(3), (uint32_t *)A(4));
+	case 208: return setsockopt_(h, ty, (long)A(1), (long)A(2), (const void *)A(3), (uint32_t)A(4));
+	case 209: return getsockopt_(h, ty, (long)A(1), (long)A(2), (void *)A(3), (uint32_t *)A(4));
 	case 210: return shutdown(h, (int)A(1)) ? lx_err(errno) : 0;
-	case 211: return sendmsg_(h, (const struct l_msghdr *)A(1), (long)A(2));
-	case 212: return recvmsg_(h, (struct l_msghdr *)A(1), (long)A(2));
+	case 211: return sendmsg_(h, ty, (const struct l_msghdr *)A(1), (long)A(2));
+	case 212: return recvmsg_(h, ty, (struct l_msghdr *)A(1), (long)A(2));
 	}
 	*handled = 0;
 	return 0;
+}
+
+// read, write, readv, writev where sockets differ from files: seqpacket framing, a full unix datagram receiver
+long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind) {
+	struct iovec one = {(void *)A(1), A(2)}, *iov = nr == 63 || nr == 64 ? &one : (struct iovec *)A(1);
+	int cnt = nr == 63 || nr == 64 ? 1 : (int)A(2);
+	if (cnt < 0 || cnt > 1024) return -22;
+	struct l_msghdr lm = {.iov = iov, .iovlen = (uint64_t)cnt};
+	return nr == 63 || nr == 65 ? recvmsg_(h, kind, &lm, 0) : sendmsg_(h, kind, &lm, 0);
 }
 
 // /etc/resolv.conf from the host's DNS servers, rewritten at every start like a container runtime does. A file
