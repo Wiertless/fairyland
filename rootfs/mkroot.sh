@@ -17,11 +17,15 @@ tar -xzf "$tgz" -C "$work/root" --no-same-owner
 sh "$here/../gfx/build.sh" "$work/root"  # GL/EGL thunks -> /usr/lib/fairyland (before the tests: gles links them)
 [ "${FAIRY_TESTS:-}" = 1 ] && sh "$here/../runtime/lxk/test/guest/build.sh" "$work/root"
 # FAIRY_PKGS="pkg ...": install aarch64 packages from the pinned release's repositories with an x86_64 Alpine apk
-# (docker; package scripts are skipped: they would run aarch64 code). Converted below like everything else.
+# (docker; package scripts are skipped: they would run aarch64 code). FAIRY_SCRIPTS=1: with an aarch64 Alpine instead,
+# running the scripts (users, groups, applet links); needs an aarch64 host. Converted below like everything else.
 if [ -n "${FAIRY_PKGS:-}" ]; then
-  docker run --rm -v "$work/root:/mnt" "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "apk --root /mnt --arch aarch64 --no-scripts \
+  apk_opts="--arch aarch64 --no-scripts"; platform=; pre=
+  # apk runs scripts in a mount namespace and without root's right to write other users' files
+  [ "${FAIRY_SCRIPTS:-}" = 1 ] && { apk_opts=; platform="--platform linux/arm64 --privileged"; pre="chown -R 0:0 /mnt &&"; }
+  docker run --rm $platform -v "$work/root:/mnt" "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "$pre apk --root /mnt $apk_opts \
     --keys-dir /mnt/etc/apk/keys --repositories-file /mnt/etc/apk/repositories --no-cache add $FAIRY_PKGS \
-    && chown -R $(id -u):$(id -g) /mnt"
+    && find /mnt/dev -type f -delete && chown -R $(id -u):$(id -g) /mnt"
 fi
 cp -R "$here/overlay/." "$work/root/"  # fairyland's own files (startdesktop, labwc autostart, ld-musl path)
 n=0

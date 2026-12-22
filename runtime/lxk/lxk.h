@@ -266,6 +266,8 @@ void lx_child_event(int pid, int code, int status, int xsig);
 // fs.c / signal.c state for fork
 const char *lx_fs_cwd(void);
 int lx_fs_set_cwd(const char *guest);
+const char *lx_fs_jail(void);  // chroot, "" = none
+void lx_fs_set_jail(const char *guest);
 #define LX_SIGACTS_SIZE (65 * 32)
 void lx_signal_save(void *out);
 void lx_signal_load(const void *in);
@@ -417,7 +419,7 @@ struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ };
 #define LX_DEV_DRM 64
 // A vfork child runs on its parent's thread (process.c) but has its own fd table, signal actions and cwd. They
 // live in the thread's vfork save (which starts with this), so the parent's other threads keep seeing the parent's.
-struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024]; };
+struct lx_vview { struct lx_file files[LX_MAXFD]; uint8_t acts[LX_SIGACTS_SIZE]; char cwd[1024], jail[1024]; };
 struct lx_vview *lx_vview(void);  // the calling thread's vfork child view, or NULL
 struct lx_file *lx_ftab(void);    // the calling thread's fd table
 #define lx_files (lx_ftab())

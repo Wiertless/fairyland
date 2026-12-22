@@ -28,7 +28,7 @@ struct img_hdr {
 	uint64_t magic, arena_lo, arena_hi;
 	int32_t ppid, nvma, umask_, nfd, ss_flags, exec, pid, nice_;  // exec: no memory; start `exe` with the argv/envp blob
 	uint64_t blocked, tp, x18, ss_sp, ss_size;
-	char cwd[1024], exe[1024], execfn[1024];
+	char cwd[1024], exe[1024], execfn[1024], jail[1024];
 	char comm[16];                 // fork from a thread with its own name: the child's
 	int32_t xsig;                  // fork: clone's exit signal
 	uint64_t settid, cleartid;     // fork: CLONE_CHILD_SETTID / CLEARTID addresses
@@ -206,6 +206,7 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 	if (r && t != lx_main_thread && !t->vfork) memcpy(h->comm, t->comm, sizeof h->comm);
 	snprintf(h->execfn, sizeof h->execfn, "%s", execfn ? execfn : "");
 	snprintf(h->cwd, sizeof h->cwd, "%s", lx_fs_cwd());
+	snprintf(h->jail, sizeof h->jail, "%s", lx_fs_jail());
 	extern char lx_exe_path[];
 	snprintf(h->exe, sizeof h->exe, "%s", r ? lx_exe_path : path);
 	lx_signal_save(h->acts);
@@ -355,6 +356,7 @@ long lx_vfork(struct lx_regs *r, uint64_t newsp, uint64_t ptid) {
 	lx_fd_vfork_copy(s->v.files);  // from the caller's view (an outer vfork child's own, if nested)
 	lx_signal_save(s->v.acts);
 	snprintf(s->v.cwd, sizeof s->v.cwd, "%s", lx_fs_cwd());
+	snprintf(s->v.jail, sizeof s->v.jail, "%s", lx_fs_jail());
 	s->um = umask(0);
 	umask(s->um);
 	s->blocked = t->blocked;
@@ -416,6 +418,7 @@ static void common_restore(const struct img_hdr *h, const int *fds, int nfds, st
 	for (int i = 0; i < nfds && i < LX_MAXFD; i++)
 		if (fds[i] >= 0) lx_fd_install(fds[i], 0, i, h->fdfl[i] & 1, (h->fdfl[i] - (h->fdfl[i] & 1)) / 2);
 	lx_fs_set_cwd(h->cwd);
+	lx_fs_set_jail(h->jail);  // after the cwd: that is the path from the real root
 	umask((mode_t)h->umask_);
 	lx_nice_set(h->nice_);
 	lx_signal_load(h->acts);

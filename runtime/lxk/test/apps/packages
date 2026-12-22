@@ -1,0 +1,1 @@
+bash coreutils findutils gawk sed grep diffutils tar gzip xz zstd make git openssh curl rsync tmux sqlite perl python3 py3-pip nodejs postgresql17 postgresql17-contrib nginx redis gcc musl-dev openrc s6
