@@ -54,6 +54,8 @@ int main(void) {
 		pthread_t r;
 		pthread_create(&r, 0, raiser, &th);
 		pthread_join(r, 0);
+		// standard signals coalesce (as on Linux): wait for this one to run before raising the next
+		for (int w = 0; got < i + 1 && w < 2000; w++) usleep(1000);
 	}
 	usleep(20000);
 	stop = 1;
