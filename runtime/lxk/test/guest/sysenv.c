@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,7 +27,72 @@ static ssize_t slurp(const char *p) {
 	return n;
 }
 
+static int name_is(const char *host, const char *domain) {  // uname and /proc/sys/kernel agree
+	struct utsname u;
+	char line[80];
+	if (uname(&u)) return 0;
+	if (host) {
+		snprintf(line, sizeof line, "%s\n", host);
+		if (strcmp(u.nodename, host) || slurp("/proc/sys/kernel/hostname") < 0 || strcmp(b, line)) return 0;
+	}
+	if (domain) {
+		snprintf(line, sizeof line, "%s\n", domain);
+		if (strcmp(u.domainname, domain) || slurp("/proc/sys/kernel/domainname") < 0 || strcmp(b, line)) return 0;
+	}
+	return 1;
+}
+
+static int names(void) {
+	pid_t p;
+	int ws;
+	if (geteuid() == 0) {
+		struct utsname was;
+		CHECK(!uname(&was));
+		if (sethostname(was.nodename, strlen(was.nodename)) && errno == EPERM) {
+			puts("sysenv: no right to the host name, setting not checked");
+			return 0;
+		}
+		CHECK(!sethostname("box", 3) && !setdomainname("lan", 3) && name_is("box", "lan"));
+		if (!(p = fork())) _exit(name_is("box", "lan") && !sethostname("kid", 3) ? 0 : 1);  // shared by all processes
+		CHECK(waitpid(p, &ws, 0) == p && WIFEXITED(ws) && !WEXITSTATUS(ws) && name_is("kid", "lan"));
+		char sixty[101];
+		memset(sixty, 'x', sizeof sixty);
+		CHECK(sethostname(sixty, 65) == -1 && errno == EINVAL && setdomainname(sixty, 65) == -1 && errno == EINVAL);
+		CHECK(syscall(SYS_sethostname, sixty, -1) == -1 && errno == EINVAL);
+		sixty[64] = 0;
+		CHECK(!sethostname(sixty, 64) && name_is(sixty, NULL));
+		sixty[64] = 'x';
+		// Linux lets only the initial user namespace's root write these (a native run under unshare -Ur cannot)
+		if (slurp("/proc/self/uid_map") > 0 && strtoul(strrchr(b, ' '), NULL, 10) == 4294967295ul) {
+			int fd = open("/proc/sys/kernel/hostname", O_WRONLY | O_CREAT | O_TRUNC, 0644);  // as `echo >`
+			CHECK(fd >= 0 && write(fd, "echoed\n", 7) == 7 && !close(fd) && name_is("echoed", "lan"));
+			fd = open("/proc/sys/kernel/hostname", O_WRONLY);
+			struct iovec iv[2] = {{"two", 3}, {"parts\n", 6}};
+			CHECK(fd >= 0 && writev(fd, iv, 2) == 9 && !close(fd) && name_is("twoparts", NULL));
+			fd = open("/proc/sys/kernel/hostname", O_WRONLY);
+			CHECK(fd >= 0 && write(fd, "ab", 2) == 2 && write(fd, "cd\nef", 5) == 5 && !close(fd) && name_is("abcd", NULL));
+			fd = open("/proc/sys/kernel/domainname", O_WRONLY);
+			CHECK(fd >= 0 && write(fd, sixty, 100) == 100 && !close(fd));
+			sixty[64] = 0;
+			CHECK(name_is(NULL, sixty));
+		} else puts("sysenv: in a user namespace, writing /proc/sys not checked");
+		struct stat st;
+		CHECK(!stat("/proc/sys/kernel/hostname", &st) && (st.st_mode & 0777) == 0644);
+		CHECK(!sethostname(was.nodename, strlen(was.nodename)) && !setdomainname(was.domainname, strlen(was.domainname)));
+	}
+	if (!(p = fork())) {
+		if (geteuid() == 0 && setuid(65534)) _exit(1);
+		if (sethostname("no", 2) != -1 || errno != EPERM) _exit(2);
+		if (setdomainname("no", 2) != -1 || errno != EPERM) _exit(3);
+		if (open("/proc/sys/kernel/hostname", O_WRONLY) != -1 || errno != EACCES) _exit(4);
+		_exit(slurp("/proc/sys/kernel/hostname") > 0 ? 0 : 5);
+	}
+	CHECK(waitpid(p, &ws, 0) == p && WIFEXITED(ws) && !WEXITSTATUS(ws));
+	return 0;
+}
+
 int main(void) {
+	if (names()) return 1;
 	const struct { const char *p; unsigned mj, mn; } dev[] = {{"/dev/null", 1, 3}, {"/dev/zero", 1, 5}, {"/dev/random", 1, 8},
 	                                                          {"/dev/urandom", 1, 9}, {"/dev/tty", 5, 0}, {"/dev/ptmx", 5, 2}};
 	struct stat st, st2;

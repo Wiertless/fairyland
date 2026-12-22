@@ -722,6 +722,7 @@ long lx_proc_stat(const char *g, int follow, struct stat *st) {
 		fstat((int)fd, st);
 		close((int)fd);
 		st->st_mode = S_IFREG | 0444;
+		if (!strcmp(g, "/proc/sys/kernel/hostname") || !strcmp(g, "/proc/sys/kernel/domainname")) st->st_mode |= 0200;
 	} else st->st_mode = k == P_DIR ? S_IFDIR | 0555 : S_IFLNK | 0777;
 	st->st_nlink = k == P_DIR ? 2 : 1;
 	st->st_uid = st->st_gid = 0;
@@ -786,6 +787,10 @@ static long proc_open(const char *g, long fl, int *dir) {
 		*dir = 2;
 		return fd;
 	}
+	if (k == P_FILE && !pid && (fl & 3) && (!strcmp(p, "sys/kernel/hostname") || !strcmp(p, "sys/kernel/domainname"))) {
+		if (lx_cred.u[1]) { close(fd); return -13; }  // the only /proc/sys files that keep what is written
+		*dir = p[11] == 'h' ? 3 : 4;
+	}
 	FILE *f = fdopen(dup(fd), "w");
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -826,6 +831,20 @@ long lx_comm_write(int host, const void *buf, size_t n) {
 	memcpy(name, buf, n < 15 ? n : 15);
 	name[strcspn(name, "\n")] = 0;  // shortcut: Linux keeps the newline of `echo name > comm`
 	return lx_thread_set_comm(tid, name) ? -22 : (long)n;
+}
+
+// As Linux's strict sysctl writes: a string written at the fd's offset, ending at a newline, cut to 64 bytes
+long lx_uts_write(int which, int host, const void *buf, size_t n) {
+	char names[2][65];
+	lk_uts(names);
+	off_t at = lseek(host, 0, SEEK_CUR);
+	if (at >= 0 && at <= (off_t)strlen(names[which])) {
+		size_t len = (size_t)at;
+		for (const char *c = buf; len < 64 && c < (const char *)buf + n && *c && *c != '\n'; c++) names[which][len++] = *c;
+		lk_uts_set(which, names[which], len);
+	}
+	lseek(host, (off_t)n, SEEK_CUR);
+	return (long)n;
 }
 
 long lx_proc_open(const char *g, long fl, int *dir) {

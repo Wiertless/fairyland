@@ -286,6 +286,9 @@ struct lk_wstat { int32_t ws, pad; uint64_t cpu[2]; };  // of a reaped child
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
 long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER
+void lk_uts(char names[2][65]);  // the guest's host and domain name (the server's)
+void lk_uts_set(int which, const char *s, size_t n);  // 0 host, 1 domain; n <= 64
+long lx_uts_write(int which, int host, const void *buf, size_t n);  // proc.c: /proc/sys/kernel/{host,domain}name
 long lk_stopped(int sig, uint32_t cont_gen);  // this process is about to stop; nonzero: it must not
 // Job control on tty id: may the caller read (op 0), write (1) or change it (2)? 0, -EIO, or -EINTR after its
 // group got SIGTTIN / SIGTTOU (the call restarts). shielded: it blocks or ignores that signal.
@@ -434,6 +437,8 @@ long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // len
 #define LX_DEV_CGROUP 106   // lx_file.tty of a cgroup v2 control file (mount.c cg_ctl_kind)
 #define LX_DEV_NLROUTE 109  // a NETLINK_ROUTE socket (netlink.c)
 #define LX_DEV_COMM 111     // /proc/PID/comm open for writing: a temp file holding the thread id
+#define LX_DEV_HOSTNAME 112    // /proc/sys/kernel/hostname open for writing: a temp file, its offset the one written at
+#define LX_DEV_DOMAINNAME 113  // /proc/sys/kernel/domainname, the same
 long lx_comm_write(int host, const void *buf, size_t n);  // proc.c
 // mount.c: mount(2), umount2(2), /proc/mounts + mountinfo, unified cgroup v2
 enum { LX_CG_MKDIR = 1, LX_CG_RMDIR, LX_CG_PROCS, LX_CG_ATTACH, LX_CG_KILL, LX_CG_PIDPATH, LX_CG_SUBTREE };

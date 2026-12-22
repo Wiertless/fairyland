@@ -14,10 +14,8 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"},
 	{"devices", "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n 13 input\n136 pts\n226 drm\n\nBlock devices:\n254 virtblk\n"},
 	{"sys/kernel/ostype", "Linux\n"},
-	{"sys/kernel/osrelease", "6.6.0-fairyland\n"},  // osrelease, version, hostname, domainname: as uname (misc.c)
+	{"sys/kernel/osrelease", "6.6.0-fairyland\n"},  // osrelease, version: as uname (misc.c)
 	{"sys/kernel/version", "#1 SMP\n"},
-	{"sys/kernel/hostname", "fairyland\n"},
-	{"sys/kernel/domainname", "(none)\n"},
 	{"sys/kernel/overflowuid", "65534\n"},
 	{"sys/kernel/overflowgid", "65534\n"},
 	{"sys/kernel/cap_last_cap", "40\n"},
@@ -59,6 +57,13 @@ static void uuid(char out[37]) {
 
 int lx_procsys_top(const char *p, FILE *f) {
 	for (size_t i = 0; i < N(TOP); i++) if (!strcmp(p, TOP[i].name)) { fputs(TOP[i].text, f); return 1; }
+	int domain = !strcmp(p, "sys/kernel/domainname");
+	if (domain || !strcmp(p, "sys/kernel/hostname")) {
+		char names[2][65];
+		lk_uts(names);
+		fprintf(f, "%s\n", names[domain]);
+		return 1;
+	}
 	if (!strcmp(p, "sys/fs/nr_open")) { fprintf(f, "%d\n", LX_MAXFD); return 1; }
 	if (!strcmp(p, "sys/kernel/random/uuid")) {
 		char u[37];

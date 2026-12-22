@@ -205,7 +205,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
-	else if (ty && ty != LX_DEV_CGROUP && ty != LX_DEV_COMM) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
+	else if (ty && ty != LX_DEV_CGROUP && ty != LX_DEV_COMM && ty != LX_DEV_HOSTNAME && ty != LX_DEV_DOMAINNAME) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && host_dev(hp)) snprintf(g, cap, "%s", hp);
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
@@ -267,6 +267,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) return lx_comm_write(H(0), (const void *)A(1), A(2));
+		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME)
+			return lx_uts_write(lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME, H(0), (const void *)A(1), A(2));
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }  // TOSTOP
 		RET(write(H(0), (const void *)A(1), A(2)));
 	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
@@ -292,6 +294,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				all += (long)iv[i].iov_len;
 			}
 			return rv < 0 ? rv : all;
+		}
+		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME) {
+			const struct iovec *iv = (const struct iovec *)A(1);
+			long tot = 0;
+			for (int i = 0; i < (int)A(2); i++)
+				tot += lx_uts_write(lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME, H(0), iv[i].iov_base, iv[i].iov_len);
+			return tot;
 		}
 		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -418,7 +427,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return lx_fd_dup(sf, 0, -1, (fl & 02000000) != 0);
 		long pv = g ? lx_proc_open(g, fl, &pd) : 1;
 		int cx = (fl & 02000000) != 0;
-		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd == 2 ? LX_DEV_COMM : pd ? LX_DEV_PROCDIR : 0);
+		if (pv != 1) return pv < 0 ? pv : lx_fd_install((int)pv, 0, -1, cx, pd == 2 ? LX_DEV_COMM : pd == 3 ? LX_DEV_HOSTNAME : pd == 4 ? LX_DEV_DOMAINNAME : pd ? LX_DEV_PROCDIR : 0);
 		if (g) {
 			int iscg = 0;
 			long cv = lx_cg_open(hp, g, fl, &iscg);

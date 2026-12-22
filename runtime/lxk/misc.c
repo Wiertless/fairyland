@@ -426,12 +426,19 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 156: return lk_getsid((int)r->x[0]);
 	case 157: return lk_setsid();
 	case 160: {  // uname: struct new_utsname, 6 x 65 bytes
-		static const char *f[6] = {"Linux", "fairyland", "6.6.0-fairyland", "#1 SMP", "aarch64", "(none)"};
+		char names[2][65];
+		lk_uts(names);
+		const char *f[6] = {"Linux", names[0], "6.6.0-fairyland", "#1 SMP", "aarch64", names[1]};
 		char *u = (char *)a[0];
 		memset(u, 0, 6 * 65);
 		for (int i = 0; i < 6; i++) strncpy(u + 65 * i, f[i], 64);
 		return 0;
 	}
+	case 161: case 162:  // sethostname, setdomainname(name, len): root
+		if (lx_cred.u[1]) return -1;
+		if ((int)a[1] < 0 || (int)a[1] > 64) return -22;
+		lk_uts_set(nr == 162, (const char *)a[0], (size_t)(int)a[1]);
+		return 0;
 	case 113: return lx_clock_gettime((long)a[0], (void *)a[1]);
 	case 114: {  // clock_getres
 		clockid_t c = clock_of((long)a[0]);

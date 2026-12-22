@@ -28,7 +28,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS,
        K_CHLD, K_PPID };  // the last two, like K_SIGNAL and K_TTYEOF, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
 
@@ -86,6 +86,7 @@ struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; uint64_t queued, sta
                int ws;           // zombie: Linux wait status
                uint64_t cpu[2]; };  // zombie: its lx_cpu_total, ns
 static struct kproc *procs;
+static char uts[2][65];         // host and domain name, the guest's own (under sl)
 static struct kproc init_proc;  // pid 1: not in procs[], so nothing that walks processes counts or signals it
 static int wkq = -1;            // kqueue of the status pipes
 static int nprocs, capprocs, next_pid = 100;
@@ -688,6 +689,17 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return 0;
 	}
 	case K_DIE: proc_die((int)m->a, (int)m->b, NULL); return 0;
+	case K_UTS: {  // a: which name to set, -1 none; d: in the new one (b bytes), out both
+		pthread_mutex_lock(&sl);
+		if (m->a >= 0 && m->a < 2 && m->b >= 0 && m->b <= 64) {
+			memset(uts[m->a], 0, sizeof uts[0]);
+			memcpy(uts[m->a], m->d, (size_t)m->b);
+		}
+		_Static_assert(sizeof uts <= sizeof m->d, "kmsg");
+		memcpy(m->d, uts, sizeof uts);
+		pthread_mutex_unlock(&sl);
+		return 0;
+	}
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
 	case K_STOPPED: return srv_stopped(caller, (int)m->a, (uint32_t)m->b);
 	case K_TTYCHK: return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
@@ -827,6 +839,9 @@ void lx_kernel_server_init(void) {
 	is_server = 1;
 	kfd = -1;
 	pthread_mutex_lock(&sl);
+	memset(uts, 0, sizeof uts);
+	strcpy(uts[0], "fairyland");
+	strcpy(uts[1], "(none)");
 	for (int i = 0; i < nprocs; i++) { if (!procs[i].zombie) lx_sysv_exit(procs[i].pid); kfree(&procs[i]); }
 	nprocs = 0;  // a previous guest tree in this host process: its stragglers keep their connections, not entries
 	kfree(&init_proc);
@@ -1008,6 +1023,16 @@ long lk_wait(int pid, int options, int discard, struct lk_wstat *w) {
 void lk_reap(int pid) {  // no reply wanted: the reader thread sends it, and could not receive one
 	struct kmsg m = {.type = K_REAP, .a = pid, .c = lx_pid};
 	if (kfd >= 0) ksend(kfd, &m, -1);
+}
+void lk_uts(char names[2][65]) {
+	struct kmsg m = {.type = K_UTS, .a = -1};
+	request(&m, NULL);
+	memcpy(names, m.d, 130);
+}
+void lk_uts_set(int which, const char *s, size_t n) {
+	struct kmsg m = {.type = K_UTS, .a = which, .b = (int64_t)n};
+	memcpy(m.d, s, n);
+	request(&m, NULL);
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
 long lk_stopped(int sig, uint32_t gen) { struct kmsg m = {.type = K_STOPPED, .a = sig, .b = gen}; return request(&m, NULL); }
