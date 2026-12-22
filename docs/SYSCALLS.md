@@ -40,8 +40,8 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 |---|---|---|---|---|
 | 0-4 | io_setup and the other AIO calls | ENOSYS | PostgreSQL/MariaDB optionally, nginx `aio` | low |
 | 97, 268, 220/435 with CLONE_NEW* | unshare, setns, namespace flags | EPERM, as an unprivileged process on Linux (not EINVAL as a kernel without namespaces: bubblewrap and glycin rely on EPERM to fall back) | sandboxes, containers | none |
-| 117, 438 | ptrace, pidfd_getfd | EPERM, as without ptrace rights | strace, gdb | mid (debugging only; needs a design) |
-| 270, 271 | process_vm_readv/writev | own process only; others EPERM | crash handlers, debuggers | low |
+| 438 | pidfd_getfd | EPERM, as without ptrace rights | a few debuggers | low |
+| 270, 271 | process_vm_readv/writev | own process and stopped tracees; others EPERM | crash handlers, debuggers | low |
 | 89, 104-106, 142, 224, 225, 273, 294 | acct, kexec, modules, reboot, swap, finit_module, kexec_file | EPERM | admin tools | low |
 | 112, 170, 171, 266 | clock_settime, settimeofday, adjtimex, clock_adjtime | setting EPERM, reading works | NTP daemons | none |
 | 91 | capset | EPERM; capget reports none | capsh, daemons dropping capabilities | low |
@@ -81,6 +81,15 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 436 | close_range | CLOSE_RANGE_UNSHARE ignored | libc | none |
 | 437 | openat2 | RESOLVE_* checked before opening, not atomically | systemd, container tools | low |
 | 439 | faccessat2 | root's view (any x bit); AT_EMPTY_PATH does not check X | shells | (other work) |
+
+## ptrace
+
+Enough for `strace -f`: TRACEME, ATTACH, SEIZE, DETACH, CONT, SYSCALL, INTERRUPT, LISTEN, KILL, syscall, signal,
+group and event stops (FORK, VFORK, CLONE, EXEC, EXIT), GET_SYSCALL_INFO, GETREGSET/SETREGSET (NT_PRSTATUS,
+NT_PRFPREG, NT_ARM_SYSTEM_CALL, NT_ARM_TLS), PEEK/POKEDATA, process_vm_readv/writev. **No breakpoints or single
+steps** (gdb): iOS code pages are never writable, so POKETEXT into code and PTRACE_SINGLESTEP are EIO, as on a kernel
+without them. Also not: registers changed at a signal-delivery stop (only a handler's frame sees them), following an
+exec made by a thread other than the main one, seccomp stops, TracerPid in /proc.
 
 ## Extended attributes, async I/O signals
 

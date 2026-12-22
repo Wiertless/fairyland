@@ -356,7 +356,8 @@ struct start { struct lx_regs regs; struct lx_thread *thr; };
 
 static void *thread_main(void *p) {
 	struct start *s = p;
-	struct lx_regs r = s->regs;
+	static __thread struct { struct lx_regs r; uint8_t q[512]; } f;  // a tracer sees q0-q31 too
+	f.r = s->regs;
 	struct lx_thread *t = s->thr;
 	pthread_setspecific(LX_IOS_TSD_SLOT, t);
 	t->host = (void *)pthread_self();
@@ -368,7 +369,10 @@ static void *thread_main(void *p) {
 	jmp_buf jb;
 	t->exit_jb = &jb;
 	lx_set_kstack(t);
-	if (!_setjmp(jb)) lxk_resume(&r);
+	if (!_setjmp(jb)) {
+		if (t->pt) lx_pt_first_stop(t, &f.r);
+		lxk_resume(&f.r);
+	}
 	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
 	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
@@ -418,13 +422,16 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
 	int tid = t->tid;
+	if (parent->pt) t->pt = lx_pt_child(parent, tid, 3);
+	int followed = t->pt != NULL;
 	pthread_mutex_lock(&reg);  // registered before it runs: a short thread unregisters and frees t at once
 	t->next = threads->next;  // after main
 	threads->next = t;
 	pthread_mutex_unlock(&reg);
 	int e = pthread_create(&th, &at, thread_main, s);
 	pthread_attr_destroy(&at);
-	if (e) { unregister(t); free(s); free(t); return -11; }
+	if (e) { unregister(t); free(s); free(t->pt); free(t); return -11; }
+	if (followed) lx_pt_forked(parent, r, 3, tid);
 	return tid;
 }
 
@@ -457,6 +464,9 @@ static long sys_clone3(struct lx_regs *r) {  // clone3(struct clone_args *, size
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
 	lx_robust_release(t);
+	if (t->pt && !atomic_load(&lx_exiting)) lx_pt_thread_gone(t, atomic_load(&last_exit));  // (else the process's end tells)
+	free(t->pt);
+	t->pt = NULL;
 	atomic_fetch_add(&leaving, 1);
 	unregister(t);
 	lx_signal_thread_gone(t);

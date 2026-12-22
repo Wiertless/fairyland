@@ -106,6 +106,7 @@ t '^sigweb ok$'      /opt/lxtest/sigweb
 t '^epollfork ok$'   /opt/lxtest/epollfork
 t '^creds ok$'       /opt/lxtest/creds
 t '^prctl ok$'       /opt/lxtest/prctl
+t '^ptrace ok$'      /opt/lxtest/ptrace
 t '^mqueue ok$'      /opt/lxtest/mqueue
 t '^perms ok$'       /opt/lxtest/perms
 # owners and set-id bits of the image survive the import

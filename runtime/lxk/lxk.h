@@ -35,6 +35,7 @@ struct lx_thread {
 	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return
 	void *host;                 // pthread_t
 	struct lx_thread *next;     // registry (thread.c)
+	struct lx_pt *pt;           // traced (ptrace.c), NULL: not
 	void *exit_jb;              // jmp_buf in thread_main (host stack) that thread exit returns to
 	uint64_t unmap_addr, unmap_len;  // munmap of the thread's own stack, deferred to its exit
 	void *vfork, *vfork_done;   // process.c: vfork child running on this thread (stack of saved parents)
@@ -444,6 +445,36 @@ void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 void lk_tty_eof(int pgrp, int id);
+// ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).
+enum { LX_PT_STOP = 1, LX_PT_GET, LX_PT_RESUMED, LX_PT_DETACH, LX_PT_TRACEME, LX_PT_DOATTACH, LX_PT_KILL, LX_PT_INTERRUPT,
+       LX_PT_OPTIONS, LX_PT_CHILD, LX_PT_EXITED, LX_PT_QUERY };
+#define LX_PT_SEIZED 1
+#define LX_PT_ATTACH 2  // stops with a SIGSTOP of its own
+// LX_PT_QUERY also: 4 it is traced; an INTERRUPT came before it could hear it; it was followed from a fork
+#define LX_PT_INTR 8
+#define LX_PT_FIRST 16
+long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts);  // LX_PT_GET -> the channel's fd
+long sys_ptrace(struct lx_regs *r);
+int lx_pt_enter(struct lx_thread *t, struct lx_regs *r);
+long lx_pt_leave(struct lx_thread *t, struct lx_regs *r, long v);
+int lx_pt_signal(struct lx_thread *t, int sig, struct lk_sinfo *si, void *regs, const void *v);
+void lx_pt_interrupted(struct lx_thread *t, void *regs, const void *v);
+int lx_pt_wants(const struct lx_thread *t);
+void lx_pt_group_stop(struct lx_thread *t, int sig, void *regs, const void *v);
+void lx_pt_on(int tid, int flags, uint32_t opts);
+void lx_pt_off(int tid);
+void lx_pt_interrupt(int tid);
+void lx_pt_send_detach(int channel);
+struct lx_pt *lx_pt_child(struct lx_thread *t, int child, int ev);  // ev: 1 fork, 2 vfork, 3 clone
+void lx_pt_forked(struct lx_thread *t, struct lx_regs *r, int ev, int child);
+void lx_pt_first_stop(struct lx_thread *t, struct lx_regs *r);
+void lx_pt_exec(struct lx_thread *t, uint64_t entry, uint64_t sp);
+int lx_pt_start(struct lx_thread *t);
+void lx_pt_thread_gone(struct lx_thread *t, int status);
+struct iovec;
+long lx_pt_vm(int write_, int pid, const struct iovec *l, uint64_t nl, const struct iovec *m, uint64_t nm);
+void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
+
 // fd.c: guest fd table
 #define LX_MAXFD 1024
 struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for

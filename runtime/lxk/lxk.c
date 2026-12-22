@@ -171,7 +171,8 @@ long lxk_syscall(struct lx_regs *r) {
 		LOG("[lxk %d/%d] > %ld(%#llx, %#llx, %#llx)", lx_getpid(), t->tid, nr, (unsigned long long)r->x[0],
 		    (unsigned long long)r->x[1], (unsigned long long)r->x[2]);
 	if (lx_cred.u[3]) lx_perm_write(nr, r->x);  // set-id bits go when others write
-	if (lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
+	if (t->pt && lx_pt_enter(t, r)) { v = (long)r->x[0]; h = 1; }  // skipped by the tracer
+	else if ((nr = (long)r->x[8]), lx_jit_on && (nr == 63 || nr == 67) && r->x[2] && lx_jit_owns(r->x[1], r->x[2])) { v = lx_jit_read(nr, r); h = 1; }
 	else switch (nr) {  // hot calls go straight to their handler; everything else walks the chain
 	case 63: case 64: v = sys_fs(nr, r, &h); break;                                        // read, write
 	case 113: case 124: case 169: case 172: v = sys_misc(nr, r, &h); break;  // clock_gettime, sched_yield, gettimeofday, getpid
@@ -204,6 +205,7 @@ long lxk_syscall(struct lx_regs *r) {
 	}
 	if (!v && (nr == 49 || nr == 50) && !t->vfork) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes (a vfork child's is its own)
 	if (v == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 75 || nr == 76) && lx_fd_tty((int)r->x[0]) != LX_DEV_SEQPACKET) lx_signal_thread(t, 13);  // EPIPE also raises SIGPIPE
+	if (t->pt) v = lx_pt_leave(t, r, v);
 	lx_check_exiting(t);  // the guest ended while this call blocked: leave, do not return into a torn-down process
 	lx_on_syscall_return(t, r, v);  // clears in_sys; runs a pending handler instead of returning, if any
 	return v;
@@ -275,6 +277,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	status = -1;
 	lx_cpu_start();
 	lx_fs_init();
+	free(main_thr.pt);  // of a recycled process's last guest
 	memset(&main_thr, 0, sizeof main_thr);
 	lx_thread_entries(&main_thr);
 	lx_thread_init(&main_thr);
@@ -298,6 +301,9 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 	} else if (*main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
+		int first = lx_pt_start(&main_thr);
+		if (mode == 1) lx_pt_exec(&main_thr, regs.r.pad, regs.r.sp);  // (both nothing when not traced)
+		else if (first) lx_pt_first_stop(&main_thr, &regs.r);
 		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
 		lxk_resume_q(&regs.r);
 	}

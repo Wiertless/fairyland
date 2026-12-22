@@ -128,7 +128,7 @@ void lx_child_event(int pid, int code, int status, int xsig) {  // from the serv
 	atomic_fetch_add(&chld_gen, 1);  // before the signal: a waiter that sees SIGCHLD also sees this
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
-	int sig = code >= 5 ? 17 : xsig;  // stops and continues are always SIGCHLD
+	int sig = code >= 4 ? 17 : xsig;  // stops (a tracee's too) and continues are always SIGCHLD
 	if (sig >= 1 && sig <= 64 && (code <= 2 || !lx_signal_nocldstop())) {
 		struct lk_sinfo si = {.code = code, .a = (uint32_t)pid, .b = (uint32_t)status};  // si_pid, si_status
 		lx_signal_send(NULL, sig, &si);
@@ -346,6 +346,13 @@ long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 	int pid = lk_alloc_pid(0, (flags & 0x8000) != 0), ph = -1;
 	if (pid < 0) return pid;
 	long e = 0;
+	struct lx_thread *t = lx_self();
+	int ev = flags & 0x4000 ? 2 : c->xsig == 17 ? 1 : 3, followed = 0;  // PTRACE_EVENT_VFORK, FORK, CLONE
+	if (t->pt) {  // the server knows the child is traced before it starts
+		struct lx_pt *cp = lx_pt_child(t, pid, ev);
+		followed = cp != NULL;
+		free(cp);
+	}
 	if (flags & 0x1000) e = lk_pidfd(pid, &ph);  // before the child runs; installed after the copy: the parent's only
 	if (!e && lx_vm_has_shm()) lx_sysv_fork(pid);  // counted before fork returns, as on Linux
 	if (!e) e = spawn_image(r, NULL, NULL, NULL, NULL, pid, c);
@@ -357,6 +364,7 @@ long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 	}
 	if (ph >= 0) *(int32_t *)c->pidfd = (int32_t)lx_fd_install(ph, 0, -1, 1, LX_DEV_PIDFD);
 	if (flags & 0x100000) *(int32_t *)c->ptid = pid;  // CLONE_PARENT_SETTID: after the copy, the parent's only
+	if (followed) lx_pt_forked(t, r, ev, pid);
 	return e;
 }
 
@@ -372,6 +380,7 @@ struct vsave {
 	uint64_t blocked;
 	struct lx_sched sched;
 	struct lx_cred cred;  // the child's set*id and setgroups are its own (Go sets credentials in a vfork child)
+	struct lx_pt *pt;  // the parent's tracing state (the child has its own, on the same thread)
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	int ppid;  // its getppid: the caller, or the caller's parent (CLONE_PARENT)
 	struct vsave *prev;
@@ -416,6 +425,13 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 		if (e) { lx_fd_vfork_drop(s->v.files); lk_exit(s->pid); free(s); return e; }
 	}
 	if (flags & 0x100000) *(int32_t *)cl->ptid = s->pid;
+	struct lx_pt *cp = NULL;
+	if (t->pt) {  // the parent's event stop comes before the child runs
+		cp = lx_pt_child(t, s->pid, 2);
+		if (cp) lx_pt_forked(t, r, 2, s->pid);
+	}
+	s->pt = t->pt;
+	t->pt = cp;
 	s->prev = t->vfork;
 	t->vfork = s;
 	struct lx_regs *c = (struct lx_regs *)s->child;
@@ -425,6 +441,7 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	top[0] = r->x[16];
 	top[1] = r->x[30];
 	c->sp = (uint64_t)top;
+	lx_pt_first_stop(t, c);
 	t->in_sys = 0;
 	lxk_resume_q(c);
 }
@@ -439,6 +456,8 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	umask(s->um);
 	t->blocked = s->blocked;
 	t->sched = s->sched;
+	free(t->pt);
+	t->pt = s->pt;
 	lx_cred = s->cred;
 	if (died) lk_die(pid, ws);  // now: SIGCHLD must meet the parent's signal actions, not the child's
 	struct lx_regs *p = (struct lx_regs *)s->regs;
@@ -447,6 +466,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	top[0] = p->x[16];
 	top[1] = p->x[30];
 	p->sp = (uint64_t)top;
+	if (t->pt) p->x[0] = (uint64_t)lx_pt_leave(t, p, pid);
 	t->vfork_done = s;  // freed at the next vfork: lxk_resume_q still reads it
 	t->in_sys = 0;
 	lxk_resume_q(p);
