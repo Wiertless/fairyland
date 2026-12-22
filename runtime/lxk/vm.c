@@ -309,8 +309,16 @@ long lx_vm_map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_
 	return map(addr, len, prot, shared, fd, off, fixed, kind, path, 0);
 }
 
+static void set_nowrite(uint64_t addr) {  // the record just mapped at addr
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].start == addr) lx_vmas[i].nowrite = 1;
+	pthread_mutex_unlock(&lock);
+}
+
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id) {
-	return map(addr, len, prot, 1, fd, 0, fixed, LX_VMA_SHARED, NULL, id + 1);
+	long r = map(addr, len, prot, 1, fd, 0, fixed, LX_VMA_SHARED, NULL, id + 1);
+	if (r >= 0 && !(prot & PROT_WRITE)) set_nowrite((uint64_t)r);
+	return r;
 }
 
 // Could lx_vm_map(s, e - s, ..., fixed, kind, path) with this file's inode succeed here (code ranges)?
@@ -378,13 +386,14 @@ long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t
 	const struct lx_vma *v = NULL;
 	for (int i = 0; i < lx_nvma; i++) if (old >= lx_vmas[i].start && old < lx_vmas[i].end) v = &lx_vmas[i];
 	if (!v || old + olen > v->end) { pthread_mutex_unlock(&lock); return -14; }  // EFAULT
-	int prot = v->prot, kind = v->kind, shm = v->shm, fd = -1;
+	int prot = v->prot, kind = v->kind, shm = v->shm, nowrite = v->nowrite, fd = -1;
 	int64_t off = v->off + (int64_t)(old - v->start);
 	if (kind == LX_VMA_SHARED && v->fd >= 0) fd = fcntl(v->fd, F_DUPFD_CLOEXEC, 3);
 	pthread_mutex_unlock(&lock);
 	if (kind != LX_VMA_ANON && fd < 0) return -12;
 	long res = remap(old, olen, nlen, flags, naddr, prot, fd, off, shm);
 	if (fd >= 0) close(fd);
+	if (res >= 0 && nowrite) set_nowrite((uint64_t)res);
 	return res;
 }
 
@@ -437,6 +446,8 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 	pthread_mutex_lock(&lock);
 	if (!covered(addr, e)) { pthread_mutex_unlock(&lock); return -12; }  // ENOMEM: a hole (or dead code range) inside
 	if (!covered(addr, e)) { pthread_mutex_unlock(&lock); return -12; }  // ENOMEM: a hole (or dead code range) inside
+	for (int i = 0; i < lx_nvma && (prot & PROT_WRITE); i++)
+		if (lx_vmas[i].start < e && lx_vmas[i].end > addr && lx_vmas[i].nowrite) { pthread_mutex_unlock(&lock); return -13; }
 	// only signed code may run: PROT_EXEC on anything else is refused (macOS would run it: raw Linux svc on XNU)
 	for (int i = 0; i < lx_nvma && (prot & PROT_EXEC); i++)
 		if (lx_vmas[i].start < e && lx_vmas[i].end > addr && lx_vmas[i].kind != LX_VMA_EXEC) { pthread_mutex_unlock(&lock); return -13; }

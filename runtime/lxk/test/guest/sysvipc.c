@@ -68,6 +68,20 @@ static void shm_tests(void) {
 	strcpy(p, "one");
 	char *ro = shmat(shmid, NULL, SHM_RDONLY);
 	CHECK(ro != (void *)-1 && ro != p && !strcmp(ro, "one") && nattch(shmid) == 2);
+	// a read-only attachment cannot be made writable, not in part and not in a child
+	FAILS(mprotect(ro, U, PROT_READ | PROT_WRITE), EACCES);
+	CHECK(!mprotect(ro + U, U, PROT_NONE));
+	FAILS(mprotect(ro + U, U, PROT_WRITE), EACCES);
+	CHECK(!mprotect(ro + U, U, PROT_READ));
+	pid_t r = fork();
+	CHECK(r >= 0);
+	if (!r) {
+		FAILS(mprotect(ro, U, PROT_WRITE), EACCES);
+		FAILS(mprotect(ro + U, U, PROT_WRITE), EACCES);
+		CHECK(!mprotect(p, U, PROT_READ) && !mprotect(p, U, PROT_READ | PROT_WRITE));
+		_exit(0);
+	}
+	reap(r);
 	CHECK(!shmdt(ro) && nattch(shmid) == 1);
 	FAILS(shmdt(ro), EINVAL);
 	FAILS(shmdt(p + U), EINVAL);
@@ -146,6 +160,32 @@ static void sem_tests(void) {
 	struct timespec shortly = {0, 50000000};
 	struct sembuf take = {1, -1, 0};
 	FAILS(semtimedop(semid, &take, 1, &shortly), EAGAIN);
+
+	// up to 500 operations in one call, all or nothing, blocking too
+	static struct sembuf many[501];
+	for (int i = 0; i < 501; i++) many[i] = (struct sembuf){(unsigned short)(i & 1 ? 2 : 1), 1, 0};
+	CHECK(!semop(semid, many, 500) && val(1) == 250 && val(2) == 255);
+	FAILS(semop(semid, many, 501), E2BIG);
+	for (int i = 0; i < 500; i++) many[i].sem_op = -1;
+	many[499] = (struct sembuf){1, -2, IPC_NOWAIT};
+	FAILS(semop(semid, many, 500), EAGAIN);
+	CHECK(val(1) == 250 && val(2) == 255);
+	many[499].sem_flg = 0;
+	fflush(stdout);
+	pid_t big = fork();
+	CHECK(big >= 0);
+	if (!big) {
+		alarm(10);
+		struct timespec t = {5, 0};
+		CHECK(!semtimedop(semid, many, 500, &t));
+		_exit(0);
+	}
+	until_waiter(1, GETNCNT);
+	CHECK(!op(1, 2, 0));  // 252 wanted, 250 there
+	reap(big);
+	CHECK(val(1) == 0 && val(2) == 6);
+	CHECK(!op(2, -1, 0));
+	CHECK(val(2) == 5 && !op(1, 0, IPC_NOWAIT));
 
 	// a blocked process is counted and woken; wait-for-zero
 	fflush(stdout);

@@ -3,8 +3,7 @@
 // adjustments are per guest pid, dropped when the server forgets the process. A blocked semop, msgsnd or msgrcv never
 // blocks the server: the caller sends a socket, the server writes to it when the object changes, and the caller tries
 // again. Message texts travel in a file. For ipcs, the index of the *_STAT commands is the id.
-// shortcut: at most 32 operations in one semop (E2BIG; Linux 500), SHM_RDONLY is not enforced against a later
-// mprotect, no MSG_COPY (ENOSYS, as a kernel without checkpoint/restore).
+// shortcut: no MSG_COPY (ENOSYS, as a kernel without checkpoint/restore).
 #include "lxk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -48,7 +47,7 @@ enum { GETPID_ = 11, GETVAL_, GETALL_, GETNCNT_, GETZCNT_, SETVAL_, SETALL_ };
 #define SHM_REMAP_ 040000
 #define SEMVMX 32767
 #define SEMMSL 1024
-#define NSOPS 32
+#define NSOPS 32  // operations that travel in the request; more come down the caller's socket
 
 enum { OP_SHMGET, OP_SHMFD, OP_SHMCOUNT, OP_SHMFORK, OP_SHMCTL, OP_SEMGET, OP_SEMOP, OP_SEMCANCEL, OP_SEMCTL,
        OP_MSGGET, OP_MSGSND, OP_MSGRCV, OP_MSGWAIT, OP_MSGCTL, OP_PROC };
@@ -213,14 +212,19 @@ static long semop_(int pid, struct lx_ipc *q, int fd) {
 	int n = (int)q->b, tid = (int)q->a;
 	cancel(pid, tid);
 	if (!s) return -22;
+	static struct sop many[SEMOPM];  // under sl
 	const struct sop *o = (const struct sop *)q->d;
+	if (n > NSOPS) {
+		if (recv(fd, many, (size_t)n * sizeof *many, MSG_DONTWAIT) != (ssize_t)((size_t)n * sizeof *many)) return -12;
+		o = many;
+	}
 	int want = 4;
 	for (int i = 0; i < n; i++) {
 		if (o[i].num >= s->nsems) return -27;  // EFBIG
 		if (o[i].op) want = 2;
 	}
 	if (!allowed(&s->i.perm, q, want)) return -13;
-	int val[NSOPS], adj[NSOPS];
+	int val[SEMOPM], adj[SEMOPM];
 	struct undo *u = NULL;
 	for (int i = 0; i < n; i++)
 		if ((o[i].flg & SEM_UNDO_) && !u && !(u = undo_of(pid, s))) return -12;
@@ -646,6 +650,9 @@ static long wait_socket(int sv[2]) {
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
 	int one = 1;
 	setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+	int sz = 16384;  // Darwin's default datagram is 2 KB: 500 semaphore operations take 3 [VERIFY] on iOS
+	setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+	setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
 	fcntl(sv[0], F_SETFD, FD_CLOEXEC);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	return 0;
@@ -742,7 +749,7 @@ int lx_sysv_proc(const char *name, FILE *f) {
 
 static long semop_call(int id, const struct sop *ops, size_t n, const struct timespec *timeout) {
 	if (!n || id < 0) return -22;
-	if (n > NSOPS) return -7;  // E2BIG
+	if (n > SEMOPM) return -7;  // E2BIG
 	if (!ops) return -14;
 	struct timespec dl = {0}, now;
 	if (timeout) {
@@ -757,8 +764,13 @@ static long semop_call(int id, const struct sop *ops, size_t n, const struct tim
 	long r;
 	for (;;) {
 		struct lx_ipc q = {.op = OP_SEMOP, .id = id, .a = t->tid, .b = (int64_t)n};
-		memcpy(q.d, ops, n * sizeof *ops);
 		if (sv[0] < 0 && (r = wait_socket(sv))) return r;
+		if (n <= NSOPS) memcpy(q.d, ops, n * sizeof *ops);
+		else {
+			char old[sizeof(struct sop) * SEMOPM];
+			while (recv(sv[1], old, sizeof old, MSG_DONTWAIT) > 0) {}  // ones the server never read (the set was gone)
+			if (send(sv[0], ops, n * sizeof *ops, 0) != (ssize_t)(n * sizeof *ops)) { r = -12; break; }
+		}
 		r = ask(&q, sv[1], NULL);
 		if (r == -22 && waited) r = -43;  // EIDRM
 		if (r != 1) break;

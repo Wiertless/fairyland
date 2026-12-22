@@ -282,8 +282,21 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			}
 			return tot;
 		}
-		if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)  // shortcut: first iovec only
-			return (int)A(2) < 1 ? -22 : lx_counter_read(H(0), ((const struct iovec *)A(1))->iov_base, ((const struct iovec *)A(1))->iov_len);
+		if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) {  // one buffer, as Linux
+			const struct iovec *iv = (const struct iovec *)A(1);
+			if (A(2) > 1024) return -22;
+			size_t room = 0, at = 0;
+			for (int i = 0; i < (int)A(2); i++) room += iv[i].iov_len < 8 ? iv[i].iov_len : 8;
+			if (!A(2)) return 0;
+			char v[8];
+			long k = lx_counter_read(H(0), v, room < 8 ? room : 8);
+			for (int i = 0; i < (int)A(2) && at < 8 && k == 8; i++) {
+				size_t n = iv[i].iov_len < 8 - at ? iv[i].iov_len : 8 - at;
+				memcpy(iv[i].iov_base, v + at, n);
+				at += n;
+			}
+			return k;
+		}
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) {  // stdio: the first piece is the name
@@ -319,8 +332,18 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			for (int i = 0; i < cnt; i++) all += (long)iv[i].iov_len;
 			return all;
 		}
-		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)  // shortcut: first iovec only
-			return (int)A(2) < 1 ? -22 : lx_eventfd_write(H(0), ((const struct iovec *)A(1))->iov_base, ((const struct iovec *)A(1))->iov_len);
+		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) {  // Linux writes it once per piece
+			const struct iovec *iv = (const struct iovec *)A(1);
+			if (A(2) > 1024) return -22;
+			long tot = 0;
+			for (int i = 0; i < (int)A(2); i++) {
+				long k = lx_eventfd_write(H(0), iv[i].iov_base, iv[i].iov_len);
+				if (k < 0) return tot ? tot : k;
+				tot += k;
+				if ((size_t)k != iv[i].iov_len) break;
+			}
+			return tot;
+		}
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));

@@ -18,6 +18,7 @@
 #include <sys/eventfd.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #define FAIL(...) do { printf("events FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
 
@@ -163,7 +164,30 @@ static int epoll_semantics(void) {
 	return 0;
 }
 
+// readv takes the vector as one buffer; writev writes an eventfd once per piece (as the kernel does)
+static int vectors(void) {
+	uint64_t v = 5, got = 0;
+	char *p = (char *)&v, *g = (char *)&got;
+	int e = eventfd(0, EFD_NONBLOCK);
+	struct iovec w44[2] = {{p, 4}, {p + 4, 4}}, w88[2] = {{p, 8}, {p, 8}}, w84[2] = {{p, 8}, {p, 4}};
+	struct iovec r3[3] = {{g, 3}, {g, 0}, {g + 3, 5}}, r4 = {g, 4};
+	if (writev(e, w44, 2) != -1 || errno != EINVAL) FAIL("eventfd writev 4+4");
+	if (writev(e, w88, 2) != 16 || writev(e, w84, 2) != 8 || writev(e, w44, 0) != 0) FAIL("eventfd writev");
+	if (readv(e, &r4, 1) != -1 || errno != EINVAL) FAIL("eventfd readv 4");
+	if (readv(e, r3, 0) != 0 || readv(e, r3, 3) != 8 || got != 15) FAIL("eventfd readv %llu", (unsigned long long)got);
+	int t = timerfd_create(CLOCK_MONOTONIC, 0);
+	struct itimerspec its = {.it_value = {0, 1000000}};
+	if (t < 0 || timerfd_settime(t, 0, &its, NULL)) FAIL("timerfd");
+	usleep(5000);
+	got = 0;
+	if (readv(t, &r4, 1) != -1 || errno != EINVAL || readv(t, r3, 3) != 8 || got != 1) FAIL("timerfd readv");
+	close(e);
+	close(t);
+	return 0;
+}
+
 int main(void) {
+	if (vectors()) return 1;
 	if (epoll_semantics()) return 1;
 	int ep = epoll_create1(EPOLL_CLOEXEC), p[2];
 	if (ep < 0 || pipe(p)) FAIL("epoll_create1");
