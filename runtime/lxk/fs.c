@@ -685,7 +685,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int fd = H(0);
 		// FIOASYNC and F_SETOWN: accepted (nginx's master will not start workers without them). shortcut: SIGIO is
 		// never delivered; upgrade if a guest waits for it
-		if ((uint32_t)A(1) == 0x5452) return 0;
+		if ((uint32_t)A(1) == 0x5452) return fd < 0 ? -9 : 0;
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
