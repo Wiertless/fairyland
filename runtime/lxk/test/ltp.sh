@@ -87,5 +87,6 @@ while [ $i -lt "$jobs" ]; do i=$((i+1)); worker $i & done
 wait
 echo "ltp: $(wc -l < "$out/results" | tr -d ' ') results in $(($(date +%s) - t0)) s"
 rm -rf "$w" 2>/dev/null
+[ -s "$out/results" ] || exit 1
 [ -n "$native" ] && exit 0
 python3 -I "$here/ltp/compare.py" "$ref" "$out"

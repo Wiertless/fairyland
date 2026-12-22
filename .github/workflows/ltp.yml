@@ -21,8 +21,11 @@ jobs:
           path: ltp-build
           key: ltp-${{ hashFiles('runtime/lxk/test/ltp.sh', 'runtime/lxk/test/ltp/build.sh', 'runtime/lxk/test/ltp/nobuild', 'runtime/lxk/test/ltp/ltprun.c') }}
       - if: steps.ltp.outputs.cache-hit != 'true'
+        shell: bash  # with pipefail
         run: |
-          mkdir ltp-build
+          mkdir ltp-build; img=public.ecr.aws/docker/library/alpine:3.25
+          for i in 1 2 3; do docker pull -q $img && break; sleep 20; done || true  # it limits how often one asks
+          docker image inspect $img >/dev/null 2>&1 || { docker pull -q alpine:3.25 && docker tag alpine:3.25 $img; }
           docker run --rm -v "$PWD/runtime/lxk/test/ltp:/s:ro" -v "$PWD/ltp-build:/out" public.ecr.aws/docker/library/alpine:3.25 sh /s/build.sh /out 2>&1 | grep -v '^\(CC\|GEN\|BUILD\|AR\|RANLIB\) '
           sh runtime/lxk/test/ltp.sh --reference "$PWD/ltp-build/opt/ltp" "$PWD/ltp-build/reference"
           sudo chown -R "$(id -u)" ltp-build
