@@ -380,15 +380,60 @@ enum { P_NODUMP = 1, P_KEEPCAPS = 2, P_NNP = 4, P_THP = 8, P_MCE = 4 };  // lx_s
 
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
+// capabilities(7), "Effect of user ID changes on capabilities"
+enum { NOROOT = 1, NO_SETUID_FIXUP = 4, KEEP_CAPS = 0x10, NO_AMBIENT = 0x40 };  // securebits
+#define CAP_FS 0x10800021full  // what goes with the filesystem uid: CHOWN .. FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE
+static void caps_setuid(const uint32_t *o, const uint32_t *n) {  // old and new uids
+	uint64_t *cap = lx_cred.cap;
+	const struct lx_sched *s = &lx_self()->sched;
+	if (s->securebits & NO_SETUID_FIXUP) return;
+	if ((!o[0] || !o[1] || !o[2]) && n[0] && n[1] && n[2]) {
+		if (!(s->prctl & P_KEEPCAPS) && !(s->securebits & KEEP_CAPS)) cap[0] = cap[1] = 0;
+		cap[3] = 0;
+	}
+	if (!o[1] && n[1]) cap[0] = 0;
+	if (o[1] && !n[1]) cap[0] = cap[1];
+	if (!o[3] && n[3]) cap[0] &= ~CAP_FS;
+	if (o[3] && !n[3]) cap[0] |= cap[1] & CAP_FS;
+}
+
+static long capget(uint32_t *hd, uint32_t *d) {
+	int v1 = hd[0] == 0x19980330, pid = (int)hd[1];
+	uint64_t c[3] = {lx_cred.cap[0], lx_cred.cap[1], lx_cred.cap[2]};
+	if (!v1 && hd[0] != 0x20071026 && hd[0] != 0x20080522) { hd[0] = 0x20080522; return d ? -22 : 0; }
+	if (pid < 0) return -22;
+	if (pid && pid != lx_getpid() && !lx_find_thread(pid)) {
+		long id = lk_getcred(pid);  // shortcut: guessed from its user
+		if (id < 0) return -3;
+		c[0] = c[1] = id >> 32 ? 0 : LX_CAP_ALL;
+		c[2] = 0;
+	}
+	for (int k = 0; d && k < (v1 ? 1 : 2); k++) for (int i = 0; i < 3; i++) d[3 * k + i] = (uint32_t)(c[i] >> 32 * k);
+	return 0;
+}
+
+static long capset(uint32_t *hd, const uint32_t *d) {
+	int v1 = hd[0] == 0x19980330;
+	if (!v1 && hd[0] != 0x20071026 && hd[0] != 0x20080522) { hd[0] = 0x20080522; return -22; }
+	if (hd[1] && (int)hd[1] != lx_getpid() && (int)hd[1] != lx_self()->tid) return -1;
+	uint64_t n[3], *c = lx_cred.cap, bound = LX_CAP_ALL & ~lx_self()->sched.capdrop;
+	for (int i = 0; i < 3; i++) n[i] = (d[i] | (v1 ? 0 : (uint64_t)d[3 + i] << 32)) & LX_CAP_ALL;
+	if ((!lx_capable(CAP_SETPCAP) && n[2] & ~(c[2] | c[1])) || n[2] & ~(c[2] | bound) || n[1] & ~c[1] || n[0] & ~n[1]) return -1;
+	memcpy(c, n, sizeof n);
+	c[3] &= n[1] & n[2];
+	return 0;
+}
+
 static long set_id(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
 	struct lx_cred was = lx_cred;
 	long r = set_id_(c, mode, a0, a1, a2);
+	if (!r && c == lx_cred.u) caps_setuid(was.u, lx_cred.u);
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 	return r;
 }
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
 	uint32_t r = (uint32_t)a0, e = (uint32_t)a1, sv = (uint32_t)a2, none = 0xffffffffu;
-	int priv = lx_cred.u[1] == 0;
+	int priv = lx_capable(c == lx_cred.u ? CAP_SETUID : CAP_SETGID);
 #define HELD(x) ((x) == c[0] || (x) == c[1] || (x) == c[2])
 	if (mode == 0) {
 		if (priv) { c[0] = c[1] = c[2] = c[3] = r; return 0; }
@@ -419,12 +464,19 @@ void lx_cred_exec(const char *hp) {
 	uint32_t uid, gid, setid;
 	lx_fs_owner(hp, &uid, &gid, &setid);
 	struct lx_cred was = lx_cred;
+	struct lx_thread *t = lx_self();
+	if (t && t->sched.prctl & P_NNP) setid = 0;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
-	struct lx_thread *t = lx_self();
-	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS);  // execve resets both
+	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS), t->sched.securebits &= ~(uint32_t)KEEP_CAPS;  // execve resets them
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
+	// root gets everything in the bounding set, others keep the ambient ones. shortcut: no capabilities on files
+	uint64_t *cap = lx_cred.cap;
+	int root = !(t && t->sched.securebits & NOROOT) && (!lx_cred.u[0] || !lx_cred.u[1]);
+	if (setid) cap[3] = 0;
+	cap[1] = root ? (LX_CAP_ALL & ~(t ? t->sched.capdrop : 0)) | cap[2] : cap[3];
+	cap[0] = root && !lx_cred.u[1] ? cap[1] : cap[3];
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 }
 
@@ -433,7 +485,7 @@ void lx_cred_exec(const char *hp) {
 #define LOG_BUF 16384
 static long syslog_(int op, char *buf, int len) {
 	static int cleared, read_done;
-	if (lx_cred.u[1] && op != 3 && op != 10) return -1;
+	if (!lx_capable(CAP_SYSLOG) && op != 3 && op != 10) return -1;
 	char log[1024];
 	uint64_t total = 0, avail = 0;
 	lx_meminfo(&total, &avail);
@@ -501,9 +553,9 @@ static long prctl_(const uint64_t *a) {
 	}
 	case 21: return 0;  // GET_SECCOMP: none (SET_SECCOMP: EINVAL, as without CONFIG_SECCOMP)
 	case 23: return a2 > 40 ? -22 : !(s->capdrop >> a2 & 1);  // CAPBSET_READ
-	case 24: if (a2 > 40) return -22; if (lx_cred.u[1]) return -1; s->capdrop |= 1ull << a2; return 0;
+	case 24: if (a2 > 40) return -22; if (!lx_capable(CAP_SETPCAP)) return -1; s->capdrop |= 1ull << a2; return 0;
 	case 27: return s->securebits;
-	case 28: if (lx_cred.u[1]) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
+	case 28: if (!lx_capable(CAP_SETPCAP)) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
 	case 29: s->slack = a2; return 0;                            // SET_TIMERSLACK, 0: the default
 	case 30: return s->slack ? (long)s->slack : 50000;
 	case 31: case 32: return 0;                                  // TASK_PERF_EVENTS_*: none
@@ -517,10 +569,15 @@ static long prctl_(const uint64_t *a) {
 	case 40: *(uint64_t *)a2 = t->clear_child_tid; return 0;     // GET_TID_ADDRESS
 	case 41: if (a[2] || a[3] || a[4]) return -22; s->prctl = a2 ? s->prctl | P_THP : s->prctl & ~P_THP; return 0;
 	case 42: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_THP);
-	case 47:  // CAP_AMBIENT: there is nothing to raise
-		if (a2 == 4) return a[2] || a[3] || a[4] ? -22 : 0;
+	case 47: {  // CAP_AMBIENT: IS_SET 1, RAISE 2 (what is permitted and inheritable), LOWER 3, CLEAR_ALL 4
+		uint64_t *cap = lx_cred.cap, bit = 1ull << (a[2] & 63);
+		if (a2 == 4) { if (a[2] || a[3] || a[4]) return -22; cap[3] = 0; return 0; }
 		if (a2 < 1 || a2 > 3 || a[2] > 40 || a[3] || a[4]) return -22;
-		return a2 == 2 ? -1 : 0;
+		if (a2 == 1) return !!(cap[3] & bit);
+		if (a2 == 2 && (!(cap[1] & cap[2] & bit) || s->securebits & NO_AMBIENT)) return -1;
+		cap[3] = a2 == 2 ? cap[3] | bit : cap[3] & ~bit;
+		return 0;
+	}
 	case 0x53564d41: {  // SET_VMA_ANON_NAME (arg2 0), shown in /proc/PID/maps
 		uint64_t addr = a[2], len = a[3];
 		const char *name = (const char *)a[4];
@@ -544,20 +601,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 90: {  // capget(hdr, data): no capabilities (there is nothing they would grant here)
-		uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
-		if (!hd) return -14;
-		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) { hd[0] = 0x20080522; return d ? -22 : 0; }
-		if (d) memset(d, 0, hd[0] == 0x19980330 ? 12 : 24);  // v1: one {eff, perm, inh}; v2/v3: two
-		return 0;
-	}
-	case 91: {  // capset(hdr, data): giving up is always allowed (setpriv applies its empty sets), none can be gained
-		const uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
-		if (!hd || !d) return -14;
-		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) return -22;
-		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
-		return 0;
-	}
+	case 90: return capget((uint32_t *)a[0], (uint32_t *)a[1]);
+	case 91: return capset((uint32_t *)a[0], (const uint32_t *)a[1]);
 	case 167: return prctl_(a);
 	case 172: return lx_getpid();
 	case 174: return lx_cred.u[0];  // getuid
@@ -586,13 +631,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 147: return set_id(lx_cred.u, 2, r->x[0], r->x[1], r->x[2]);  // setresuid
 	case 149: return set_id(lx_cred.g, 2, r->x[0], r->x[1], r->x[2]);  // setresgid
 	case 151: case 152: {  // setfsuid, setfsgid: return the old value
-		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0];
-		if (v != 0xffffffffu && (!lx_cred.u[1] || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
-		if (c[3] != old) lk_setcred();
+		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0], o[4];
+		memcpy(o, lx_cred.u, sizeof o);
+		if (v != 0xffffffffu && (lx_capable(nr == 151 ? CAP_SETUID : CAP_SETGID) || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
+		if (c[3] != old) { if (nr == 151) caps_setuid(o, lx_cred.u); lk_setcred(); }
 		return old;
 	}
-	case 159: {  // setgroups(n, list): root only; kept sorted, as Linux
-		if (lx_cred.u[1]) return -1;
+	case 159: {  // setgroups(n, list); kept sorted, as Linux
+		if (!lx_capable(CAP_SETGID)) return -1;
 		int n = (int)a[0];
 		if (n < 0 || n > LX_NGROUPS) return -22;
 		const uint32_t *in = (const uint32_t *)a[1];
@@ -623,8 +669,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (int i = 0; i < 6; i++) strncpy(u + 65 * i, f[i], 64);
 		return 0;
 	}
-	case 161: case 162:  // sethostname, setdomainname(name, len): root
-		if (lx_cred.u[1]) return -1;
+	case 161: case 162:  // sethostname, setdomainname(name, len)
+		if (!lx_capable(CAP_SYS_ADMIN)) return -1;
 		if ((int)a[1] < 0 || (int)a[1] > 64) return -22;
 		lk_uts_set(nr == 162, (const char *)a[0], (size_t)(int)a[1]);
 		return 0;

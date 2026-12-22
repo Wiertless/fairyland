@@ -18,7 +18,7 @@ void lx_perm_real_ids(int on) { real_ids = on; }
 void lx_perm_off(int on) { off = on; }
 static uint32_t fsuid(void) { return lx_cred.u[real_ids ? 0 : 3]; }
 static uint32_t fsgid(void) { return lx_cred.g[real_ids ? 0 : 3]; }
-int lx_privileged(void) { return off || !fsuid(); }
+int lx_privileged(void) { return off || (real_ids ? !lx_cred.u[0] : lx_capable(CAP_DAC_OVERRIDE)); }
 
 static int in_group(uint32_t gid) {
 	if (gid == fsgid()) return 1;
@@ -106,7 +106,7 @@ void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid) 
 // want: 4 read, 2 write, 1 execute / search. st: as the guest sees it
 long lx_may(const struct stat *st, int want) {
 	if (off) return 0;
-	if (!fsuid()) return want & 1 && !S_ISDIR(st->st_mode) && !(st->st_mode & 0111) ? -13 : 0;
+	if (lx_privileged()) return want & 1 && !S_ISDIR(st->st_mode) && !(st->st_mode & 0111) ? -13 : 0;
 	int bits = fsuid() == st->st_uid ? st->st_mode >> 6 : in_group(st->st_gid) ? st->st_mode >> 3 : st->st_mode;
 	return want & ~bits & 7 ? -13 : 0;
 }

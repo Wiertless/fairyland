@@ -49,7 +49,7 @@ static long prlimit_(int pid, int res, const struct lx_rlim *nw, struct lx_rlim 
 		struct lx_rlim *l = &lx_rlimits()[res];
 		was = *l;
 		if (nw) {
-			if (v.max > was.max && lx_cred.u[1]) return -1;
+			if (v.max > was.max && !lx_capable(CAP_SYS_RESOURCE)) return -1;
 			*l = v;
 			lk_rlimit(lx_getpid(), res, &v, NULL);
 			if (!res) lx_cpu_limit();

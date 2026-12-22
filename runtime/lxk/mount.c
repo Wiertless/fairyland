@@ -1074,7 +1074,7 @@ static void tmpfs_root(const char *hp, const char *data) {
 long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	if (nr != 39 && nr != 40) { *handled = 0; return 0; }
 	*handled = 1;
-	if (lx_cred.u[1] != 0) return -1;  // EPERM: only root may mount/umount
+	if (!lx_capable(CAP_SYS_ADMIN)) return -1;
 	if (nr == 39) {  // umount2(target, flags)
 		const char *t = (const char *)r->x[0];
 		char hp[1200];

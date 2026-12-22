@@ -681,7 +681,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 51: {  // chroot: root only (sshd's privilege separation, start-stop-daemon --chroot)
 		struct stat st;
-		if (lx_cred.u[1]) return -1;
+		if (!lx_capable(CAP_SYS_CHROOT)) return -1;
 		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;

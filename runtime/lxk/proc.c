@@ -485,7 +485,7 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 // Linux's ptrace access check, which guards what /proc tells about a process's insides: root, or all of its ids are
 // the caller's. shortcut: no dumpable flag (Linux also shuts a process that changed ids without exec)
 static int may_inspect(int pid) {
-	if (is_self(pid) || !lx_cred.u[1]) return 1;
+	if (is_self(pid) || lx_capable(CAP_SYS_PTRACE)) return 1;
 	struct pinfo p;
 	if (pget(pid, &p)) return 1;  // gone: the caller reports that
 	uint32_t u = lx_cred.u[3], g = lx_cred.g[3];
@@ -674,6 +674,8 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
 #define C(k, n) (is_self(pid) ? lx_cred.k[n] : i->k[n])
+	// shortcut: another process's sets are guessed from its ids
+#define CAP(n) (unsigned long long)(is_self(pid) ? lx_cred.cap[n] : n < 2 && !i->u[n ? 0 : 1] ? LX_CAP_ALL : 0)
 	char groups[LX_NGROUPS * 11 + 2] = "";  // "g g g " (" " when there are none, as Linux)
 	int ng = is_self(pid) ? lx_cred.ngroups : i->ngroups, gl = 0;
 	const uint32_t *gv = is_self(pid) ? lx_cred.groups : i->groups;
@@ -689,11 +691,14 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		           "NSsid:\t%d\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t       0 kB\nVmHWM:\t%8llu kB\n"
 		           "VmRSS:\t%8llu kB\nThreads:\t%d\nSigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n"
 		           "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
-		           "Cpus_allowed_list:\t0-%d\n",
+		           "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n"
+		           "NoNewPrivs:\t%d\nSeccomp:\t0\nCpus_allowed_list:\t0-%d\n",
 		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, C(u, 0), C(u, 1), C(u, 2), C(u, 3),
 		        C(g, 0), C(g, 1), C(g, 2), C(g, 3), LX_MAXFD, groups, i->pid,
 		        tid ? tid : i->pid, i->pgid, i->sid,
-		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, sysint("hw.logicalcpu", 1) - 1);
+		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, CAP(2), CAP(1), CAP(0),
+		        (unsigned long long)(LX_CAP_ALL & ~(is_self(pid) ? lx_self()->sched.capdrop : 0)), CAP(3),
+		        is_self(pid) && lx_self()->sched.prctl & 4 /* misc.c P_NNP */, sysint("hw.logicalcpu", 1) - 1);
 	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
 		char b[128];
 		lx_jit_stats(b, sizeof b);

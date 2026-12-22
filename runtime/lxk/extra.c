@@ -102,7 +102,7 @@ static int prio_ok(int policy, int prio) { return policy == 1 || policy == 2 ? p
 static long set_policy(struct lx_thread *t, int policy, int prio) {
 	int p = policy & ~0x40000000;  // SCHED_RESET_ON_FORK
 	if (p < 0 || p > 5 || p == 4 || !prio_ok(p, prio)) return -22;
-	if ((p == 1 || p == 2) && lx_cred.u[1]) return -1;  // RLIMIT_RTPRIO is 0
+	if ((p == 1 || p == 2) && !lx_capable(CAP_SYS_NICE)) return -1;  // RLIMIT_RTPRIO is 0
 	if (t) t->sched.policy = policy, t->sched.rtprio = prio;
 	return 0;
 }

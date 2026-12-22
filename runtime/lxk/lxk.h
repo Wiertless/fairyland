@@ -451,7 +451,12 @@ void lx_epoll_closed(const struct lx_file *f);  // fd.c: the fd is going
 // host identity; these are what the guest sees and checks (dbus's activation helper, privilege drops).
 #define LX_NGROUPS 256  // shortcut: Linux allows 65536
 #define LX_NGROUPS_SHOWN 32  // what other processes see in /proc/PID/status
-struct lx_cred { uint32_t u[4], g[4]; int32_t ngroups; uint32_t groups[LX_NGROUPS]; };
+// cap: the capability sets, by CAP_ number: effective, permitted, inheritable, ambient (the bounding set: lx_sched.capdrop)
+struct lx_cred { uint32_t u[4], g[4]; int32_t ngroups; uint32_t groups[LX_NGROUPS]; uint64_t cap[4]; };
+#define LX_CAP_ALL ((1ull << 41) - 1)
+enum { CAP_DAC_OVERRIDE = 1, CAP_SETGID = 6, CAP_SETUID, CAP_SETPCAP, CAP_NET_ADMIN = 12, CAP_SYS_CHROOT = 18, CAP_SYS_PTRACE,
+       CAP_SYS_ADMIN = 21, CAP_SYS_NICE = 23, CAP_SYS_RESOURCE, CAP_SYSLOG = 34 };
+#define lx_capable(n) (lx_cred.cap[0] >> (n) & 1)
 extern struct lx_cred lx_cred;
 extern int lx_strace;  // syscall log level (1 all, 2 memory calls); `LXK_STRACE=N cmd` in the guest sets it from execve on
 void lx_cred_exec(const char *hp);  // execve of host file hp: set-user/group-ID bits

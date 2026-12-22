@@ -241,7 +241,8 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_cpu_start();
 	lx_rlimit_defaults(lx_rlimits());
-	memset(&lx_cred, 0, sizeof lx_cred);  // root, whatever an earlier guest in this host process had become
+	memset(&lx_cred, 0, sizeof lx_cred);
+	lx_cred.cap[0] = lx_cred.cap[1] = LX_CAP_ALL;  // root, whatever an earlier guest in this host process had become
 	if (cfg->jit_mib) lx_jit_init(cfg->jit_mib);  // logs why if JIT mode stays off
 	lx_fs_init();
 	lx_net_resolv_conf();

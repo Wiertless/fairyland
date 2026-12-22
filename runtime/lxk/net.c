@@ -905,7 +905,7 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		int iv = 0;
 		if (len < 4) return -22;
 		memcpy(&iv, val, 4);
-		if (level == L_SOL_SOCKET && name == 36 && lx_cred.u[1]) return -1;  // SO_MARK: CAP_NET_ADMIN
+		if (level == L_SOL_SOCKET && name == 36 && !lx_capable(CAP_NET_ADMIN)) return -1;  // SO_MARK
 		keep(h, (int)level, (int)name, iv);
 		return 0;
 	}
@@ -989,7 +989,8 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 				memcpy(cred, data, 12);
 				int own_u = cred[1] == lx_cred.u[0] || cred[1] == lx_cred.u[1] || cred[1] == lx_cred.u[2];
 				int own_g = cred[2] == lx_cred.g[0] || cred[2] == lx_cred.g[1] || cred[2] == lx_cred.g[2];
-				if (lx_cred.u[1] && (cred[0] != (uint32_t)lx_getpid() || !own_u || !own_g)) return -1;
+				if ((cred[0] != (uint32_t)lx_getpid() && !lx_capable(CAP_SYS_ADMIN)) || (!own_u && !lx_capable(CAP_SETUID)) ||
+				    (!own_g && !lx_capable(CAP_SETGID))) return -1;
 				have_cred = 1;
 			}
 			// IP_PKTINFO, IP_TOS; IPV6_PKTINFO, HOPLIMIT, TCLASS. shortcut: others (IP_TTL: no Darwin one) are dropped
