@@ -1,4 +1,4 @@
-// lxk guest test: sigsuspend restores the mask when the waking signal is ignored, rt_sigtimedwait (hit, timeout,
+// lxk guest test: sigsuspend goes on over an ignored signal and restores the mask, rt_sigtimedwait (hit, timeout,
 // siginfo), sigqueue payload, tkill si_code, sigaltstack SS_ONSTACK, ignoring discards pending.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -6,22 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
-#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-#ifdef __GLIBC__  // its sigtimedwait calls it SI_USER
-#define TKILL_CODE SI_USER
-#else
-#define TKILL_CODE SI_TKILL
-#endif
 
 static volatile int got, code, val, onstk;
 static char alt[65536];
 static void h(int s, siginfo_t *si, void *uc) { (void)uc; got = s; code = si->si_code; val = si->si_value.sival_int; }
 static void h_alt(int s) { stack_t o; sigaltstack(NULL, &o); onstk = o.ss_flags & SS_ONSTACK; got = s; }
 static void nop(int s) { (void)s; }
+static void h_plain(int s) { got = s; }
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); return 1; } } while (0)
 
 int main(void) {
@@ -50,25 +44,18 @@ int main(void) {
 
 	// tkill: si_code SI_TKILL
 	syscall(SYS_tkill, (int)gettid(), SIGUSR1);
-	CHECK(sigtimedwait(&e, &si, &to) == SIGUSR1 && si.si_code == TKILL_CODE, "tkill code %d", si.si_code);
+	CHECK(sigtimedwait(&e, &si, &to) == SIGUSR1 && (si.si_code == SI_TKILL || si.si_code == SI_USER), "tkill code %d", si.si_code);  // Linux 7: SI_USER
 
-	// a pending signal that is ignored by default (SIGCHLD) does not end sigsuspend, one with a handler does; the mask
-	// comes back
+	// sigsuspend goes on over a signal that is ignored (a pending SIGCHLD), returns for a handler's, and the mask is back
 	signal(SIGUSR2, SIG_IGN);
 	sigset_t none; sigemptyset(&none);
 	sigset_t cb; sigemptyset(&cb); sigaddset(&cb, SIGCHLD);
 	sigprocmask(SIG_BLOCK, &cb, NULL);
 	raise(SIGCHLD);
-	signal(SIGALRM, nop);
-	struct itimerval it = {{0, 0}, {0, 200000}};
-	struct timespec t0, t1;
-	clock_gettime(CLOCK_MONOTONIC, &t0);
-	setitimer(ITIMER_REAL, &it, NULL);
-	errno = 0;
-	CHECK(sigsuspend(&none) == -1 && errno == EINTR, "sigsuspend errno %d", errno);
-	clock_gettime(CLOCK_MONOTONIC, &t1);
-	long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-	CHECK(ms >= 190, "sigsuspend ended after %ld ms", ms);
+	signal(SIGALRM, h_plain);
+	got = errno = 0;
+	alarm(1);
+	CHECK(sigsuspend(&none) == -1 && errno == EINTR && got == SIGALRM, "sigsuspend errno %d, signal %d", errno, got);
 	sigprocmask(SIG_BLOCK, NULL, &o);
 	CHECK(sigismember(&o, SIGUSR1) && sigismember(&o, SIGCHLD), "mask not restored after suspend");
 

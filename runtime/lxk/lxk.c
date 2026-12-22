@@ -218,11 +218,16 @@ long lxk_syscall(struct lx_regs *r) {
 
 void lx_fs_init(void);
 
+int lx_timing;
+
 int lx_strace;  // lxk_config.strace, or the guest's LXK_STRACE at execve (lx_load)
 
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]) {
 	lxk_cfg = cfg;
 	lx_strace = cfg->strace;
+	lx_timing = 0;
+	for (int i = 0; envp && envp[i]; i++) if (!strcmp(envp[i], "LXK_TIMING=1")) lx_timing = 1;
+	uint64_t t0 = lx_now();
 	if (lx_vm_init(0, 0)) { LOG("[lxk] cannot reserve the guest arena"); return -1; }
 	lx_vm_reset(0, 0);  // a previous guest in this host process
 	lx_cpu_start();
@@ -231,7 +236,9 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (cfg->jit_mib) lx_jit_init(cfg->jit_mib);  // logs why if JIT mode stays off
 	lx_fs_init();
 	lx_net_resolv_conf();
+	uint64_t t1 = lx_now();
 	lx_sysfs_init(cfg->root);
+	uint64_t t2 = lx_now();
 	lx_procsys_init();
 	lx_kernel_server_init();
 	static const int std012[3] = {0, 1, 2};
@@ -244,7 +251,11 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	if (pthread_setspecific(key, &main_thr)) { LOG("[lxk] TSD slot %d not claimed", LX_IOS_TSD_SLOT); return -1; }
 	uint64_t entry, sp;
 	snprintf(lx_exe_path, sizeof lx_exe_path, "%s", argv[0]);
+	uint64_t t3 = lx_now();
 	int e = lx_load(argv[0], argv[0], argv, envp, &entry, &sp);
+	if (lx_timing)
+		LOG("[lxk t] run: init %u us, sysfs %u us, server %u us, load %u us", lx_us(t0, t1), lx_us(t1, t2), lx_us(t2, t3),
+		    lx_us(t3, lx_now()));
 	if (e) { LOG("[lxk] load %s: error %d", argv[0], e); lx_fd_fini(); return -1; }
 
 	main_thr.host = (void *)pthread_self();
@@ -276,8 +287,10 @@ int lxk_child_recycle(void) {
 }
 
 int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
+	uint64_t tc0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // the image says whether phases are logged
 	lxk_cfg = cfg;
 	lx_strace = cfg->strace;
+	lx_timing = 0;  // a reused process
 	status_wfd = swfd;
 	status = -1;
 	lx_cpu_start();
@@ -296,6 +309,7 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 		return -1;
 	}
 	close(img);
+	uint64_t tc1 = lx_now();
 	main_thr.host = (void *)pthread_self();
 	lx_signal_init();
 	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
@@ -304,6 +318,10 @@ int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nf
 		lx_proc_push();
 		lk_setcred();  // a set-id image
 	} else if (*main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
+	if (lx_timing)
+		LOG("[lxk t] child %d (%s): image %u us, host process %u us, restore %u us, connect %u us, total %u us", lx_pid,
+		    mode == 1 ? "exec" : "fork", lx_us(lx_t_fork, lx_t_image), lx_us(lx_t_image, tc0), lx_us(tc0, tc1),
+		    lx_us(tc1, lx_now()), lx_us(lx_t_fork, lx_now()));
 	lx_set_kstack(&main_thr);
 	if (!sigsetjmp(done, 1)) {
 		int first = lx_pt_start(&main_thr);

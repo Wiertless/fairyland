@@ -27,7 +27,7 @@ struct lx_thread {
 	int tid;
 	uint64_t clear_child_tid;
 	_Atomic uint64_t pending;   // Linux signal bits (1 << (sig-1)) sent to this thread
-	uint64_t blocked;           // rt_sigprocmask
+	_Atomic uint64_t blocked;   // rt_sigprocmask. Atomic: see lx_signal_send
 	uint64_t ss_sp, ss_size;    // guest sigaltstack
 	int ss_flags;
 	int saved_mask_valid;       // rt_sigsuspend: mask to put in the next frame's uc_sigmask
@@ -130,6 +130,11 @@ int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, 
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
+// LXK_TIMING=1 in the guest environment (from execve on, inherited by fork): the phases of process creation and
+// execve are logged. Times are host uptime, comparable between processes. 0 while off.
+extern int lx_timing;
+static inline uint64_t lx_now(void) { return lx_timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
+static inline unsigned lx_us(uint64_t a, uint64_t b) { return (unsigned)((b - a) / 1000); }
 #define LOG(...) (lxk_cfg && lxk_cfg->log ? lxk_cfg->log(__VA_ARGS__) : (void)0)
 
 long lxk_syscall(struct lx_regs *r);  // dispatcher (lxk.c)
@@ -310,6 +315,7 @@ long lx_vfork_exec(struct lx_thread *t, const char *path, const char *execfn, ch
 extern int lx_xsig;  // signal this process's parent gets when it exits (SIGCHLD but for some clones)
 void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
+extern uint64_t lx_t_fork, lx_t_image;  // of the image restored: when fork or execve began, when it was written
 int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
 extern _Atomic int lx_ppid;  // getppid: the server says when it changes (reparenting)
 // a child ended, stopped or continued (code: CLD_*): wakes wait4, raises SIGCHLD (at exit: xsig, the child's)
@@ -332,6 +338,8 @@ void lxk_tty_resize(int rows, int cols);
 long lx_tty_read(int id, int fd, void *buf, size_t n);
 struct iovec;
 long lx_tty_readv(int id, int fd, const struct iovec *iov, int cnt);
+long lx_tty_master_read(int id, int fd, void *buf, size_t n);
+void lx_tty_master_new(int id);
 long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg);
 long lx_tty_ioctl_local(int id, unsigned long req, void *arg, int caller);
 long lx_pty_local(int op, int id, int *fd_out);
@@ -356,7 +364,9 @@ long lx_uts_write(int which, int host, const void *buf, size_t n);  // proc.c: /
 long lk_stopped(int sig, uint32_t cont_gen);  // this process is about to stop; nonzero: it must not
 // Job control on tty id: may the caller read (op 0), write (1) or change it (2)? 0, -EIO, or -EINTR after its
 // group got SIGTTIN / SIGTTOU (the call restarts). shielded: it blocks or ignores that signal.
-long lk_ttycheck(int id, int op, int shielded);
+long lk_ttycheck(int id, int op, int shielded, uint8_t mode[3]);  // mode: canonical, VMIN, VTIME (NULL: not wanted)
+void lx_tty_mode(int id, uint8_t mode[3]);
+//
 long lx_tty_check_local(int id, int caller, int op, int shielded);  // server
 long lx_kproc_tty_check(int caller, int sid, int fg, int sig, int shielded);
 long lx_kproc_tty_setpgrp(int caller, int sid, int pgrp);  // TIOCSPGRP's rules
@@ -440,6 +450,8 @@ long lx_snd_ioctl(int host, int tty, unsigned long req, void *arg);
 long lx_snd_rw(int host, int tty, void *buf, size_t n, int write);
 long lx_snd_mmap(int host, uint64_t addr, uint64_t len, int prot, uint64_t off, int fixed);
 int lx_snd_kind(int host);  // lx_file.tty of a sound fd received over a socket, 0: not one
+int lx_snd_closing(int host);  // the server's file it names
+void lx_snd_closed(int id);
 long lx_snd_server(struct lx_ipc *q, int fd_in, int *fd_out);
 long lk_snd(struct lx_ipc *q, int fd_in, int *fd_out);
 const char *lx_snd_proc_dir(const char *p);  // names in /proc/<p> ("name/": a directory), NULL: not one of ours
@@ -522,10 +534,10 @@ void lx_signal_traced_stop(struct lx_thread *t, int on);  // signal.c
 
 // fd.c: guest fd table
 #define LX_MAXFD 1024
-struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ int aio;  // events.c, 0 = never asked for
-                 int anon, pipesz, wrote; uint32_t ofd; int reg; };  // ofd: the same for dups (close reports, epoll)
+struct lx_file { int host, cloexec, tty; void *dir; /* DIR* */ void *held; /* its entry read but not returned */ int aio;  // events.c, 0 = never asked for
+                 int anon, pipesz, wrote, onroot; uint32_t ofd; int reg; };  // ofd: the same for dups (close reports, epoll)
   // reg: a regular file with a name, not opened read-only: inotify hears of its last close
-  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ
+  // wrote: perm.c, set-id bits dealt with; anon: a regular file without a name (memfd; [VERIFY] APFS: st_nlink 0); pipesz: F_SETPIPE_SZ; onroot: fs.c fd_mnt_stat
 #define LX_NAIOSAVE 16
 struct lx_aiosave { int32_t fd, id, type, pid, sig, on; };  // O_ASYNC state, for fork and exec images
 // events.c: O_ASYNC, F_SETOWN, F_SETSIG (SIGIO)
@@ -641,7 +653,8 @@ long lk_umount(const char *target, int flags);
 long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
-int lx_mnt_stat(const char *guest_path, struct stat *st);
+void lx_mnt_forget(void);
+int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 int lx_mnt_statfs(const char *guest_path, uint64_t *o);
 int lx_cg_is_ctl(const char *guest_path);
 long lx_cg_open(const char *hp, const char *g, long fl, int *is_cg);

@@ -2,7 +2,7 @@
 # Phosh (phoc compositor + phosh shell + squeekboard OSK) on lxk's DRM, like startdesktop does for labwc. docs/PHOSH.md
 # Log: /tmp/phosh.log. Renderer: gles2 (ANGLE/Metal) by default: GTK4 apps draw with GL and need its linux-dmabuf
 # (pixman offers none, so their windows never showed); WLR_RENDERER=pixman startphosh composites on the CPU.
-# Packages: apk add phosh squeekboard libudev-zero font-dejavu gnome-console
+# Packages: apk add phosh squeekboard libudev-zero font-dejavu gnome-console elogind
 # No gnome-session, no logind: phoc runs this script again (--session) as its startup command, which starts the
 # OSK and execs phosh. Phosh logs warnings for the missing login1 / SessionManager / system services [VERIFY].
 if [ "$1" = --session ]; then
@@ -10,6 +10,7 @@ if [ "$1" = --session ]; then
   gsettings set org.gnome.desktop.screensaver lock-enabled false
   gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
   command -v squeekboard >/dev/null && { sleep 2; exec squeekboard; } &
+  [ -n "$PHOSH_AUTOSTART" ] && sh "$PHOSH_AUTOSTART" &  # the user's (and the CI suite's) own session program
   exec /usr/libexec/phosh
 fi
 mkdir -p /tmp/xdg && chmod 700 /tmp/xdg
@@ -17,7 +18,7 @@ export GLYCIN_DISABLE_SANDBOX=1 MOZ_FAKE_NO_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg L
   WLR_RENDERER=${WLR_RENDERER:-gles2} WLR_NO_HARDWARE_CURSORS=1 HOME=/root GDK_BACKEND=wayland \
   XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh NO_AT_BRIDGE=1 GTK_A11Y=none
 dbus-uuidgen --ensure=/etc/machine-id
-# system bus: optional (upower, NetworkManager, logind would live there); phosh copes without it [VERIFY]
+# system bus: optional (upower, NetworkManager; login1: elogind, activated on demand); phosh copes without it [VERIFY]
 # /run outlives the app: a socket left by an earlier run's daemon answers nothing (Settings then aborts on its
 # NULL proxies), so ask the bus itself
 if [ -z "$NO_SYSTEM_BUS" ] && ! dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; then

@@ -48,6 +48,7 @@ t '^backlog ok$'           /opt/lxtest/backlog
 t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^ptyhup ok$'            /opt/lxtest/ptyhup
+t '^ttymodes ok$'          /opt/lxtest/ttymodes
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
 t '^snd ok$'               /opt/lxtest/snd
@@ -132,6 +133,7 @@ t '^vforkmt ok$'     /opt/lxtest/vforkmt
 t '^shmsem ok$'      /opt/lxtest/shmsem
 t '^shmfork ok$'     /opt/lxtest/shmfork
 t '^locks ok$'       /opt/lxtest/locks
+t '^pathcache ok$'   /opt/lxtest/pathcache
 t '^sysvipc ok$'     /opt/lxtest/sysvipc
 t '^eventfork ok$'   /opt/lxtest/eventfork
 t '^mmsg ok$'        /opt/lxtest/mmsg
