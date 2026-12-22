@@ -88,6 +88,9 @@ t redis    120 redis.sh
 t dbus     120 dbus.sh
 t svc      90 svc.sh
 t users    180 users.sh
+# sound.sh checks what lxkrun was given to play (LXK_WAV), from inside the guest
+[ "$arg" = --native ] || { mkdir -p "$root/tmp/lxwav"; export LXK_WAV="$root/tmp/lxwav"; }
+t sound    240 sound.sh
 t apk      240 apk.sh  # last: upgrades busybox in the shared rootfs
 echo "apps: $npass passed, $nfail failed in $(($(date +%s) - start))s${failed:+:$failed}"
 [ "$arg" = --native ] || { hdiutil detach -quiet -force "$w/mnt" 2>/dev/null; }

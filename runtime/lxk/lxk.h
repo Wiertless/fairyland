@@ -94,7 +94,18 @@ struct lxk_config {
 	// 0 = off: anonymous PROT_EXEC gets EACCES. iOS: lxk_run waits up to 60 s for the brk #0xf00d broker
 	// (spikes/jit/jitbroker.py) to attach. Applies to the lxk_run process only, not to its fork children.
 	int jit_mib;
+	// Sound (kernel server only; snd.c). start: open the host's stream (token & 1: 0 playback, 1 capture) with this
+	// format, then call lxk_audio_io(token, ...) from the host's own thread as it takes or gives frames. stop: no
+	// call with that token may come after it returns. Both are called from one thread, never during the other; cfg is
+	// a copy made when a guest opened the device. No
+	// hook, a start that fails (nonzero) or a host that stops calling: the stream runs on the clock instead.
+	int (*audio_start)(const struct lxk_config *cfg, int token, uint32_t rate, uint32_t channels, int format);
+	void (*audio_stop)(const struct lxk_config *cfg, int token);
 };
+enum { LXK_AUDIO_S16, LXK_AUDIO_S32, LXK_AUDIO_FLOAT };  // interleaved, native endian
+// Playback: fills buf (the host passes it zeroed) with `frames`; capture: takes them from buf. latency: frames the
+// host still holds behind these (up to the speaker, or since the microphone). Any thread; takes a short lock.
+void lxk_audio_io(int token, void *buf, uint32_t frames, uint32_t latency);
 
 // Claims the fixed TSD slot (LX_IOS_TSD_SLOT); call from a constructor before other keys exist. 0 = ok.
 int lxk_claim_slot(void);
@@ -403,6 +414,24 @@ void lxk_brightness_update(int level);  // the host's brightness changed
 long lx_input_local(int n, int *fd_out);  // K_INPUT, server side
 long lk_input(int n, int *fd_out);
 long lx_input_ioctl(int n, unsigned long req, void *arg);
+// snd.c: the ALSA sound card
+#define LX_DEV_SND 115  // .. 118: lx_file.tty of /dev/snd nodes: LX_DEV_SND + LX_SND_*
+enum { LX_SND_PLAYBACK, LX_SND_CAPTURE, LX_SND_CONTROL, LX_SND_TIMER };
+#define LX_IS_SND(ty) ((ty) >= LX_DEV_SND && (ty) < LX_DEV_SND + 4)
+#define LX_SND_MAGIC 440  // tv_usec of SO_SNDTIMEO naming a server file (events.c: 435..439, pidfd 434), + LX_SND_*
+int lx_snd_path(const char *g);
+const char *lx_snd_name(int which);
+void lx_snd_stat(struct stat *st, int which);
+long lx_snd_open(int which, long flags);  // -> guest fd / -errno
+long lx_snd_ioctl(int host, int tty, unsigned long req, void *arg);
+long lx_snd_rw(int host, int tty, void *buf, size_t n, int write);
+long lx_snd_mmap(int host, uint64_t addr, uint64_t len, int prot, uint64_t off, int fixed);
+int lx_snd_kind(int host);  // lx_file.tty of a sound fd received over a socket, 0: not one
+long lx_snd_server(struct lx_ipc *q, int fd_in, int *fd_out);
+long lk_snd(struct lx_ipc *q, int fd_in, int *fd_out);
+const char *lx_snd_proc_dir(const char *p);  // names in /proc/<p> ("name/": a directory), NULL: not one of ours
+int lx_snd_proc(const char *p, FILE *f);     // /proc/<p>: 0 if there is none
+void lx_snd_sysfs(void);
 // events.c: epoll (kqueue), timerfd, signalfd, inotify, memfd
 #define LX_DEV_TIMERFD 100  // lx_file.tty of a timerfd (reads sum expirations)
 #define LX_DEV_SIGNALFD 101
@@ -647,6 +676,8 @@ long sys_extra(long nr, struct lx_regs *r, int *handled);  // extra.c
 long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 #define LX_DEV_PIDFD 107     // lx_file.tty of a pidfd; a pidfd received over a socket is a plain fd (see lx_pidfd_pid)
 #define LX_DEV_PIDFD_NB 108  // opened with PIDFD_NONBLOCK
+_Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_SEQPACKET && LX_DEV_SEQPACKET < LX_DEV_MQ,
+               "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0

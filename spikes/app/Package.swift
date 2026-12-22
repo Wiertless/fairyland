@@ -26,7 +26,8 @@ let package = Package(
                 cSettings: [.unsafeFlags(["-std=c17", "-fobjc-arc", "-I\(here)/Vendor/angle-include",
                                             "-I\(here)/../../tools/lxconv", "-I\(here)/../../tools/lxconv/darwin", "-I\(here)/../../runtime/include", "-I\(here)/../../runtime/lxk", "-O2"])],
                 linkerSettings: [.linkedFramework("Metal"), .linkedFramework("QuartzCore"),
-                                 .linkedFramework("IOSurface"), .linkedFramework("UIKit"), .linkedLibrary("resolv")]),
+                                 .linkedFramework("IOSurface"), .linkedFramework("UIKit"), .linkedFramework("AVFAudio"),
+                                 .linkedFramework("AudioToolbox"), .linkedLibrary("resolv")]),
         // Resources/dev.p12 comes from make_p12.sh (gitignored).
         .target(name: "SpikeKit", dependencies: ["Spikes"], resources: [.copy("Resources")]),
         .target(name: "FairySpikes", dependencies: ["Spikes", "SpikeKit", "SwiftTerm"],

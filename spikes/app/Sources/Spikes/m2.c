@@ -161,7 +161,8 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	memcpy(&s, ss, sizeof s);
 	lxproc_host_init(lib, docs);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn,
-	                         .present = spike_display_present, .gl_proc = gl_proc};
+	                         .present = spike_display_present, .gl_proc = gl_proc,
+	                         .audio_start = spike_audio_start, .audio_stop = spike_audio_stop};
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	static const struct { const char *want, *argv[8]; } T[] = {
 		{"^hello lxk$", {"/bin/busybox", "echo", "hello", "lxk"}},
@@ -337,7 +338,8 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 	} else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
 	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
-	                         .present = spike_display_present, .gl_proc = gl_proc};
+	                         .present = spike_display_present, .gl_proc = gl_proc,
+	                         .audio_start = spike_audio_start, .audio_stop = spike_audio_stop};
 	spike_display_init();  // the guest's DRM mode = this window's size in pixels
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8",
 	                "USER=root", "LOGNAME=root", "SHELL=/bin/sh", NULL};

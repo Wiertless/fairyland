@@ -168,6 +168,7 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty < 0) snprintf(g, cap, "/dev/ptmx");
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
+	else if (LX_IS_SND(ty)) snprintf(g, cap, "/dev/snd/%s", lx_snd_name(ty - LX_DEV_SND));
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
 	else if (ty && ty != LX_DEV_CGROUP && ty != LX_DEV_COMM && ty != LX_DEV_HOSTNAME && ty != LX_DEV_DOMAINNAME) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && host_dev(hp)) snprintf(g, cap, "%s", hp);
@@ -181,6 +182,15 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 		snprintf(g, cap, "%s:[%llu]", ok && S_ISFIFO(st.st_mode) ? "pipe" : "socket", ino);
 	}
 	return 0;
+}
+
+// The sound nodes are placeholder files: a listing must call them character devices (PipeWire counts a card's
+// PCMs by d_type)
+static int snd_node(int dir, const char *name) {
+	char hp[1024], p[280];
+	const char *g;
+	snprintf(p, sizeof p, "/dev/snd/%s", name);
+	return lx_snd_path(p) >= 0 && !fcntl(dir, F_GETPATH, hp) && (g = lx_guest_of_host(hp)) && !strcmp(g, "/dev/snd");
 }
 
 // ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
@@ -204,7 +214,7 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 		uint8_t *d = buf + used;
 		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
-		d[18] = e->d_type;  // DT_* values match
+		d[18] = e->d_type == DT_REG && snd_node(h, e->d_name) ? DT_CHR : e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
 		memset(d + 19 + nl + 1, 0, rl - 19 - nl - 1);
 		used += rl;
@@ -272,7 +282,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	if (nr >= 63 && nr <= 66 && lx_fd_tty((int)A(0)) == LX_DEV_SEQPACKET) return lx_sock_rw(nr, r, H(0), LX_DEV_SEQPACKET);
 	switch (nr) {
-	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
+	case 63: if (LX_IS_SND(lx_fd_tty((int)A(0)))) return lx_snd_rw(H(0), lx_fd_tty((int)A(0)), (void *)A(1), A(2), 0);
+		if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
 			return lx_counter_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
@@ -283,7 +294,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (k >= 0) return k;
 			if (errno != ECONNRESET || !lx_dgram_reset(H(0))) return lx_err(errno);
 		}
-	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+	case 64: if (LX_IS_SND(lx_fd_tty((int)A(0)))) return lx_snd_rw(H(0), lx_fd_tty((int)A(0)), (void *)A(1), A(2), 1);
+		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) return lx_comm_write(H(0), (const void *)A(1), A(2));
 		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME)
@@ -462,6 +474,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_fd_room(1)) return -24;  // before anything is created
 		// emulated devices (shortcut: absolute paths only)
 		int dk = 0, dh = -1;
+		if (lx_snd_path(S(1)) >= 0) return lx_snd_open(lx_snd_path(S(1)), fl);
 		if (!strcmp(S(1), "/dev/dri/card0")) {
 			long h = lx_drm_open();
 			if (h < 0) return h;
@@ -524,6 +537,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
 		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
+		if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 		else if (!ty || ty == LX_DEV_CGROUP) {
 			char gbuf[1200];
@@ -542,6 +556,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
 			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
+			if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
 			else if (!ty || ty == LX_DEV_CGROUP) {
 				char gbuf[1200];
@@ -559,6 +574,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 				lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);
 				if (g) lx_mnt_stat(g, &st);
+				if (g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));  // a placeholder file underneath
 			}
 		}
 		lx_stat_out(&st, (void *)A(2));
@@ -591,6 +607,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (pv < 0) e = pv;
 			else if (pv == 1 && ((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) e = lx_err(errno);
 			else if (pv == 1 && !lx_privileged()) lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);  // root: the x bits are the host's
+			if (!e && g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));
 		}
 		if (!e && want) e = lx_may(&st, want);
 		lx_perm_real_ids(0);
@@ -831,6 +848,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_SEQPACKET || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON))
 			return lx_if_ioctl(fd, req, (void *)A(2));  // SIOC*IF*: any socket
 		if (ty == LX_DEV_SEQPACKET && req == 0x541b) { *(int *)A(2) = lx_seq_next(fd); return 0; }
+		if (LX_IS_SND(ty) && req != 0x5421) return lx_snd_ioctl(fd, ty, req, (void *)A(2));
 		if (ty >= LX_DEV_INPUT) {
 			if (req == 0x5421) {  // FIONBIO
 				int fl = fcntl(fd, F_GETFL);

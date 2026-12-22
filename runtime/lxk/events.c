@@ -324,7 +324,7 @@ static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magi
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
-	return m ? ty[m - TAG_EVENT] : 0;
+	return m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
 }
 
 // ---- eventfd and timerfd: the server side ----

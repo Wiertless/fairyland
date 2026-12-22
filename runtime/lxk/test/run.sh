@@ -46,6 +46,7 @@ t '^netopts ok$'           /opt/lxtest/netopts
 t '^pty ok$'               /opt/lxtest/pty
 t '^drm ok '               /opt/lxtest/drm
 t '^input ok$'             /opt/lxtest/input
+t '^snd ok$'               /opt/lxtest/snd
 t '^events ok$'            /opt/lxtest/events
 t '^epoll2 ok$'            /opt/lxtest/epoll2
 t '^inotify ok$'           /opt/lxtest/inotify

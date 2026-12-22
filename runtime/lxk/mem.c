@@ -48,6 +48,8 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			close((int)b);
 			return a;
 		}
+		if (!(fl & L_MAP_ANON) && (lx_fd_tty(fd) == LX_DEV_SND + LX_SND_PLAYBACK || lx_fd_tty(fd) == LX_DEV_SND + LX_SND_CAPTURE))
+			return lx_snd_mmap(lx_fd_host(fd), addr, len, prot, off, fixed);
 		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
 		// JIT mode: anonymous PROT_EXEC, and anything MAP_FIXED into the window, comes from the window
 		if (lx_jit_on && (fl & L_MAP_ANON) && ((prot & PROT_EXEC) || (fixed && lx_jit_owns(addr, len))))

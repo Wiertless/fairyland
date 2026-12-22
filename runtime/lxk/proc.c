@@ -438,7 +438,7 @@ static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "st
                                          "cgroup", "auxv", "syscall", "wchan", "maps", "smaps", "limits"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
                                          "cgroups", "filesystems", "stat", "partitions", "diskstats", "cmdline",
-                                         "swaps", "devices", "net", "sysvipc"};
+                                         "swaps", "devices", "net", "sysvipc", "asound"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -463,7 +463,7 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 		if (*end && *end != '/') return P_NONE;
 		*pid = (int)v;
 		p = end + (*end == '/');
-	} else return strcmp(p, "net") && strcmp(p, "sysvipc") ? P_FILE : P_DIR;  // top level: lx_proc_open knows which names exist
+	} else return strcmp(p, "net") && strcmp(p, "sysvipc") && !lx_snd_proc_dir(p) ? P_FILE : P_DIR;  // top level: lx_proc_open knows which names exist
 	if (!strncmp(p, "task/", 5) && p[5] >= '0' && p[5] <= '9') {
 		*tid = (int)strtol(p + 5, &end, 10);
 		if (*end && *end != '/') return P_NONE;
@@ -564,10 +564,17 @@ static void gen_dir(FILE *f, int pid, int tid, const char *rest) {
 		dent(f, "dev", 8); dent(f, "route", 8); dent(f, "if_inet6", 8);
 	} else if (!pid && !strcmp(rest, "sysvipc")) {
 		dent(f, "msg", 8); dent(f, "sem", 8); dent(f, "shm", 8);
+	} else if (!pid && lx_snd_proc_dir(rest)) {
+		for (const char *c = lx_snd_proc_dir(rest); *c; c += strspn(c, " ")) {
+			int l = (int)strcspn(c, " "), isdir = c[l - 1] == '/';
+			snprintf(nm, sizeof nm, "%.*s", l - isdir, c);
+			dent(f, nm, isdir ? 4 : 8);
+			c += l;
+		}
 	} else if (!pid) {
 		dent(f, "self", 10);
 		dent(f, "thread-self", 10);
-		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], strcmp(TOP_FILES[i], "net") && strcmp(TOP_FILES[i], "sysvipc") ? 8 : 4);
+		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], strcmp(TOP_FILES[i], "net") && strcmp(TOP_FILES[i], "sysvipc") && !lx_snd_proc_dir(TOP_FILES[i]) ? 8 : 4);
 		char *b;
 		size_t n;
 		long c = precs(0, 0, &b, &n);
@@ -886,7 +893,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 	else if (!strcmp(p, "filesystems"))
 		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
 	else if (!(!strncmp(p, "net/", 4) && lx_proc_net(p + 4, f)) && !(!strncmp(p, "sysvipc/", 8) && lx_sysv_proc(p + 8, f)) &&
-	         !lx_procsys_top(p, f)) {
+	         !(!strncmp(p, "asound/", 7) && lx_snd_proc(p, f)) && !lx_procsys_top(p, f)) {
 		fclose(f);
 		close(fd);
 		return -2;
