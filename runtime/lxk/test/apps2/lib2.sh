@@ -6,9 +6,9 @@ chk() {
   n=$1; shift; echo "RUN  $n"
   if got=$("$@" 2>&1); then ok "$n"; else bad "$n (rc $?)"; printf '%s\n' "$got" | tail -25 | sed 's/^/  got:  /'; fi
 }
-# bg NAME CMD...: a server, its output in $D/NAME.log, killed at the end
-pids=
-bg() { n=$1; shift; "$@" >"$D/$n.log" 2>&1 </dev/null & pids="$pids $!"; }
+# bg NAME CMD...: a server, its output in $D/NAME.log, killed at the end (a file: checks run in subshells)
+bg() { n=$1; shift; "$@" >"$D/$n.log" 2>&1 </dev/null & echo $! >> "$D/pids"; }
+stop_bg() { [ ! -s "$D/pids" ] || kill $(cat "$D/pids") 2>/dev/null; rm -f "$D/pids"; }
 # up PORT [SECONDS]: until something accepts connections on localhost
 up() { wait_for ${2:-30} python3 -c "import socket; socket.create_connection(('127.0.0.1', $1), 2)"; }
 tm() { tmux -S "$D/tm" -f /dev/null "$@"; }
@@ -34,7 +34,7 @@ ended() {
   done
 }
 cleanups=
-cleanup_all() { eval "$cleanups"; [ -z "$pids" ] || kill $pids 2>/dev/null; [ ! -S "$D/tm" ] || tm kill-server 2>/dev/null; }
+cleanup_all() { eval "$cleanups"; stop_bg; [ ! -S "$D/tm" ] || tm kill-server 2>/dev/null; }
 trap cleanup_all EXIT
 finish() {
   [ $fails = 0 ] || for f in "$D"/*.log; do [ -s "$f" ] && { echo "-- ${f#$D/}"; tail -20 "$f"; }; done

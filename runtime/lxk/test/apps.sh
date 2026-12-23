@@ -6,8 +6,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
 arg=${1:?usage: apps.sh ROOT.tar|--native [--set 2] [NAME...]}; shift
-set=; budget=1140  # seconds: 19 minutes
-if [ "${1:-}" = --set ]; then [ "$2" = 1 ] || { set=$2; budget=1500; }; shift 2; fi
+set=; budget=1140 tlim=40  # seconds: 19 minutes for all, a traced run after a failure
+if [ "${1:-}" = --set ]; then [ "$2" = 1 ] || { set=$2; budget=1500 tlim=90; }; shift 2; fi
 src=$here/apps$set
 only=$*
 if [ "$arg" = --native ]; then
@@ -26,12 +26,21 @@ else
 fi
 mkdir -p "$apps" && cp "$here/apps/lib.sh" "$apps/" && cp -R "$src/." "$apps/"
 fail=0; npass=0; nfail=0; failed=; start=$(date +%s)
-# limited SECONDS CMD...: as in run.sh: output to $w/out, stderr to $w/err, the process group killed after SECONDS
+# limited SECONDS CMD...: as in run.sh: output to $w/out, stderr to $w/err, the process group killed after SECONDS.
+# $SAMPLE (CI): when nothing was printed for half a minute, the host stacks of the guest's processes, once per silence
 limited() {
   lim=$1; shift
-  perl -e '$s = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
-    $SIG{ALRM} = sub { kill "KILL", -$p; waitpid($p, 0); exit 124 };
-    alarm $s; waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$lim" "$@" >"$w/out" 2>"$w/err"; rc=$?
+  perl -e '$s = shift; $o = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    $end = time + $s; $quiet = time; $size = -1; $n = 0;
+    while (!waitpid($p, 1)) {
+      if (time >= $end) { kill "KILL", -$p; waitpid($p, 0); exit 124 }
+      select undef, undef, undef, 0.05;
+      if (-s $o != $size) { $size = -s $o; $quiet = time; $done = 0 }
+      elsif ($ENV{SAMPLE} && !$done && $n < 3 && time - $quiet > 30) {
+        $done = 1; $n++; $last = `tail -n 1 $o`;
+        open F, ">>$ENV{SAMPLE}"; print F "#### nothing new for 30 s after: $last"; close F;
+        system("for i in \$(pgrep -x lxkrun | tail -14); do sample \$i 1 -mayDie 2>&1; done >> \"$ENV{SAMPLE}\"") }
+    } exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$lim" "$w/out" "$@" >"$w/out" 2>"$w/err"; rc=$?
 }
 # t NAME SECONDS SCRIPT [ARGS...]: one guest script; passes if it exits 0 and no check printed FAIL
 t() {
@@ -45,7 +54,8 @@ t() {
   if [ "$arg" = --native ]; then
     limited $lim env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm-256color LANG=C.UTF-8 /bin/sh "$apps/$script" "$@"
   else
-    limited $lim "$run" "$root" "$cache" /bin/sh "/opt/apps/$script" "$@"
+    [ -z "${GITHUB_WORKSPACE:-}" ] || { l=$GITHUB_WORKSPACE/apps$set-logs; mkdir -p "$l"; export SAMPLE="$l/$name.sample"; }
+    limited $lim "$run" "$root" "$cache" /bin/sh "/opt/apps/$script" "$@"; unset SAMPLE
     pkill -9 -f lxkrun 2>/dev/null  # servers and daemons that outlived the script
   fi
   dt=$(($(date +%s) - t0))
@@ -59,10 +69,10 @@ t() {
     echo "FAIL $name (rc $rc)"; nfail=$((nfail+1)); failed="$failed $name"; fail=1
     # CI keeps these: everything the test wrote, then what it asks lxk for (trace.sh)
     if [ -n "${GITHUB_WORKSPACE:-}" ] && [ "$arg" != --native ]; then
-      l=$GITHUB_WORKSPACE/apps$set-logs; mkdir -p "$l"; cp "$w/out" "$l/$name.out"; cp "$w/err" "$l/$name.err"
+      cp "$w/out" "$l/$name.out"; cp "$w/err" "$l/$name.err"
       if grep -qsE "^($name|\*)\)" "$src/trace.sh"; then
-        cp "$w/err" "$w/err1"; limited 40 "$run" "$root" "$cache" /bin/sh /opt/apps/trace.sh $name; pkill -9 -f lxkrun 2>/dev/null
-        cp "$w/out" "$l/$name.trace.out"; head -c 30000000 "$w/err" > "$l/$name.trace.err"; mv "$w/err1" "$w/err"
+        cp "$w/err" "$w/err1"; limited $tlim "$run" "$root" "$cache" /bin/sh /opt/apps/trace.sh $name; pkill -9 -f lxkrun 2>/dev/null
+        cp "$w/out" "$l/$name.trace.out"; head -c 400000000 "$w/err" | gzip > "$l/$name.trace.gz"; mv "$w/err1" "$w/err"
       fi
     fi
   fi

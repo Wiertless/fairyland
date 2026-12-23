@@ -3,7 +3,8 @@
 name: apps2
 on:
   push:
-    paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml, .github/workflows/apps2.yml]
+    branches: [apps2, full/apps2]
+    paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/apps2.yml]
   workflow_dispatch:
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,7 +29,7 @@ jobs:
 
   macos:
     needs: rootfs
-    runs-on: macos-15
+    runs-on: macos-26  # closest to the iPad's system; macos-15 had no free machines for hours
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

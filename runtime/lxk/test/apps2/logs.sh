@@ -3,7 +3,7 @@
 bg syslogd syslogd -n -O "$D/messages"
 wait_for 10 test -S /dev/log
 is busybox-syslog 'ok' sh -c 'logger -t lxtag hello-syslog; i=0; until grep -q "lxtag: hello-syslog" messages; do i=$((i+1)); [ $i -lt 100 ] || { cat messages; exit 1; }; sleep 0.1; done; echo ok'
-kill $pids; pids=; rm -f /dev/log
+stop_bg; rm -f /dev/log
 cat > r.conf <<M
 module(load="imuxsock" SysSock.Use="off")
 input(type="imuxsock" Socket="$D/rsock")

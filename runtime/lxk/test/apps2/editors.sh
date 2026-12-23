@@ -29,9 +29,9 @@ emacs_tty() {
   key e C-x C-c && ended e && cat e.txt
 }
 is emacs-tty 'typed in emacs' emacs_tty
+mkdir -m 700 srvd
+cleanups="timeout 10 emacsclient -s $D/srvd/s -e '(kill-emacs)' >/dev/null 2>&1"
 emacs_daemon() {
-  mkdir -m 700 srvd
-  cleanups="emacsclient -s $D/srvd/s -e '(kill-emacs)' >/dev/null 2>&1"
   timeout 90 emacs -Q --daemon="$D/srvd/s" >daemon.log 2>&1 </dev/null || { cat daemon.log; return 1; }
   timeout 20 emacsclient -s "$D/srvd/s" -e '(+ 40 2)' && timeout 20 emacsclient -s "$D/srvd/s" -e '(kill-emacs)' >/dev/null
 }
