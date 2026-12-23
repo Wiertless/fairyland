@@ -29,10 +29,21 @@ if [ -n "${FAIRY_PKGS:-}" ]; then
   [ "${FAIRY_SCRIPTS:-}" = 1 ] && { apk_opts=; platform="--platform linux/arm64 --privileged"; }
   engine=${FAIRY_ENGINE:-$(command -v docker || command -v podman)} || { echo "FAIRY_PKGS needs docker or podman" >&2; exit 1; }
   manifest=$work/manifest
+  # registries limit how much one address may pull, and CI's addresses are shared: ask several, more than once
+  img=
+  for try in 1 2 3 4; do
+    for r in ${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine mirror.gcr.io/library/alpine docker.io/library/alpine}; do
+      if $engine image inspect "$r:${VER%.*}" >/dev/null 2>&1 || $engine pull -q ${platform%--privileged} "$r:${VER%.*}" >/dev/null 2>&1; then
+        img=$r:${VER%.*}; break 2
+      fi
+    done
+    echo "no registry gave the image, attempt $try" >&2; sleep $((try * 20))
+  done
+  [ -n "$img" ] || exit 1
   # The container's root extracts the minirootfs again (owners as packaged) and installs; the owners and modes are
   # listed, then the tree goes back to whoever it was here (a rootless engine shows that user as 0), readable.
   $engine run --rm $platform --security-opt label=disable -v "$work/root:/mnt" -v "$tgz:/base.tar.gz:ro" -v "$work:/out" \
-    "${ALPINE_IMAGE:-public.ecr.aws/docker/library/alpine}:${VER%.*}" sh -c "set -e
+    "$img" sh -c "set -e
       owner=\$(stat -c %u:%g /mnt)
       trap 'chown -R '\$owner' /mnt' EXIT
       chown -R 0:0 /mnt
