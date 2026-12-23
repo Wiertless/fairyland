@@ -1588,6 +1588,28 @@ static void rb_apply(const struct rb *r, uint8_t *o, Elf64_Phdr *np, int nph) {
 	}
 }
 
+// Stripped binaries have no $d symbols, and hand-written assembly keeps constant tables in .text (GnuTLS's SHA
+// round constants): a word there that looks like a site must stay as it is. A table is outside every known function
+// and random words often do not decode, which neighbouring instructions always do (0 is padding).
+// shortcut: a table of words that all decode is still patched; a real site in assembly without unwind information
+// is left alone only if undecodable words are on both sides of it, or four on one (16 words each way).
+static int in_table(struct ctx *c, uint64_t va) {
+	if (find_rgn(c, va)) return 0;
+	int bad[2] = {0, 0};
+	for (int side = 0; side < 2; side++)
+		for (uint64_t k = 1; k <= 16; k++) {
+			uint64_t a = side ? va + 4 * k : va - 4 * k;
+			if (!code_at(c, a, 4)) break;
+			uint32_t w = word_at(c, a);
+			cs_insn *in;
+			if (!w) continue;
+			size_t got = cs_disasm(c->csn, (const uint8_t *)&w, 4, a, 1, &in);
+			if (got) cs_free(in, got);
+			else bad[side]++;
+		}
+	return (bad[0] && bad[1]) || bad[0] >= 4 || bad[1] >= 4;
+}
+
 // hole: place the new segment in the vaddr gap after the last executable PT_LOAD instead of after vend.
 static int convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, uint8_t **out, size_t *outn,
                    struct lxconv_stats *stats, int hole) {
@@ -1689,6 +1711,8 @@ static int convert(const uint8_t *in, size_t n, const struct lxconv_opts *opts, 
 			if (isdata) continue;
 			uint32_t w; memcpy(&w, in + off, 4);
 			c.st->scanned_insns++;
+			if (!ndr && (w == 0xD4000001u || (w & 0xFFDFFFE0u) == 0xD51BD040u || (w & 31) == 18 || ((w >> 5) & 31) == 18 ||
+			             ((w >> 10) & 31) == 18 || ((w >> 16) & 31) == 18) && in_table(&c, va)) continue;
 			// Island slots: nop padding after an unconditional branch/return, up to an 8-byte boundary
 			// (function/loop alignment). Never executed, never a branch target. [VERIFY: breaks with
 			// -fpatchable-function-entry, whose entry nops follow the previous function's ret]
