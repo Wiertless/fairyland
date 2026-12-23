@@ -99,7 +99,7 @@ static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms,
 // ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
 // reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
 // In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
-static uint64_t cpu_base[2], cpu_kids[2];  // ns: user, system
+static uint64_t cpu_base[2], cpu_kids[3];  // ns: user, system; KiB: the largest child
 static uint64_t tv_ns(struct timeval t) { return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_usec * 1000u; }
 static void cpu_host(uint64_t *us, struct rusage *ru) {
 	getrusage(RUSAGE_SELF, ru);
@@ -109,7 +109,7 @@ static void cpu_host(uint64_t *us, struct rusage *ru) {
 void lx_cpu_start(void) {
 	struct rusage ru;
 	cpu_host(cpu_base, &ru);
-	cpu_kids[0] = cpu_kids[1] = 0;
+	cpu_kids[0] = cpu_kids[1] = cpu_kids[2] = 0;
 }
 void lx_cpu_self(uint64_t *us) {
 	struct rusage ru;
@@ -121,10 +121,15 @@ void lx_cpu_total(uint64_t *us) {  // self + reaped children: what this process 
 	lx_cpu_self(us);
 	us[0] += __atomic_load_n(&cpu_kids[0], __ATOMIC_RELAXED);
 	us[1] += __atomic_load_n(&cpu_kids[1], __ATOMIC_RELAXED);
+	struct rusage ru;
+	getrusage(RUSAGE_SELF, &ru);  // shortcut: of the host process, which an earlier guest may have made large
+	uint64_t kid = __atomic_load_n(&cpu_kids[2], __ATOMIC_RELAXED), own = (uint64_t)ru.ru_maxrss / 1024;  // Darwin: bytes
+	us[2] = own > kid ? own : kid;
 }
 void lx_cpu_reaped(const uint64_t *us) {
 	__atomic_add_fetch(&cpu_kids[0], us[0], __ATOMIC_RELAXED);
 	__atomic_add_fetch(&cpu_kids[1], us[1], __ATOMIC_RELAXED);
+	if (us[2] > __atomic_load_n(&cpu_kids[2], __ATOMIC_RELAXED)) __atomic_store_n(&cpu_kids[2], us[2], __ATOMIC_RELAXED);
 }
 // Linux struct rusage: two timevals of 8-byte fields, then 14 longs (maxrss in KiB)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
@@ -320,13 +325,16 @@ static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer(int which, const uint64_t *nv, uint64_t *old) {
 	if (which < 0 || which > 2) return -22;
-	if (nv && (nv[1] >= 1000000 || nv[3] >= 1000000)) return -22;
+	uint64_t n[4] = {0}, o[4];  // the guest's memory is not touched with the lock held
+	if (nv) memcpy(n, nv, sizeof n);
+	if (n[1] >= 1000000 || n[3] >= 1000000) return -22;
 	pthread_mutex_lock(&itl);
 	// VIRT: this process's user time (the clock id of pid 0, type VIRT)
 	tm[which].clk = which == T_REAL ? CLK_MONO : which == T_VIRT ? (long)(int)((~0u << 3) | 1) : 2;
-	if (old) { tv_put(old, tm[which].every); tv_put(old + 2, left(which)); }
-	if (nv) arm(which, tv_get(nv + 2) ? timer_now(tm[which].clk) + tv_get(nv + 2) : 0, tv_get(nv));
+	tv_put(o, tm[which].every); tv_put(o + 2, left(which));
+	if (nv) arm(which, tv_get(n + 2) ? timer_now(tm[which].clk) + tv_get(n + 2) : 0, tv_get(n));
 	pthread_mutex_unlock(&itl);
+	if (old) memcpy(old, o, sizeof o);
 	return 0;
 }
 
@@ -366,17 +374,17 @@ static long posix_timer(long nr, const uint64_t *a) {
 	if (a[0] >= NTIMERS - T_POSIX) return -22;
 	int i = (int)a[0] + T_POSIX;
 	long r = 0;
+	uint64_t nv[4] = {0}, o[4] = {0}, *out = nr == 108 ? (uint64_t *)a[1] : nr == 110 ? (uint64_t *)a[3] : NULL;
+	if (nr == 110) memcpy(nv, (const uint64_t *)a[2], sizeof nv);
 	pthread_mutex_lock(&itl);
 	if (!tm[i].used) r = -22;
-	else if (nr == 108) { uint64_t *o = (uint64_t *)a[1]; ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
+	else if (nr == 108) { ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
 	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
-		const uint64_t *nv = (const uint64_t *)a[2];
-		uint64_t *o = (uint64_t *)a[3];
 		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
 		else {
-			if (o) { ts_put(o, tm[i].every); ts_put(o + 2, left(i)); }
+			ts_put(o, tm[i].every); ts_put(o + 2, left(i));
 			uint64_t v = nv[2] * 1000000000u + nv[3];
 			if (tm[i].clk == CLK_MONO || tm[i].clk == CLK_WALL) tm[i].clk = tm[i].rt && (a[1] & 1) ? CLK_WALL : CLK_MONO;
 			if (v && !(a[1] & 1)) v += timer_now(tm[i].clk);  // TIMER_ABSTIME is on the timer's own clock already
@@ -384,6 +392,7 @@ static long posix_timer(long nr, const uint64_t *a) {
 		}
 	}
 	pthread_mutex_unlock(&itl);
+	if (!r && out) memcpy(out, o, sizeof o);
 	return r;
 }
 
@@ -403,13 +412,12 @@ void lx_itimer_reset(void) {  // a reused host process: the next guest starts di
 
 // Nice value: the host takes what it can (an app may only raise it); nice_ is what the guest set. Linux keeps it
 // across fork and exec; pre-started host processes don't inherit the host value, so fork carries it (process.c).
-static int nice_, nice_set;
-int lx_nice_get(void) { return nice_set ? nice_ : getpriority(PRIO_PROCESS, 0); }
+static int nice_;
+int lx_nice_get(void) { return nice_; }
 void lx_nice_set(int v) {
 	v = v < -20 ? -20 : v > 19 ? 19 : v;
-	setpriority(PRIO_PROCESS, 0, v);
+	if (v != nice_) setpriority(PRIO_PROCESS, 0, v);
 	nice_ = v;
-	nice_set = 1;
 }
 
 
@@ -420,15 +428,60 @@ int lx_prctl_nnp(const struct lx_thread *t) { return !!(t->sched.prctl & P_NNP);
 
 // set*id (mode 0: setuid, 1: setreuid, 2: setresuid) on c = lx_cred.u or .g. -1 leaves an id as it is.
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2);
+// capabilities(7), "Effect of user ID changes on capabilities"
+enum { NOROOT = 1, NO_SETUID_FIXUP = 4, KEEP_CAPS = 0x10, NO_AMBIENT = 0x40 };  // securebits
+#define CAP_FS 0x10800021full  // what goes with the filesystem uid: CHOWN .. FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE
+static void caps_setuid(const uint32_t *o, const uint32_t *n) {  // old and new uids
+	uint64_t *cap = lx_cred.cap;
+	const struct lx_sched *s = &lx_self()->sched;
+	if (s->securebits & NO_SETUID_FIXUP) return;
+	if ((!o[0] || !o[1] || !o[2]) && n[0] && n[1] && n[2]) {
+		if (!(s->prctl & P_KEEPCAPS) && !(s->securebits & KEEP_CAPS)) cap[0] = cap[1] = 0;
+		cap[3] = 0;
+	}
+	if (!o[1] && n[1]) cap[0] = 0;
+	if (o[1] && !n[1]) cap[0] = cap[1];
+	if (!o[3] && n[3]) cap[0] &= ~CAP_FS;
+	if (o[3] && !n[3]) cap[0] |= cap[1] & CAP_FS;
+}
+
+static long capget(uint32_t *hd, uint32_t *d) {
+	int v1 = hd[0] == 0x19980330, pid = (int)hd[1];
+	uint64_t c[3] = {lx_cred.cap[0], lx_cred.cap[1], lx_cred.cap[2]};
+	if (!v1 && hd[0] != 0x20071026 && hd[0] != 0x20080522) { hd[0] = 0x20080522; return d ? -22 : 0; }
+	if (pid < 0) return -22;
+	if (pid && pid != lx_getpid() && !lx_find_thread(pid)) {
+		long id = lk_getcred(pid);  // shortcut: guessed from its user
+		if (id < 0) return -3;
+		c[0] = c[1] = id >> 32 ? 0 : LX_CAP_ALL;
+		c[2] = 0;
+	}
+	for (int k = 0; d && k < (v1 ? 1 : 2); k++) for (int i = 0; i < 3; i++) d[3 * k + i] = (uint32_t)(c[i] >> 32 * k);
+	return 0;
+}
+
+static long capset(uint32_t *hd, const uint32_t *d) {
+	int v1 = hd[0] == 0x19980330;
+	if (!v1 && hd[0] != 0x20071026 && hd[0] != 0x20080522) { hd[0] = 0x20080522; return -22; }
+	if (hd[1] && (int)hd[1] != lx_getpid() && (int)hd[1] != lx_self()->tid) return -1;
+	uint64_t n[3], *c = lx_cred.cap, bound = LX_CAP_ALL & ~lx_self()->sched.capdrop;
+	for (int i = 0; i < 3; i++) n[i] = (d[i] | (v1 ? 0 : (uint64_t)d[3 + i] << 32)) & LX_CAP_ALL;
+	if ((!lx_capable(CAP_SETPCAP) && n[2] & ~(c[2] | c[1])) || n[2] & ~(c[2] | bound) || n[1] & ~c[1] || n[0] & ~n[1]) return -1;
+	memcpy(c, n, sizeof n);
+	c[3] &= n[1] & n[2];
+	return 0;
+}
+
 static long set_id(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
 	struct lx_cred was = lx_cred;
 	long r = set_id_(c, mode, a0, a1, a2);
+	if (!r && c == lx_cred.u) caps_setuid(was.u, lx_cred.u);
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 	return r;
 }
 static long set_id_(uint32_t *c, int mode, uint64_t a0, uint64_t a1, uint64_t a2) {
 	uint32_t r = (uint32_t)a0, e = (uint32_t)a1, sv = (uint32_t)a2, none = 0xffffffffu;
-	int priv = lx_cred.u[1] == 0;
+	int priv = lx_capable(c == lx_cred.u ? CAP_SETUID : CAP_SETGID);
 #define HELD(x) ((x) == c[0] || (x) == c[1] || (x) == c[2])
 	if (mode == 0) {
 		if (priv) { c[0] = c[1] = c[2] = c[3] = r; return 0; }
@@ -463,9 +516,15 @@ void lx_cred_exec(const char *hp) {
 	if (t && lx_prctl_nnp(t)) setid = 0;
 	if (setid & 04000) lx_cred.u[1] = lx_cred.u[3] = uid;
 	if (setid & 02000) lx_cred.g[1] = lx_cred.g[3] = gid;
-	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS);  // execve resets both
+	if (t) t->sched.prctl &= ~(uint32_t)(P_NODUMP | P_KEEPCAPS), t->sched.securebits &= ~(uint32_t)KEEP_CAPS;  // execve resets them
 	lx_cred.u[2] = lx_cred.u[1];
 	lx_cred.g[2] = lx_cred.g[1];
+	// root gets everything in the bounding set, others keep the ambient ones. shortcut: no capabilities on files
+	uint64_t *cap = lx_cred.cap;
+	int root = !(t && t->sched.securebits & NOROOT) && (!lx_cred.u[0] || !lx_cred.u[1]);
+	if (setid) cap[3] = 0;
+	cap[1] = root ? (LX_CAP_ALL & ~(t ? t->sched.capdrop : 0)) | cap[2] : cap[3];
+	cap[0] = root && !lx_cred.u[1] ? cap[1] : cap[3];
 	if (memcmp(was.u, lx_cred.u, sizeof was.u) || memcmp(was.g, lx_cred.g, sizeof was.g)) lk_setcred();
 }
 
@@ -474,7 +533,7 @@ void lx_cred_exec(const char *hp) {
 #define LOG_BUF 16384
 static long syslog_(int op, char *buf, int len) {
 	static int cleared, read_done;
-	if (lx_cred.u[1] && op != 3 && op != 10) return -1;
+	if (!lx_capable(CAP_SYSLOG) && op != 3 && op != 10) return -1;
 	char log[1024];
 	uint64_t total = 0, avail = 0;
 	lx_meminfo(&total, &avail);
@@ -543,9 +602,9 @@ static long prctl_(const uint64_t *a) {
 	case 21: return t->seccomp;              // GET_SECCOMP (in strict mode this call is the end)
 	case 22: return a2 == 1 ? lx_seccomp(0, 0, NULL) : a2 == 2 ? lx_seccomp(1, 0, (const void *)a[2]) : -22;  // SET_SECCOMP
 	case 23: return a2 > 40 ? -22 : !(s->capdrop >> a2 & 1);  // CAPBSET_READ
-	case 24: if (a2 > 40) return -22; if (lx_cred.u[1]) return -1; s->capdrop |= 1ull << a2; return 0;
+	case 24: if (a2 > 40) return -22; if (!lx_capable(CAP_SETPCAP)) return -1; s->capdrop |= 1ull << a2; return 0;
 	case 27: return s->securebits;
-	case 28: if (lx_cred.u[1]) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
+	case 28: if (!lx_capable(CAP_SETPCAP)) return -1; if (a2 > 0xff) return -1; s->securebits = (uint32_t)a2; return 0;
 	case 29: s->slack = a2; return 0;                            // SET_TIMERSLACK, 0: the default
 	case 30: return s->slack ? (long)s->slack : 50000;
 	case 31: case 32: return 0;                                  // TASK_PERF_EVENTS_*: none
@@ -559,10 +618,15 @@ static long prctl_(const uint64_t *a) {
 	case 40: *(uint64_t *)a2 = t->clear_child_tid; return 0;     // GET_TID_ADDRESS
 	case 41: if (a[2] || a[3] || a[4]) return -22; s->prctl = a2 ? s->prctl | P_THP : s->prctl & ~P_THP; return 0;
 	case 42: return a2 || a[2] || a[3] || a[4] ? -22 : !!(s->prctl & P_THP);
-	case 47:  // CAP_AMBIENT: there is nothing to raise
-		if (a2 == 4) return a[2] || a[3] || a[4] ? -22 : 0;
+	case 47: {  // CAP_AMBIENT: IS_SET 1, RAISE 2 (what is permitted and inheritable), LOWER 3, CLEAR_ALL 4
+		uint64_t *cap = lx_cred.cap, bit = 1ull << (a[2] & 63);
+		if (a2 == 4) { if (a[2] || a[3] || a[4]) return -22; cap[3] = 0; return 0; }
 		if (a2 < 1 || a2 > 3 || a[2] > 40 || a[3] || a[4]) return -22;
-		return a2 == 2 ? -1 : 0;
+		if (a2 == 1) return !!(cap[3] & bit);
+		if (a2 == 2 && (!(cap[1] & cap[2] & bit) || s->securebits & NO_AMBIENT)) return -1;
+		cap[3] = a2 == 2 ? cap[3] | bit : cap[3] & ~bit;
+		return 0;
+	}
 	case 0x53564d41: {  // SET_VMA_ANON_NAME (arg2 0), shown in /proc/PID/maps
 		uint64_t addr = a[2], len = a[3];
 		const char *name = (const char *)a[4];
@@ -586,20 +650,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 90: {  // capget(hdr, data): no capabilities (there is nothing they would grant here)
-		uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
-		if (!hd) return -14;
-		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) { hd[0] = 0x20080522; return d ? -22 : 0; }
-		if (d) memset(d, 0, hd[0] == 0x19980330 ? 12 : 24);  // v1: one {eff, perm, inh}; v2/v3: two
-		return 0;
-	}
-	case 91: {  // capset(hdr, data): giving up is always allowed (setpriv applies its empty sets), none can be gained
-		const uint32_t *hd = (uint32_t *)r->x[0], *d = (uint32_t *)r->x[1];
-		if (!hd || !d) return -14;
-		if (hd[0] != 0x20080522 && hd[0] != 0x20071026 && hd[0] != 0x19980330) return -22;
-		for (int i = 0; i < (hd[0] == 0x19980330 ? 3 : 6); i++) if (d[i]) return -1;
-		return 0;
-	}
+	case 90: return capget((uint32_t *)a[0], (uint32_t *)a[1]);
+	case 91: return capset((uint32_t *)a[0], (const uint32_t *)a[1]);
 	case 167: return prctl_(a);
 	case 277: return lx_seccomp((uint32_t)a[0], (uint32_t)a[1], (const void *)a[2]);
 	case 172: return lx_getpid();
@@ -614,11 +666,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return n;
 	}
 	case 140: case 141: {  // setpriority / getpriority (kernel ABI returns 20 - nice). The host takes what it can
-		// (an app may only raise its nice value); the guest sees the value it set. shortcut: per process, not per pid/pgrp/user
-		if ((int)r->x[0] < 0 || (int)r->x[0] > 2) return -22;
-		if (nr == 141) return 20 - lx_nice_get();
-		if ((int)r->x[0] == 0 && (r->x[1] == 0 || (int)r->x[1] == lx_getpid())) lx_nice_set((int)r->x[2]);
-		return 0;
+		// (an app may only raise its nice value); the guest sees the value it set
+		int which = (int)a[0], who = (int)a[1], v = (int)a[2];
+		if (which < 0 || which > 2) return -22;
+		if (!which && (!who || lx_find_thread(who))) {  // shortcut: a thread's is its process's
+			if (nr == 141) return 20 - lx_nice_get();
+			who = lx_getpid();
+		}
+		return lk_nice(which, who, nr == 140, v < -20 ? -20 : v > 19 ? 19 : v);
 	}
 	// set*id with Linux's rules (euid 0 stands for CAP_SETUID/CAP_SETGID). Only the ids the guest sees change:
 	// file access stays the app's (shortcut: a dropped process can still open what root could).
@@ -629,13 +684,14 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 	case 147: return set_id(lx_cred.u, 2, r->x[0], r->x[1], r->x[2]);  // setresuid
 	case 149: return set_id(lx_cred.g, 2, r->x[0], r->x[1], r->x[2]);  // setresgid
 	case 151: case 152: {  // setfsuid, setfsgid: return the old value
-		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0];
-		if (v != 0xffffffffu && (!lx_cred.u[1] || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
-		if (c[3] != old) lk_setcred();
+		uint32_t *c = nr == 151 ? lx_cred.u : lx_cred.g, old = c[3], v = (uint32_t)r->x[0], o[4];
+		memcpy(o, lx_cred.u, sizeof o);
+		if (v != 0xffffffffu && (lx_capable(nr == 151 ? CAP_SETUID : CAP_SETGID) || v == c[0] || v == c[1] || v == c[2] || v == c[3])) c[3] = v;
+		if (c[3] != old) { if (nr == 151) caps_setuid(o, lx_cred.u); lk_setcred(); }
 		return old;
 	}
-	case 159: {  // setgroups(n, list): root only; kept sorted, as Linux
-		if (lx_cred.u[1]) return -1;
+	case 159: {  // setgroups(n, list); kept sorted, as Linux
+		if (!lx_capable(CAP_SETGID)) return -1;
 		int n = (int)a[0];
 		if (n < 0 || n > LX_NGROUPS) return -22;
 		const uint32_t *in = (const uint32_t *)a[1];
@@ -666,8 +722,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		for (int i = 0; i < 6; i++) strncpy(u + 65 * i, f[i], 64);
 		return 0;
 	}
-	case 161: case 162:  // sethostname, setdomainname(name, len): root
-		if (lx_cred.u[1]) return -1;
+	case 161: case 162:  // sethostname, setdomainname(name, len)
+		if (!lx_capable(CAP_SYS_ADMIN)) return -1;
 		if ((int)a[1] < 0 || (int)a[1] > 64) return -22;
 		lk_uts_set(nr == 162, (const char *)a[0], (size_t)(int)a[1]);
 		return 0;
@@ -703,6 +759,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			lx_rusage_put((uint64_t *)a[1], us, &ru);
 		} else if (who == -1) {
 			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
+			if (a[1]) ((uint64_t *)a[1])[4] = cpu_kids[2];
 		} else if (who == 1) {
 			if (thread_cpu(pthread_mach_thread_np(pthread_self()), us)) return -22;
 			lx_rusage_put((uint64_t *)a[1], us, NULL);
@@ -754,7 +811,17 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return nanosleep(&t, rem) ? lx_err(errno) : 0;
 	}
 	case 124: sched_yield(); return 0;
-	case 278: arc4random_buf((void *)a[0], a[1]); return (long)a[1];  // getrandom
+	case 278: {  // getrandom(buf, n, flags): NONBLOCK 1, RANDOM 2, INSECURE 4
+		if (a[2] & ~7ull || (a[2] & 6) == 6) return -22;
+		uint8_t b[256];  // not straight into guest memory: a fault there would leave libsystem's lock held
+		size_t n = a[1] < 0x1ffffff ? a[1] : 0x1ffffff;
+		for (size_t i = 0, k; i < n; i += k) {
+			k = n - i < sizeof b ? n - i : sizeof b;
+			arc4random_buf(b, k);
+			memcpy((uint8_t *)a[0] + i, b, k);
+		}
+		return (long)n;
+	}
 	case 163: case 164: case 261: return lx_sys_rlimit(nr, r);  // getrlimit, setrlimit, prlimit64
 	case 179: {  // sysinfo
 		memset((void *)a[0], 0, 112);

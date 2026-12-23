@@ -107,6 +107,12 @@ int lx_exec_stat(const char *hp) {
 // inaccessible: name is a /dev/fd/N that will be gone (a close-on-exec fd).
 static int prepare(char **file, const char *name, char ***av, int inaccessible) {
 	char hp[1200];
+	if (!**av) {  // as Linux: argv[0] is "" then, never missing
+		char **v = dupvec((char *[]){"", NULL});
+		if (!v) return -12;
+		free(*av);
+		*av = v;
+	}
 	for (int depth = 0;; depth++) {
 		if (depth > 5) return -40;  // ELOOP
 		int e = exec_path(file, hp, sizeof hp);
@@ -147,6 +153,7 @@ static void drop(char *file, char *execfn, char **av, char **ev) { free(file); f
 
 // Main thread, lx_exiting == LX_EXECING: ends the others, then the new image.
 void lx_exec_take(struct lx_thread *t) {
+	t->in_sys = 2;
 	atomic_store(&lx_main_leaving, 1);
 	if (lx_threads_join(1000)) {
 		LOG("[lxk] execve %s: a thread did not end", req.file);

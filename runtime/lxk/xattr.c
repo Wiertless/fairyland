@@ -51,7 +51,7 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		if (op == SET && r->x[3] > SIZE_MAX_) return -7;  // E2BIG
 	}
 	if (how == 2) {
-		if ((t.fd = lx_fd_host((int)r->x[0])) < 0) return -9;
+		if ((t.fd = lx_fd_host((int)r->x[0])) < 0 || lx_fd_is_path(t.fd)) return -9;
 	} else {
 		if (!r->x[0]) return -14;
 		long e = how ? lx_path_nofollow(-100, (const char *)r->x[0], t.path, sizeof t.path)
@@ -73,6 +73,8 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		return !strncmp(name, "security.", 9) || !strncmp(name, "trusted.", 8) ? -61 : -95;
 	}
 	if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return op == GET ? -61 : -1;  // as Linux: files and dirs only
+	long ro = op == GET ? 0 : lx_may_change(t.fd, t.path);
+	if (ro) return ro;
 	if (!lx_privileged()) {
 		lx_meta_apply(&st, t.fd, t.path, how == 1);
 		long e = lx_may(&st, op == GET ? 4 : 2);

@@ -13,7 +13,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -123,12 +125,13 @@ static int fd_guest_dir(int fd, char *out, size_t cap) {
 	return 0;
 }
 
+#define PATH_L 4096  // Linux's PATH_MAX, with the NUL
 // Resolves guest path `g` (relative to guest dir `base`) to a host path. follow: resolve a final symlink too.
 static int resolve(const char *base, const char *g, int follow, char *host, size_t cap) {
-	char work[2048], comp[256];
+	char work[1024 + PATH_L], comp[256];
 	char out[1024] = "";  // canonical guest path being built, "" = "/"
 	const char *jail = jailp();
-	snprintf(work, sizeof work, "%s%s%s", g[0] == '/' ? jail : base, g[0] == '/' && !*jail ? "" : "/", g);
+	if (snprintf(work, sizeof work, "%s%s%s", g[0] == '/' ? jail : base, g[0] == '/' && !*jail ? "" : "/", g) >= (int)sizeof work) return -36;
 	const char *walked = work + strlen(g[0] == '/' ? jail : base);  // the jail and cwd before this are not walked again
 	int checked = !lx_privileged();
 	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
@@ -138,7 +141,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		if (host_dev(g)) memmove(host, g, strlen(g) + 1);  // an unclean path
 		return 0;
 	}
-	int links = 0;
+	int links = 0, gone = 0;
 	const char *p = work;
 	while (*p) {
 		while (*p == '/') p++;
@@ -155,7 +158,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		p += n;
 		int last = !*p || !p[strspn(p, "/")];
 		if (!strcmp(comp, ".")) continue;
-		if (!strcmp(comp, "..")) { if (*jail && !strcmp(out, jail)) continue; char *s = strrchr(out, '/'); if (s) *s = 0; continue; }
+		if (!strcmp(comp, "..")) { if (gone && strncmp(out, "/proc", 5)) return -2; if (*jail && !strcmp(out, jail)) continue; char *s = strrchr(out, '/'); if (s) *s = 0; continue; }
 		size_t ol = strlen(out);
 		if (ol + 1 + n >= sizeof out) return -36;
 		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
@@ -163,11 +166,11 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		char hp[1200], tgt[1024];
 		snprintf(hp, sizeof hp, "%s%s", root, out);
 		ssize_t k = readlink(hp, tgt, sizeof tgt - 1);
-		if (k < 0) continue;  // not a symlink (or missing: the host call reports it)
+		if (k < 0) { gone |= errno == ENOENT; continue; }  // not a symlink (or missing: the host call reports it)
 		if (++links > 40) return -40;
 		tgt[k] = 0;
 		out[ol] = 0;  // drop the link itself; splice its target in front of the rest
-		char rest[2048];
+		char rest[1024 + PATH_L];
 		snprintf(rest, sizeof rest, "%s%s%s", tgt, *p ? "/" : "", p);
 		if (tgt[0] == '/') snprintf(out, sizeof out, "%s", jail);
 		snprintf(work, sizeof work, "%s", rest);
@@ -181,10 +184,24 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 
 static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
 	char base[1024];
+	size_t n = strlen(g);
+	if (!n) return -2;
+	if (n >= PATH_L) return -36;
+	int slash = g[n - 1] == '/';  // then it names a directory, through a symlink too
 	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", cwdp());
 	else if (lx_fd_tty((int)dirfd) == LX_DEV_PROCDIR) { if (lx_proc_dirpath(lx_fd_host((int)dirfd), base, sizeof base)) return -9; }
 	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
-	return resolve(base, g, follow, host, cap);
+	int rc = resolve(base, g, follow || slash, host, cap);
+	struct stat st;
+	return !rc && slash && !stat(host, &st) && !S_ISDIR(st.st_mode) ? -20 : rc;  // (one that is not there: the caller's)
+}
+
+// The last component of a path: 1 ".", 2 "..", else 0
+static int dots(const char *g) {
+	size_t n = strlen(g), e;
+	while (n && g[n - 1] == '/') n--;
+	for (e = n; n && g[n - 1] != '/'; n--) {}
+	return e - n == 1 && g[n] == '.' ? 1 : e - n == 2 && g[n] == '.' && g[n + 1] == '.' ? 2 : 0;
 }
 
 const char *lx_fs_cwd(void) { return cwdp(); }
@@ -253,6 +270,9 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 	if (lx_fd_tty(g) == LX_DEV_PROCDIR) return lx_proc_getdents(h, buf, cap);
 	DIR *dir = lx_files[g].dir;
 	if (!dir) {
+		struct stat st;
+		if (lx_fd_is_path(h)) return -9;
+		if (!fstat(h, &st) && S_ISDIR(st.st_mode) && !st.st_nlink) return -2;  // removed
 		int d = dup(h);
 		if (d < 0 || !(dir = fdopendir(d))) { if (d >= 0) close(d); return lx_err(errno); }
 		lx_files[g].dir = dir;
@@ -278,6 +298,8 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 	return (long)used;
 }
 
+int lx_fd_is_path(int h) { int f = fcntl(h, F_GETFL); return f >= 0 && f & O_EVTONLY; }  // O_PATH (lx_open_flags)
+
 #define A(i) (r->x[i])
 #define S(i) ((const char *)r->x[i])
 #define H(i) ({ int _h = lx_fd_host((int)r->x[i]); if (_h < 0) return -9; _h; })  // guest fd arg -> host fd
@@ -285,6 +307,7 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
+#define L_O_PATH 010000000
 // What the mount an open file is on makes of its stat. That there is nothing to change (on the root mount, or no
 // guest path at all: pipes, sockets) is remembered for the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
 static void fd_mnt_stat(int g, struct stat *st) {
@@ -298,17 +321,30 @@ static long open_check(const char *hp, long fl) {
 	int creat = (fl & 0100) != 0, nofollow = (fl & 0100000) != 0;
 	int want = ((fl & 3) == 0 ? 4 : (fl & 3) == 1 ? 2 : 6) | (fl & 01000 ? 2 : 0);
 	struct stat st;
-	if (lx_privileged() || (fl & 010000000)) return 0;  // O_PATH: no access to the file
+	if (fl & L_O_PATH) return 0;  // no access to the file
+	if (((fl & 3) || fl & 01100) && lx_may_change(-1, hp)) {  // a read-only mount: no writing, no new files
+		int have = !(nofollow ? lstat(hp, &st) : stat(hp, &st));
+		if (have ? S_ISREG(st.st_mode) && !(creat && fl & 0200) && ((fl & 3) || fl & 01000) : creat) return -30;
+	}
+	if (lx_privileged()) return 0;
 	if (nofollow ? lstat(hp, &st) : stat(hp, &st)) return errno == ENOENT && creat ? lx_may_create(hp) : 0;
 	// O_EXCL, a symlink (ELOOP), writing to a directory (EISDIR): the host's errors come first
 	if ((creat && (fl & 0200)) || S_ISLNK(st.st_mode) || (S_ISDIR(st.st_mode) ? want & 2 : fl & 040000)) return 0;
 	lx_meta_apply(&st, -1, hp, nofollow);
+	if (fl & 01000000 && st.st_uid != lx_cred.u[3]) return -1;  // O_NOATIME: the owner's (it does nothing here)
 	return lx_may(&st, want);
+}
+
+// rename and link do not cross mounts, though here they all are one disk
+static int cross_mount(const char *hp, const char *hp2) {
+	int a = lx_mnt_id(lx_guest_of_host(hp), NULL), b = lx_mnt_id(lx_guest_of_host(hp2), NULL);
+	return a && b && a != b;
 }
 
 static int open_file(const char *hp, long fl, mode_t mode) {  // -> host fd, or -1 with errno
 	int hf = lx_open_flags(fl), fd;
 	struct lx_newown own;
+	if (fl & L_O_PATH) return open(hp, hf);
 	// root making a plain file in a plain directory: the host's file is already right
 	if (!(fl & 0100) || (!lx_new_owner(hp, &own) && (mode & 07600) == 0600)) fd = open(hp, hf, mode);
 	else {
@@ -323,7 +359,8 @@ static int open_file(const char *hp, long fl, mode_t mode) {  // -> host fd, or 
 // A new directory, FIFO, regular file or symlink: permissions before, owner after. make() -> 0 or -1 with errno.
 static long make_node(const char *hp, long mode, int isdir, int (*make)(const char *, mode_t, const char *),
                       const char *arg) {
-	long e = lx_may_create(hp);
+	struct stat st;
+	long e = lx_may_change(-1, hp) && lstat(hp, &st) ? -30 : lx_may_create(hp);  // (one that is there: EEXIST)
 	if (e) return e;
 	struct lx_newown own;
 	int need = lx_new_owner(hp, &own) || (mode >= 0 && ((mode & 07000) || (mode & (isdir ? 0700 : 0600)) != (isdir ? 0700 : 0600)));
@@ -333,6 +370,17 @@ static long make_node(const char *hp, long mode, int isdir, int (*make)(const ch
 }
 static int make_dir(const char *hp, mode_t mode, const char *arg) { return mkdir(hp, mode); }
 static int make_fifo(const char *hp, mode_t mode, const char *arg) { return mkfifo(hp, mode & 0777); }
+static int make_sock(const char *hp, mode_t mode, const char *arg) {  // Darwin's mknod does not make any
+	union { struct sockaddr_un un; uint8_t room[256]; } a = {.un.sun_family = AF_UNIX};
+	size_t n = strlen(hp), at = offsetof(struct sockaddr_un, sun_path);
+	if (at + n + 1 > 255) return errno = ENAMETOOLONG, -1;
+	memcpy(a.room + at, hp, n + 1);
+	a.un.sun_len = (unsigned char)(at + n + 1);
+	int s = socket(AF_UNIX, SOCK_STREAM, 0), r = s < 0 ? -1 : bind(s, (struct sockaddr *)&a, a.un.sun_len), e = errno;
+	if (s >= 0) close(s);
+	if (!r) chmod(hp, mode & 0777);
+	return errno = e, r;
+}
 static int make_link(const char *hp, mode_t mode, const char *arg) { return symlink(arg, hp); }
 static int make_file(const char *hp, mode_t mode, const char *arg) {
 	int fd = open(hp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode & 0777);
@@ -505,7 +553,11 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (lx_files[g].host >= 0) { if (A(2) & 4) lx_files[g].cloexec = 1; else lx_fd_close((int)g); }
 		return 0;
 	}
-	case 32: RET(flock(H(0), (int)A(1)));
+	case 32: {  // LOCK_SH 1, EX 2, NB 4, UN 8, as Darwin's
+		int op = (int)A(1) & ~4, h = H(0);
+		if (op != 1 && op != 2 && op != 8) return -22;
+		RET(flock(h, (int)A(1)));
+	}
 	case 71: {  // sendfile(out, in, offset*, count): copy through a buffer (Darwin sendfile only does file -> socket)
 		int out = H(0), in = H(1);
 		// as Linux: a tty is no sendfile source (EINVAL; callers fall back to read/write). Reading the tty's host
@@ -597,7 +649,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
 			return lx_fd_install(dh, 0, -1, (fl & 02000000) != 0, dk);
 		}
-		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000), hp, sizeof hp))) return rc;
+		if (fl & L_O_PATH) fl &= L_O_PATH | 02140000;  // only O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW count with it
+		// O_EXCL does not follow a symlink either: it is there (EEXIST)
+		if ((rc = path_at((long)A(0), S(1), !(fl & 0100000) && (fl & 0300) != 0300, hp, sizeof hp))) return rc;
+		if ((fl & 0100) && S(1)[strlen(S(1)) - 1] == '/') return -21;  // EISDIR
 		const char *g = lx_guest_of_host(hp);
 		if (g) lx_sysfs_power_refresh(g);
 		char selfd[40];
@@ -681,6 +736,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		const char *g = lx_guest_of_host(hp);
 		long pv = g ? lx_proc_readlink(g, (char *)A(2), A(3)) : 1;  // /proc/self/exe, /proc/PID/fd/N, ...
 		if (pv != 1) return pv;
+		if ((int)A(3) <= 0) return -22;
 		RET(readlink(hp, (char *)A(2), A(3)));
 	}
 	case 48: case 439: {  // faccessat(dirfd, path, mode), faccessat2(..., flags): AT_EACCESS 0x200, real ids without
@@ -705,12 +761,21 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (!e && g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));
 		}
 		if (!e && want) e = lx_may(&st, want);
+		if (!e && want & 2 && *name && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) e = lx_may_change(-1, hp);
 		lx_perm_real_ids(0);
 		return e;
 	}
 	case 17: {  // getcwd
 		const char *cwd = cwdp(), *jail = jailp();
 		size_t jl = strlen(jail);
+		struct stat st;
+		snprintf(hp, sizeof hp, "%s%s", root, cwd);
+		if (stat(hp, &st)) {  // renamed (the host knows where to) or removed
+			char now[1200];
+			const char *g = !lx_vview() && getcwd(now, sizeof now) ? lx_guest_of_host(now) : NULL;
+			if (!g) return -2;
+			snprintf(cwdp(), sizeof gcwd_, "%s", g);
+		}
 		if (jl && !strncmp(cwd, jail, jl) && (cwd[jl] == '/' || !cwd[jl])) cwd = cwd[jl] ? cwd + jl : "/";
 		size_t n = strlen(cwd) + 1;
 		if (n > A(1)) return -34;
@@ -731,12 +796,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 51: {  // chroot: root only (sshd's privilege separation, start-stop-daemon --chroot)
 		struct stat st;
-		if (lx_cred.u[1]) return -1;
 		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;
+		long e = lx_may_path(hp, 1);
+		if (e) return e;
 		const char *g = lx_guest_of_host(hp);
-		if (!g) return -1;
+		if (!g || !lx_capable(CAP_SYS_CHROOT)) return -1;
 		lx_fs_set_jail(strcmp(g, "/") ? g : "");
 		return 0;
 	}
@@ -765,14 +831,19 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return 0;
 	}
 	case 35: {
+		if (A(2) & ~0x200ull) return -22;
+		if (dots(S(1))) return A(2) ? dots(S(1)) == 1 ? -22 : -39 : -21;  // rmdir: EINVAL, ENOTEMPTY; unlink: EISDIR
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
-		long e = lx_may_delete(hp);
-		if (e) return e;
+		long e = lx_may_change(-1, hp);
+		if (e || (e = lx_may_delete(hp))) return e;
 		if (A(2) & 0x200) {
 			if (g) {
 				long cv = lx_cg_rmdir(g);
 				if (cv != 1) return cv;
+				int top = 0;
+				lx_mnt_id(g, &top);
+				if (top) return -16;
 			}
 			RET(rmdir(hp));
 		}
@@ -788,12 +859,18 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 38: case 276:  // renameat, renameat2 (Linux NOREPLACE 1 / EXCHANGE 2 -> Darwin RENAME_EXCL / RENAME_SWAP)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		if (nr == 276 && ((A(4) & ~3ull) || A(4) == 3)) return -22;
-		{ long e = lx_may_rename(hp, hp2, nr == 276 && A(4) == 2); if (e) return e; }
+		if (dots(S(1)) || dots(S(3))) return -16;
+		{
+			struct stat st;  // only a directory can be "name/"
+			if (S(3)[strlen(S(3)) - 1] == '/' && !lstat(hp, &st) && !S_ISDIR(st.st_mode)) return -20;
+			long e = cross_mount(hp, hp2) ? -18 : lx_may_change(-1, hp);
+			if (e || (e = lx_may_change(-1, hp2)) || (e = lx_may_rename(hp, hp2, nr == 276 && A(4) == 2))) return e;
+		}
 		if (nr == 276 && A(4)) {
 			RET(renamex_np(hp, hp2, A(4) == 1 ? RENAME_EXCL : RENAME_SWAP));
 		}
 		RET(rename(hp, hp2));
-	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
+	case 36: if (!*S(0)) return -2; if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
 	case 37: {  // linkat(olddir, old, newdir, new, flags): AT_SYMLINK_FOLLOW 0x400, AT_EMPTY_PATH 0x1000
 		if (A(4) & ~0x1400ull) return -22;
 		if (A(4) & 0x1000 && !*S(1)) {
@@ -801,8 +878,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (fcntl(H(0), F_GETPATH, hp)) return lx_err(errno);
 		} else if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp))) return rc;
 		if ((rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
-		long e = lx_may_link(hp);
-		if (e || (e = lx_may_create(hp2))) return e;
+		long e = cross_mount(hp, hp2) ? -18 : lx_may_change(-1, hp2);
+		if (e || (e = lx_may_link(hp)) || (e = lx_may_create(hp2))) return e;
 		// not link(): that follows a symlink, and by the host's root
 		if (!linkat(AT_FDCWD, hp, AT_FDCWD, hp2, 0)) return 0;
 		int e2 = errno;
@@ -828,34 +905,43 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return lx_chmod(-1, hp, (mode_t)A(2));
 	}
 	case 52: if (fd_pts((int)A(0)) >= 0) return lx_pty_chmod(fd_pts((int)A(0)), (mode_t)A(1));
-		if (lx_fd_tty((int)A(0))) return 0; return lx_chmod(H(0), NULL, (mode_t)A(1));
+		if (lx_fd_tty((int)A(0))) return 0;
+		return lx_fd_is_path(H(0)) ? -9 : lx_chmod(H(0), NULL, (mode_t)A(1));
 	case 54:  // fchownat
+		if (A(4) & ~0x1100ull) return -22;
 		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chown(H(0), NULL, 0, (uint32_t)A(2), (uint32_t)A(3));
 		if (pty_path(S(1)) >= 0) return lx_pty_chown(pty_path(S(1)), (uint32_t)A(2), (uint32_t)A(3));
 		if (pty_path(S(1)) != -1) return 0;
 		if ((rc = path_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
 		return lx_chown(-1, hp, (A(4) & 0x100) != 0, (uint32_t)A(2), (uint32_t)A(3));
 	case 55: if (fd_pts((int)A(0)) >= 0) return lx_pty_chown(fd_pts((int)A(0)), (uint32_t)A(1), (uint32_t)A(2));
-		if (lx_fd_tty((int)A(0))) return 0; return lx_chown(H(0), NULL, 0, (uint32_t)A(1), (uint32_t)A(2));
+		if (lx_fd_tty((int)A(0))) return 0;
+		return lx_fd_is_path(H(0)) ? -9 : lx_chown(H(0), NULL, 0, (uint32_t)A(1), (uint32_t)A(2));
 	case 33: {  // mknodat: FIFOs and regular files; device nodes need privileges we don't emulate (EPERM, as in a container)
 		mode_t mode = (mode_t)A(2);
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		if (S_ISFIFO(mode)) return make_node(hp, mode & 07777, 0, make_fifo, NULL);
 		if (S_ISREG(mode) || !(mode & S_IFMT)) return make_node(hp, mode & 07777, 0, make_file, NULL);
-		return -1;
+		if (S_ISSOCK(mode)) return make_node(hp, mode & 07777, 0, make_sock, NULL);
+		return S_ISCHR(mode) || S_ISBLK(mode) || S_ISDIR(mode) ? -1 : -22;
 	}
 	case 88: {  // utimensat; Linux UTIME_NOW/OMIT ((1<<30)-1/-2) -> Darwin's; NULL path = the fd itself (futimens)
 		struct timespec ts[2], *tp = NULL;
+		if (A(3) & ~0x1100ull) return -22;
 		if (A(2)) {
 			memcpy(ts, (const void *)A(2), sizeof ts);
 			for (int i = 0; i < 2; i++)
 				if (ts[i].tv_nsec == (1 << 30) - 1) ts[i].tv_nsec = UTIME_NOW;
 				else if (ts[i].tv_nsec == (1 << 30) - 2) ts[i].tv_nsec = UTIME_OMIT;
+				else if (ts[i].tv_nsec < 0 || ts[i].tv_nsec >= 1000000000) return -22;
+			if (ts[0].tv_nsec == UTIME_OMIT && ts[1].tv_nsec == UTIME_OMIT) return 0;
 			tp = ts;
 		}
 		struct stat st;
 		if (!A(1) || ((A(3) & 0x1000) && !*S(1))) {  // AT_EMPTY_PATH
 			if (lx_fd_tty((int)A(0))) return 0;
+			long ro = lx_may_change(H(0), NULL);
+			if (ro) return ro;
 			if (!lx_privileged() && !fstat(H(0), &st)) {
 				lx_meta_apply(&st, H(0), NULL, 0);
 				long e = lx_may_utime(&st, tp);
@@ -865,6 +951,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		if (pty_path(S(1)) != -1) return 0;
 		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		if (lx_may_change(-1, hp) && !lstat(hp, &st)) return -30;
 		if (!lx_privileged() && !((A(3) & 0x100) ? lstat(hp, &st) : stat(hp, &st))) {
 			lx_meta_apply(&st, -1, hp, (A(3) & 0x100) != 0);
 			long e = lx_may_utime(&st, tp);
@@ -877,7 +964,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (e) return e;
 		RET(ftruncate(H(0), (off_t)A(1)));
 	}
-	case 82: case 83: RET(fsync(H(0)));
+	case 82: case 83:  // fsync, fdatasync; no pipes or sockets (Darwin: ENOTSUP)
+		if (!fsync(H(0))) return 0;
+		return errno == ENOTSUP ? -22 : lx_err(errno);
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);
@@ -887,6 +976,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		return lx_fd_dup((int)A(0), 0, (int)A(1), (A(2) & 02000000) != 0);
 	case 59: {  // pipe2
 		int p[2], g[2];
+		if (A(1) & ~02204000ull) return -22;  // O_CLOEXEC, O_NONBLOCK; O_DIRECT (packets) shortcut: accepted, a stream
 		if (pipe(p)) return lx_err(errno);
 		if (A(1) & 04000) { fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK); }
 		int cx = (A(1) & 02000000) != 0;
@@ -931,6 +1021,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		case 3: {  // F_GETFL -> Linux flags
 			int f = fcntl(fd, F_GETFL);
 			if (f < 0) return lx_err(errno);
+			if (f & O_EVTONLY) return L_O_PATH;
 			long l = f & 3;
 			if (f & O_APPEND) l |= 02000;
 			if (f & O_NONBLOCK) l |= 04000;

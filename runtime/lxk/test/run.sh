@@ -146,6 +146,9 @@ t '^sigio ok$'       /opt/lxtest/sigio
 t '^xattr ok$'       /opt/lxtest/xattr
 t '^seals ok$'       /opt/lxtest/seals
 t '^syscalls ok$'    /opt/lxtest/syscalls
+t '^efault ok$'      /opt/lxtest/efault
+t '^paths ok$'       /opt/lxtest/paths
+t '^romount ok$'     /opt/lxtest/romount
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
 t '^execs ok$'        /opt/lxtest/execs
 t '^threadexec ok$'   /opt/lxtest/threadexec

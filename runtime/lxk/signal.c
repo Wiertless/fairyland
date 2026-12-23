@@ -99,7 +99,8 @@ static int queued;
 // Taken by senders and takers. The KICK handler takes it only when it interrupted guest code, which holds no lock.
 static pthread_mutex_t ql = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t pending_of(struct lx_thread *t) { return atomic_load(&t->pending) | atomic_load(&shared); }
+// (a vfork child has none of its parent's: what comes for the process it runs on waits for the parent's return)
+static uint64_t pending_of(struct lx_thread *t) { return atomic_load(&t->pending) | (t->vfork ? 0 : atomic_load(&shared)); }
 uint64_t lx_signal_pending(void) { return pending_of(lx_self()); }
 
 // 0, or -EAGAIN: a real-time signal past RLIMIT_SIGPENDING (a kill() then only leaves it pending). Holds ql.
@@ -340,9 +341,10 @@ long lx_sigmask_begin(const uint64_t *mask, uint64_t size) {
 	if (!mask) return 0;
 	if (size != 8) return -22;
 	struct lx_thread *t = lx_self();
+	uint64_t m = *mask & ~UNBLOCKABLE;
 	t->saved_mask = t->blocked;
 	t->saved_mask_valid = 1;
-	t->blocked = *mask & ~UNBLOCKABLE;
+	t->blocked = m;
 	return lx_signal_deliverable(t) ? -4 : 0;
 }
 
@@ -534,7 +536,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 	t->restarted = 0;
 	uint64_t again = v == -4 ? restart_pc(t, r, HANDLER) : 0;
 	if (!again && !lx_signal_deliverable(t) && !atomic_load(&stop_sig) && (v != -4 || !restart_pc(t, r, NOTHING))) return;
-	t->in_sys = 1;
+	t->in_sys = 2;
 	unsigned before = stops;
 	if (atomic_load(&stop_sig)) park(t, 0);
 	static __thread struct l_sigcontext in, out;
@@ -571,6 +573,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 
 static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)r->sp;
+	t->in_sys = 2;
 	t->blocked = f->uc.uc_sigmask & ~UNBLOCKABLE;
 	t->x18 = f->uc.uc_mcontext.regs[18];
 	static __thread struct l_sigcontext out;
@@ -599,13 +602,17 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		atomic_store(&post_gen, atomic_load(&cont_gen));
 	}
 	struct lx_thread *to = t, *self = lx_self();
-	if (!to) to = self && !(self->blocked & BIT(sig)) ? self : lx_find_first_unblocked(BIT(sig));
+	if (!to) to = self && !self->vfork && !(self->blocked & BIT(sig)) ? self : lx_find_first_unblocked(BIT(sig));
 	if (!to) to = lx_main_thread;
 	// As Linux: an unblocked signal whose action is to ignore it is discarded when sent, so it never interrupts a
-	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR).
-	uint64_t h = acts_of(to)[sig].handler;
+	// blocking call (SIGCHLD with SIG_DFL must not make wait4 fail with EINTR). One for the process goes by the
+	// process's actions, and by the parent's mask where only a vfork child's thread is left (posix_spawn resets the
+	// child's: the parent lost a SIGCHLD that came then)
+	uint64_t h = (t ? acts_of(to) : acts)[sig].handler;
+	int away = !t && to->vfork;
+	uint64_t blocked = away ? lx_vfork_mask(to) : to->blocked;
 	long e = 0;
-	if ((to->blocked & BIT(sig)) || to->pt || (h != SIG_IGN_ && !(h == SIG_DFL_ && default_ignores(sig)))) {
+	if ((blocked & BIT(sig)) || to->pt || (h != SIG_IGN_ && !(h == SIG_DFL_ && default_ignores(sig)))) {
 		pthread_mutex_lock(&ql);
 		e = enqueue(t, sig, si);
 		pthread_mutex_unlock(&ql);
@@ -614,7 +621,7 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 			// One that blocks it has nothing to hear, and its calls go on undisturbed. If it unblocks it just now (ppoll's
 			// mask, sigprocmask) it looks at `pending` after writing `blocked`, and here it is the other way round: one
 			// of the two sees the other's
-			if (to != self && (!(to->blocked & BIT(sig)) || to->pt)) lx_thread_poke(to);
+			if (to != self && !away && (!(blocked & BIT(sig)) || to->pt)) lx_thread_poke(to);
 			if (!t || to != self) lx_futex_kick();
 		}
 	}
@@ -827,6 +834,15 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		uc->uc_mcontext->__ss.__pc = pc + 4;
 		return;
 	}
+	// lxk itself touched guest memory for a syscall, and there is none: the call fails with EFAULT, as on Linux. It goes
+	// on in lxk_efault. shortcut: what the call had allocated by then (memory, a host fd) is lost, locks are not (held)
+	if ((hs == SIGSEGV || hs == SIGBUS) && t && t->in_sys == 1 && !(pc >= (uint64_t)lx_asm_begin && pc < (uint64_t)lx_asm_end)) {
+		LOG("[lxk %d/%d] syscall %lld: bad address %p (pc lxk_syscall%+lld)", lx_getpid(), t->tid, (long long)t->sc[0],
+		    si->si_addr, (long long)(pc - (uint64_t)lxk_syscall));
+		uc->uc_mcontext->__ss.__sp = t->pad[0] - LX_FRAME;
+		uc->uc_mcontext->__ss.__pc = (uint64_t)lxk_efault;
+		return;
+	}
 	int sig = linux_sig(hs);
 	if (t && sig && t->pt && in_guest_code(t, pc)) {  // a fault's signal-delivery stop; suppressed: it faults again
 		from_darwin(uc, t, &in);
@@ -927,12 +943,14 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 134: {  // rt_sigaction(sig, act, oact, sigsetsize)
 		int sig = (int)a[0];
-		if (sig < 1 || sig > 64) return -22;
+		if (sig < 1 || sig > 64 || a[3] != 8) return -22;
 		if (a[1] && (sig == 9 || sig == 19)) return -22;
+		struct l_sigaction nw = {0}, was;
+		if (a[1]) memcpy(&nw, (const void *)a[1], sizeof nw);
 		pthread_mutex_lock(&act_lock);
 		struct l_sigaction *ac = acts_of(t);
-		if (a[2]) memcpy((void *)a[2], &ac[sig], sizeof ac[sig]);
-		if (a[1]) { memcpy(&ac[sig], (const void *)a[1], sizeof ac[sig]); ac[sig].mask &= ~UNBLOCKABLE; }
+		was = ac[sig];
+		if (a[1]) { ac[sig] = nw; ac[sig].mask &= ~UNBLOCKABLE; }
 		int ignored = a[1] && (ac[sig].handler == SIG_IGN_ || (ac[sig].handler == SIG_DFL_ && default_ignores(sig)));
 		int raise_held = !t->vfork && (held & BIT(sig)) && ac[sig].handler != SIG_IGN_;
 		if (raise_held) held &= ~BIT(sig);
@@ -941,10 +959,12 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		pthread_mutex_unlock(&act_lock);
 		if (ignored) lx_signal_discard(BIT(sig));  // an ignored disposition discards pending
 		if (raise_held) lx_signal_send(NULL, sig, &hs);
+		if (a[2]) memcpy((void *)a[2], &was, sizeof was);
 		return 0;
 	}
 	case 135: {  // rt_sigprocmask(how, set, oset, sigsetsize)
 		uint64_t old = t->blocked;
+		if (a[3] != 8) return -22;
 		if (a[1]) {
 			uint64_t s = *(const uint64_t *)a[1];
 			switch ((int)a[0]) {
@@ -959,11 +979,13 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (a[2]) *(uint64_t *)a[2] = old;
 		return 0;
 	}
-	case 136: *(uint64_t *)a[0] = pending_of(t) & t->blocked; return 0;  // rt_sigpending
-	case 133: {  // rt_sigsuspend(mask): wait for a deliverable signal, then EINTR (handler runs on return)
+	case 136: if (a[1] > 8) return -22; *(uint64_t *)a[0] = pending_of(t) & t->blocked; return 0;  // rt_sigpending
+	case 133: {  // rt_sigsuspend(mask, sigsetsize): wait for a deliverable signal, then EINTR (handler runs on return)
+		if (a[1] != 8) return -22;
+		uint64_t m = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
 		t->saved_mask = t->blocked;
 		t->saved_mask_valid = 1;
-		t->blocked = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
+		t->blocked = m;
 		// shortcut: 1 ms polling; KICK also cuts the sleep short. Replace with a per-thread semaphore if it shows up.
 		while (!lx_signal_deliverable(t)) {
 			struct timespec ts = {0, 1000000};
@@ -976,6 +998,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		uint64_t set = *(const uint64_t *)a[0] & ~UNBLOCKABLE;
 		const struct timespec *to = (const struct timespec *)a[2];
 		struct timespec now, end = {0, 0};
+		if (to && (to->tv_sec < 0 || to->tv_nsec < 0 || to->tv_nsec >= 1000000000)) return -22;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		if (to) { end.tv_sec = now.tv_sec + to->tv_sec; end.tv_nsec = now.tv_nsec + to->tv_nsec; }
 		// shortcut: 1 ms polling as rt_sigsuspend (KICK cuts the sleep short)
@@ -1006,9 +1029,11 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		if (a[0]) {
 			const uint64_t *n = (const uint64_t *)a[0];
 			if (t->ss_size && r->sp > t->ss_sp && r->sp <= t->ss_sp + t->ss_size) return -1;  // EPERM: on the stack
-			int fl = ((const int32_t *)n)[2];
-			if (fl & 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; }
-			else { if (n[2] < 2048) return -12; t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0; }
+			int fl = ((const int32_t *)n)[2] & 0x7fffffff;  // SS_AUTODISARM. shortcut: no difference is made
+			if (fl > 2) return -22;
+			if (fl == 2) { t->ss_sp = t->ss_size = 0; t->ss_flags = 2; return 0; }
+			if (n[2] < 5120) return -12;  // arm64's MINSIGSTKSZ
+			t->ss_sp = n[0]; t->ss_size = n[2]; t->ss_flags = 0;
 		}
 		return 0;
 	}

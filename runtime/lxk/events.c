@@ -328,6 +328,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			return lx_err(errno);
 		}
 		pthread_mutex_lock(&eplock);
+		th->held = &eplock;  // out is the guest's
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident;
 			struct reg *g = find_reg(ep, fd);
@@ -355,6 +356,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			}
 		}
 		if (m == max && max <= 8) other_half(ep, out, m);
+		th->held = NULL;
 		pthread_mutex_unlock(&eplock);
 		// full, or everything there was: kqueue hands level-triggered events out again and again, so a batch without a
 		// new fd (64 of them are ready) is the end as well
@@ -830,14 +832,15 @@ static struct sigfd *sigfd_of(int host) {  // caller holds lock
 }
 
 static long signalfd_(int g, const uint64_t *mask, int flags) {
+	uint64_t m = *mask;
 	if (g >= 0) {  // update the mask of an existing one
 		pthread_mutex_lock(&lock);
 		struct sigfd *s = sigfd_of(lx_fd_host(g));
-		if (s) s->mask = *mask, watch(s);
+		if (s) s->mask = m, watch(s);
 		pthread_mutex_unlock(&lock);
 		return s ? g : -22;
 	}
-	long h = sigfd_new(*mask);
+	long h = sigfd_new(m);
 	if (h < 0) return h;
 	if (flags & 04000) fcntl((int)h, F_SETFL, O_NONBLOCK);
 	return lx_fd_install((int)h, 0, -1, (flags & 02000000) != 0, LX_DEV_SIGNALFD);
@@ -1767,7 +1770,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		if (!v) put_times((struct l_itimerspec *)A(1), q.d);
 		return v;
 	}
-	case 74: return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
+	case 74: if (A(2) != 8 || A(3) & ~02004000ull) return -22; return signalfd_((int)A(0), (const uint64_t *)A(1), (int)A(3));  // signalfd4(fd, mask, size, flags)
 	case 279: {  // memfd_create(name, flags): an unlinked file, its seals in an attribute
 		// CLOEXEC 1, ALLOW_SEALING 2, NOEXEC_SEAL 8, EXEC 0x10 (not both). shortcut: no huge pages (HUGETLB 4)
 		if ((A(1) & ~0x1bull) || (A(1) & 0x18) == 0x18) return -22;
@@ -1781,7 +1784,13 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		fchmod(fd, A(1) & 8 ? 0666 : 0777);  // as fstat shows it on Linux
 		return lx_fd_install(fd, 0, -1, (A(1) & 1) != 0, 0);
 	}
-	case 223: return 0;   // fadvise64: advice only
+	case 223: {  // fadvise64(fd, off, len, advice): advice only
+		struct stat st;
+		int h = lx_fd_host((int)A(0));
+		if (h < 0 || lx_fd_is_path(h)) return -9;
+		if (!fstat(h, &st) && S_ISFIFO(st.st_mode)) return -29;  // ESPIPE
+		return A(3) > 5 || (int64_t)A(2) < 0 ? -22 : 0;
+	}
 	case 26:  // inotify_init1(flags)
 		if (A(0) & ~(04000ul | 02000000)) return -22;
 		return ev_new(TAG_INOTIFY, 0, 0, (int)A(0), LX_DEV_INOTIFY);

@@ -485,7 +485,7 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 // Linux's ptrace access check, which guards what /proc tells about a process's insides: root, or all of its ids are
 // the caller's. shortcut: no dumpable flag (Linux also shuts a process that changed ids without exec)
 static int may_inspect(int pid) {
-	if (is_self(pid) || !lx_cred.u[1]) return 1;
+	if (is_self(pid) || lx_capable(CAP_SYS_PTRACE)) return 1;
 	struct pinfo p;
 	if (pget(pid, &p)) return 1;  // gone: the caller reports that
 	uint32_t u = lx_cred.u[3], g = lx_cred.g[3];
@@ -650,6 +650,7 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		        (fl < 0 ? 0 : fl) | (lx_ftab()[g].cloexec ? 02000000 : 0));
 		return;
 	}
+	if (!strcmp(what, "oom_score_adj")) { long v = lk_oom(pid, 0, 0); fprintf(f, "%ld\n", v < 0 ? 0 : v - 1000); return; }
 	if (lx_procsys_pid(what, f)) return;
 	if (!strcmp(what, "syscall") || !strcmp(what, "wchan")) {
 		// shortcut: made at open, so a process reading its own thread's file sees that open (Linux: the read)
@@ -675,26 +676,30 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
 #define C(k, n) (is_self(pid) ? lx_cred.k[n] : i->k[n])
 	const struct lx_thread *self = is_self(pid) ? lx_self() : NULL;
+	// shortcut: another process's sets are guessed from its ids
+#define CAP(n) (unsigned long long)(self ? lx_cred.cap[n] : n < 2 && !i->u[n ? 0 : 1] ? LX_CAP_ALL : 0)
 	char groups[LX_NGROUPS * 11 + 2] = "";  // "g g g " (" " when there are none, as Linux)
 	int ng = is_self(pid) ? lx_cred.ngroups : i->ngroups, gl = 0;
 	const uint32_t *gv = is_self(pid) ? lx_cred.groups : i->groups;
 	for (int k = 0; k < ng; k++) gl += snprintf(groups + gl, sizeof groups - (size_t)gl, "%s%u", k ? " " : "", gv[k]);
 	strcat(groups, " ");
 	if (!strcmp(what, "stat"))
-		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu "
+		fprintf(f, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 %d %d %d 0 %llu %llu %llu "
 		           "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, p.threads, start, vsz, rss);
+		        tid ? tid : i->pid, i->comm, st, i->ppid, i->pgid, i->sid, ut, stt, 20 + i->nice, i->nice, p.threads, start, vsz, rss);
 	else if (!strcmp(what, "status"))
 		fprintf(f, "Name:\t%s\nUmask:\t0022\nState:\t%c (%s)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n"
 		           "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:\t%s\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\n"
 		           "NSsid:\t%d\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t       0 kB\nVmHWM:\t%8llu kB\n"
 		           "VmRSS:\t%8llu kB\nThreads:\t%d\nSigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n"
 		           "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
+		           "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n"
 		           "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\nCpus_allowed_list:\t0-%d\n",
 		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, C(u, 0), C(u, 1), C(u, 2), C(u, 3),
 		        C(g, 0), C(g, 1), C(g, 2), C(g, 3), LX_MAXFD, groups, i->pid,
 		        tid ? tid : i->pid, i->pgid, i->sid,
 		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads,
+		        CAP(2), CAP(1), CAP(0), (unsigned long long)(LX_CAP_ALL & ~(self ? self->sched.capdrop : 0)), CAP(3),
 		        self ? lx_prctl_nnp(self) : 0, self ? self->seccomp : 0, self ? lx_seccomp_filters(self) : 0,  // shortcut: others' read 0
 		        sysint("hw.logicalcpu", 1) - 1);
 	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
@@ -903,12 +908,27 @@ static long proc_open(const char *g, long fl, int *dir) {
 	}
 	fclose(f);
 	lseek(fd, 0, SEEK_SET);
+	if (pid && (fl & 3) && !strcmp(p, "oom_score_adj")) {  // for lx_comm_write; the file's time says whose it is
+		struct timespec whose[2] = {{pid, 0}, {pid, 0}};
+		futimens(fd, whose);
+		*dir = 2;
+	}
 	return fd;
 }
 
 long lx_comm_write(int host, const void *buf, size_t n) {
 	int32_t tid = 0;
 	char name[16] = {0};
+	struct stat st;
+	if (!fstat(host, &st) && st.st_mtimespec.tv_sec < 1 << 22) {  // oom_score_adj
+		char *end;
+		memcpy(name, buf, n < 15 ? n : 15);
+		name[strcspn(name, "\n")] = 0;
+		long v = strtol(name, &end, 10);
+		if (end == name || *end || v < -1000 || v > 1000) return -22;
+		v = lk_oom((int)st.st_mtimespec.tv_sec, 1, (int)v);
+		return v < 0 ? v : (long)n;
+	}
 	if (pread(host, &tid, sizeof tid, 0) != sizeof tid || !tid) return -22;
 	memcpy(name, buf, n < 15 ? n : 15);
 	name[strcspn(name, "\n")] = 0;  // shortcut: Linux keeps the newline of `echo name > comm`

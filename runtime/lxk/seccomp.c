@@ -158,7 +158,7 @@ static long set_filter(uint32_t flags, const struct fprog *p) {
 	if (!p) return -14;
 	struct lx_thread *t = lx_self();
 	if (!p->len || p->len > MAXINSNS) return -22;
-	if (!(lx_prctl_nnp(t)) && lx_cred.u[1]) return -13;  // EACCES: neither PR_SET_NO_NEW_PRIVS nor root
+	if (!lx_prctl_nnp(t) && !lx_capable(CAP_SYS_ADMIN)) return -13;  // EACCES: neither PR_SET_NO_NEW_PRIVS nor root
 	if (!p->f) return -14;
 	if (t->seccomp == 1) return -22;
 	struct lx_filter *n = malloc(sizeof *n + p->len * sizeof *n->f);

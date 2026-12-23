@@ -491,14 +491,13 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 	size_t want = hd.len < room ? hd.len : room;
 	struct iovec v[1024];
 	int cnt = iov_copy(v, m->msg_iov, (int)m->msg_iovlen < 1024 ? (int)m->msg_iovlen : 1024, want);
+	uint8_t *t = NULL;
 	if (lflags & 2) {  // the whole message has to be there to look past the header. shortcut: PEEK passes no fds
 		size_t all = sizeof hd + hd.len;
-		uint8_t *t = malloc(all);
 		ssize_t k = 0;
+		t = malloc(all);
 		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting) && !lx_signal_fatal()) usleep(1000);
 		if (!t || k < (ssize_t)all) e = -12;
-		for (size_t i = 0, at = sizeof hd; !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
-		free(t);
 	} else {
 		e = seq_rest(h, v, cnt, 0);
 		for (size_t left = hd.len - want; !e && left;) {  // the rest of a truncated message goes
@@ -509,6 +508,8 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 		}
 	}
 	seq_give(h, 0);
+	for (size_t i = 0, at = sizeof hd; t && !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
+	free(t);
 	if (e) return e;
 	if (hd.len > want) m->msg_flags |= MSG_TRUNC;
 	return (long)(lflags & 0x20 ? hd.len : want);
@@ -1049,7 +1050,7 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		int iv = 0;
 		if (len < 4) return -22;
 		memcpy(&iv, val, 4);
-		if (level == L_SOL_SOCKET && name == 36 && lx_cred.u[1]) return -1;  // SO_MARK: CAP_NET_ADMIN
+		if (level == L_SOL_SOCKET && name == 36 && !lx_capable(CAP_NET_ADMIN)) return -1;  // SO_MARK
 		keep(h, (int)level, (int)name, iv);
 		return 0;
 	}
@@ -1149,7 +1150,8 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 				memcpy(cred, data, 12);
 				int own_u = cred[1] == lx_cred.u[0] || cred[1] == lx_cred.u[1] || cred[1] == lx_cred.u[2];
 				int own_g = cred[2] == lx_cred.g[0] || cred[2] == lx_cred.g[1] || cred[2] == lx_cred.g[2];
-				if (lx_cred.u[1] && (cred[0] != (uint32_t)lx_getpid() || !own_u || !own_g)) return -1;
+				if ((cred[0] != (uint32_t)lx_getpid() && !lx_capable(CAP_SYS_ADMIN)) || (!own_u && !lx_capable(CAP_SETUID)) ||
+				    (!own_g && !lx_capable(CAP_SETGID))) return -1;
 				have_cred = 1;
 			}
 			// IP_PKTINFO, IP_TOS; IPV6_PKTINFO, HOPLIMIT, TCLASS. shortcut: others (IP_TTL: no Darwin one) are dropped
@@ -1458,8 +1460,10 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		int dom = A(0) == L_AF_UNIX ? AF_UNIX : A(0) == L_AF_INET ? AF_INET : A(0) == L_AF_INET6 ? AF_INET6 : -1;
 		if (A(0) == 16) return lx_nl_socket((long)A(1), (long)A(2));  // AF_NETLINK
 		if (dom < 0) return -97;
+		if ((A(1) & 0xf) > 10 || A(1) & ~(uint64_t)(0xf | L_SOCK_NONBLOCK | L_SOCK_CLOEXEC)) return -22;
 		int s = socket(dom, sock_type(dom, A(1)), (int)A(2));
-		if (s < 0) return lx_err(errno);
+		// Darwin's EPROTOTYPE, and a raw socket of no protocol before the EPERM: EPROTONOSUPPORT
+		if (s < 0) return errno == EPROTOTYPE || (dom != AF_UNIX && (A(1) & 0xf) == 3 && !A(2)) ? -93 : lx_err(errno);
 		return install(s, (long)A(1), unix_setup(s, dom, A(1)));
 	}
 	case 199: {  // socketpair(domain, type, protocol, sv)

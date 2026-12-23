@@ -1,0 +1,68 @@
+# The Linux Test Project on lxk, compared with the same binaries on this runner's Linux (runtime/lxk/test/ltp.sh).
+name: ltp
+on:
+  push:
+    branches: [ltp, full/ltp]
+    paths: [runtime/**, tools/lxconv/**, rootfs/**, .github/workflows/ltp.yml]
+  workflow_dispatch:
+concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # the build and the reference change with these files only
+      - id: ltp
+        uses: actions/cache@v4
+        with:
+          path: ltp-build
+          key: ltp-${{ hashFiles('runtime/lxk/test/ltp.sh', 'runtime/lxk/test/ltp/build.sh', 'runtime/lxk/test/ltp/nobuild', 'runtime/lxk/test/ltp/ltprun.c') }}
+      - if: steps.ltp.outputs.cache-hit != 'true'
+        shell: bash  # with pipefail
+        run: |
+          mkdir ltp-build; img=public.ecr.aws/docker/library/alpine:3.25
+          for i in 1 2 3; do docker pull -q $img && break; sleep 20; done || true  # it limits how often one asks
+          docker image inspect $img >/dev/null 2>&1 || { docker pull -q alpine:3.25 && docker tag alpine:3.25 $img; }
+          docker run --rm -v "$PWD/runtime/lxk/test/ltp:/s:ro" -v "$PWD/ltp-build:/out" public.ecr.aws/docker/library/alpine:3.25 sh /s/build.sh /out 2>&1 | grep -v '^\(CC\|GEN\|BUILD\|AR\|RANLIB\) '
+          sh runtime/lxk/test/ltp.sh --reference "$PWD/ltp-build/opt/ltp" "$PWD/ltp-build/reference"
+          sudo chown -R "$(id -u)" ltp-build
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake pkg-config clang lld
+      - name: capstone 5
+        run: |
+          git clone --depth 1 --branch 5.0.6 https://github.com/capstone-engine/capstone /tmp/capstone
+          cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
+      - run: |
+          make -C tools/lxconv lxconv
+          mkdir extra && cp -R ltp-build/opt extra/
+          FAIRY_WORK=/tmp/fw FAIRY_EXTRA="$PWD/extra" sh rootfs/mkroot.sh root-ltp.tar && xz -T0 -1 root-ltp.tar
+          cp ltp-build/reference/results reference
+      - uses: actions/upload-artifact@v4
+        with:
+          name: root-ltp
+          path: |
+            root-ltp.tar.xz
+            reference
+          retention-days: 3
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ltp-reference, path: ltp-build/reference, retention-days: 7, if-no-files-found: ignore}
+
+  macos:
+    needs: rootfs
+    runs-on: macos-26  # closest to the iPad's system; macos-15 had no free machines for hours
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: root-ltp}
+      - run: brew install capstone pkg-config xz
+      - run: xz -d root-ltp.tar.xz && make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/ltp.sh "$PWD/root-ltp.tar" "$PWD/reference" "$PWD/ltp-out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ltp-results, path: ltp-out, retention-days: 7, if-no-files-found: ignore}

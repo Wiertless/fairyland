@@ -7,6 +7,7 @@
 #include "meta.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,7 +18,7 @@ void lx_perm_real_ids(int on) { real_ids = on; }
 void lx_perm_off(int on) { off = on; }
 static uint32_t fsuid(void) { return lx_cred.u[real_ids ? 0 : 3]; }
 static uint32_t fsgid(void) { return lx_cred.g[real_ids ? 0 : 3]; }
-int lx_privileged(void) { return off || !fsuid(); }
+int lx_privileged(void) { return off || (real_ids ? !lx_cred.u[0] : lx_capable(CAP_DAC_OVERRIDE)); }
 
 static int in_group(uint32_t gid) {
 	if (gid == fsgid()) return 1;
@@ -105,7 +106,7 @@ void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid) 
 // want: 4 read, 2 write, 1 execute / search. st: as the guest sees it
 long lx_may(const struct stat *st, int want) {
 	if (off) return 0;
-	if (!fsuid()) return want & 1 && !S_ISDIR(st->st_mode) && !(st->st_mode & 0111) ? -13 : 0;
+	if (lx_privileged()) return want & 1 && !S_ISDIR(st->st_mode) && !(st->st_mode & 0111) ? -13 : 0;
 	int bits = fsuid() == st->st_uid ? st->st_mode >> 6 : in_group(st->st_gid) ? st->st_mode >> 3 : st->st_mode;
 	return want & ~bits & 7 ? -13 : 0;
 }
@@ -166,6 +167,14 @@ long lx_may_rename(const char *from, const char *to, int exchange) {
 	return exchange && have && S_ISDIR(b.st_mode) ? lx_may_path(to, 2) : 0;
 }
 
+long lx_may_change(int fd, const char *hp) {
+	char p[1200];
+	if (!atomic_load_explicit(&lx_ro_mounts, memory_order_relaxed) || off) return 0;
+	if (fd >= 0) { if (fcntl(fd, F_GETPATH, p) < 0) return 0; hp = p; }
+	const char *g = lx_guest_of_host(hp);
+	return g && lx_mnt_readonly(g) ? -30 : 0;
+}
+
 // link(): fs.protected_hardlinks, which Alpine sets. Another user's file only if it is a plain one the caller could
 // read and write anyway.
 long lx_may_link(const char *hp) {
@@ -187,6 +196,8 @@ long lx_chmod(int fd, const char *hp, mode_t mode) {
 	struct stat st;
 	if (fd >= 0 ? fstat(fd, &st) : stat(hp, &st)) return lx_err(errno);
 	if (nameless(&st)) return 0;
+	long ro = lx_may_change(fd, hp);
+	if (ro) return ro;
 	int isdir = S_ISDIR(st.st_mode);
 	struct lx_meta m;
 	int had = rec_get(fd, hp, 0, &st, &m);
@@ -204,6 +215,8 @@ long lx_chown(int fd, const char *hp, int nofollow, uint32_t uid, uint32_t gid) 
 	struct stat st;
 	if (fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(hp, &st) : stat(hp, &st)) return lx_err(errno);
 	if (nameless(&st)) return 0;
+	long ro = lx_may_change(fd, hp);
+	if (ro) return ro;
 	struct lx_meta m;
 	rec_get(fd, hp, nofollow, &st, &m);
 	uint32_t none = 0xffffffffu;

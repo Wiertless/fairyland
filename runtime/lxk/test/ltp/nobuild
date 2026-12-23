@@ -1,0 +1,17 @@
+# Directories of testcases/kernel/syscalls that are not built: what they test does not exist under lxk, on purpose
+# (docs/SYSCALLS.md), or not on arm64 at all.
+# kernel modules, other kernels, reboot, swap: no kernel of our own underneath
+delete_module finit_module init_module reboot swapon swapoff
+# syscalls of other architectures, or removed ones
+arch_prctl cacheflush ioperm iopl modify_ldt set_thread_area sgetmask ssetmask socketcall switch ustat sysfs profil remap_file_pages stime
+# kernel keyring, BPF, perf events, LSMs, landlock, memory protection keys: not there, programs do without
+add_key keyctl request_key bpf perf_event_open lsm landlock pkeys mseal
+# AIO, io_uring, fanotify, userfaultfd, file handles, kcmp: not there, programs fall back
+io_cancel io_destroy io_getevents io_pgetevents io_setup io_submit io_uring fanotify userfaultfd
+name_to_handle_at open_by_handle_at kcmp cachestat process_madvise
+# NUMA memory policy: one node
+get_mempolicy mbind migrate_pages move_pages set_mempolicy
+# the new mount API, real mounts, namespaces, quotas: no real filesystems and no namespaces
+fsconfig fsmount fsopen fspick move_mount open_tree mount_setattr statmount listmount pivot_root setns unshare quotactl file_attr
+# process accounting to a file, setting the host's clock
+acct settimeofday clock_settime

@@ -506,6 +506,7 @@ void lx_mnt_server_init(const char *root) {
 	size_t rl = strlen(srv_root);
 	while (rl > 1 && srv_root[rl - 1] == '/') srv_root[--rl] = 0;
 	memset(srv_mnts, 0, sizeof srv_mnts);
+	atomic_store(&lx_ro_mounts, 0);
 	next_mnt_id = 1;
 	memset(croots, 0, sizeof croots);
 	// Built-in mounts (order matches parent-child hierarchy).
@@ -538,7 +539,19 @@ void lx_cg_proc_del(int cg_id) {
 
 // ---- server IPC handlers ----
 // K_MOUNT data: NUL-separated "target\0fstype\0source\0opts\0"
+static long mnt_op(int op, uint64_t a, const char *d, int *fd_out);
 long lx_mnt_op(int op, uint64_t a, const char *d, int *fd_out) {
+	long r = mnt_op(op, a, d, fd_out);
+	if (op == 2) return r;
+	int n = 0;
+	pthread_mutex_lock(&ml);
+	for (int i = 0; i < MAX_MOUNTS; i++) n += srv_mnts[i].used && srv_mnts[i].flags & LX_MS_RDONLY;
+	pthread_mutex_unlock(&ml);
+	if (n != atomic_load(&lx_ro_mounts)) lx_kproc_ro_mounts(n);  // before the caller hears of the mount
+	return r;
+}
+
+static long mnt_op(int op, uint64_t a, const char *d, int *fd_out) {
 	if (op == 2) {  // K_MNTINFO: a = 0 (/proc/mounts), 1 (/proc/self/mountinfo)
 		int fd = lx_proc_tmp();
 		if (fd < 0) return fd;
@@ -879,6 +892,19 @@ int lx_mnt_stat(const char *g, struct stat *st) {
 	return 0;
 }
 
+_Atomic int lx_ro_mounts;
+int lx_mnt_readonly(const char *g) {
+	struct mnt m;
+	return find_mnt_for(g, &m) && m.flags & LX_MS_RDONLY;
+}
+
+int lx_mnt_id(const char *g, int *top) {
+	struct mnt m;
+	if (!g || !find_mnt_for(g, &m)) return 0;
+	if (top) *top = !strcmp(m.target, g);
+	return m.id;
+}
+
 int lx_mnt_statfs(const char *g, uint64_t *o) {
 	struct mnt m;
 	if (!g || !find_mnt_for(g, &m)) return 0;
@@ -1078,8 +1104,10 @@ static void tmpfs_root(const char *hp, const char *data) {
 		if (!strncmp(o, "gid=", 4)) gid = (uint32_t)strtoul(o + 4, NULL, 10);
 		if (!strncmp(o, "mode=", 5)) mode = (mode_t)strtoul(o + 5, NULL, 8) & 07777;
 	}
+	lx_perm_off(1);  // a read-only one too
 	long e = lx_chown(-1, hp, 0, uid, gid);
 	if (!e) e = lx_chmod(-1, hp, mode);
+	lx_perm_off(0);
 	if (e) LOG("[lxk] tmpfs %s: %ld", hp, e);
 }
 
@@ -1087,7 +1115,7 @@ static void tmpfs_root(const char *hp, const char *data) {
 long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	if (nr != 39 && nr != 40) { *handled = 0; return 0; }
 	*handled = 1;
-	if (lx_cred.u[1] != 0) return -1;  // EPERM: only root may mount/umount
+	if (!lx_capable(CAP_SYS_ADMIN)) return -1;
 	if (nr == 39) {  // umount2(target, flags)
 		const char *t = (const char *)r->x[0];
 		char hp[1200];

@@ -29,20 +29,28 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"sys/kernel/shmmax", "17179869184\n"},
 	{"sys/kernel/shmmni", "4096\n"},
 	{"sys/kernel/shmall", "1048576\n"},
+	{"sys/kernel/core_pattern", "core\n"}, {"sys/kernel/core_uses_pid", "0\n"},  // (lx_wait_status)
+	{"sys/kernel/tainted", "0\n"}, {"sys/kernel/printk", "4\t4\t1\t7\n"}, {"sys/kernel/dmesg_restrict", "0\n"},
+	{"sys/kernel/randomize_va_space", "2\n"}, {"sys/kernel/panic", "0\n"}, {"sys/kernel/sched_rr_timeslice_ms", "100\n"},
 	{"sys/kernel/random/entropy_avail", "256\n"},
 	{"sys/kernel/random/poolsize", "256\n"},
 	{"sys/fs/file-max", "1048576\n"},
-	{"sys/fs/pipe-max-size", "1048576\n"},
+	{"sys/fs/pipe-max-size", "1048576\n"}, {"sys/fs/pipe-user-pages-soft", "16384\n"}, {"sys/fs/pipe-user-pages-hard", "0\n"},
+	{"sys/fs/protected_hardlinks", "1\n"}, {"sys/fs/protected_symlinks", "1\n"}, {"sys/fs/protected_fifos", "0\n"},
+	{"sys/fs/protected_regular", "0\n"}, {"sys/fs/suid_dumpable", "0\n"}, {"sys/fs/file-nr", "1024\t0\t1048576\n"},
 	{"sys/fs/mqueue/msg_max", "10\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"},
 	{"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msgsize_default", "8192\n"},
 	{"sys/fs/inotify/max_user_instances", "128\n"},  // events.c
 	{"sys/fs/inotify/max_user_watches", "8192\n"},
 	{"sys/fs/inotify/max_queued_events", "16384\n"},
-	{"sys/vm/overcommit_memory", "0\n"},
+	{"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/overcommit_ratio", "50\n"}, {"sys/vm/swappiness", "60\n"},
+	{"sys/vm/nr_hugepages", "0\n"}, {"sys/vm/drop_caches", "0\n"}, {"sys/vm/panic_on_oom", "0\n"},
+	{"sys/net/core/somaxconn", "128\n"}, {"sys/net/core/rmem_max", "8388608\n"}, {"sys/net/core/wmem_max", "8388608\n"},
+	{"sys/net/ipv4/ip_local_port_range", "49152\t65535\n"},  // Darwin's (kern.ipc.somaxconn, maxsockbuf, portrange)
 	{"sys/vm/max_map_count", "65530\n"},
 	{"sys/vm/mmap_min_addr", "65536\n"},
 }, PIDF[] = {
-	{"oom_score_adj", "0\n"},  // writes are accepted and forgotten, like every file here
+	{"oom_score_adj", "0\n"},  // (proc.c; writes to the others are accepted and forgotten)
 	{"oom_score", "0\n"},
 	{"uid_map", "         0          0 4294967295\n"},
 	{"gid_map", "         0          0 4294967295\n"},

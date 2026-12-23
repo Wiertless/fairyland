@@ -52,7 +52,7 @@ struct img_hdr {
 	// fork: epoll fds and their entries (kqueues cannot be passed). Last, as only the used ones are written and read
 	struct lx_epsave eps[NEPS];
 };
-struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, nowrite; };  // slot: in fds
+struct img_vma { uint64_t start, end, off, sigoff, data; int32_t prot, kind, pathlen, slot, shm, nowrite, wipe; };  // slot: in fds
 
 static int write_all(int fd, const void *p, size_t n, off_t off) {
 	const uint8_t *b = p;
@@ -120,8 +120,14 @@ static int write_mem(int img, const struct lx_vma *m, uint64_t data) {
 	return r;
 }
 
+// Killed by a signal that dumps core, with a RLIMIT_CORE that allows one: 0x80. shortcut: said, but no file is written
+static int core_bit(int sig) {
+	const uint64_t dumps = 1ull << 3 | 1ull << 4 | 1ull << 5 | 1ull << 6 | 1ull << 7 | 1ull << 8 | 1ull << 11 | 1ull << 24 | 1ull << 25 | 1ull << 31;
+	return sig < 32 && dumps >> sig & 1 && lx_rlim_cur(4) ? 0x80 : 0;
+}
+
 int lx_wait_status(int status) {
-	return status <= -1000 ? ((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
+	return status <= -1000 ? ((-1000 - status) & 0x7f) | core_bit((-1000 - status) & 0x7f) : status < 0 ? (127 << 8) : (status & 0xff) << 8;
 }
 
 // ---- wait4 (the children are the kernel server's) ----
@@ -135,17 +141,17 @@ void lx_child_event(int pid, int code, int status, int xsig) {  // from the serv
 	pthread_cond_broadcast(&cc);
 	pthread_mutex_unlock(&cl);
 	int sig = code >= 4 ? 17 : xsig;  // stops (a tracee's too) and continues are always SIGCHLD
-	if (sig >= 1 && sig <= 64 && (code <= 2 || !lx_signal_nocldstop())) {
+	if (sig >= 1 && sig <= 64 && (code <= 3 || !lx_signal_nocldstop())) {
 		struct lk_sinfo si = {.code = code, .a = (uint32_t)pid, .b = (uint32_t)status};  // si_pid, si_status
 		lx_signal_send(NULL, sig, &si);
 	}
 	// SA_NOCLDWAIT / SIG_IGN: no zombie (the server does this itself for the root's children)
-	if (code <= 2 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
+	if (code <= 3 && xsig == 17 && !lk_is_server() && lx_signal_nocldwait()) lk_reap(pid);
 }
 
 // options: Linux's; exited children only count with WEXITED (4), stops with WUNTRACED (2), continues with
 // WCONTINUED (8).
-static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
+static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, uint32_t *uid) {
 	struct lx_thread *t = lx_self();
 	for (;;) {
 		unsigned gen = atomic_load(&chld_gen);
@@ -155,7 +161,9 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage) {
 		if (r > 0) {
 			if (!(options & 0x1000000)) lx_cpu_reaped(w.cpu);  // WNOWAIT
 			if (wstatus) *wstatus = w.ws;
+			if (uid) *uid = w.uid;
 			lx_rusage_put(rusage, w.cpu, NULL);
+			if (rusage) ((uint64_t *)rusage)[4] = w.cpu[2];  // ru_maxrss
 		}
 		if (r || (options & 1)) return r;  // or WNOHANG
 		if (sig) return -4;  // EINTR: pending before the server said there is nothing to report
@@ -296,13 +304,13 @@ static long spawn_image(struct lx_regs *r, const char *path, const char *execfn,
 		const struct lx_vma *m = &lx_vmas[i];
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
 		                        .prot = m->prot, .kind = m->kind, .slot = v[i].slot, .shm = m->shm,
-		                        .nowrite = m->nowrite};
+		                        .nowrite = m->nowrite, .wipe = m->wipe};
 		if (m->path) {
 			v[i].pathlen = (int32_t)strlen(m->path) + 1;
 			e = write_all(img, m->path, (size_t)v[i].pathlen, (off_t)off);
 			off += (uint64_t)v[i].pathlen;
 		}
-		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ)) {
+		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ) && !m->wipe) {
 			v[i].data = data;
 			e = e || write_mem(img, m, data);
 			data += m->end - m->start;
@@ -407,6 +415,7 @@ struct vsave {
 	int pid;  // the child's guest pid, from the start (ash puts it in the job's process group before exec)
 	int ppid;  // its getppid: the caller, or the caller's parent (CLONE_PARENT)
 	struct vsave *prev;
+	struct lx_thread hold;  // the parent's own pending signals, meanwhile
 };
 
 int lx_getpid(void) {
@@ -456,6 +465,8 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 	}
 	s->pt = t->pt;
 	t->pt = cp;
+	atomic_store(&s->hold.pending, 0);
+	lx_signal_move(t, &s->hold);
 	s->prev = t->vfork;
 	t->vfork = s;
 	struct lx_regs *c = (struct lx_regs *)s->child;
@@ -471,6 +482,12 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 }
 
 // died: the child ended without exec, with Linux wait status ws
+uint64_t lx_vfork_mask(const struct lx_thread *t) {
+	const struct vsave *s = t->vfork;
+	while (s && s->prev) s = s->prev;
+	return s ? s->blocked : t->blocked;
+}
+
 static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) __attribute__((noreturn));
 static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	struct vsave *s = t->vfork;
@@ -493,7 +510,12 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	p->sp = (uint64_t)top;
 	if (t->pt) p->x[0] = (uint64_t)lx_pt_leave(t, p, pid);
 	t->vfork_done = s;  // freed at the next vfork: lxk_resume_q still reads it
-	t->in_sys = 0;
+	lx_signal_thread_gone(t);  // the child's
+	lx_signal_move(&s->hold, t);
+	uint64_t sp = p->sp;
+	p->sp += lx_stub_push(p);
+	lx_on_syscall_return(t, p, (long)p->x[0]);  // the signals that came meanwhile
+	p->sp = sp;
 	lxk_resume_q(p);
 }
 
@@ -698,7 +720,11 @@ int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void
 			if (v[i].data) a = lx_vm_map(v[i].start, len, v[i].prot, 0, img, (int64_t)v[i].data, 1, LX_VMA_ANON, NULL);
 			else a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, 0, 1, LX_VMA_ANON, NULL);
 			if (a < 0) e = -1;
-			else if (v[i].data) ((struct lx_vma *)lx_vm_find((uint64_t)a))->sparse = LX_SPARSE_IMG;
+			else {
+				struct lx_vma *m = (struct lx_vma *)lx_vm_find((uint64_t)a);
+				if (v[i].data) m->sparse = LX_SPARSE_IMG;
+				m->wipe = v[i].wipe;
+			}
 		}
 	}
 	for (int i = 0; i < h->nvma; i++) {  // the records hold their own dups
@@ -729,7 +755,7 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 	switch (nr) {
 	case 260:  // WNOHANG WUNTRACED WCONTINUED __WNOTHREAD __WALL __WCLONE
 		if ((uint32_t)r->x[2] & ~0xe000000bu) return -22;
-		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3]);
+		return wait4_((int)r->x[0], (int32_t *)r->x[1], (int)r->x[2] | 4, (void *)r->x[3], NULL);
 	case 95: {  // waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2, P_PIDFD 3
 		int idt = (int)r->x[0], id = (int)r->x[1], opt = (int)r->x[3], ws = 0, nb = 0;
 		uint8_t *si = (uint8_t *)r->x[2];
@@ -741,18 +767,20 @@ long sys_process(long nr, struct lx_regs *r, int *handled) {
 			idt = 1;
 		} else if (idt == 1 ? id <= 0 : idt == 2 && id < 0) return -22;
 		int wp = idt == 1 ? id : idt == 2 ? (id > 0 ? -id : 0) : -1;
-		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4]);
+		uint32_t uid = 0;
+		long pid = wait4_(wp, &ws, opt | nb, (void *)r->x[4], &uid);
 		if (pid < 0) return pid;
 		if (nb && !pid) return -11;  // EAGAIN: PIDFD_NONBLOCK
 		if (si) {
 			memset(si, 0, 128);
 			if (pid > 0) {
-				// CLD_CONTINUED, CLD_STOPPED, CLD_KILLED, CLD_EXITED
-				int code = ws == 0xffff ? 6 : (ws & 0xff) == 0x7f ? 5 : ws & 0x7f ? 2 : 1;
+				// CLD_CONTINUED, CLD_STOPPED, CLD_DUMPED, CLD_KILLED, CLD_EXITED
+				int code = ws == 0xffff ? 6 : (ws & 0xff) == 0x7f ? 5 : ws & 0x7f ? ws & 0x80 ? 3 : 2 : 1;
 				*(int32_t *)si = 17;                          // si_signo SIGCHLD
 				*(int32_t *)(si + 8) = code;                  // si_code
 				*(int32_t *)(si + 16) = (int32_t)pid;         // si_pid
-				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
+				*(uint32_t *)(si + 20) = uid;                 // si_uid
+				*(int32_t *)(si + 24) = code == 6 ? 18 : code == 2 || code == 3 ? ws & 0x7f : (ws >> 8) & 0xff;  // si_status
 			}
 		}
 		return 0;

@@ -102,7 +102,7 @@ static int prio_ok(int policy, int prio) { return policy == 1 || policy == 2 ? p
 static long set_policy(struct lx_thread *t, int policy, int prio) {
 	int p = policy & ~0x40000000;  // SCHED_RESET_ON_FORK
 	if (p < 0 || p > 5 || p == 4 || !prio_ok(p, prio)) return -22;
-	if ((p == 1 || p == 2) && lx_cred.u[1]) return -1;  // RLIMIT_RTPRIO is 0
+	if ((p == 1 || p == 2) && !lx_capable(CAP_SYS_NICE)) return -1;  // RLIMIT_RTPRIO is 0
 	if (t) t->sched.policy = policy, t->sched.rtprio = prio;
 	return 0;
 }
@@ -121,6 +121,8 @@ static long sys_sched(long nr, struct lx_regs *r) {
 	struct lx_thread *t = sched_target(pid);
 	if (!t && lk_getpgid(pid) < 0) return -3;  // another process: set has no effect, get shows the defaults
 	struct lx_sched s = t ? t->sched : (struct lx_sched){0};
+	if (!t && nr != 120 && nr != 121 && nr != 123 && nr != 127 && nr != 275 && !lx_capable(CAP_SYS_NICE) &&
+	    lk_getcred(pid) >> 32 != lx_cred.u[1]) return -1;  // to set it: one's own
 	switch (nr) {
 	case 122: {  // setaffinity(pid, len, mask)
 		uint64_t m = 0;
@@ -151,10 +153,13 @@ static long sys_sched(long nr, struct lx_regs *r) {
 		return 0;
 	}
 	case 274: {  // setattr(pid, attr, flags): {u32 size, policy; u64 flags; s32 nice; u32 priority; ...}
-		const uint32_t *at = (const uint32_t *)A(1);
-		if (!at || A(2) || (at[0] && at[0] < 48)) return -22;
+		uint32_t *at = (uint32_t *)A(1);
+		if (!at || A(2)) return -22;
+		int big = (at[0] && at[0] < 48) || at[0] > 4096;
+		for (uint32_t i = 14; !big && i < at[0] / 4; i++) big = at[i] != 0;  // fields we do not know
+		if (big) { at[0] = 56; return -7; }  // E2BIG
 		long e = set_policy(t, (int)at[1], (int)at[5]);
-		if (!e && t && (at[1] == 0 || at[1] == 3)) lx_nice_set((int)at[4]);
+		if (!e && t && (at[1] == 0 || at[1] == 3)) e = lk_nice(0, lx_getpid(), 1, (int)at[4] < -20 ? -20 : (int)at[4] > 19 ? 19 : (int)at[4]);
 		return e;
 	}
 	case 275: {  // getattr(pid, attr, size, flags)
@@ -201,16 +206,29 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t *a = r->x;
 	switch (nr) {
-	case 285:  // copy_file_range(in, *off_in, out, *off_out, len, flags)
+	case 285: {  // copy_file_range(in, *off_in, out, *off_out, len, flags): between regular files only
+		struct stat s, d;
+		int in = H(0), out = H(2), fi, fo;
+		if (in < 0 || out < 0) return -9;
 		if (A(5)) return -22;
+		if (fstat(in, &s) || fstat(out, &d) || (fi = fcntl(in, F_GETFL)) < 0 || (fo = fcntl(out, F_GETFL)) < 0) return lx_err(errno);
+		if (S_ISDIR(s.st_mode) || S_ISDIR(d.st_mode)) return -21;
+		if (!S_ISREG(s.st_mode) || !S_ISREG(d.st_mode)) return -22;
+		if ((fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fi | fo) & O_EVTONLY || fo & O_APPEND) return -9;
+		int64_t pi = A(1) ? *(int64_t *)A(1) : lseek(in, 0, SEEK_CUR), po = A(3) ? *(int64_t *)A(3) : lseek(out, 0, SEEK_CUR), end;
+		if (pi < 0 || po < 0) return -22;
+		if (A(4) > INT64_MAX || __builtin_add_overflow(pi, (int64_t)A(4), &end) || __builtin_add_overflow(po, (int64_t)A(4), &end)) return -75;
+		if (s.st_dev == d.st_dev && s.st_ino == d.st_ino && pi < po + (int64_t)A(4) && po < pi + (int64_t)A(4)) return -22;  // overlap
+		if (po >= 1ll << 44) return -27;  // ext4's largest file
 		return copy_range((int)A(0), (uint64_t *)A(1), (int)A(2), (uint64_t *)A(3), A(4));
+	}
 	case 47: {  // fallocate(fd, mode, off, len): 0 grows the file, KEEP_SIZE (1) only reserves, PUNCH_HOLE (2) zeroes
 		int64_t off = (int64_t)A(2), len = (int64_t)A(3), end;
 		struct stat st;
 		if (H(0) < 0) return -9;
 		if (off < 0 || len <= 0) return -22;
 		if (A(1) != 0 && A(1) != 1 && A(1) != 3) return -95;
-		if (__builtin_add_overflow(off, len, &end)) return -27;
+		if (__builtin_add_overflow(off, len, &end) || end > 1ll << 44) return -27;  // ext4's largest file
 		if ((fcntl(H(0), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
 		if (fstat(H(0), &st)) return lx_err(errno);
 		if (!S_ISREG(st.st_mode)) return S_ISFIFO(st.st_mode) ? -29 : -19;
@@ -265,8 +283,8 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 45: {  // truncate
 		char hp[1200];
 		long rc = lx_path(-100, (const char *)A(0), hp, sizeof hp);
-		if (rc || (rc = lx_may_path(hp, 2))) return rc;
 		struct stat st;
+		if (rc || (rc = lx_may_path(hp, 2)) || (!stat(hp, &st) && (rc = lx_may_change(-1, hp)))) return rc;
 		if ((int64_t)A(1) >= 0 && lx_rlim_cur(1) != ~0ull && !stat(hp, &st) && S_ISREG(st.st_mode) &&
 		    A(1) > lx_rlim_cur(1) && (off_t)A(1) > st.st_size) {
 			lx_signal_thread(lx_self(), 25);
@@ -275,8 +293,13 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_privileged()) lx_drop_setid(-1, hp);
 		return truncate(hp, (off_t)A(1)) ? lx_err(errno) : 0;
 	}
-	case 84: return H(0) < 0 ? -9 : 0;  // sync_file_range
-	case 267: sync(); return 0;        // syncfs
+	case 84: {  // sync_file_range(fd, off, n, flags): the system writes back when it likes
+		struct stat st;
+		if (H(0) < 0) return -9;
+		if (A(3) & ~7ull || (int64_t)A(1) < 0 || (int64_t)A(2) < 0 || (int64_t)(A(1) + A(2)) < 0) return -22;
+		return !fstat(H(0), &st) && (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) ? 0 : -29;
+	}
+	case 267: if (H(0) < 0) return -9; sync(); return 0;  // syncfs
 	case 69: case 70: {  // preadv, pwritev (offset in x3)
 		if (nr == 70 && lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0)
 			return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), (int64_t)A(3));
@@ -288,9 +311,10 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
 		return lx_sys_xattr(nr, r);
 	// privileged or unsupported-by-design calls: EPERM (settimeofday, clock_settime, reboot,
-	// swapon/off, vhangup, acct, module/kexec loading)
+	// swapon/off, acct, module/kexec loading)
 	case 170: case 112: case 142: case 224: case 225:
-	case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
+	case 58: return lx_capable(26 /* CAP_SYS_TTY_CONFIG */) ? 0 : -1;  // vhangup. shortcut: nothing is hung up
+	case 89: case 104: case 105: case 106: case 273: case 294: return -1;
 	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
 	// recognise it and fall back to running unsandboxed
 	case 97: {  // unshare: FS, FILES, SYSVSEM of a process are already its own (shortcut: not of one thread of many)
@@ -343,7 +367,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		return sys_sched(nr, r);
 	case 213: {  // readahead
 		struct stat st;
-		if (H(0) < 0 || fstat(H(0), &st)) return -9;
+		if (H(0) < 0 || fstat(H(0), &st) || (fcntl(H(0), F_GETFL) & O_ACCMODE) == O_WRONLY) return -9;
 		return S_ISREG(st.st_mode) ? 0 : -22;
 	}
 	case 100: {  // get_robust_list(pid, head*, len*)

@@ -45,6 +45,8 @@ if [ -n "${FAIRY_PKGS:-}" ]; then
       find . -type d -exec chmod u+x {} +
       chown \$owner /out/manifest"
 fi
+# FAIRY_EXTRA=DIR: a tree of unconverted files to put in too (the LTP build: runtime/lxk/test/ltp/build.sh)
+[ -n "${FAIRY_EXTRA:-}" ] && cp -R "$FAIRY_EXTRA/." "$work/root/"
 cp -R "$here/overlay/." "$work/root/"  # fairyland's own files (startdesktop, labwc autostart, ld-musl path)
 n=0
 find "$work/root" -type f -size +64c | while read -r f; do
