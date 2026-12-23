@@ -95,12 +95,37 @@ static void gen_cpuinfo(FILE *f) {
 	fprintf(f, "Model\t\t: %s%s%s%s\n", brand, *machine ? " (" : "", machine, *machine ? ")" : "");
 }
 
+// prctl(PR_SET_VMA) names of anonymous memory. shortcut: 64 of them, a line shows the first that overlaps it, and a
+// fork child does not have them
+static struct { uint64_t start, end; char name[80]; } vmnames[64];
+static pthread_mutex_t vmname_lock = PTHREAD_MUTEX_INITIALIZER;
+void lx_vma_name(uint64_t addr, uint64_t len, const char *name) {
+	static unsigned next;
+	pthread_mutex_lock(&vmname_lock);
+	int at = -1;
+	for (int i = 0; i < 64; i++) {
+		if (vmnames[i].start < addr + len && vmnames[i].end > addr) vmnames[i].end = 0;
+		if (!vmnames[i].end && at < 0) at = i;
+	}
+	if (at < 0) at = (int)(next++ % 64);
+	vmnames[at].start = addr, vmnames[at].end = name ? addr + len : 0;
+	snprintf(vmnames[at].name, sizeof vmnames[at].name, "%s", name ? name : "");
+	pthread_mutex_unlock(&vmname_lock);
+}
+
 // /proc/self/maps and smaps from the vma records (dead code ranges are not shown). Dev/inode are 0: only the path is known.
 static void gen_maps(FILE *f, int smaps) {
 	for (int i = 0; i < lx_nvma; i++) {
 		const struct lx_vma *v = &lx_vmas[i];
 		if (v->kind == LX_VMA_DEAD) continue;
 		const char *pt = v->path ? v->path : "";
+		char anon[96];
+		for (int k = 0; !v->path && k < 64; k++)
+			if (vmnames[k].end > v->start && vmnames[k].start < v->end) {
+				snprintf(anon, sizeof anon, "[anon:%s]", vmnames[k].name);
+				pt = anon;
+				break;
+			}
 		fprintf(f, "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s%s\n", (unsigned long long)v->start, (unsigned long long)v->end,
 		        v->prot & 1 ? 'r' : '-', v->prot & 2 ? 'w' : '-', v->prot & 4 ? 'x' : '-', v->kind == LX_VMA_SHARED ? 's' : 'p',
 		        (unsigned long long)(v->off < 0 ? 0 : v->off), *pt ? "                          " : "", pt);
@@ -413,7 +438,7 @@ static const char *const PID_FILES[] = {"stat", "status", "cmdline", "comm", "st
                                          "cgroup", "auxv", "syscall", "wchan", "maps", "smaps", "limits"};
 static const char *const TOP_FILES[] = {"cpuinfo", "meminfo", "version", "uptime", "loadavg", "mounts", "mountinfo",
                                          "cgroups", "filesystems", "stat", "partitions", "diskstats", "cmdline",
-                                         "swaps", "devices", "net", "sysvipc"};
+                                         "swaps", "devices", "net", "sysvipc", "asound"};
 
 // Guest path g under /proc: -1 if not; else P_*, *pid the process it is about (0: none), *rest what follows "PID/"
 // (or the top-level name), *tid the thread for task/TID/... and thread-self/... (else 0). task/TID/X is the
@@ -438,7 +463,7 @@ static int classify(const char *g, int *pid, int *tid, const char **rest) {
 		if (*end && *end != '/') return P_NONE;
 		*pid = (int)v;
 		p = end + (*end == '/');
-	} else return strcmp(p, "net") && strcmp(p, "sysvipc") ? P_FILE : P_DIR;  // top level: lx_proc_open knows which names exist
+	} else return strcmp(p, "net") && strcmp(p, "sysvipc") && !lx_snd_proc_dir(p) ? P_FILE : P_DIR;  // top level: lx_proc_open knows which names exist
 	if (!strncmp(p, "task/", 5) && p[5] >= '0' && p[5] <= '9') {
 		*tid = (int)strtol(p + 5, &end, 10);
 		if (*end && *end != '/') return P_NONE;
@@ -539,10 +564,17 @@ static void gen_dir(FILE *f, int pid, int tid, const char *rest) {
 		dent(f, "dev", 8); dent(f, "route", 8); dent(f, "if_inet6", 8);
 	} else if (!pid && !strcmp(rest, "sysvipc")) {
 		dent(f, "msg", 8); dent(f, "sem", 8); dent(f, "shm", 8);
+	} else if (!pid && lx_snd_proc_dir(rest)) {
+		for (const char *c = lx_snd_proc_dir(rest); *c; c += strspn(c, " ")) {
+			int l = (int)strcspn(c, " "), isdir = c[l - 1] == '/';
+			snprintf(nm, sizeof nm, "%.*s", l - isdir, c);
+			dent(f, nm, isdir ? 4 : 8);
+			c += l;
+		}
 	} else if (!pid) {
 		dent(f, "self", 10);
 		dent(f, "thread-self", 10);
-		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], strcmp(TOP_FILES[i], "net") && strcmp(TOP_FILES[i], "sysvipc") ? 8 : 4);
+		for (size_t i = 0; i < sizeof TOP_FILES / sizeof *TOP_FILES; i++) dent(f, TOP_FILES[i], strcmp(TOP_FILES[i], "net") && strcmp(TOP_FILES[i], "sysvipc") && !lx_snd_proc_dir(TOP_FILES[i]) ? 8 : 4);
 		char *b;
 		size_t n;
 		long c = precs(0, 0, &b, &n);
@@ -642,6 +674,7 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 	unsigned long long ut = i->utime_ns / 10000000, stt = i->stime_ns / 10000000, start = i->start_ns / 10000000;
 	unsigned long long pg = 16384, rss = i->rss / pg, vsz = p.vsize;  // pages of AT_PAGESZ; 100 Hz ticks (AT_CLKTCK)
 #define C(k, n) (is_self(pid) ? lx_cred.k[n] : i->k[n])
+	const struct lx_thread *self = is_self(pid) ? lx_self() : NULL;
 	char groups[LX_NGROUPS * 11 + 2] = "";  // "g g g " (" " when there are none, as Linux)
 	int ng = is_self(pid) ? lx_cred.ngroups : i->ngroups, gl = 0;
 	const uint32_t *gv = is_self(pid) ? lx_cred.groups : i->groups;
@@ -657,11 +690,13 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		           "NSsid:\t%d\nVmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t       0 kB\nVmHWM:\t%8llu kB\n"
 		           "VmRSS:\t%8llu kB\nThreads:\t%d\nSigQ:\t0/0\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n"
 		           "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n"
-		           "Cpus_allowed_list:\t0-%d\n",
+		           "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\nCpus_allowed_list:\t0-%d\n",
 		        i->comm, st, state_name(st), i->pid, tid ? tid : i->pid, i->ppid, C(u, 0), C(u, 1), C(u, 2), C(u, 3),
 		        C(g, 0), C(g, 1), C(g, 2), C(g, 3), LX_MAXFD, groups, i->pid,
 		        tid ? tid : i->pid, i->pgid, i->sid,
-		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads, sysint("hw.logicalcpu", 1) - 1);
+		        vsz / 1024, vsz / 1024, i->rss / 1024, i->rss / 1024, p.threads,
+		        self ? lx_prctl_nnp(self) : 0, self ? self->seccomp : 0, self ? lx_seccomp_filters(self) : 0,  // shortcut: others' read 0
+		        sysint("hw.logicalcpu", 1) - 1);
 	if (!strcmp(what, "status") && lx_jit_on && is_self(pid)) {  // lxk's own line: JIT mode store emulation counters
 		char b[128];
 		lx_jit_stats(b, sizeof b);
@@ -861,7 +896,7 @@ static long proc_open(const char *g, long fl, int *dir) {
 	else if (!strcmp(p, "filesystems"))
 		fprintf(f, "nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup2\n\text4\n");
 	else if (!(!strncmp(p, "net/", 4) && lx_proc_net(p + 4, f)) && !(!strncmp(p, "sysvipc/", 8) && lx_sysv_proc(p + 8, f)) &&
-	         !lx_procsys_top(p, f)) {
+	         !(!strncmp(p, "asound/", 7) && lx_snd_proc(p, f)) && !lx_procsys_top(p, f)) {
 		fclose(f);
 		close(fd);
 		return -2;

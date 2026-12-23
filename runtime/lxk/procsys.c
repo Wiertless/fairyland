@@ -12,7 +12,7 @@
 static const struct { const char *name, *text; } TOP[] = {
 	{"cmdline", "root=/dev/vda1 rw\n"},
 	{"swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"},
-	{"devices", "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n 13 input\n136 pts\n226 drm\n\nBlock devices:\n254 virtblk\n"},
+	{"devices", "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/ptmx\n 13 input\n136 pts\n116 alsa\n226 drm\n\nBlock devices:\n254 virtblk\n"},
 	{"sys/kernel/ostype", "Linux\n"},
 	{"sys/kernel/osrelease", "6.6.0-fairyland\n"},  // osrelease, version: as uname (misc.c)
 	{"sys/kernel/version", "#1 SMP\n"},
@@ -33,8 +33,11 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"sys/kernel/random/poolsize", "256\n"},
 	{"sys/fs/file-max", "1048576\n"},
 	{"sys/fs/pipe-max-size", "1048576\n"},
-	{"sys/fs/inotify/max_user_instances", "1024\n"},
-	{"sys/fs/inotify/max_user_watches", "65536\n"},
+	{"sys/fs/mqueue/msg_max", "10\n"}, {"sys/fs/mqueue/msgsize_max", "8192\n"}, {"sys/fs/mqueue/queues_max", "256\n"},
+	{"sys/fs/mqueue/msg_default", "10\n"}, {"sys/fs/mqueue/msgsize_default", "8192\n"},
+	{"sys/fs/inotify/max_user_instances", "128\n"},  // events.c
+	{"sys/fs/inotify/max_user_watches", "8192\n"},
+	{"sys/fs/inotify/max_queued_events", "16384\n"},
 	{"sys/vm/overcommit_memory", "0\n"},
 	{"sys/vm/max_map_count", "65530\n"},
 	{"sys/vm/mmap_min_addr", "65536\n"},

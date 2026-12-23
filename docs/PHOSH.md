@@ -192,7 +192,7 @@ Remaining, most important first:
 | Uevents only for battery, mains and backlight | no display hotplug |
 | eudev's and systemd's libudev join group 2 only if `/run/udev/control` exists (no udevd runs here) | their `udev` monitors stay silent; with libudev-zero, as installed, events arrive |
 | Network change events and the default gateway rest on the host's `notify` post and routing sysctl inside the iOS sandbox [VERIFY] | without the post, a change shows within 5 s; without the sysctl, `ip route` shows no `via` |
-| No `/dev/snd` | no sound through ALSA; wireplumber finds no device |
+| Sound card (`snd.c`): one stereo output and input, no jack detection, no `LINK` (streams start one by one), never `SUSPENDED` | PipeWire and PulseAudio see one analog device; an interruption is silence, not an event [VERIFY on iPad] |
 | No VTs (`/dev/tty0`, `/sys/class/tty/tty0/active`) | elogind runs seat0 without VTs; phoc keeps `LIBSEAT_BACKEND=noop` |
 | `/proc/sys` cannot be listed, writes there are accepted and dropped | `sysctl -a` is empty, `sysctl -w` has no effect |
 | `/proc/PID/{maps,fdinfo}` of another process: EACCES | debuggers and `lsof` see less |
@@ -210,7 +210,7 @@ in by hand. The app needs a rebuild for the touchscreen.
 1. Build and install the app from this branch: `xtool dev run`, as usual.
 2. In the guest terminal, install the packages. This is the long step; watch free space, it needs about 1 GiB:
    ```
-   apk add phosh squeekboard libudev-zero font-dejavu gnome-console
+   apk add phosh squeekboard libudev-zero font-dejavu gnome-console elogind
    ```
 3. Check that libudev-zero won the library name:
    ```
@@ -230,6 +230,9 @@ in by hand. The app needs a rebuild for the touchscreen.
 6. Logs: `/tmp/phosh.log` has phoc, phosh and squeekboard (stderr) in one file. Get it with `sh spikes/app/devssh.sh cat /tmp/phosh.log`, or pull the app log with devloop.
 7. If phosh exits at once, retry with the system bus off: `NO_SYSTEM_BUS=1 startphosh`. If GTK4 apps crash or draw
    black, retry with `GSK_RENDERER=cairo`.
-8. Touch in labwc (regression check): `startdesktop`, then tap in foot. Fingers are now touch events, no longer left
+8. Sound: `apk add pipewire pipewire-pulse wireplumber` and start `pipewire`, `wireplumber` and `pipewire-pulse` in the
+   session (`startphosh` does not yet). The volume slider and `paplay` should work; report whether they do
+   (libudev-zero finds the card through `/sys/dev/char`).
+9. Touch in labwc (regression check): `startdesktop`, then tap in foot. Fingers are now touch events, no longer left
    clicks. If foot or the labwc menus ignore taps, report it. The fix is labwc's `<touch mouseEmulation="yes"/>` in
    rc.xml, or an app setting.

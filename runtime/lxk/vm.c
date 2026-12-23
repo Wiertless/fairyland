@@ -30,8 +30,19 @@ static void shm_touched(int shm) {
 
 // Reserves the arena. want != 0: exactly there (fork child). [VERIFY] how much VA an iOS app/extension may
 // reserve without the extended-virtual-addressing entitlement: we try 16 GiB, then halve down to 1 GiB.
+// A fork child needs the same range free in a new process, whose malloc has already put its own ranges at random
+// places below 64 GiB (macOS 26: a 16 GiB arena the kernel chose was taken in nearly every child). macOS has room
+// above the GPU's reservation (up to 0x7000000000) that nothing uses. An iOS address space ends at 0xfc0000000: there
+// the kernel chooses, and a child that finds the range taken passes its job on (lxk_image_place).
+#define ARENA_HIGH 0x8000000000ull
+
 int lx_vm_init(uint64_t want, uint64_t want_size) {
 	if (lx_arena_lo) return want && want != lx_arena_lo ? -1 : 0;
+	if (!want) {
+		void *p = mmap((void *)ARENA_HIGH, 16ull << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (p != MAP_FAILED) munmap(p, 16ull << 30);
+		if (p == (void *)ARENA_HIGH && !lx_vm_init(ARENA_HIGH, 16ull << 30)) return 0;
+	}
 	for (uint64_t sz = want ? want_size : 16ull << 30; sz >= (1ull << 30); sz >>= 1) {
 		// a hint, never MAP_FIXED: in a fork child the range must be free, not taken from whatever is there
 		void *p = mmap((void *)want, sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -540,6 +551,29 @@ int lx_vm_prot(uint64_t addr) {
 	int r = v && v->kind != LX_VMA_DEAD ? v->prot : -1;
 	pthread_mutex_unlock(&lock);
 	return r;
+}
+
+// A tracer's write into private memory that is read-only to the guest (Linux gives it a copy of the page), within one
+// page. -> 0, or -EIO: shared memory, or code (never writable on iOS)
+int lx_vm_poke(uint64_t addr, const void *b, size_t n) {
+	pthread_mutex_lock(&lock);
+	const struct lx_vma *v = lx_vm_find(addr);
+	void *pg = (void *)TRUNC(addr);
+	int ok = v && v->kind == LX_VMA_ANON && !mprotect(pg, PG, PROT_READ | PROT_WRITE);
+	if (ok) {
+		memcpy((void *)addr, b, n);
+		mprotect(pg, PG, v->prot);
+	}
+	pthread_mutex_unlock(&lock);
+	return ok ? 0 : -5;
+}
+
+uint64_t lx_vm_data(void) {  // bytes of private writable memory (RLIMIT_DATA)
+	pthread_mutex_lock(&lock);
+	uint64_t n = 0;
+	for (int i = 0; i < lx_nvma; i++) if (lx_vmas[i].kind == LX_VMA_ANON && lx_vmas[i].prot & 2) n += lx_vmas[i].end - lx_vmas[i].start;
+	pthread_mutex_unlock(&lock);
+	return n;
 }
 
 uint64_t lx_vm_size(void) {  // bytes mapped for the guest (/proc VmSize)

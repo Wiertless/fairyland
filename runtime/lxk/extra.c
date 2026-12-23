@@ -176,7 +176,10 @@ static long vm_rw(int write_, struct lx_regs *r) {
 	int pid = (int)A(0);
 	const struct iovec *l = (const struct iovec *)A(1), *m = (const struct iovec *)A(3);
 	if (A(5) || A(2) > 1024 || A(4) > 1024) return -22;
-	if (!sched_target(pid) || !pid) return pid > 0 && lk_getpgid(pid) >= 0 ? -1 : -3;
+	if (!sched_target(pid) || !pid) {  // another process: a tracee's, else EPERM
+		long k = pid > 0 ? lx_pt_vm(write_, pid, l, A(2), m, A(4)) : -3;
+		return k != -3 ? k : pid > 0 && lk_getpgid(pid) >= 0 ? -1 : -3;
+	}
 	size_t total = 0, lo = 0, mo = 0;
 	for (uint64_t i = 0, j = 0; i < A(2) && j < A(4);) {
 		if (lo == l[i].iov_len) { i++; lo = 0; continue; }
@@ -284,9 +287,9 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 	case 286: case 287: return rw2(nr, r);
 	case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
 		return lx_sys_xattr(nr, r);
-	// privileged or unsupported-by-design calls: EPERM (settimeofday, ptrace, clock_settime, syslog, reboot,
+	// privileged or unsupported-by-design calls: EPERM (settimeofday, clock_settime, reboot,
 	// swapon/off, vhangup, acct, module/kexec loading)
-	case 170: case 117: case 112: case 116: case 142: case 224: case 225:
+	case 170: case 112: case 142: case 224: case 225:
 	case 58: case 89: case 104: case 105: case 106: case 273: case 294: return -1;
 	// no namespaces: EPERM is what an unprivileged Linux process gets, and sandboxers (bubblewrap via glycin)
 	// recognise it and fall back to running unsandboxed
@@ -350,6 +353,7 @@ long sys_extra(long nr, struct lx_regs *r, int *handled) {
 		*(uint64_t *)A(2) = 24;
 		return 0;
 	}
+	case 117: return sys_ptrace(r);
 	case 270: case 271: return vm_rw(nr == 271, r);  // process_vm_readv, writev
 	}
 	*handled = 0;

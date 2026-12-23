@@ -16,6 +16,13 @@
 #define L_MAP_ANON 0x20
 #define L_MAP_FIXED_NOREPLACE 0x100000
 
+// RLIMIT_AS and RLIMIT_DATA: may `more` bytes be mapped? data: private and writable
+static int over_limit(uint64_t more, int data) {
+	uint64_t as = lx_rlim_cur(9), d = lx_rlim_cur(2);
+	if (as != ~0ull && (more > as || lx_vm_size() + more > as)) return 1;
+	return data && d != ~0ull && (more > d || lx_vm_data() + more > d);
+}
+
 long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	*handled = 1;
 	uint64_t addr = r->x[0], len = r->x[1];
@@ -31,6 +38,8 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if (fixed && (addr & (PG - 1))) return -22;
 		if ((fl & L_MAP_FIXED_NOREPLACE) && !(fl & L_MAP_FIXED) && lx_vm_overlaps(addr, addr + ((len + PG - 1) & ~(PG - 1))))
 			return -17;  // EEXIST
+		// (a fixed mapping replaces what is there)
+		if (!fixed && over_limit(len, !(fl & L_MAP_SHARED) && prot & PROT_WRITE)) return -12;
 		if (!(fl & L_MAP_ANON) && lx_fd_tty(fd) == LX_DEV_DRM) {  // a dumb buffer (MAP_DUMB offset)
 			uint64_t fo;
 			long b = lx_drm_mmap_fd(off, &fo);
@@ -39,6 +48,8 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			close((int)b);
 			return a;
 		}
+		if (!(fl & L_MAP_ANON) && (lx_fd_tty(fd) == LX_DEV_SND + LX_SND_PLAYBACK || lx_fd_tty(fd) == LX_DEV_SND + LX_SND_CAPTURE))
+			return lx_snd_mmap(lx_fd_host(fd), addr, len, prot, off, fixed);
 		if (!(fl & L_MAP_ANON) && (fd = lx_fd_host(fd)) < 0) return -9;
 		// JIT mode: anonymous PROT_EXEC, and anything MAP_FIXED into the window, comes from the window
 		if (lx_jit_on && (fl & L_MAP_ANON) && ((prot & PROT_EXEC) || (fixed && lx_jit_owns(addr, len))))
@@ -98,7 +109,10 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if ((addr & (PG - 1)) || (fl & ~7) || ((fl & 1) && (fl & 4))) return -22;
 		if (!len) return 0;
 		if (addr + len < addr || addr + len > -PG) return -12;
-		return lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1)) ? 0 : -12;
+		if (!lx_vm_covered(addr, (addr + len + PG - 1) & ~(PG - 1))) return -12;
+		// shared pages are the file's anyway; a database that wants them on disk gets that (anonymous ones: nothing to do)
+		if (fl & 4) msync((void *)addr, len, MS_SYNC);
+		return 0;
 	}
 	case 228: case 229: case 284: {  // mlock, munlock, mlock2: pages are never evicted from our side; just check the range
 		if (nr == 284 && r->x[2] & ~1ull) return -22;
@@ -120,7 +134,9 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 	case 214:  // brk: a fixed fake break that can never grow; Linux semantics for a refused request are "return the
 		   // current break", which glibc and mallocng then treat as failure and use mmap instead
 		return (long)((lx_arena_lo + PG - 1) & ~(PG - 1));
-	case 216: return lx_vm_remap(addr, len, r->x[2], (int)r->x[3], r->x[4]);
+	case 216:
+		if (r->x[2] > len && over_limit(r->x[2] - len, 1)) return -12;
+		return lx_vm_remap(addr, len, r->x[2], (int)r->x[3], r->x[4]);
 	}
 	*handled = 0;
 	return 0;

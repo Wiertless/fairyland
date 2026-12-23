@@ -69,6 +69,39 @@ struct lx_thread *lx_find_thread(int tid) {
 	return t;
 }
 
+// The host thread of guest thread tid, as a port: that thread may end at any time, and its struct with it. 0: it is
+// still starting, -1: there is none
+long lx_thread_port(int tid) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *t = threads;
+	while (t && t->tid != tid) t = t->next;
+	long p = !t ? -1 : t->host ? (long)pthread_mach_thread_np((pthread_t)t->host) : 0;
+	pthread_mutex_unlock(&reg);
+	return p;
+}
+
+// A thread leaves the list before its host thread ends, so while it is in there pthread_kill may name it (libpthread
+// aborts the process over one that is gone)
+void lx_thread_poke(struct lx_thread *t) {
+	pthread_mutex_lock(&reg);
+	struct lx_thread *i = threads;
+	while (i && i != t) i = i->next;
+	if (i && i->host) pthread_kill((pthread_t)i->host, SIGUSR2);
+	pthread_mutex_unlock(&reg);
+}
+
+// Who looked a thread up (tgkill, a timer) may still hold its struct when it ends: that is kept until this many more
+// threads have ended
+static void retire(struct lx_thread *t) {
+	static struct lx_thread *old[128];
+	static unsigned n;
+	pthread_mutex_lock(&reg);
+	struct lx_thread *out = old[n % 128];
+	old[n++ % 128] = t;
+	pthread_mutex_unlock(&reg);
+	free(out);
+}
+
 int lx_thread_count(void) {
 	pthread_mutex_lock(&reg);
 	int n = 0;
@@ -118,6 +151,23 @@ int lx_threads_rekick(int stops) {
 		if (t->host && lx_signal_untaken(t, stops)) { pthread_kill((pthread_t)t->host, SIGUSR2); n++; }
 	pthread_mutex_unlock(&reg);
 	return n;
+}
+
+// seccomp's TSYNC. set NULL: the id of a thread whose filters are not among those from `base` on, 0 if there is none;
+// else every thread gets `set`
+int lx_threads_filter(struct lx_thread *self, const struct lx_filter *base, struct lx_filter *set,
+                      int (*fits)(const struct lx_filter *, const struct lx_filter *)) {
+	int bad = 0;
+	pthread_mutex_lock(&reg);
+	for (struct lx_thread *t = threads; t && !bad; t = t->next) {
+		if (t == self) continue;
+		if (!set) { if (t->seccomp == 1 || !fits(base, atomic_load(&t->filter))) bad = t->tid; continue; }
+		atomic_store(&t->filter, set);
+		t->seccomp = 2;
+		t->sched.prctl |= self->sched.prctl & 4;  // misc.c P_NNP
+	}
+	pthread_mutex_unlock(&reg);
+	return bad;
 }
 
 static void unregister(struct lx_thread *t) {
@@ -356,7 +406,8 @@ struct start { struct lx_regs regs; struct lx_thread *thr; };
 
 static void *thread_main(void *p) {
 	struct start *s = p;
-	struct lx_regs r = s->regs;
+	static __thread struct { struct lx_regs r; uint8_t q[512]; } f;  // a tracer sees q0-q31 too
+	f.r = s->regs;
 	struct lx_thread *t = s->thr;
 	pthread_setspecific(LX_IOS_TSD_SLOT, t);
 	t->host = (void *)pthread_self();
@@ -368,12 +419,15 @@ static void *thread_main(void *p) {
 	jmp_buf jb;
 	t->exit_jb = &jb;
 	lx_set_kstack(t);
-	if (!_setjmp(jb)) lxk_resume(&r);
+	if (!_setjmp(jb)) {
+		if (t->pt) lx_pt_first_stop(t, &f.r);
+		lxk_resume(&f.r);
+	}
 	// Back on this host stack: the guest stack may be unmapped by the joiner as soon as the tid is cleared.
 	pthread_setspecific(LX_IOS_TSD_SLOT, NULL);
 	if (t->unmap_len) lx_vm_unmap(t->unmap_addr, t->unmap_len);  // musl __unmapself (detached threads)
 	clear_tid(t);
-	free(t);
+	retire(t);
 	atomic_fetch_sub(&leaving, 1);
 	return NULL;
 }
@@ -399,6 +453,8 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	t->tid = lk_alloc_pid(1, 0);  // tids share the pid space (kernel server)
 	t->blocked = parent->blocked;
 	t->sched = parent->sched;
+	t->seccomp = parent->seccomp;
+	atomic_store(&t->filter, atomic_load(&parent->filter));
 	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
 	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
@@ -418,13 +474,16 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
 	int tid = t->tid;
+	if (parent->pt) t->pt = lx_pt_child(parent, tid, 3);
+	int followed = t->pt != NULL;
 	pthread_mutex_lock(&reg);  // registered before it runs: a short thread unregisters and frees t at once
 	t->next = threads->next;  // after main
 	threads->next = t;
 	pthread_mutex_unlock(&reg);
 	int e = pthread_create(&th, &at, thread_main, s);
 	pthread_attr_destroy(&at);
-	if (e) { unregister(t); free(s); free(t); return -11; }
+	if (e) { unregister(t); free(s); lx_pt_free(t->pt); free(t); return -11; }
+	if (followed) lx_pt_forked(parent, r, 3, tid);
 	return tid;
 }
 
@@ -457,8 +516,11 @@ static long sys_clone3(struct lx_regs *r) {  // clone3(struct clone_args *, size
 static void thread_exit(struct lx_thread *t) __attribute__((noreturn));
 static void thread_exit(struct lx_thread *t) {
 	lx_robust_release(t);
+	if (t->pt && !atomic_load(&lx_exiting)) lx_pt_thread_gone(t, atomic_load(&last_exit));  // (else the process's end tells)
 	atomic_fetch_add(&leaving, 1);
 	unregister(t);
+	lx_pt_free(t->pt);  // (now that no other thread looks at it)
+	t->pt = NULL;
 	lx_signal_thread_gone(t);
 	_longjmp(*(jmp_buf *)t->exit_jb, 1);  // to thread_main
 }

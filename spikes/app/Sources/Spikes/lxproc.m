@@ -328,7 +328,7 @@ wait_job:
 		int r = recv_job(fd, img, status, kfd, fds, nfds);
 		close(fd);
 		if (r) return -3;
-		if (recycled && !lxk_image_fits(*img)) {  // hand it back for a fresh process, wait for the next job
+		if (recycled ? !lxk_image_fits(*img) : !lxk_image_place(*img)) {  // hand it back for a fresh process
 			spike_note([NSString stringWithFormat:@"[lxproc pid %d] hand back job %d", getpid(), job].UTF8String);
 			NSFileHandle *again = job_socket(*img, *status, -1, fds, *nfds);
 			dispatch_semaphore_t sd = dispatch_semaphore_create(0);
@@ -342,7 +342,8 @@ wait_job:
 			[app_proxy lxKernelConn:job reply:^(NSFileHandle *h) { (void)h; dispatch_semaphore_signal(rd); }];
 			dispatch_semaphore_wait(rd, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
 			if (!again) return -3;
-			goto wait_job;
+			if (!recycled) return -8;  // no room for any fork of this guest here: this process ends
+			goto wait_job;  // the next one may fit
 		}
 		__block int k = -1;
 		dispatch_semaphore_t kd = dispatch_semaphore_create(0);

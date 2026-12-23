@@ -1,7 +1,15 @@
 // Micro/compute benchmark, built twice from this file: as a Linux guest (/opt/lxtest/bench, run under lxk) and
 // as native iOS code in the spike app (BENCH_NATIVE, entry bench_main). Same source, same compiler (clang -O2),
-// same device: the difference is what Fairyland costs. Lines: "bench <name> <value> <unit>".
+// same device: the difference is what Fairyland costs. Lines: "bench <name> <value> <unit>". Arguments pick the
+// groups: sys, proc (both in CI's run), fs, ipc, cmd (all portable: also a native build for comparison).
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,9 +22,11 @@
 #include <unistd.h>
 #ifndef BENCH_NATIVE
 #include <spawn.h>
-#include <sys/eventfd.h>
 #include <sys/wait.h>
 extern char **environ;
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #endif
 
 static void (*emit)(const char *);
@@ -151,7 +161,7 @@ static void b_sys(void) {
 	for (long i = 0; i < n; i++) sched_yield();
 	t = now() - t;
 	out("sched_yield", t / n * 1e9, "ns");
-#ifndef BENCH_NATIVE
+#if !defined(BENCH_NATIVE) && defined(__linux__)
 	static int fw;
 	t = now();
 	for (long i = 0; i < n; i++) sink += (uint64_t)syscall(SYS_futex, &fw, 1 | 128, 1);  // FUTEX_WAKE_PRIVATE, no waiters
@@ -180,7 +190,7 @@ static void b_sys(void) {
 	t = now() - t;
 	close(p[0]); close(p[1]);
 	out("pipe-1B-rt", t / m * 1e9, "ns");
-#ifndef BENCH_NATIVE
+#if !defined(BENCH_NATIVE) && defined(__linux__)
 	int e = eventfd(0, EFD_NONBLOCK);  // event loops (glib, libuv) wake themselves with one per posted callback
 	const long me = 20000;
 	uint64_t v = 1;
@@ -235,7 +245,6 @@ static void b_thr(void) {
 
 #ifndef BENCH_NATIVE
 // processes (guest only: iOS apps cannot spawn processes)
-#include <sys/mman.h>
 static double forks(int n) {  // fork + _exit + wait, ms each
 	double t = now();
 	for (int i = 0; i < n; i++) {
@@ -254,25 +263,25 @@ static void b_proc(void) {
 	sink = (uint64_t)(uintptr_t)h;  // escapes: malloc + memset + free would otherwise be optimized away
 	out("fork-64M-heap", forks(n), "ms");
 	free(h);
-	char *argv[] = {"/bin/true", NULL};
+	char *argv[] = {access("/bin/true", X_OK) ? "/usr/bin/true" : "/bin/true", NULL};  // macOS: the latter
 	double t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid = fork();
-		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		if (pid == 0) { execve(argv[0], argv, environ); _exit(127); }
 		waitpid(pid, NULL, 0);
 	}
 	out("fork+exec true", (now() - t) / n * 1e3, "ms");
 	t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid = vfork();
-		if (pid == 0) { execve("/bin/true", argv, environ); _exit(127); }
+		if (pid == 0) { execve(argv[0], argv, environ); _exit(127); }
 		waitpid(pid, NULL, 0);
 	}
 	out("vfork+exec true", (now() - t) / n * 1e3, "ms");
 	t = now();
 	for (int i = 0; i < n; i++) {
 		pid_t pid;
-		if (posix_spawn(&pid, "/bin/true", NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
+		if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
 	}
 	out("spawn /bin/true", (now() - t) / n * 1e3, "ms");
 	size_t sp = 1ull << 30;  // last (freeing its images may slow what follows); a big reservation with one touched page per MiB (sparse heap, thread stacks)
@@ -285,21 +294,227 @@ static void b_proc(void) {
 }
 #endif
 
-static int sys_only, proc_only;  // `bench sys` / `bench proc`: syscall / process lines only (CI)
+#ifndef BENCH_NATIVE  // the app's native build keeps the compute lines
+// ---- files (everything under FS, made on first use) ----
+#define FS "/tmp/lxbench.d"
+#define DEEP FS "/a/b/c/d/e/f/g/h/file"
+#define T(name, n, unit, scale, ...) do { double t_ = now(); for (long i = 0; i < (n); i++) { __VA_ARGS__; } \
+	out(name, (now() - t_) / (double)(n) * (scale), unit); } while (0)
+
+static void put_file(const char *p, size_t n) {
+	static char z[4096];
+	int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	while (n) { size_t k = n < sizeof z ? n : sizeof z; if (write(fd, z, k) != (ssize_t)k) break; n -= k; }
+	close(fd);
+}
+
+static void fs_setup(void) {
+	mkdir(FS, 0755);
+	char p[256];
+	snprintf(p, sizeof p, "%s", FS);
+	for (const char *d = "abcdefgh"; *d; d++) {
+		size_t n = strlen(p);
+		snprintf(p + n, sizeof p - n, "/%c", *d);
+		mkdir(p, 0755);
+	}
+	put_file(DEEP, 4096);
+	put_file(FS "/short", 4096);
+	if (access(FS "/dir/f999", F_OK)) {
+		mkdir(FS "/dir", 0755);
+		for (int i = 0; i < 1000; i++) { snprintf(p, sizeof p, FS "/dir/f%d", i); put_file(p, 0); }
+	}
+	// a source tree: 40 directories of 25 files, two levels
+	if (access(FS "/tree/d4/s7/f24", F_OK)) {
+		mkdir(FS "/tree", 0755);
+		for (int d = 0; d < 5; d++) {
+			snprintf(p, sizeof p, FS "/tree/d%d", d);
+			mkdir(p, 0755);
+			for (int s = 0; s < 8; s++) {
+				snprintf(p, sizeof p, FS "/tree/d%d/s%d", d, s);
+				mkdir(p, 0755);
+				for (int f = 0; f < 25; f++) { snprintf(p, sizeof p, FS "/tree/d%d/s%d/f%d", d, s, f); put_file(p, 100); }
+			}
+		}
+	}
+}
+
+static int walked;
+static void walk(const char *dir) {  // what `git status` does: readdir, lstat of every entry
+	DIR *d = opendir(dir);
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char p[512];
+		struct stat st;
+		snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		if (lstat(p, &st)) continue;
+		walked++;
+		if (S_ISDIR(st.st_mode)) walk(p);
+	}
+	closedir(d);
+}
+
+static void open_close(const char *p) { int fd = open(p, O_RDONLY); if (fd >= 0) close(fd); }
+
+static void path_lines(const char *who) {
+	const long n = 20000;
+	struct stat st;
+	char name[40];
+#define N(x) (snprintf(name, sizeof name, "%s%s", x, who), name)
+	T(N("open-short"), n, "us", 1e6, open_close(FS "/short"));
+	T(N("open-deep"), n, "us", 1e6, open_close(DEEP));
+	T(N("stat-short"), n, "us", 1e6, sink += (uint64_t)stat(FS "/short", &st));
+	T(N("stat-deep"), n, "us", 1e6, sink += (uint64_t)stat(DEEP, &st));
+	T(N("stat-missing"), n, "us", 1e6, sink += (uint64_t)stat(FS "/a/b/c/nothing", &st));
+	T(N("access-lib"), n, "us", 1e6, sink += (uint64_t)access("/usr/lib/os-release", R_OK));
+	T(N("tree-walk-1k"), 10, "ms", 1e3, walked = 0; walk(FS "/tree"));
+	if (walked != 1045) printf("bench: tree walk saw %d\n", walked);
+#undef N
+}
+
+static void on_sig(int s) { sink += (uint64_t)s; }
+
+static void b_fs(void) {
+	fs_setup();
+	struct stat st;
+	path_lines("");
+	T("fstat", 200000, "ns", 1e9, sink += (uint64_t)fstat(1, &st));
+	T("readdir-1000", 100, "us", 1e6, {
+		DIR *d = opendir(FS "/dir");
+		if (!d) break;
+		while (readdir(d)) sink++;
+		closedir(d);
+	});
+	int fd = open(FS "/short", O_RDWR);
+	static char buf[4096];
+	T("pread-64B", 100000, "ns", 1e9, sink += (uint64_t)pread(fd, buf, 64, 0));
+	T("pwrite-64B", 100000, "ns", 1e9, sink += (uint64_t)pwrite(fd, buf, 64, 0));
+	T("pread-4K", 100000, "ns", 1e9, sink += (uint64_t)pread(fd, buf, 4096, 0));
+	close(fd);
+	T("create+unlink", 3000, "us", 1e6, { put_file(FS "/tmpf", 0); unlink(FS "/tmpf"); });
+	T("rename", 3000, "us", 1e6, { rename(FS "/short", FS "/short2"); rename(FS "/short2", FS "/short"); });
+	if (!getuid()) {  // permission checks: the same lookups as another user
+		fflush(stdout);
+		pid_t pid = fork();
+		if (!pid) {
+			if (setgid(65534) || setuid(65534)) _exit(1);
+			path_lines("-user");
+			fflush(stdout);
+			_exit(0);
+		}
+		waitpid(pid, NULL, 0);
+	}
+}
+
+// ---- memory, signals, sockets ----
+static void b_ipc(void) {
+	T("mmap-munmap-64K", 20000, "us", 1e6, {
+		char *p = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED) break;
+		p[0] = 1;
+		munmap(p, 1 << 16);
+	});
+	signal(SIGUSR1, on_sig);
+	T("signal-raise", 50000, "us", 1e6, raise(SIGUSR1));
+	T("kill-self", 50000, "us", 1e6, kill(getpid(), SIGUSR1));
+	int sv[2];
+	char c = 0;
+	if (!socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+		T("socketpair-rt", 100000, "us", 1e6, if (write(sv[0], "x", 1) != 1 || read(sv[1], &c, 1) != 1) break);
+		fflush(stdout);
+		pid_t pid = fork();
+		if (!pid) {
+			close(sv[0]);
+			while (read(sv[1], &c, 1) == 1 && write(sv[1], &c, 1) == 1) {}
+			_exit(0);
+		}
+		T("socket-2proc-rt", 20000, "us", 1e6, if (write(sv[0], "x", 1) != 1 || read(sv[0], &c, 1) != 1) break);
+		close(sv[1]);
+		close(sv[0]);
+		waitpid(pid, NULL, 0);
+	}
+	fflush(stdout);
+	pid_t rq = fork();  // a request to the kernel server, from a process that is not the server's
+	if (!rq) {
+		T("getpgid-child", 20000, "us", 1e6, sink += (uint64_t)getpgid(0));
+		T("kill-0-child", 20000, "us", 1e6, sink += (uint64_t)kill(getpid(), 0));
+#ifdef __linux__
+		int ev = eventfd(0, EFD_NONBLOCK);
+		uint64_t v = 1;
+		T("eventfd-rt-child", 10000, "us", 1e6, if (write(ev, &v, 8) != 8 || read(ev, &v, 8) != 8) break);
+#endif
+		fflush(stdout);
+		_exit(0);
+	}
+	waitpid(rq, NULL, 0);
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	snprintf(sa.sun_path, sizeof sa.sun_path, "/tmp/lxbench.sock");
+	unlink(sa.sun_path);
+	int l = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (l >= 0 && !bind(l, (struct sockaddr *)&sa, sizeof sa) && !listen(l, 16))
+		T("unix-connect", 3000, "us", 1e6, {
+			int s = socket(AF_UNIX, SOCK_STREAM, 0);
+			if (connect(s, (struct sockaddr *)&sa, sizeof sa)) { printf("bench: connect: %s\n", strerror(errno)); close(s); break; }
+			close(accept(l, NULL, NULL));
+			close(s);
+		});
+	close(l);
+	unlink(sa.sun_path);
+}
+
+// ---- whole commands ----
+static double run(char *const argv[], int n) {  // ms each
+	double t = now();
+	for (int i = 0; i < n; i++) {
+		pid_t pid;
+		int ws = 0;
+		if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) || waitpid(pid, &ws, 0) != pid || ws)
+			return -1;
+	}
+	return (now() - t) / n * 1e3;
+}
+static void b_cmd(void) {
+	char *loop[] = {"/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do /bin/true; i=$((i+1)); done", NULL};
+	out("shell-200-cmds", run(loop, 1), "ms");
+	char *pipes[] = {"/bin/sh", "-c", "i=0; while [ $i -lt 20 ]; do ls /etc | wc -l >/dev/null; i=$((i+1)); done", NULL};
+	out("shell-20-pipes", run(pipes, 1), "ms");
+	char *sub[] = {"/bin/sh", "-c", "i=0; while [ $i -lt 40 ]; do x=$(echo $i); i=$((i+1)); done", NULL};
+	out("shell-40-subsh", run(sub, 1), "ms");
+	if (!access("/usr/bin/python3", X_OK)) {
+		char *py[] = {"/usr/bin/python3", "-c", "pass", NULL};
+		out("python-pass", run(py, 10), "ms");
+		char *imp[] = {"/usr/bin/python3", "-c", "import json, subprocess, asyncio", NULL};
+		out("python-import", run(imp, 5), "ms");
+	}
+	if (!access("/usr/bin/git", X_OK)) {
+		fs_setup();
+		char *init[] = {"/bin/sh", "-c", "cd " FS "/tree && { [ -d .git ] || { git init -q && git add -A && git -c user.name=b -c user.email=b@b commit -qm x; }; }", NULL};
+		run(init, 1);
+		char *st[] = {"/bin/sh", "-c", "cd " FS "/tree && exec git status --porcelain", NULL};
+		out("git-status-1k", run(st, 10), "ms");
+	}
+}
+#endif
+
+static const char *only;  // the groups asked for, NULL: all
+static int want(const char *g) { return !only || strstr(only, g); }
 int bench_main(void (*e)(const char *)) {
 	emit = e;
-	if (sys_only) { b_sys(); return 0; }
+	if (!only) {
+		b_int();
+		b_fp();
+		b_mem();
+		b_sort();
+	}
+	if (want("sys")) b_sys();
+	if (!only) b_thr();
 #ifndef BENCH_NATIVE
-	if (proc_only) { b_proc(); return 0; }
-#endif
-	b_int();
-	b_fp();
-	b_mem();
-	b_sort();
-	b_sys();
-	b_thr();
-#ifndef BENCH_NATIVE
-	b_proc();
+	if (want("fs")) b_fs();
+	if (want("ipc")) b_ipc();
+	if (want("cmd")) b_cmd();
+	if (want("proc")) b_proc();
 #endif
 	return 0;
 }
@@ -307,8 +522,12 @@ int bench_main(void (*e)(const char *)) {
 #ifndef BENCH_NATIVE
 static void put(const char *s) { puts(s); fflush(stdout); }
 int main(int argc, char **argv) {
-	sys_only = argc > 1 && !strcmp(argv[1], "sys");
-	proc_only = argc > 1 && !strcmp(argv[1], "proc");
+	static char groups[128];
+	for (int i = 1; i < argc; i++) {
+		strncat(groups, argv[i], sizeof groups - strlen(groups) - 2);
+		strcat(groups, " ");
+		only = groups;
+	}
 	return bench_main(put);
 }
 #endif

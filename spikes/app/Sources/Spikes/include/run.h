@@ -29,6 +29,10 @@ int spike_lxchild_prepare(void *context, int job, const char *lib);  // job -1: 
 int spike_lxchild_recycle(void);
 // display.m: lxk_config.present for the app (kernel server), and the DRM mode from the window size.
 struct lxk_config;
+// lxk's sound card on the iPad's audio (audio.m): cfg->audio_start / audio_stop
+int spike_audio_start(const struct lxk_config *cfg, int token, unsigned rate, unsigned channels, int format);
+void spike_audio_stop(const struct lxk_config *cfg, int token);
+void spike_keep_running(int on);  // play silence, so that iOS does not suspend the app in the background
 void spike_display_present(const struct lxk_config *cfg, int fd, unsigned w, unsigned h, unsigned pitch,
                            unsigned format, unsigned offset);
 void spike_display_init(void);  // after SPIKE_LXCHILD: 0 = this process may take another job

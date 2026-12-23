@@ -13,5 +13,9 @@ nginx) sh /opt/apps/nginx.sh; tail -40 /tmp/apps/nginx/error.log ;;
 svc)
   mkdir -p scan/one; printf '#!/bin/sh\nexec sleep 300\n' > scan/one/run; chmod +x scan/one/run
   LXK_STRACE=1 timeout 5 s6-svscan scan & sleep 3; LXK_STRACE=1 s6-svstat scan/one ;;
+users)
+  adduser -D alice 2>/dev/null; adduser -D bob 2>/dev/null; printf 'alice:first-Pw.1\nbob:other-Pw.2\n' | chpasswd
+  sed -n '/^cat > ask.py/,/^M$/p' /opt/apps/users.sh | sed '1d;$d' > ask.py; chmod 644 ask.py
+  LXK_STRACE=1 timeout 20 su alice -c "python3 $D/ask.py other-Pw.2 -- su bob -c 'id -un'" ;;
 redis) timeout 8 redis-server --port 16380 --save "" ;;
 esac

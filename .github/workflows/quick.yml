@@ -1,0 +1,55 @@
+# A few questions for a Mac, without the full suites: runs .github/quick.sh of the pushed commit
+# (runtime/lxk/test/quick.sh explains what it can use). Start: git push -f origin HEAD:q/NAME
+name: quick
+on:
+  push:
+    branches: ['q/**']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm  # package scripts run aarch64 code (apps.yml)
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: root-quick.tar
+          key: root-quick-${{ hashFiles('.github/quick.env', 'tools/lxconv/**', 'gfx/**', 'rootfs/**', 'runtime/lxk/test/guest/**') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake pkg-config clang lld
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: capstone 5
+        run: |
+          git clone --depth 1 --branch 5.0.6 https://github.com/capstone-engine/capstone /tmp/capstone
+          cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          . ./.github/quick.env
+          make -C tools/lxconv lxconv
+          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_SCRIPTS=1 FAIRY_PKGS="$PKGS" sh rootfs/mkroot.sh root-quick.tar
+      - uses: actions/upload-artifact@v4
+        with: {name: root-quick, path: root-quick.tar, retention-days: 1, compression-level: 1}
+
+  macos:
+    needs: rootfs
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: root-quick}
+      - run: brew install -q capstone pkg-config
+      - run: |
+          . ./.github/quick.env
+          [ -z "${ANGLE:-}" ] || { sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"; }
+          make -C runtime/lxk test/lxkrun
+      - run: sh runtime/lxk/test/quick.sh "$PWD/root-quick.tar" .github/quick.sh "$PWD/quick-logs"
+        timeout-minutes: 30  # so that the logs are still uploaded
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: quick-logs, path: quick-logs, retention-days: 3, if-no-files-found: ignore}

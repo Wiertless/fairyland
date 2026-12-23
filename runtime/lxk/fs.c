@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +26,58 @@ static char *cwdp(void) { struct lx_vview *v = lx_vview(); return v ? v->cwd : g
 // unix socket names) keep the prefix; only getcwd strips it
 static char gjail_[1024];
 static char *jailp(void) { struct lx_vview *v = lx_vview(); return v ? v->jail : gjail_; }
+// XNU can refuse a path with any symlink in it (AT_SYMLINK_NOFOLLOW_ANY): one call then tells resolve that it has no
+// links to splice in, instead of a readlink per component. Tried once per host process; 0 if the host ignores the flag
+// (resolve would let the host follow guest symlinks against its own root). [VERIFY] iOS honours it
+static int nofollow_any = -1;
+static void nofollow_probe(void) {
+	char c[PATH_MAX], l[PATH_MAX + 32];
+	struct stat st;
+	nofollow_any = 0;
+	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
+	snprintf(l, sizeof l, "%s/.nofollow", c);
+	if (symlink(".", l) && errno != EEXIST) return;
+	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
+	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
+}
+
+// Is guest path `work` (absolute, lexical "." and "//" allowed) free of symlinks to follow? host: root + work then.
+// A component that is missing or no directory ends the lookup: nothing after it can be a link. ".." is left to the
+// walk, which resolves what is before it first.
+static int plain_path(const char *work, int follow, char *host, size_t cap) {
+	if (nofollow_any <= 0) return 0;
+	size_t n = rootlen;
+	if (rootlen >= cap) return 0;
+	memcpy(host, root, rootlen);
+	for (const char *p = work; *p;) {
+		while (*p == '/') p++;
+		size_t k = strcspn(p, "/");
+		if (!k) break;
+		if (k == 2 && p[0] == '.' && p[1] == '.') return 0;
+		if (k != 1 || p[0] != '.') {
+			if (k >= 256 || n + 1 + k >= cap || n - rootlen + 1 + k >= 1024) return 0;  // the walk reports it
+			host[n++] = '/';
+			memcpy(host + n, p, k);
+			n += k;
+		}
+		p += k;
+	}
+	if (n == rootlen) { if (n + 1 >= cap) return 0; host[n++] = '/'; }
+	host[n] = 0;
+	struct stat st;
+	if (!fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) return !follow || !S_ISLNK(st.st_mode);
+	return errno == ENOENT || errno == ENOTDIR;
+}
+
 static int ctty;  // lx_file.tty value of the pty this process made its controlling tty (TIOCSCTTY), 0: none
 
 void lx_fs_init(void) {
 	if (!realpath(lxk_cfg->root, root)) strncpy(root, lxk_cfg->root, sizeof root - 1);
 	rootlen = strlen(root);
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
+	if (nofollow_any < 0) nofollow_probe();
+	lx_mnt_forget();
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;
@@ -85,6 +132,12 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 	const char *walked = work + strlen(g[0] == '/' ? jail : base);  // the jail and cwd before this are not walked again
 	int checked = !lx_privileged();
 	if (host_dev(work)) { snprintf(host, cap, "%s", work); return 0; }
+	int plain = plain_path(work, follow, host, cap);
+	if (plain && !checked) {
+		const char *g = host + rootlen;
+		if (host_dev(g)) memmove(host, g, strlen(g) + 1);  // an unclean path
+		return 0;
+	}
 	int links = 0;
 	const char *p = work;
 	while (*p) {
@@ -106,7 +159,7 @@ static int resolve(const char *base, const char *g, int follow, char *host, size
 		size_t ol = strlen(out);
 		if (ol + 1 + n >= sizeof out) return -36;
 		out[ol] = '/'; memcpy(out + ol + 1, comp, n + 1);
-		if (last && !follow) break;
+		if ((last && !follow) || plain) continue;  // plain: only the search permissions were left to check
 		char hp[1200], tgt[1024];
 		snprintf(hp, sizeof hp, "%s%s", root, out);
 		ssize_t k = readlink(hp, tgt, sizeof tgt - 1);
@@ -168,8 +221,9 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 	else if (ty < 0) snprintf(g, cap, "/dev/ptmx");
 	else if (ty == LX_DEV_DRM) snprintf(g, cap, "/dev/dri/card0");
 	else if (ty >= LX_DEV_INPUT && ty < LX_DEV_TIMERFD) snprintf(g, cap, "/dev/input/event%d", ty - LX_DEV_INPUT);
+	else if (LX_IS_SND(ty)) snprintf(g, cap, "/dev/snd/%s", lx_snd_name(ty - LX_DEV_SND));
 	else if (ty == LX_DEV_PROCDIR) lx_proc_dirpath(lx_fd_host(pfd), g, cap);
-	else if (ty && ty != LX_DEV_CGROUP && ty != LX_DEV_COMM && ty != LX_DEV_HOSTNAME && ty != LX_DEV_DOMAINNAME) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
+	else if (ty && ty != LX_DEV_CGROUP && ty != LX_DEV_COMM && ty != LX_DEV_HOSTNAME && ty != LX_DEV_DOMAINNAME && ty != LX_DEV_DGRAM && ty != LX_DEV_SEQPACKET) snprintf(g, cap, "anon_inode:[%s]", ty == LX_DEV_TIMERFD ? "timerfd" : ty == LX_DEV_EVENTFD ? "eventfd" : ty == LX_DEV_SIGNALFD ? "signalfd" : ty == LX_DEV_INOTIFY ? "inotify" : ty == LX_DEV_EPOLL ? "eventpoll" : ty == LX_DEV_PIDFD || ty == LX_DEV_PIDFD_NB ? "pidfd" : "socket");
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && host_dev(hp)) snprintf(g, cap, "%s", hp);
 	else if (fcntl(lx_fd_host(pfd), F_GETPATH, hp) == 0 && !strncmp(hp, root, rootlen) && (hp[rootlen] == '/' || !hp[rootlen]))
 		snprintf(g, cap, "%s", hp[rootlen] ? hp + rootlen : "/");
@@ -181,6 +235,15 @@ int lx_fd_guest_path(int pfd, char *g, size_t cap) {
 		snprintf(g, cap, "%s:[%llu]", ok && S_ISFIFO(st.st_mode) ? "pipe" : "socket", ino);
 	}
 	return 0;
+}
+
+// The sound nodes are placeholder files: a listing must call them character devices (PipeWire counts a card's
+// PCMs by d_type)
+static int snd_node(int dir, const char *name) {
+	char hp[1024], p[280];
+	const char *g;
+	snprintf(p, sizeof p, "/dev/snd/%s", name);
+	return lx_snd_path(p) >= 0 && !fcntl(dir, F_GETPATH, hp) && (g = lx_guest_of_host(hp)) && !strcmp(g, "/dev/snd");
 }
 
 // ---- directories (getdents64 over readdir; one DIR* per guest fd, in its lx_file) ----
@@ -195,16 +258,19 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 		lx_files[g].dir = dir;
 	}
 	size_t used = 0;
+	static _Atomic long cookie = 1;  // d_off: opaque, and lseek on a directory only rewinds (case 62)
 	for (;;) {
-		long pos = telldir(dir);
-		struct dirent *e = readdir(dir);
+		// an entry that did not fit is kept for the next call: it stays valid until the next readdir. Not telldir
+		// and seekdir: Darwin keeps a list of every position handed out and searches it
+		struct dirent *e = lx_files[g].held ? lx_files[g].held : readdir(dir);
 		if (!e) break;
+		lx_files[g].held = NULL;
 		size_t nl = strlen(e->d_name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
-		if (used + rl > cap) { seekdir(dir, pos); if (!used) return -22; break; }
+		if (used + rl > cap) { lx_files[g].held = e; if (!used) return -22; break; }
 		uint8_t *d = buf + used;
-		uint64_t ino = e->d_ino; int64_t off = telldir(dir); uint16_t r16 = (uint16_t)rl;
+		uint64_t ino = e->d_ino; int64_t off = atomic_fetch_add(&cookie, 1); uint16_t r16 = (uint16_t)rl;
 		memcpy(d, &ino, 8); memcpy(d + 8, &off, 8); memcpy(d + 16, &r16, 2);
-		d[18] = e->d_type;  // DT_* values match
+		d[18] = e->d_type == DT_REG && snd_node(h, e->d_name) ? DT_CHR : e->d_type;  // DT_* values match
 		memcpy(d + 19, e->d_name, nl + 1);
 		memset(d + 19 + nl + 1, 0, rl - 19 - nl - 1);
 		used += rl;
@@ -218,6 +284,14 @@ static long getdents64(int g, uint8_t *buf, size_t cap) {
 // the /dev/pts number of a guest fd that is a pty slave, else -1
 static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM ? t - 2 : -1; }
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
+
+// What the mount an open file is on makes of its stat. That there is nothing to change (on the root mount, or no
+// guest path at all: pipes, sockets) is remembered for the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
+static void fd_mnt_stat(int g, struct stat *st) {
+	if (lx_files[g].onroot) return;
+	char gbuf[1200];
+	if (!lx_fd_guest_path(g, gbuf, sizeof gbuf) && (gbuf[0] != '/' || lx_mnt_stat(gbuf, st))) lx_files[g].onroot = 1;
+}
 
 // openat of a real file (or one of lxk's host-side stand-ins): permissions, and the owner of a new file
 static long open_check(const char *hp, long fl) {
@@ -266,24 +340,60 @@ static int make_file(const char *hp, mode_t mode, const char *arg) {
 	return fd < 0 ? -1 : 0;
 }
 
+// Linux moves at most 0x7ffff000 bytes a call and says how many; Darwin refuses more than INT_MAX (EINVAL)
+#define MAXRW 0x7ffff000ull
+static int too_large(long nr, const struct lx_regs *r) {
+	if (nr != 65 && nr != 66) return A(2) > MAXRW;
+	const struct iovec *v = (const struct iovec *)A(1);
+	uint64_t all = 0;
+	for (int i = 0; i < (int)A(2) && i < 1024 && all <= MAXRW; i++) all += v[i].iov_len < MAXRW + 1 ? v[i].iov_len : MAXRW + 1;
+	return all > MAXRW;
+}
+static __attribute__((noinline)) long large_rw(long nr, struct lx_regs *r, int *handled) {
+	struct lx_regs q = *r;  // the guest's registers stay as they are
+	struct iovec v[1024];
+	if (nr == 65 || nr == 66) {
+		const struct iovec *in = (const struct iovec *)A(1);
+		uint64_t left = MAXRW;
+		int n = 0;
+		for (; n < (int)A(2) && n < 1024 && left; n++) {
+			v[n] = in[n];
+			if (v[n].iov_len > left) v[n].iov_len = left;
+			left -= v[n].iov_len;
+		}
+		q.x[1] = (uint64_t)v, q.x[2] = (uint64_t)n;
+	} else q.x[2] = MAXRW;
+	return sys_fs(nr, &q, handled);
+}
+
 long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	char hp[1200], hp2[1200];
 	int rc;
 	*handled = 1;
+	if (nr >= 63 && nr <= 68 && too_large(nr, r)) return large_rw(nr, r, handled);
+	int ty = nr >= 63 && nr <= 66 ? lx_fd_tty((int)A(0)) : 0;
+	if (ty == LX_DEV_SEQPACKET || ty == LX_DEV_DGRAM) return lx_sock_rw(nr, r, H(0), ty);
 	switch (nr) {
-	case 63: if (lx_fd_tty((int)A(0)) == LX_DEV_TIMERFD || lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD)
-			return lx_counter_read(H(0), (void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
-		if (lx_fd_is_tty((int)A(0))) return lx_tty_read(lx_fd_tty((int)A(0)) - 1, H(0), (void *)A(1), A(2));
+	case 63:
+		if (ty) {
+			if (LX_IS_SND(ty)) return lx_snd_rw(H(0), ty, (void *)A(1), A(2), 0);
+			if (ty == LX_DEV_TIMERFD || ty == LX_DEV_EVENTFD) return lx_counter_read(H(0), (void *)A(1), A(2));
+			if (ty == LX_DEV_INOTIFY) return lx_inotify_read(H(0), (void *)A(1), A(2));
+			if (ty == LX_DEV_SIGNALFD) return lx_signalfd_read(H(0), (void *)A(1), A(2));
+			if (ty == LX_DEV_CGROUP) return lx_cg_read(H(0), (void *)A(1), A(2));
+			if (lx_fd_is_tty((int)A(0))) return lx_tty_read(ty - 1, H(0), (void *)A(1), A(2));
+			if (ty < 0) return lx_tty_master_read(-ty - 1, H(0), (void *)A(1), A(2));
+		}
 		RET(read(H(0), (void *)A(1), A(2)));
-	case 64: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) return lx_comm_write(H(0), (const void *)A(1), A(2));
-		if (lx_fd_tty((int)A(0)) == LX_DEV_HOSTNAME || lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME)
-			return lx_uts_write(lx_fd_tty((int)A(0)) == LX_DEV_DOMAINNAME, H(0), (const void *)A(1), A(2));
-		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }  // TOSTOP
+	case 64:
+		if (ty) {
+			if (LX_IS_SND(ty)) return lx_snd_rw(H(0), ty, (void *)A(1), A(2), 1);
+			if (ty == LX_DEV_CGROUP) return lx_cg_write(H(0), (const void *)A(1), A(2));
+			if (ty == LX_DEV_EVENTFD) return lx_eventfd_write(H(0), (const void *)A(1), A(2));
+			if (ty == LX_DEV_COMM) return lx_comm_write(H(0), (const void *)A(1), A(2));
+			if (ty == LX_DEV_HOSTNAME || ty == LX_DEV_DOMAINNAME) return lx_uts_write(ty == LX_DEV_DOMAINNAME, H(0), (const void *)A(1), A(2));
+			if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(ty - 1); if (j) return j; }  // TOSTOP
+		}
 		if (lx_write_limited((int)A(0))) {
 			size_t n = A(2);
 			long e = lx_write_check((int)A(0), -1, &n);
@@ -322,6 +432,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			return (int)A(2) > 0 ? lx_signalfd_read(H(0), iv[0].iov_base, iv[0].iov_len) : 0;
 		}
 		if (lx_fd_is_tty((int)A(0))) return lx_tty_readv(lx_fd_tty((int)A(0)) - 1, H(0), (const struct iovec *)A(1), (int)A(2));
+		if (lx_fd_tty((int)A(0)) < 0 && (int)A(2) > 0) {  // a pty master: the first piece (a short read is allowed)
+			const struct iovec *iv = (const struct iovec *)A(1);
+			return lx_tty_master_read(-lx_fd_tty((int)A(0)) - 1, H(0), iv[0].iov_base, iv[0].iov_len);
+		}
 		RET(readv(H(0), (const struct iovec *)A(1), (int)A(2)));
 	case 66: if (lx_fd_tty((int)A(0)) == LX_DEV_COMM) {  // stdio: the first piece is the name
 			const struct iovec *iv = (const struct iovec *)A(1);
@@ -380,7 +494,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(pwrite(H(0), (const void *)A(1), n, (off_t)A(3)));
 	}
-	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir); RET(lseek(h, (off_t)A(1), (int)A(2))); }
+	case 62: { int h = H(0); if (lx_files[A(0)].dir && A(1) == 0 && A(2) == 0) rewinddir(lx_files[A(0)].dir), lx_files[A(0)].held = NULL;
+		int wh = (int)A(2);  // Linux: SEEK_DATA 3, SEEK_HOLE 4; Darwin has them the other way round (cp of a sparse file copied the holes)
+		if (wh < 0 || wh > 4) return h < 0 ? -9 : -22;
+		RET(lseek(h, (off_t)A(1), wh == 3 ? SEEK_DATA : wh == 4 ? SEEK_HOLE : wh)); }
 	case 57: return lx_fd_close((int)A(0));
 	case 436: {  // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC 4 marks instead; UNSHARE 2: one table anyway
 		if (A(0) > A(1) || (A(2) & ~6ull)) return -22;
@@ -393,7 +510,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int out = H(0), in = H(1);
 		// as Linux: a tty is no sendfile source (EINVAL; callers fall back to read/write). Reading the tty's host
 		// socket here would also skip the line discipline's EOF (busybox cat > f, then ^D, never ended)
-		if (lx_fd_is_tty((int)A(1))) return -22;
+		if (lx_fd_is_tty((int)A(1)) || lx_fd_tty((int)A(0)) == LX_DEV_SEQPACKET) return -22;  // (its messages are framed by write)
 		int64_t *offp = (int64_t *)A(2);
 		size_t left = A(3), done = 0;
 		if (lx_write_limited((int)A(0))) {
@@ -447,6 +564,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (!lx_fd_room(1)) return -24;  // before anything is created
 		// emulated devices (shortcut: absolute paths only)
 		int dk = 0, dh = -1;
+		if (lx_snd_path(S(1)) >= 0) return lx_snd_open(lx_snd_path(S(1)), fl);
 		if (!strcmp(S(1), "/dev/dri/card0")) {
 			long h = lx_drm_open();
 			if (h < 0) return h;
@@ -473,7 +591,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long id = lk_pty(pty == -2 ? 0 : 1, pty + 1, &dh);
 			if (id < 0) return id;
 			dk = pty == -2 ? -(int)id - 1 : pty + 2;
-			if (pty == -2) lx_pty_new((int)id - 1);
+			if (pty == -2) lx_pty_new((int)id - 1), lx_tty_master_new((int)id);
 		}
 		if (dk) {
 			if (fl & 04000) fcntl(dh, F_SETFL, fcntl(dh, F_GETFL) | O_NONBLOCK);  // O_NONBLOCK
@@ -498,10 +616,21 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long cv = lx_cg_open(hp, g, fl, &iscg);
 			if (cv != 1) return cv < 0 ? cv : lx_fd_install((int)cv, 0, -1, cx, iscg ? LX_DEV_CGROUP : 0);
 		}
-		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c)
-		// shortcut: non-ELF files pay stat+getxattr+open+pread on every such open; cache negatives if it shows
-		if (!(fl & 3) && !(fl & (040000 | 010000000))) lx_conv_maybe(hp);
-		return lx_fd_install(open_file(hp, fl, (mode_t)A(3)), 0, -1, cx, 0);
+		int h = open_file(hp, fl, (mode_t)A(3));
+		// read-only, not O_DIRECTORY/O_PATH: may be ld.so opening a library (conv.c). Only an ELF costs more than
+		// the one read; converting it replaces the file, which is then opened again
+		char magic[4];
+		if (h >= 0 && !(fl & 3) && !(fl & (040000 | 010000000)) && pread(h, magic, 4, 0) == 4 && !memcmp(magic, "\177ELF", 4)) {
+			struct stat was, now;
+			lx_conv_maybe(hp);
+			if (!fstat(h, &was) && !stat(hp, &now) && (was.st_ino != now.st_ino || was.st_dev != now.st_dev)) {
+				close(h);
+				h = open_file(hp, fl & ~(long)0300 /* O_CREAT | O_EXCL */, 0);
+			}
+		}
+		long fd = lx_fd_install(h, 0, -1, cx, 0);
+		if (fd >= 0 && !(fl & 3)) lx_files[fd].reg = 0;
+		return fd;
 	}
 	case 80: {
 		struct stat st;
@@ -509,11 +638,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));  // a socket underneath: show the device
 		if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
+		if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 		if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-		else if (!ty || ty == LX_DEV_CGROUP) {
-			char gbuf[1200];
-			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-		}
+		else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		lx_stat_out(&st, (void *)A(1));
 		return 0;
 	}
@@ -527,11 +654,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			int ty = lx_fd_tty((int)A(0));
 			if (ty && ty < LX_DEV_TIMERFD) tty_stat(&st, dev_of(ty));
 			if (!ty || ty == LX_DEV_CGROUP) lx_meta_apply(&st, H(0), NULL, 0); else if (ty >= LX_DEV_TIMERFD) st.st_uid = st.st_gid = 0;  // (ttys: tty_stat)
+			if (LX_IS_SND(ty)) lx_snd_stat(&st, ty - LX_DEV_SND);
 			if (ty == LX_DEV_PROCDIR) st.st_mode = S_IFDIR | 0555;
-			else if (!ty || ty == LX_DEV_CGROUP) {
-				char gbuf[1200];
-				if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') lx_mnt_stat(gbuf, &st);
-			}
+			else if (!ty || ty == LX_DEV_CGROUP) fd_mnt_stat((int)A(0), &st);
 		} else if (pty != -1) {
 			memset(&st, 0, sizeof st);
 			tty_stat(&st, pty);
@@ -544,6 +669,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				if (((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) return lx_err(errno);
 				lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);
 				if (g) lx_mnt_stat(g, &st);
+				if (g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));  // a placeholder file underneath
 			}
 		}
 		lx_stat_out(&st, (void *)A(2));
@@ -576,6 +702,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (pv < 0) e = pv;
 			else if (pv == 1 && ((fl & 0x100) ? lstat(hp, &st) : stat(hp, &st))) e = lx_err(errno);
 			else if (pv == 1 && !lx_privileged()) lx_meta_apply(&st, -1, hp, (fl & 0x100) != 0);  // root: the x bits are the host's
+			if (!e && g && lx_snd_path(g) >= 0) lx_snd_stat(&st, lx_snd_path(g));
 		}
 		if (!e && want) e = lx_may(&st, want);
 		lx_perm_real_ids(0);
@@ -653,7 +780,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			long cv = lx_cg_unlink_check(g);
 			if (cv < 0) return cv;
 		}
-		RET(unlink(hp));
+		if (!unlink(hp)) return 0;
+		int e2 = errno;
+		struct stat st;  // Darwin says EPERM of a directory; musl's remove() goes by Linux's EISDIR
+		return lx_err(e2 == EPERM && !lstat(hp, &st) && S_ISDIR(st.st_mode) ? EISDIR : e2);
 	}
 	case 38: case 276:  // renameat, renameat2 (Linux NOREPLACE 1 / EXCHANGE 2 -> Darwin RENAME_EXCL / RENAME_SWAP)
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
@@ -664,9 +794,25 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		}
 		RET(rename(hp, hp2));
 	case 36: if ((rc = path_at((long)A(1), S(2), 0, hp, sizeof hp))) return rc; return make_node(hp, -1, 0, make_link, S(0));
-	case 37: if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp)) || (rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
-		{ long e = lx_may_link(hp); if (e || (e = lx_may_create(hp2))) return e; }
-		RET(link(hp, hp2));
+	case 37: {  // linkat(olddir, old, newdir, new, flags): AT_SYMLINK_FOLLOW 0x400, AT_EMPTY_PATH 0x1000
+		if (A(4) & ~0x1400ull) return -22;
+		if (A(4) & 0x1000 && !*S(1)) {
+			if (H(0) < 0) return -9;
+			if (fcntl(H(0), F_GETPATH, hp)) return lx_err(errno);
+		} else if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp))) return rc;
+		if ((rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
+		long e = lx_may_link(hp);
+		if (e || (e = lx_may_create(hp2))) return e;
+		// not link(): that follows a symlink, and by the host's root
+		if (!linkat(AT_FDCWD, hp, AT_FDCWD, hp2, 0)) return 0;
+		int e2 = errno;
+		struct stat st;
+		char to[1024];
+		ssize_t k = (e2 == EPERM || e2 == ENOTSUP) && !lstat(hp, &st) && S_ISLNK(st.st_mode) ? readlink(hp, to, sizeof to - 1) : -1;
+		if (k < 0) return lx_err(e2);
+		to[k] = 0;  // a file system without hard links to symlinks: another one like it
+		RET(symlink(to, hp2));
+	}
 	case 53:
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;  // ptmx
@@ -813,8 +959,10 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		int ty = lx_fd_tty((int)A(0));
 		unsigned long req = (uint32_t)A(1);  // Linux: unsigned int cmd (musl passes an int: _IOR values sign-extend)
 		if (ty == LX_DEV_DRM) return lx_drm_ioctl(fd, req, (void *)A(2));
-		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON))
+		if ((req & 0xff00) == 0x8900 && (ty == 0 || ty == LX_DEV_DGRAM || ty == LX_DEV_SEQPACKET || ty == LX_DEV_NETLINK || ty == LX_DEV_NLROUTE || ty == LX_DEV_NLMON))
 			return lx_if_ioctl(fd, req, (void *)A(2));  // SIOC*IF*: any socket
+		if ((ty == LX_DEV_SEQPACKET || ty == LX_DEV_DGRAM) && req == 0x541b) { *(int *)A(2) = lx_msg_next(fd, ty); return 0; }  // FIONREAD
+		if (LX_IS_SND(ty) && req != 0x5421) return lx_snd_ioctl(fd, ty, req, (void *)A(2));
 		if (ty >= LX_DEV_INPUT) {
 			if (req == 0x5421) {  // FIONBIO
 				int fl = fcntl(fd, F_GETFL);

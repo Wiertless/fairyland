@@ -355,8 +355,8 @@ static long msgsnd_(int caller, struct lx_ipc *q, int fd) {  // a: size, b: type
 	if (!allowed(&m->i.perm, q, 2)) return -13;
 	if (m->cbytes + n > m->qbytes || m->qnum + 1 > m->qbytes) return q->c & IPC_NOWAIT_ ? -11 : MSG_WAIT_;
 	struct msgm *x = malloc(sizeof *x + n);
+	if (x) *x = (struct msgm){.type = q->b, .len = (uint32_t)n};  // before the text: the struct's padding overlaps it
 	if (!x || pread(fd, x->text, n, 0) != (ssize_t)n) { free(x); return -12; }
-	*x = (struct msgm){.type = q->b, .len = (uint32_t)n};
 	struct msgm **at = &m->first;
 	while (*at) at = &(*at)->next;
 	*at = x;

@@ -1,6 +1,7 @@
 name: lxk
 on:
   push:
+    branches: [main, m2-lxk, next, 'full/**']  # macOS runners are scarce; a few questions: quick.yml
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,7 +29,7 @@ jobs:
   # lxk on a Mac: same TSD (TPIDRRO_EL0) and x18 rules as iOS; wrappers ad-hoc signed.
   macos:
     needs: rootfs
-    runs-on: macos-15
+    runs-on: macos-26  # closest to the iPad's system; macos-15 had no free machines for hours
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -37,6 +38,9 @@ jobs:
       - run: brew install capstone pkg-config
       # ANGLE (macOS arm64 build) for the guest GL thunk test (gles)
       - run: sh gfx/fetch_angle_macos.sh "$PWD/angle" && echo "LXK_ANGLE=$PWD/angle" >> "$GITHUB_ENV"
+      # Darwin's loss of sockets in transit, which kernel.c ("sockets on their way") works around: is it still there?
+      - run: cc -O2 -o /tmp/scmgc runtime/lxk/test/scmgc.c && /tmp/scmgc
+        continue-on-error: true
       - run: make -C runtime/lxk test/lxkrun && sh runtime/lxk/test/run.sh "$PWD/root-ios.tar"
       - uses: actions/upload-artifact@v4
         if: always()
