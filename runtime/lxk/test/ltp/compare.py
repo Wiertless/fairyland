@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Compares an lxk run of ltp.sh with one on a real Linux. Usage: compare.py REFERENCE/results OUT
-# What passes there and not here is a difference, printed by syscall with the test's own words. Tests that skip or fail
-# there do not count. Fails only if a test in ltp/expected (known to be as Linux) no longer is.
+# What passes there and not here is a difference, printed by syscall with the test's own words; those in ltp/known are only
+# named, by reason. Tests that skip or fail there do not count. Fails only if a test in ltp/expected (known to be as Linux)
+# no longer is.
+import fnmatch
 import os
 import re
 import sys
@@ -20,6 +22,21 @@ def load(path):
 def lines(path):
     with open(path, encoding="utf-8") as f:
         return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+
+def known_list(path):
+    """[(patterns, reason)]: the comment lines above a group are its reason."""
+    out, why, body = [], [], False
+    with open(path, encoding="utf-8") as f:
+        for l in f:
+            if l.startswith("#"):
+                if body:
+                    why, body = [], False
+                why.append(l[1:].strip())
+            elif l.strip():
+                out.append((l.split(), " ".join(why)))
+                body = True
+    return out
 
 
 def lxk_notes(out):
@@ -45,12 +62,14 @@ def main(ref_path, out):
     here = os.path.dirname(os.path.abspath(__file__))
     ref, got = load(ref_path), load(os.path.join(out, "results"))
     group = dict(l.split()[:2] for l in lines(os.path.join(out, "groups")))
-    names, notes = lines(os.path.join(out, "names")), lxk_notes(out)
+    names, notes, known = lines(os.path.join(out, "names")), lxk_notes(out), known_list(os.path.join(here, "known"))
+    stays, better = {}, []
     same, diff, less = [], {}, []
-    count = {}  # LTP's own, POSIX: run, as Linux, hang, do not count, not run
+    count = {}  # LTP's own, POSIX: run, as Linux, hang, do not count, not run, known
     for t in names:
         r, g = ref.get(t), got.get(t)
-        c = count.setdefault(group.get(t, "").startswith("posix:") and "POSIX" or "LTP", [0] * 5)
+        c = count.setdefault(group.get(t, "").startswith("posix:") and "POSIX" or "LTP", [0] * 6)
+        why = next((w for pats, w in known if any(fnmatch.fnmatchcase(t, p) for p in pats)), None)
         if not r or r["st"] != "0":
             c[3] += 1
             continue
@@ -61,8 +80,14 @@ def main(ref_path, out):
         if g["st"] == "0":
             same.append(t)
             c[1] += 1
+            if why is not None:
+                better.append(t)
             if g["n"][3] > r["n"][3]:
                 less.append("%s (%d checks, Linux %d)" % (t, g["n"][0], r["n"][0]))
+            continue
+        if why is not None:
+            c[5] += 1
+            stays.setdefault(why, []).append(t)
             continue
         c[2] += g["st"] in ("hang", "dead")
         diff.setdefault(group.get(t, "?"), []).append(t)
@@ -76,13 +101,19 @@ def main(ref_path, out):
                 print("  %-20s   lxk: %s" % ("", x[:200]))
     with open(os.path.join(out, "as-linux"), "w", encoding="utf-8") as f:
         f.writelines(t + "\n" for t in same)
+    if stays:
+        print("== known differences")
+        for w, ts in stays.items():
+            print("  %s: %s" % (w, " ".join(ts)))
+    if better:
+        print("== in ltp/known, but as Linux now: " + " ".join(better))
     if less:
         print("== as Linux, but some checks are skipped here\n  " + ", ".join(less))
     slow = sorted(got.items(), key=lambda x: -x[1]["secs"])[:12]
     print("== slowest\n  " + ", ".join("%s %.0fs" % (t, g["secs"]) for t, g in slow))
-    for k, (run, as_linux, hang, moot, missing) in count.items():
-        print("%s: %d run, %d as Linux, %d different, %d hang (%d more do not count: Linux skips or fails them; %d not run)"
-              % (k, run, as_linux, run - as_linux - hang, hang, moot, missing))
+    for k, (run, as_linux, hang, moot, missing, stay) in count.items():
+        print("%s: %d run, %d as Linux, %d different, %d hang, %d known (%d more do not count: Linux skips or fails them; %d not run)"
+              % (k, run, as_linux, run - as_linux - hang - stay, hang, stay, moot, missing))
     ok = set(same)
     lost = [t for t in lines(os.path.join(here, "expected")) if t in names and t not in ok and ref.get(t, {}).get("st") == "0"]
     if lost:

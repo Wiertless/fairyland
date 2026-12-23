@@ -1,0 +1,2 @@
+# Known differences: tests (names or shell patterns) that pass on Linux and not here, and stay that way. Each group has
+# its reason above it. They are run, and counted apart; compare.py says when one passes after all.
