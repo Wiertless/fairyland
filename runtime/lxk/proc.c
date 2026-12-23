@@ -650,6 +650,7 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		        (fl < 0 ? 0 : fl) | (lx_ftab()[g].cloexec ? 02000000 : 0));
 		return;
 	}
+	if (!strcmp(what, "oom_score_adj")) { long v = lk_oom(pid, 0, 0); fprintf(f, "%ld\n", v < 0 ? 0 : v - 1000); return; }
 	if (lx_procsys_pid(what, f)) return;
 	if (!strcmp(what, "syscall") || !strcmp(what, "wchan")) {
 		// shortcut: made at open, so a process reading its own thread's file sees that open (Linux: the read)
@@ -907,12 +908,27 @@ static long proc_open(const char *g, long fl, int *dir) {
 	}
 	fclose(f);
 	lseek(fd, 0, SEEK_SET);
+	if (pid && (fl & 3) && !strcmp(p, "oom_score_adj")) {  // for lx_comm_write; the file's time says whose it is
+		struct timespec whose[2] = {{pid, 0}, {pid, 0}};
+		futimens(fd, whose);
+		*dir = 2;
+	}
 	return fd;
 }
 
 long lx_comm_write(int host, const void *buf, size_t n) {
 	int32_t tid = 0;
 	char name[16] = {0};
+	struct stat st;
+	if (!fstat(host, &st) && st.st_mtimespec.tv_sec < 1 << 22) {  // oom_score_adj
+		char *end;
+		memcpy(name, buf, n < 15 ? n : 15);
+		name[strcspn(name, "\n")] = 0;
+		long v = strtol(name, &end, 10);
+		if (end == name || *end || v < -1000 || v > 1000) return -22;
+		v = lk_oom((int)st.st_mtimespec.tv_sec, 1, (int)v);
+		return v < 0 ? v : (long)n;
+	}
 	if (pread(host, &tid, sizeof tid, 0) != sizeof tid || !tid) return -22;
 	memcpy(name, buf, n < 15 ? n : 15);
 	name[strcspn(name, "\n")] = 0;  // shortcut: Linux keeps the newline of `echo name > comm`

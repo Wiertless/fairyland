@@ -360,6 +360,7 @@ struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[3]; };  // of a reaped 
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
 long lk_nice(int which, int who, int set, int nice);  // setpriority; get: getpriority (20 - nice)
+long lk_oom(int pid, int set, int v);  // /proc/PID/oom_score_adj: 1000 + its value
 long lk_prctl(int op, int arg);  // PR_[GS]ET_PDEATHSIG, PR_[GS]ET_CHILD_SUBREAPER
 void lk_uts(char names[2][65]);  // the guest's host and domain name (the server's)
 void lk_uts_set(int which, const char *s, size_t n);  // 0 host, 1 domain; n <= 64
@@ -637,7 +638,7 @@ long lx_proc_readlink(const char *guest_path, char *buf, size_t cap);     // len
 #define LX_DEV_CGROUP 106   // lx_file.tty of a cgroup v2 control file (mount.c cg_ctl_kind)
 #define LX_DEV_NLROUTE 109  // a NETLINK_ROUTE socket (netlink.c)
 #define LX_DEV_NLMON 114    // one that subscribed to multicast groups: its requests go to the kernel server
-#define LX_DEV_COMM 111     // /proc/PID/comm open for writing: a temp file holding the thread id
+#define LX_DEV_COMM 111     // /proc/PID/comm open for writing: a temp file holding the thread id; also PID/oom_score_adj
 #define LX_DEV_HOSTNAME 112    // /proc/sys/kernel/hostname open for writing: a temp file, its offset the one written at
 #define LX_DEV_DOMAINNAME 113  // /proc/sys/kernel/domainname, the same
 long lx_comm_write(int host, const void *buf, size_t n);  // proc.c

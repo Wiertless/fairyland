@@ -29,7 +29,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_TTYEOF, K_ALLOC, K_HELLO, K_NEWCONN, K_SETPGID, 
        K_KILL, K_TTY, K_EXIT, K_PENDING, K_SOCKOP, K_PTY, K_DRM, K_INPUT, K_DRMSIZE, K_PEERPID,
        K_SETINFO, K_PROCINFO, K_PROCDBG, K_SETCRED, K_GETCRED, K_REGSOCK, K_SOCKPID,
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WATCH, K_WAIT, K_REAP,
-       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND, K_NICE,
+       K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND, K_NICE, K_OOM,
        K_REPLYSOCK, K_GOTSOCK, K_HOLD, K_UNHOLD,  // sockets on their way, below
        K_PTYGONE,
        K_CHLD, K_PPID, K_ROMNT, K_NICED };  // the last four, like K_SIGNAL and K_TTYEOF, go from the server to a process
@@ -129,6 +129,7 @@ struct kproc { int pid, ppid, pgid, sid, conn, hpid, cg_id; struct ksig *q; int 
                uint8_t stop_report, cont_report;  // for the parent's wait (WUNTRACED, WCONTINUED)
                uint32_t contgen;  // SIGCONTs sent to it (a stop report older than the last is stale)
                int8_t nice;
+               int16_t oom, oom_min;  // oom_score_adj, and the lowest anyone may set it to
                uint8_t xsig;     // signal its parent gets at its exit (SIGCHLD but for some clones)
                int ws;           // zombie: Linux wait status
                uint64_t cpu[3]; };  // zombie: its lx_cpu_total
@@ -202,6 +203,7 @@ static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 			memcpy(n.rl, p->rl, sizeof n.rl);  // fork: the child shows the parent's name, exe, cwd, cmdline, environ until it changes them
 			memcpy(n.comm, p->comm, sizeof n.comm);
 			n.nice = p->nice;
+			n.oom = p->oom, n.oom_min = p->oom_min;
 			memcpy(n.u, p->u, sizeof n.u);
 			memcpy(n.g, p->g, sizeof n.g);
 			n.ngroups = p->ngroups;
@@ -730,6 +732,16 @@ static long srv_nice(int caller, int which, int who, int set, int nice, int can)
 	return r;
 }
 
+// kept and handed on by fork; nothing goes by it (iOS ends the whole app)
+static long srv_oom(int pid, int set, int v, int can) {
+	pthread_mutex_lock(&sl);
+	struct kproc *p = find(pid);
+	long r = !p ? -3 : set && v < p->oom_min && !can ? -13 : 1000 + (set ? v : p->oom);
+	if (r >= 0 && set) { p->oom = (int16_t)v; if (can) p->oom_min = (int16_t)v; }
+	pthread_mutex_unlock(&sl);
+	return r;
+}
+
 static long srv_prctl(int caller, int op, int arg) {
 	pthread_mutex_lock(&sl);
 	struct kproc *p = find(caller);
@@ -1019,6 +1031,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return r;
 	}
 	case K_NICE: return srv_nice(caller, (int)m->a, (int)m->b, m->d[0], (int8_t)m->d[1], m->d[2]);
+	case K_OOM: return srv_oom((int)m->a, (int)m->c, (int)m->b, m->d[0]);
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
 	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
 	case K_RLIMITS: {
@@ -1428,6 +1441,10 @@ long lk_ptrace(int op, int tid, long arg, int fd_in, uint32_t *opts) {
 }
 long lk_nice(int which, int who, int set, int nice) {
 	struct kmsg m = {.type = K_NICE, .a = which, .b = who, .d = {set != 0, (uint8_t)(int8_t)nice, lx_capable(CAP_SYS_NICE)}};
+	return request(&m, NULL);
+}
+long lk_oom(int pid, int set, int v) {
+	struct kmsg m = {.type = K_OOM, .a = pid, .b = v, .c = set, .d = {lx_capable(CAP_SYS_RESOURCE)}};
 	return request(&m, NULL);
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }

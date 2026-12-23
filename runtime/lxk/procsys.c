@@ -50,7 +50,7 @@ static const struct { const char *name, *text; } TOP[] = {
 	{"sys/vm/max_map_count", "65530\n"},
 	{"sys/vm/mmap_min_addr", "65536\n"},
 }, PIDF[] = {
-	{"oom_score_adj", "0\n"},  // writes are accepted and forgotten, like every file here
+	{"oom_score_adj", "0\n"},  // (proc.c; writes to the others are accepted and forgotten)
 	{"oom_score", "0\n"},
 	{"uid_map", "         0          0 4294967295\n"},
 	{"gid_map", "         0          0 4294967295\n"},
