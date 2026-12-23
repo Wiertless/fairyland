@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -161,7 +162,15 @@ static int polls(void) {
 	CHECK(poll(f, 3, 1000) == 3 && f[0].revents == POLLWRNORM && f[1].revents == (POLLWRNORM | POLLOUT) && f[2].revents == POLLOUT);
 	struct pollfd r[2] = {{p[0], POLLRDNORM, 0}, {p[0], POLLRDNORM | POLLIN, 0}};
 	CHECK(poll(r, 2, 0) == 0 && write(p[1], "x", 1) == 1 && poll(r, 2, 1000) == 2 && r[0].revents == POLLRDNORM && r[1].revents == (POLLRDNORM | POLLIN));
-	close(p[0]), close(p[1]);
+	int nul = open("/dev/null", O_RDWR), rnd = open("/dev/urandom", O_RDONLY);
+	struct pollfd n[4] = {{nul, POLLIN, 0}, {nul, POLLOUT, 0}, {p[0], POLLPRI, 0}, {rnd, POLLIN, 0}};
+	CHECK(poll(n, 1, 1000) == 1 && n[0].revents == POLLIN);
+	CHECK(poll(n, 4, 1000) == 3 && n[0].revents == POLLIN && n[1].revents == POLLOUT && !n[2].revents && n[3].revents == POLLIN);
+	fd_set s;
+	FD_ZERO(&s);
+	FD_SET(nul, &s);
+	CHECK(select(nul + 1, &s, NULL, NULL, NULL) == 1 && FD_ISSET(nul, &s));
+	close(p[0]), close(p[1]), close(nul), close(rnd);
 	return 0;
 }
 

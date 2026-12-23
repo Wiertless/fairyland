@@ -62,7 +62,7 @@ answer is already what a Linux kernel without the feature gives, and programs fa
 | 58 | vhangup | allowed to root, hangs nothing up | getty | none |
 | 73 | ppoll | an entry without events, or with POLLRDHUP alone, is never reported | event loops | low |
 | 76, 77 | splice, tee | splice copies; tee EINVAL | coreutils, a few servers | low |
-| 98 | futex | PI operations EOPNOTSUPP; REQUEUE of shared waiters wakes them | musl PI mutexes, PipeWire | low |
+| 98 | futex | priority inheritance without the priority: waiters get the lock as they should, its owner is not hurried, and a dead owner in another process is noticed only on robust ones; REQUEUE of shared waiters wakes them | musl PI mutexes, PipeWire | low |
 | 102, 103, 107-111 | itimers, POSIX timers | CPU-time timers are polled (1-100 ms) and signal the process, not the thread that ran; no timer on another process's CPU clock | profilers | low |
 | 90, 91 | capget, capset | the sets follow Linux's rules (set*id, exec, KEEPCAPS, securebits, ambient) and decide what root may do; files carry none; another process's are guessed from its user | capsh, daemons that keep one | low |
 | 118-127, 274, 275 | scheduler | policies, priorities and affinity kept and told back, the host schedules; other processes' cannot be changed | taskset, chrt, PipeWire, pulseaudio | low |
