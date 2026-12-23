@@ -1,7 +1,7 @@
 name: lxk
 on:
   push:
-    branches-ignore: [phosh-ci]
+    branches: [main, m2-lxk, next, 'full/**']  # macOS runners are scarce; a few questions: quick.yml
     paths: [runtime/**, tools/lxconv/**, rootfs/**, gfx/**, .github/workflows/lxk.yml]
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
   group: ${{ github.workflow }}-${{ github.ref }}

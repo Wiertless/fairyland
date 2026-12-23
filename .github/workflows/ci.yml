@@ -1,7 +1,7 @@
 name: ci
 on:
   push:
-    branches-ignore: [phosh-ci]
+    branches-ignore: [phosh-ci, 'q/**', 'full/**']
   pull_request:
 jobs:
   census:

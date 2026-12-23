@@ -6,8 +6,10 @@ CFLAGS = -std=c17 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../include -I
 SDKS = $(HOME)/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms
 
 test/lxkrun: $(SRCS) test/lxkrun.c test/sndsink.h lxk.h jitemu.h
-	b=$$(brew --prefix 2>/dev/null || echo /usr/local); \
-	$(CC) $(CFLAGS) -I$$b/include -L$$b/lib -fobjc-arc -o $@ $(SRCS) test/lxkrun.c -lresolv -lcapstone -framework Metal -framework Foundation
+	b=$$(brew --prefix 2>/dev/null || echo /usr/local); rm -rf test/obj; mkdir -p test/obj; \
+	printf '%s\n' $(SRCS) test/lxkrun.c | \
+	  xargs -P 4 -n 1 sh -c '$(CC) $(CFLAGS) -I'$$b'/include -fobjc-arc -c -o test/obj/$$(basename $$0).o $$0' && \
+	$(CC) -L$$b/lib -o $@ test/obj/*.o -lresolv -lcapstone -framework Metal -framework Foundation
 
 check:
 	for t in "arm64-apple-ios17.0 iPhoneOS" "arm64-apple-macos14 MacOSX"; do set -- $$t; \
