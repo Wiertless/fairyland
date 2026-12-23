@@ -2,11 +2,11 @@
 name: ltp
 on:
   push:
-    branches: [ltp]
+    branches: [ltp, full/ltp]
     paths: [runtime/**, tools/lxconv/**, rootfs/**, .github/workflows/ltp.yml]
   workflow_dispatch:
 concurrency:  # macOS runners are scarce: a newer push replaces the run of the one before
-  group: ${{ github.workflow }}-${{ github.sha }}  # temporary: the run of an older commit goes on
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   rootfs:
