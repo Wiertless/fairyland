@@ -105,6 +105,7 @@ uint64_t lx_signal_pending(void) { return pending_of(lx_self()); }
 
 // 0, or -EAGAIN: a real-time signal past RLIMIT_SIGPENDING (a kill() then only leaves it pending). Holds ql.
 static long enqueue(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
+	if (t && t->gone) return 0;  // it was found just before it left: as if the signal had come first
 	_Atomic uint64_t *set = t ? &t->pending : &shared;
 	int have = (atomic_load(set) & BIT(sig)) != 0, room = (uint64_t)queued < lx_rlim_cur(11);
 	struct sq **pp = &queue;
@@ -191,6 +192,7 @@ void lx_signal_thread_gone(struct lx_thread *t) {  // past unregistering
 	pthread_mutex_lock(&ql);
 	drop(t, 0, ~0ull);
 	atomic_store(&t->pending, 0);
+	t->gone = 1;
 	pthread_mutex_unlock(&ql);
 	lx_signal_retarget(t, ~t->blocked);
 }
@@ -378,6 +380,20 @@ static int take_signal(struct lx_thread *t, struct lk_sinfo *si, struct l_sigcon
 
 // SIGCHLD, SIGCONT, SIGURG, SIGWINCH; the others stop (STOPS) or terminate by default
 static int default_ignores(int sig) { return sig == 17 || sig == 18 || sig == 23 || sig == 28; }
+
+int lx_signal_fatal(void) {
+	struct lx_thread *t = lx_self();
+	uint64_t p = takeable(t) & ~STOPS;
+	if (!p) return 0;
+	pthread_mutex_lock(&act_lock);
+	int r = 0;
+	for (; p && !r; p &= p - 1) {
+		int sig = __builtin_ctzll(p) + 1;
+		r = acts_of(t)[sig].handler == SIG_DFL_ && !default_ignores(sig);
+	}
+	pthread_mutex_unlock(&act_lock);
+	return r;
+}
 
 // Builds the frame for `sig` over the interrupted state `in`; fills `out` with the handler's entry state.
 // Returns 1 if a handler is to run, 0 if the signal was ignored. Default-terminating signals end the guest.
@@ -605,7 +621,7 @@ long lx_signal_send(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 			// One that blocks it has nothing to hear, and its calls go on undisturbed. If it unblocks it just now (ppoll's
 			// mask, sigprocmask) it looks at `pending` after writing `blocked`, and here it is the other way round: one
 			// of the two sees the other's
-			if (to != self && to->host && !away && (!(blocked & BIT(sig)) || to->pt)) pthread_kill((pthread_t)to->host, KICK);
+			if (to != self && !away && (!(blocked & BIT(sig)) || to->pt)) lx_thread_poke(to);
 			if (!t || to != self) lx_futex_kick();
 		}
 	}
@@ -637,7 +653,7 @@ void lx_signal_process(int sig) {
 
 // Interrupts a blocking host call in thread t (EINTR) without a guest signal.
 void lx_kick_thread(struct lx_thread *t) {
-	if (t && t->host && t != lx_self()) pthread_kill((pthread_t)t->host, KICK);
+	if (t && t != lx_self()) lx_thread_poke(t);
 }
 
 // ---- host signal handlers (path A) ----

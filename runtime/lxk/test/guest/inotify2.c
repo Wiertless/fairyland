@@ -10,6 +10,7 @@
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("inotify2 FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -162,6 +163,39 @@ int main(void) {
 	CHECK(find(0, mw, IN_MODIFY, "399") >= 0 && find(0, mw, IN_CLOSE_WRITE, "399") >= 0);
 	inotify_rm_watch(fd, mw);
 	drain(200);
+
+	// a folder being filled while somebody watches it (an archive unpacked before the eyes of a file manager): every file
+	// is made and closed once, and it does not take for ever
+	enum { FILES = 3000 };
+	CHECK(!mkdir(D "/fill", 0755));
+	int fi = inotify_init1(IN_NONBLOCK), lw = inotify_add_watch(fi, D "/fill", IN_CREATE | IN_CLOSE_WRITE);
+	CHECK(fi >= 0 && lw > 0);
+	pid_t filler = fork();
+	if (!filler) {
+		for (int i = 0; i < FILES; i++) { snprintf(p, sizeof p, D "/fill/%d", i); put(p, "content"); }
+		_exit(0);
+	}
+	static unsigned char seen[FILES];
+	int closed = 0, order = 1;
+	time_t t0 = time(NULL);
+	while (closed < FILES && time(NULL) - t0 < 25) {
+		static char q[65536] __attribute__((aligned(8)));
+		struct pollfd pf = {fi, POLLIN, 0};
+		if (poll(&pf, 1, 500) <= 0) continue;
+		ssize_t k = read(fi, q, sizeof q);
+		for (ssize_t o = 0; o < k;) {
+			struct inotify_event *e = (struct inotify_event *)(q + o);
+			int i = e->len ? atoi(e->name) : 0;
+			if (e->mask & IN_CREATE) seen[i] |= 1;
+			if (e->mask & IN_CLOSE_WRITE && !(seen[i] & 2)) order &= seen[i] & 1, seen[i] |= 2, closed++;
+			o += (ssize_t)sizeof *e + e->len;
+		}
+	}
+	int fs;
+	CHECK(waitpid(filler, &fs, 0) == filler && fs == 0);
+	if (closed != FILES) printf("inotify2: %d of %d closes seen\n", closed, FILES);
+	CHECK(closed == FILES && order);
+	close(fi);
 
 	// a queue nobody reads overflows and says so
 	int max = 16384;

@@ -16,7 +16,7 @@ start='dropbear -R -s -E -p 127.0.0.1:2222 2>>/root/dropbear.log'
 term() {  # types $1 into the app's terminal (relaunches the app)
 	printf '%s\n' "$1" > "$K/termscript.txt"
 	$P apps push "$BID" "$K/termscript.txt" Documents/termscript.txt </dev/null >/dev/null
-	sh devloop.sh TERM "$2" --no-install >/dev/null
+	sh devloop.sh "${DEVSSH_RUN:-TERM}" "$2" --no-install >/dev/null  # DEVSSH_RUN=TERM,KEEP: not suspended in the background
 }
 case "${1:-}" in
 --setup)

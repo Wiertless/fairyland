@@ -6,11 +6,13 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -109,8 +111,25 @@ static void undisturbed(void) {
 	close(ep), close(sv[0]), close(sv[1]), close(p[0]), close(p[1]);
 }
 
+// Signals for threads that are just ending: delivered or ESRCH, nothing else happens
+static _Atomic int brief_tid;
+static void *brief(void *a) { (void)a; brief_tid = (int)syscall(SYS_gettid); return NULL; }
+static void ending(void) {
+	signal(SIGUSR1, on);
+	for (int i = 0; i < 3000; i++) {
+		pthread_t t;
+		brief_tid = 0;
+		CHECK(!pthread_create(&t, NULL, brief, NULL));
+		while (!brief_tid) {}
+		for (int k = 0; k < 40; k++) CHECK(!syscall(SYS_tgkill, getpid(), brief_tid, SIGUSR1) || errno == ESRCH);
+		CHECK(!pthread_join(t, NULL));
+	}
+	got = 0;
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	ending();
 	undisturbed();
 	sigset_t usr1, old;
 	sigemptyset(&usr1);

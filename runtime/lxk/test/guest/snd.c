@@ -233,9 +233,12 @@ static void test_playback(void) {
 	CHECK(status(got).appl_ptr == PERIOD);  // still open: the other copy
 	close(sv[0]), close(sv[1]), close(got);
 	// the substream is free once every copy is closed
-	for (int i = 0; i < 100 && (fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK)) < 0; i++) usleep(10000);
-	CHECK(fd >= 0);
+	CHECK((fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK)) >= 0);
 	close(fd);
+	for (int i = 0; i < 50; i++) {  // closed and opened again at once, as for another format
+		CHECK((fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_NONBLOCK)) >= 0);
+		close(fd);
+	}
 }
 
 // dmix's way: mmap access, the buffer shared, no status page, SYNC_PTR, a second open with O_APPEND, the slave timer

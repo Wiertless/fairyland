@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -48,16 +49,13 @@ union hsa { struct sockaddr_storage ss; uint8_t big[256]; };  // room for a long
 struct haddr {
 	union { struct sockaddr_storage ss; uint8_t big[256]; };
 	socklen_t len;
+	int abs;  // an abstract name
 };
 
 // Linux abstract unix names (leading NUL) have no Darwin equivalent: they become socket files in one directory,
 // named after the name so that it can be told back ('A' + escaped name; 'H' + hash where that is too long for a
 // path, then reported as unnamed). A file whose socket is gone is stale: the next bind of the name removes it.
-static int abstract_dir(char *out, size_t cap) {
-	snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache);
-	mkdir(out, 0700);
-	return 0;
-}
+static void abstract_dir(char *out, size_t cap) { snprintf(out, cap, "%s/abstract-sockets", lxk_cfg->cache); }
 
 // Case-preserving on a case-insensitive host (macOS): capitals are '^' + small letter.
 static void abstract_path(const char *name, size_t n, char *host, size_t cap) {
@@ -97,17 +95,6 @@ static int abstract_name(const char *path, char *name, size_t cap) {
 	return (int)n;
 }
 
-// Removes the file of a name nobody holds: a datagram connect tells (ECONNREFUSED) whatever the socket's type.
-static void abstract_reap(const struct haddr *h) {
-	const char *p = (const char *)h->big + offsetof(struct sockaddr_un, sun_path);
-	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
-	if (s < 0) return;
-	int v = connect(s, (const struct sockaddr *)&h->ss, h->len);
-	if (v && (errno == EPERM || errno == EACCES) && !lk_is_server()) v = (int)lk_sockop(1, s, &h->ss, h->len), errno = v == -111 ? ECONNREFUSED : 0;
-	if (v && errno == ECONNREFUSED) unlink(p);
-	close(s);
-}
-
 // ---- connections waiting for a unix server ----
 // Darwin refuses a connection (ECONNREFUSED) when the server's queue is full; Linux lets a blocking connect wait and
 // says EAGAIN to others. Darwin does not tell a full queue from a socket that does not listen, so listen() leaves a
@@ -129,12 +116,17 @@ static long unix_connect_once(int h, const struct haddr *a) {
 	if ((r == -1 || r == -13) && !lk_is_server()) r = lk_sockop(1, h, &a->ss, a->len);
 	return r;
 }
-static int queue_full(const struct haddr *a) {  // refused: is the server there, and listening?
-	if (getxattr((const char *)a->big + offsetof(struct sockaddr_un, sun_path), LISTENS, NULL, 0, 0, XATTR_NOFOLLOW) < 0) return 0;
+// Is the socket file one that no socket holds any more? A datagram connect tells whatever its type: ECONNREFUSED if so,
+// EPROTOTYPE if not. -1: no telling
+static int unix_dead(const struct haddr *a) {
 	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
-	long r = s < 0 ? 0 : unix_connect_once(s, a);  // the wrong type (EPROTOTYPE), unless its socket is gone
-	if (s >= 0) close(s);
-	return r == -91;
+	if (s < 0) return -1;
+	long r = unix_connect_once(s, a);
+	close(s);
+	return r == -111;
+}
+static int queue_full(const struct haddr *a) {  // refused: is the server there, and listening?
+	return getxattr((const char *)a->big + offsetof(struct sockaddr_un, sun_path), LISTENS, NULL, 0, 0, XATTR_NOFOLLOW) >= 0 && !unix_dead(a);
 }
 static long unix_connect(int h, const struct haddr *a) {
 	struct timeval to = {0};
@@ -208,7 +200,12 @@ static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind
 		memcpy(h->big + off, host, hl + 1);
 		s->sun_len = (unsigned char)(off + hl + 1);
 		h->len = s->sun_len;
-		if (abs_ && for_bind) abstract_reap(h);
+		h->abs = abs_;
+		if (abs_ && for_bind) {
+			abstract_dir(host, sizeof host);
+			mkdir(host, 0700);
+			if (unix_dead(h) == 1) unlink((const char *)h->big + off);  // a name nobody holds any more
+		}
 		return 0;
 	}
 	default: return -97;  // EAFNOSUPPORT (AF_PACKET, ...)
@@ -304,33 +301,95 @@ static long install(int h, long lflags, int kind) {
 // Darwin has none: a stream socket carries each message as a header (length, the sender's credentials) and its
 // bytes. Connections, end of file, poll states and SCM_RIGHTS (they arrive with the header) are the stream's own.
 // The socket is marked by its send low-water mark, which travels with it (fork, exec, SCM_RIGHTS) and doubles as the
-// room POLLOUT means: a message up to that size sent after it is never cut.
+// room POLLOUT means: a message up to that size sent after it is never cut. A larger one that finds no room raises the
+// mark until it is sent, by multiples of 64 KiB (the low 16 bits are what is looked for).
 #define SEQ_LOWAT 32771
+#define SEQ_MARK(low) (((low) & 0xffff) == SEQ_LOWAT)
 #define SEQ_SNDBUF (256 << 10)
 struct seq_hdr { uint32_t len, pid, uid, gid; };
 
-static void big_bufs(int h, int snd) {
+static int big_bufs(int h, int snd) {
 	int r = 1 << 20;
 	setsockopt(h, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);
-	setsockopt(h, SOL_SOCKET, SO_RCVBUF, &r, sizeof r);
+	return setsockopt(h, SOL_SOCKET, SO_RCVBUF, &r, sizeof r);
+}
+static int is_unix(int h) {
+	struct sockaddr_storage ss;
+	socklen_t sl = sizeof ss;
+	return !getsockname(h, (struct sockaddr *)&ss, &sl) && ss.ss_family == AF_UNIX;
 }
 static void seq_setup(int h) {
 	int low = SEQ_LOWAT;
 	big_bufs(h, SEQ_SNDBUF);
 	setsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof low);
 }
-// lx_file.tty of a socket received from another process
+// lx_file.tty of an fd received from another process
 static int sock_kind(int h) {
-	int low = 0;
-	socklen_t l = sizeof low;
-	if (!getsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, &l) && low == SEQ_LOWAT) return LX_DEV_SEQPACKET;
-	return lx_events_kind(h);
+	int ty = 0, low = 0;
+	socklen_t tl = sizeof ty, l = sizeof low;
+	if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl)) return 0;  // no socket: the usual case (shared memory, dma-bufs)
+	if (ty == SOCK_STREAM && !getsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, &l) && SEQ_MARK(low)) return LX_DEV_SEQPACKET;
+	int k = lx_events_kind(h);
+	return k || ty != SOCK_DGRAM || !is_unix(h) ? k : LX_DEV_DGRAM;
 }
 
-// Two threads must not split a header from its bytes. shortcut: two processes reading one end at once could.
-static pthread_mutex_t seq_rl[8] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-	PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
-	PTHREAD_MUTEX_INITIALIZER};
+// One thread at a time reads a socket's messages, and one writes them: another's must not get in between a header and
+// its bytes. shortcut: two processes at one end could do that (reading at once, or sending messages over SEQ_LOWAT).
+static pthread_mutex_t seq_l = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t seq_c = PTHREAD_COND_INITIALIZER;
+static int seq_busy[64];  // host fd * 2 + 1, + 1 for writing; 0: free
+static int seq_raised[64];  // host fd + 1: its mark was raised
+// lflags: MSG_DONTWAIT or not. -> 0, -EAGAIN, -EINTR
+static long seq_take(int h, int out, long lflags) {
+	int me = h * 2 + 1 + out;
+	long e = 0;
+	pthread_mutex_lock(&seq_l);
+	for (;;) {
+		int at = -1, busy = 0;
+		for (int i = 0; i < 64; i++) {
+			busy |= seq_busy[i] == me;
+			if (!seq_busy[i]) at = i;
+		}
+		if (!busy && at >= 0) { seq_busy[at] = me; break; }
+		if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK)) e = -11;
+		else if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) e = -4;
+		if (e) break;
+		struct timespec ts = {0, 20000000};
+		pthread_cond_timedwait_relative_np(&seq_c, &seq_l, &ts);
+	}
+	pthread_mutex_unlock(&seq_l);
+	return e;
+}
+static void seq_give(int h, int out) {
+	pthread_mutex_lock(&seq_l);
+	for (int i = 0; i < 64; i++) if (seq_busy[i] == h * 2 + 1 + out) seq_busy[i] = 0;
+	pthread_cond_broadcast(&seq_c);
+	pthread_mutex_unlock(&seq_l);
+}
+
+static int seq_room(int h) {  // bytes that a send would take now
+	int kq = kqueue(), room = 0;
+	struct kevent k;
+	static const struct timespec zero;
+	if (kq < 0) return 0;
+	EV_SET(&k, h, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+	if (kevent(kq, &k, 1, &k, 1, &zero) == 1) room = k.flags & EV_EOF ? INT32_MAX : (int)k.data;
+	close(kq);
+	return room;
+}
+// The mark for a message that must wait for `need` bytes of room; 0: the usual one again
+static void seq_mark(int h, size_t need) {
+	int low = SEQ_LOWAT, at = -1, was = 0;
+	while ((size_t)low < need) low += 65536;
+	pthread_mutex_lock(&seq_l);
+	for (int i = 0; i < 64; i++) {
+		if (seq_raised[i] == h + 1) seq_raised[i] = 0, was = 1;
+		if (!seq_raised[i]) at = i;
+	}
+	if (need && at >= 0) seq_raised[at] = h + 1;
+	pthread_mutex_unlock(&seq_l);
+	if (need ? at >= 0 : was) setsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof low);
+}
 
 static int iov_copy(struct iovec *out, const struct iovec *in, int cnt, size_t max) {  // the first max bytes
 	int n = 0;
@@ -346,7 +405,7 @@ static void iov_skip(struct iovec **v, int *cnt, size_t n) {
 	if (*cnt) (*v)->iov_base = (char *)(*v)->iov_base + n, (*v)->iov_len -= n;
 }
 
-// Moves the rest of a message that has been started: signals wait, only the guest's end stops it
+// Moves the rest of a message that has been started: signals wait, only the guest's end stops it (or one that is it)
 static long seq_rest(int h, struct iovec *v, int cnt, int out) {
 	while (cnt) {
 		struct msghdr m = {.msg_iov = v, .msg_iovlen = cnt};
@@ -354,7 +413,7 @@ static long seq_rest(int h, struct iovec *v, int cnt, int out) {
 		if (k > 0) { iov_skip(&v, &cnt, (size_t)k); continue; }
 		if (!k && !out) return -104;
 		if (k < 0 && errno != EAGAIN && errno != EINTR) return lx_err(errno);
-		if (atomic_load(&lx_exiting)) return -4;
+		if (atomic_load(&lx_exiting) || lx_signal_fatal()) return -4;
 		struct pollfd p = {.fd = h, .events = out ? POLLOUT : POLLIN};
 		poll(&p, 1, 100);
 	}
@@ -374,7 +433,15 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
 	struct pollfd p = {.fd = h, .events = POLLOUT};
 	int now = (lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK);
-	if (now && poll(&p, 1, 0) <= 0) return -11;
+	if (now && poll(&p, 1, 0) == 0) return -11;
+	long e = seq_take(h, 1, lflags);
+	if (e) return e;
+	size_t need = sizeof hd + total + m->msg_controllen;
+	if (now && need > SEQ_LOWAT && (size_t)seq_room(h) < need) {  // it must not be cut: not writable
+		seq_mark(h, need);
+		seq_give(h, 1);
+		return -11;
+	}
 	struct iovec v[1024], *vp = v;
 	hd.len = (uint32_t)total;
 	v[0] = (struct iovec){&hd, sizeof hd};
@@ -382,16 +449,20 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
 	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
-	if (k < 0) return lx_err(errno);
-	iov_skip(&vp, &cnt, (size_t)k);
-	long e = seq_rest(h, vp, cnt, 1);
+	if (k < 0) e = lx_err(errno);
+	else {
+		iov_skip(&vp, &cnt, (size_t)k);
+		e = seq_rest(h, vp, cnt, 1);
+		if (need > SEQ_LOWAT) seq_mark(h, 0);
+	}
+	seq_give(h, 1);
 	return e ? e : (long)total;
 }
 
 // -> bytes (with MSG_TRUNC in lflags: the message's), m->msg_flags, the control buffer filled; cred[0] 0: no message
 static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
-	pthread_mutex_t *lk = &seq_rl[h & 7];
 	struct seq_hdr hd;
+	long e = 0;
 	cred[0] = cred[1] = cred[2] = 0;
 	socklen_t cl = m->msg_controllen;
 	m->msg_controllen = 0;
@@ -401,13 +472,15 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 		if (k < 0) return lx_err(errno);
 		if (!k) return 0;
 		if (k < (ssize_t)sizeof hd) { usleep(100); continue; }
-		pthread_mutex_lock(lk);
+		if ((e = seq_take(h, 0, lflags))) return e;
 		if (lflags & 2) break;  // MSG_PEEK
 		struct iovec hv = {&hd, sizeof hd};
 		struct msghdr r = {.msg_iov = &hv, .msg_iovlen = 1, .msg_control = m->msg_control, .msg_controllen = m->msg_control ? cl : 0};
 		k = recvmsg(h, &r, MSG_DONTWAIT);
-		if (k < 0 && errno == EAGAIN) { pthread_mutex_unlock(lk); continue; }  // another thread took it
-		if (k != (ssize_t)sizeof hd) { pthread_mutex_unlock(lk); return k < 0 ? lx_err(errno) : -104; }
+		if (k != (ssize_t)sizeof hd) e = k < 0 ? lx_err(errno) : -104;
+		if (e) seq_give(h, 0);
+		if (e == -11) continue;  // another thread took it
+		if (e) return e;
 		m->msg_controllen = r.msg_controllen;
 		m->msg_flags = r.msg_flags;
 		break;
@@ -416,19 +489,15 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 	size_t room = 0;
 	for (int i = 0; i < (int)m->msg_iovlen; i++) room += m->msg_iov[i].iov_len;
 	size_t want = hd.len < room ? hd.len : room;
-	long e = 0;
 	struct iovec v[1024];
 	int cnt = iov_copy(v, m->msg_iov, (int)m->msg_iovlen < 1024 ? (int)m->msg_iovlen : 1024, want);
+	uint8_t *t = NULL;
 	if (lflags & 2) {  // the whole message has to be there to look past the header. shortcut: PEEK passes no fds
 		size_t all = sizeof hd + hd.len;
-		uint8_t *t = malloc(all);
 		ssize_t k = 0;
-		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting)) usleep(1000);
+		t = malloc(all);
+		while (t && (k = recv(h, t, all, MSG_PEEK)) >= 0 && (size_t)k < all && !atomic_load(&lx_exiting) && !lx_signal_fatal()) usleep(1000);
 		if (!t || k < (ssize_t)all) e = -12;
-		lx_self()->held = lk;
-		for (size_t i = 0, at = sizeof hd; !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
-		lx_self()->held = NULL;
-		free(t);
 	} else {
 		e = seq_rest(h, v, cnt, 0);
 		for (size_t left = hd.len - want; !e && left;) {  // the rest of a truncated message goes
@@ -438,24 +507,29 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 			e = seq_rest(h, &s1, 1, 0);
 		}
 	}
-	pthread_mutex_unlock(lk);
+	seq_give(h, 0);
+	for (size_t i = 0, at = sizeof hd; t && !e && i < (size_t)cnt; at += v[i++].iov_len) memcpy(v[i].iov_base, t + at, v[i].iov_len);
+	free(t);
 	if (e) return e;
 	if (hd.len > want) m->msg_flags |= MSG_TRUNC;
 	return (long)(lflags & 0x20 ? hd.len : want);
 }
 
-int lx_seq_next(int h) {  // FIONREAD: the next message's size
+int lx_msg_next(int h, int kind) {
 	struct seq_hdr hd;
+	int n = 0;
+	socklen_t nl = sizeof n;
+	if (kind == LX_DEV_DGRAM) return getsockopt(h, SOL_SOCKET, SO_NREAD, &n, &nl) ? 0 : n;
 	return recv(h, &hd, sizeof hd, MSG_PEEK | MSG_DONTWAIT) == (ssize_t)sizeof hd ? (int)hd.len : 0;
 }
 
 // ---- AF_UNIX SOCK_DGRAM ----
-static int unix_dgram(int h) {
-	struct sockaddr_storage ss;
-	socklen_t sl = sizeof ss, tl = sizeof(int);
-	int ty = 0;
-	return !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM &&
-	       !getsockname(h, (struct sockaddr *)&ss, &sl) && ss.ss_family == AF_UNIX;
+// Darwin's default stops datagrams at 2 KiB. Its POLLOUT compares the receiver's free room with the sender's low-water
+// mark: with that at the largest datagram, a socket that polls writable takes whatever may be sent.
+#define DGRAM_SNDBUF 212992  // net.core.wmem_default
+static void dgram_setup(int h) {
+	int low = DGRAM_SNDBUF;
+	if (!big_bufs(h, DGRAM_SNDBUF)) setsockopt(h, SOL_SOCKET, SO_SNDLOWAT, &low, sizeof low);
 }
 // Sockets whose peer is known gone (a receive took Darwin's ECONNRESET): the next send is refused, as on Linux
 static _Atomic int refused[8];
@@ -468,32 +542,45 @@ static int take_refused(int h) {
 	return 0;
 }
 
-int lx_dgram_reset(int h) {  // a read got ECONNRESET: was it only a datagram socket's peer going?
-	if (!unix_dgram(h)) return 0;
+void lx_dgram_reset(int h) {
+	int e;
+	socklen_t l = sizeof e;
+	getsockopt(h, SOL_SOCKET, SO_ERROR, &e, &l);  // a MSG_PEEK leaves the error there
 	set_refused(h);
-	return 1;
 }
 
-// sendmsg on a unix datagram socket. Darwin says ENOBUFS where Linux waits for the receiver to take something.
+// sendmsg on a unix datagram socket. On Linux a full receiver takes nothing more, however small, and a blocking sender
+// waits; Darwin takes what still fits and says ENOBUFS to the rest. So "full" is what poll says (dgram_setup).
 static long dgram_send(int h, const struct msghdr *m, long lflags) {
-	struct timeval to = {0};
-	socklen_t tl = sizeof to;
-	getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl);
-	uint64_t end = to.tv_sec || to.tv_usec ? clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u : 0;
-	for (useconds_t us = 50;;) {
-		ssize_t v = sendmsg(h, m, send_in(lflags));
-		if (v >= 0) return v;
-		if (errno == ENOBUFS) {
-			if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK) || (end && clock_gettime_nsec_np(CLOCK_MONOTONIC) > end)) return -11;
-			// shortcut: polls (up to 10 ms apart) until the receiver has room
-			if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+	uint64_t end = 0;
+	useconds_t us = 0;
+	for (;;) {
+		struct pollfd p = {.fd = h, .events = POLLOUT};
+		int full = !m->msg_name && poll(&p, 1, 0) == 0;  // (with an address, poll does not know the receiver)
+		if (!full) {
+			ssize_t v = sendmsg(h, m, send_in(lflags));
+			if (v >= 0) return v;
+			if (errno == ECONNRESET) return -111;
+			if (errno == ENOTCONN || errno == EDESTADDRREQ) return take_refused(h) ? -111 : -107;
+			if (errno != ENOBUFS) return lx_err(errno);
+		}
+		if ((lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK)) return -11;
+		uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		if (!us) {
+			struct timeval to = {0};
+			socklen_t tl = sizeof to;
+			if (!getsockopt(h, SOL_SOCKET, SO_SNDTIMEO, &to, &tl) && (to.tv_sec || to.tv_usec))
+				end = now + (uint64_t)to.tv_sec * 1000000000u + (uint64_t)to.tv_usec * 1000u;
+			us = 50;
+		}
+		if (end && now >= end) return -11;
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
+		// the receiver's next read makes it writable; slices, as a signal sent just before is not seen here
+		if (full) poll(&p, 1, end && end - now < 100000000 ? (int)((end - now + 999999) / 1000000) : 100);
+		else {  // shortcut: polls (up to 10 ms apart) until the addressed receiver has room
 			usleep(us);
 			if (us < 10000) us *= 2;
-			continue;
 		}
-		if (errno == ECONNRESET) return -111;
-		if (errno == ENOTCONN || errno == EDESTADDRREQ) return take_refused(h) ? -111 : -107;
-		return lx_err(errno);
 	}
 }
 
@@ -732,14 +819,17 @@ static int opt_special(int set, int h, long level, long name, void *val, uint32_
 			if (name == 62) GET_INT((int)idx);
 			else if (!idx || !if_indextoname(idx, n)) *lenp = 0;
 			else if (len < IF_NAMESIZE) *r = -22;
-			else *r = put_opt(val, lenp, n, (uint32_t)strlen(n) + 1);
+			else {
+				if (!strcmp(n, "lo0")) n[2] = 0;  // Linux's name, as in netif.c
+				*r = put_opt(val, lenp, n, (uint32_t)strlen(n) + 1);
+			}
 			return 1;
 		}
 		if (idx && !lx_privileged()) { *r = -1; return 1; }
 		if (name == 62) idx = (unsigned)iv;
 		else {
 			memcpy(n, val, len < IF_NAMESIZE - 1 ? len : IF_NAMESIZE - 1);
-			idx = *n ? if_nametoindex(n) : 0;
+			idx = !*n ? 0 : if_nametoindex(strcmp(n, "lo") ? n : "lo0");
 			if (*n && !idx) { *r = -19; return 1; }
 		}
 		if (setsockopt(h, lv, on, &idx, sizeof idx)) *r = lx_err(errno);
@@ -970,7 +1060,16 @@ static long setsockopt_(int h, int kind, long level, long name, const void *val,
 		memcpy(&iv, val, len < 4 ? len : 4);
 		// below the seqpacket mark the host would lower it (and the socket stop being one)
 		if (kind == LX_DEV_SEQPACKET && o.level == SOL_SOCKET && o.name == SO_SNDBUF && iv < SEQ_LOWAT * 2) iv = SEQ_LOWAT * 2;
+		// a receiver smaller than the senders' mark would never be writable to them (Linux does not look at it here)
+		if (kind == LX_DEV_DGRAM && o.level == SOL_SOCKET && o.name == SO_RCVBUF && iv < DGRAM_SNDBUF * 2) iv = DGRAM_SNDBUF * 2;
 		long e = sso(h, o.level, o.name, &iv, sizeof iv);
+		// Darwin keeps what TCP_NOPUSH held back until its persist timer (5 s); Linux sends it on uncorking. An empty
+		// send runs its output (not with nothing queued: it would take the guest's SO_ERROR)
+		if (!e && level == IPPROTO_TCP && name == 3 && !iv) {
+			int q = 0;
+			socklen_t ql = sizeof q;
+			if (!getsockopt(h, SOL_SOCKET, SO_NWRITE, &q, &ql) && q > 0) (void)!send(h, "", 0, LX_SEND_NOW);
+		}
 		int ty = 0;
 		socklen_t tl = sizeof ty;
 		// Linux: enough for two UDP sockets on one port (mDNS responders). Darwin wants the other option for that
@@ -1090,13 +1189,12 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 	}
 	long r;
 	if (kind == LX_DEV_SEQPACKET) r = seq_send(h, &m, lflags, have_cred ? cred : NULL);  // no SIGPIPE, as Linux
-	else {
+	else if (kind == LX_DEV_DGRAM) {
+		r = dgram_send(h, &m, lflags);
+		if (r == -2 && m.msg_name && a.abs) r = -111;  // a name nobody has bound yet: refused, not ENOENT
+	} else {
 		ssize_t v = sendmsg(h, &m, send_in(lflags));
-		r = v < 0 ? lx_err(errno) : v;
-		// what only unix datagrams do: a full or vanished receiver
-		if (v < 0 && (errno == ENOBUFS || errno == ECONNRESET || errno == ENOTCONN || errno == EDESTADDRREQ) && unix_dgram(h))
-			r = dgram_send(h, &m, lflags);
-		else r = pipe_check(r, lflags);
+		r = pipe_check(v < 0 ? lx_err(errno) : v, lflags);
 	}
 	while (r < 0 && nheld) lk_unhold(held[--nheld]);
 	return r;
@@ -1163,12 +1261,15 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 		// MSG_TRUNC on a datagram socket: the datagram's length (Darwin does not take the flag)
 		if ((lflags & 0x20) && !getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM) {
 			char c;
-			if (recv(h, &c, 1, msg_in(lflags) | MSG_PEEK) < 0) return lx_err(errno);
+			while (recv(h, &c, 1, msg_in(lflags) | MSG_PEEK) < 0) {
+				if (errno != ECONNRESET || kind != LX_DEV_DGRAM) return lx_err(errno);
+				lx_dgram_reset(h);
+			}
 			if (getsockopt(h, SOL_SOCKET, SO_NREAD, &full, &fl2)) full = -1;
 		}
 		while ((v = recvmsg(h, &m, msg_in(lflags))) < 0) {
-			if (errno != ECONNRESET || !unix_dgram(h)) return lx_err(errno);
-			set_refused(h);  // a datagram receiver hears nothing of its peer's end on Linux: wait on
+			if (errno != ECONNRESET || kind != LX_DEV_DGRAM) return lx_err(errno);
+			lx_dgram_reset(h);  // a datagram receiver hears nothing of its peer's end on Linux: wait on
 		}
 		if (full > v) v = full;
 	}
@@ -1216,6 +1317,7 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 				used = put_cmsg(lm, used, cap, c, &fl, m.msg_control, m.msg_controllen);
 				continue;
 			}
+			if (lflags & 2) { fl |= 0x8; continue; }  // MSG_PEEK: Darwin puts zeros for the fds. shortcut: Linux gives copies
 			size_t nfd = (c->cmsg_len - CMSG_LEN(0)) / 4;
 			int32_t *hfds = (int32_t *)CMSG_DATA(c);
 			uint64_t need = sizeof(struct l_cmsg) + nfd * 4;
@@ -1293,11 +1395,9 @@ static int sock_type(int dom, uint64_t t) {
 static int unix_setup(int s, int dom, uint64_t t) {
 	if (dom != AF_UNIX) return 0;
 	if ((t & 0xf) == 5) { seq_setup(s); return LX_DEV_SEQPACKET; }
-	if ((t & 0xf) == 2) big_bufs(s, 212992);  // Darwin's default stops datagrams at 2 KiB
-	else {  // Linux's default, not Darwin's 8 KiB: a writer would wait for its reader where Linux takes it all
-		int snd = 212992;
-		setsockopt(s, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);  // (what limits a unix stream; a listener's goes to its connections)
-	}
+	if ((t & 0xf) == 2) { dgram_setup(s); return LX_DEV_DGRAM; }
+	int snd = 212992;  // Linux's default, not Darwin's 8 KiB: a writer would wait for its reader where Linux takes it all
+	setsockopt(s, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);  // (what limits a unix stream; a listener's goes to its connections)
 	return 0;
 }
 
@@ -1387,7 +1487,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (nr == 203 && a.ss.ss_family == AF_UNIX) {
 			long r2 = unix_connect(h, &a);
 			if (!r2) sock_register(h);
-			return r2;
+			return r2 == -2 && a.abs ? -111 : r2;  // (as sendmsg_)
 		}
 		int v = nr == 200 ? bind(h, (struct sockaddr *)&a.ss, a.len) : connect(h, (struct sockaddr *)&a.ss, a.len);
 		if (v && (errno == EPERM || errno == EACCES) && a.ss.ss_family == AF_UNIX && !lk_is_server()) {  // as unix_connect_once
@@ -1428,8 +1528,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		return v ? lx_err(errno) : 0;
 	}
 	case 201: {
-		int n = (int)A(1);  // Linux lets one connection more wait than asked for (Darwin: 0 and less mean its maximum)
-		if (listen(h, n > 0 && n < SOMAXCONN ? n + 1 : n)) return lx_err(errno);
+		int n = (int)A(1);  // Linux lets one connection more wait than asked for (Darwin: just as many, and its maximum for 0)
+		if (listen(h, n >= 0 && n < SOMAXCONN ? n + 1 : n)) return lx_err(errno);
 		mark_listening(h);
 		return 0;
 	}

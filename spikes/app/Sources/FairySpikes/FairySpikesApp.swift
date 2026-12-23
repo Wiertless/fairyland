@@ -18,6 +18,9 @@ struct FairySpikesApp: App {
             try? FileManager.default.removeItem(at: autorun)
             args += ["--run", list.trimmingCharacters(in: .whitespacesAndNewlines)]
         }
+        // "KEEP" in the list: as the switch "keep running in the background"
+        let keep = args.firstIndex(of: "--run").map { $0 + 1 < args.count && args[$0 + 1].uppercased().contains("KEEP") } ?? false
+        if keep || UserDefaults.standard.bool(forKey: "keepRunning") { spike_keep_running(1) }
         // "TERM" in the list opens the terminal; Documents/termscript.txt (if present) is typed into it after 3 s.
         if let i = args.firstIndex(of: "--run"), i + 1 < args.count, args[i + 1].uppercased().contains("TERM") {
             let script = documents.appendingPathComponent("termscript.txt")
@@ -85,6 +88,7 @@ struct ContentView: View {
     @ObservedObject var log = LogModel.shared
     @ObservedObject var state = AppState.shared
     @State private var identity: SecIdentity? = loadIdentity() ?? bundledIdentity()
+    @AppStorage("keepRunning") private var keepRunning = false
     @State private var importing = false
     @State private var p12: Data?
     @State private var password = ""
@@ -115,6 +119,8 @@ struct ContentView: View {
                 }
                 Section("Linux") {
                     Button("Terminal (Alpine sh on lxk)") { state.terminal = true }.disabled(identity == nil)
+                    Toggle("Keep running in the background (uses battery)", isOn: $keepRunning)
+                        .onChange(of: keepRunning) { _, on in spike_keep_running(on ? 1 : 0) }
                 }
                 Section("Spikes (a crash = result too: reopen the app, the log is kept)") {
                     Button("S3a  x18 preserved?") { run(SPIKE_S3A, identity: nil) }

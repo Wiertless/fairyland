@@ -154,11 +154,22 @@ static int udp(void) {  // two mDNS responders on one port
 	return 0;
 }
 
+static int polls(void) {
+	int p[2];
+	CHECK(!pipe(p));
+	struct pollfd f[3] = {{p[1], POLLWRNORM, 0}, {p[1], POLLWRNORM | POLLOUT, 0}, {p[1], POLLOUT, 0}};
+	CHECK(poll(f, 3, 1000) == 3 && f[0].revents == POLLWRNORM && f[1].revents == (POLLWRNORM | POLLOUT) && f[2].revents == POLLOUT);
+	struct pollfd r[2] = {{p[0], POLLRDNORM, 0}, {p[0], POLLRDNORM | POLLIN, 0}};
+	CHECK(poll(r, 2, 0) == 0 && write(p[1], "x", 1) == 1 && poll(r, 2, 1000) == 2 && r[0].revents == POLLRDNORM && r[1].revents == (POLLRDNORM | POLLIN));
+	close(p[0]), close(p[1]);
+	return 0;
+}
+
 int main(void) {
 	char d[] = "/tmp/darwin-XXXXXX", cmd[64];
 	alarm(60);
 	CHECK(mkdtemp(d) && !chdir(d));
-	int r = sparse() || names() || large() || accepted() || buffers() || udp();
+	int r = sparse() || names() || large() || accepted() || buffers() || udp() || polls();
 	snprintf(cmd, sizeof cmd, "rm -rf %s", d);
 	if (system(cmd)) r = 1;
 	if (!r) puts("darwin ok");

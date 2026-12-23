@@ -53,6 +53,49 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 	if (pr > 0 && pr & 2) *(struct timespec *)g = expired ? (struct timespec){0, 0} : mono_left(*dl);
 }
 
+static int ms_of(struct timespec t) {  // for poll; rounded up: 0.5 ms must not poll once
+	return t.tv_sec > 2000000 ? 2000000000 : (int)(t.tv_sec * 1000 + (t.tv_nsec + 999999) / 1000000);
+}
+// Linux's POLLWRNORM (0x100) and POLLWRBAND (0x200) are other things on Darwin; both mean POLLOUT here
+static short ev_in(short e) { return (short)((e & 0x20ff) | (e & 0x300 ? POLLOUT : 0)); }  // 0x2000: POLLRDHUP, lx_poll_fix's
+static short ev_out(short asked, short re) {
+	if (re & POLLOUT && asked & 0x300) re = (short)((re & (asked & POLLOUT ? ~0 : ~POLLOUT)) | (asked & 0x300));
+	return re;
+}
+// poll() until there is something Linux would report. hp[i] is guest fd gfd[i * step]'s; until: the deadline that ms
+// stands for, NULL: none. -> how many have events, or -errno
+static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until) {
+	for (int rounds = 0;; rounds++) {
+		int v;
+		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
+			while ((v = poll(hp, n, 2000)) == 0) {
+				char d[512]; size_t o = 0;
+				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
+					int q = -1, ty = 0; socklen_t tl = sizeof ty;
+					ioctl(hp[i].fd, FIONREAD, &q);
+					getsockopt(hp[i].fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
+					o += (size_t)snprintf(d + o, sizeof d - o, " %d:nread=%d,sotype=%d", hp[i].fd, q, ty);
+				}
+				LOG("[lxk %d] poll still waiting:%s", lx_getpid(), d);
+			}
+		} else {
+			v = poll(hp, n, ms);
+		}
+		if (v <= 0) return v ? lx_err(errno) : 0;
+		for (nfds_t i = 0; i < n; i++) {
+			if (hp[i].fd < 0 || !hp[i].revents) continue;
+			int g = gfd[i * (nfds_t)step], kind = lx_fd_tty(g);
+			hp[i].revents = lx_poll_fix(hp[i].fd, kind, hp[i].events, hp[i].revents);
+			if (kind == LX_DEV_EPOLL && hp[i].revents & POLLIN && !lx_epoll_ready(g)) hp[i].revents &= ~POLLIN;
+			v -= !hp[i].revents;
+		}
+		if (v || !ms) return v;
+		if (until && !(ms = ms_of(mono_left(*until)))) return 0;
+		if (lx_signal_deliverable(lx_self())) return -4;
+		if (rounds) usleep(1000);
+	}
+}
+
 // ---- CPU time of this guest process: host rusage minus what it was when the guest started (a host process is
 // reused for later guests), plus the totals of children reaped by wait (Linux RUSAGE_CHILDREN, tms_cutime).
 // In-process execve keeps both, as Linux; a vfork child's exec image starts from 0, as a fresh Linux child would.
@@ -104,10 +147,10 @@ void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage) {
 
 // ---- CPU clocks: a process's or thread's own, and another's (clock_getcpuclockid, pthread_getcpuclockid) ----
 // Linux clock ids: 2, 3 the caller's process and thread; negative: ~pid << 3, | 4 a thread, | 0 PROF 1 VIRT 2 SCHED.
-static int thread_cpu(const struct lx_thread *t, uint64_t us[2]) {
+static int thread_cpu(mach_port_t thread, uint64_t us[2]) {
 	thread_basic_info_data_t i;
 	mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
-	if (thread_info(pthread_mach_thread_np((pthread_t)t->host), THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return -22;
+	if (thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return -22;
 	us[0] = (uint64_t)i.user_time.seconds * 1000000000u + (uint64_t)i.user_time.microseconds * 1000u;
 	us[1] = (uint64_t)i.system_time.seconds * 1000000000u + (uint64_t)i.system_time.microseconds * 1000u;
 	return 0;
@@ -126,8 +169,8 @@ static long cpu_clock(long id, uint64_t *ns) {
 		type = (int)id & 3;
 		if (type == 3) return -22;
 		if (id & 4) {  // a thread of this process
-			struct lx_thread *t = pid ? lx_find_thread(pid) : lx_self();
-			if (!t || !t->host || thread_cpu(t, us)) return -22;
+			long p = lx_thread_port(pid ? pid : lx_self()->tid);
+			if (p < 0 || (p && thread_cpu((mach_port_t)p, us))) return -22;  // (one whose host thread is starting has used none)
 		} else if (!pid || pid == lx_getpid()) lx_cpu_self(us);
 		else {
 			// [VERIFY] iOS may refuse another extension's numbers (proc_pidinfo): the clock stands still then
@@ -718,7 +761,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			lx_rusage_put((uint64_t *)a[1], cpu_kids, NULL);
 			if (a[1]) ((uint64_t *)a[1])[4] = cpu_kids[2];
 		} else if (who == 1) {
-			if (thread_cpu(lx_self(), us)) return -22;
+			if (thread_cpu(pthread_mach_thread_np(pthread_self()), us)) return -22;
 			lx_rusage_put((uint64_t *)a[1], us, NULL);
 		} else return -22;
 		return 0;
@@ -816,13 +859,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		}
 		const struct timespec *t = (const struct timespec *)a[4];
 		if (t && !ts_valid(t)) return -22;
-		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;
+		int ms = t ? ms_of(*t) : -1;
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		const uint64_t *sm = a[5] ? *(const uint64_t **)a[5] : NULL;
 		long rc = lx_sigmask_begin(sm, a[5] ? ((const uint64_t *)a[5])[1] : 8);
-		int v = rc ? -1 : poll(hp, (nfds_t)k, ms);
-		long err = rc ? rc : v < 0 ? lx_err(errno) : 0;
+		long v = rc ? rc : poll_(hp, (nfds_t)k, gfd, 1, ms, dl), err = v < 0 ? v : 0;
 		put_left(a[4], dl, !err && !v);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
@@ -843,16 +885,21 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		return itimer((int)a[0], nr == 103 ? (const uint64_t *)a[1] : NULL, out);
 	}
 	case 107: case 108: case 109: case 110: case 111: return posix_timer(nr, a);
-	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd layout and POLL* bits match Darwin
+	case 73: {  // ppoll(fds, n, timeout, sigmask): pollfd's layout and the POLL* bits up to 0x80 match Darwin
 		const struct timespec *t = (const struct timespec *)a[2];
 		if (t && !ts_valid(t)) return -22;
-		int ms = t ? t->tv_sec > 2000000 ? 2000000000 : (int)(t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000) : -1;  // rounded up: 0.5 ms must not poll once
+		int ms = t ? ms_of(*t) : -1;
 		struct timespec dls, *dl = NULL;
 		if (ms > 0) dls = mono_after(*t), dl = &dls;
 		struct pollfd *g = (struct pollfd *)a[0], hp[1024];  // LX_MAXFD
 		nfds_t n = (nfds_t)a[1];
+		int shut = 0;  // fds that are not open: an event each
 		if (n > 1024 || n > lx_rlim_cur(7)) return -22;
-		for (nfds_t i = 0; i < n; i++) hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = g[i].events};
+		for (nfds_t i = 0; i < n; i++) {
+			hp[i] = (struct pollfd){.fd = g[i].fd < 0 ? -1 : lx_fd_host(g[i].fd), .events = ev_in(g[i].events)};
+			shut += g[i].fd >= 0 && hp[i].fd < 0;
+		}
+		if (shut) ms = 0;
 		if (lx_strace) {
 			char d[512]; size_t o = 0;
 			for (nfds_t i = 0; i < n && o < sizeof d - 40; i++)
@@ -865,32 +912,12 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			put_left(a[2], dl, 0);
 			return lx_sigmask_end(sm, rc);
 		}
-		int v;
-		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds
-			while ((v = poll(hp, n, 2000)) == 0) {
-				char d[512]; size_t o = 0;
-				for (nfds_t i = 0; i < n && o < sizeof d - 40; i++) {
-					int q = -1, ty = 0; socklen_t tl = sizeof ty;
-					ioctl(hp[i].fd, FIONREAD, &q);
-					getsockopt(hp[i].fd, SOL_SOCKET, SO_TYPE, &ty, &tl);
-					o += (size_t)snprintf(d + o, sizeof d - o, " %d:nread=%d,sotype=%d", hp[i].fd, q, ty);
-				}
-				LOG("[lxk %d] ppoll still waiting:%s", lx_getpid(), d);
-			}
-		} else {
-			v = poll(hp, n, ms);
-		}
-		long err = v < 0 ? lx_err(errno) : 0;
-		put_left(a[2], dl, !v);
+		long v = poll_(hp, n, (const int *)g, 2, ms, dl), err = v < 0 ? v : 0;
+		put_left(a[2], dl, !err && !v && !shut);
 		if (err) return lx_sigmask_end(sm, err);
 		lx_sigmask_end(sm, v);
-		for (nfds_t i = 0; i < n; i++) {
-			int fix = hp[i].fd >= 0 && hp[i].revents && lx_fd_tty(g[i].fd) >= 0;  // a pty's master: HUP as it is
-			short re = fix ? lx_poll_fix(hp[i].fd, hp[i].events, hp[i].revents) : hp[i].revents;
-			if (!re && hp[i].revents) v--;
-			g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : re;
-		}
-		return v;
+		for (nfds_t i = 0; i < n; i++) g[i].revents = g[i].fd >= 0 && hp[i].fd < 0 ? POLLNVAL : ev_out(g[i].events, hp[i].revents);
+		return v + shut;
 	}
 	case 283: case 293: return -38;  // membarrier, rseq
 	}

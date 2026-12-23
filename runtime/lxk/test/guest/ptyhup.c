@@ -74,6 +74,25 @@ static void bye(void) { usleep(100000); (void)!write(1, "bye\n", 4); }
 static void idle(void) { for (;;) pause(); }
 static void flood(void) { for (;;) if (write(1, "yyyyyyyyyyyyyyy\n", 16) < 0) _exit(9); }
 
+// A session leader with a job in a group of its own in the foreground, when the terminal goes away: the leader gets
+// SIGHUP too, and writing fails without a signal
+static volatile sig_atomic_t hups;
+static void on_hup(int s) { (void)s; hups++; }
+static void leader(void) {
+	signal(SIGHUP, on_hup);
+	signal(SIGTTOU, SIG_IGN);
+	pid_t j = fork();
+	if (!j) {
+		signal(SIGHUP, SIG_DFL);
+		if (setpgid(0, 0) || tcsetpgrp(0, getpid()) || write(1, "go\n", 3) != 3) _exit(1);
+		for (;;) pause();
+	}
+	for (int i = 0; i < 500 && !hups; i++) usleep(10000);
+	if (!hups) _exit(2);
+	if (write(1, "x", 1) != -1 || errno != EIO) _exit(3);
+	_exit(0);
+}
+
 static void raw(int fd) {
 	struct termios t;
 	CHECK(!tcgetattr(fd, &t));
@@ -135,6 +154,13 @@ int main(void) {
 	usleep(100000);
 	CHECK(events_of(m, 0) == 0 && write(s2, "y", 1) == 1 && events_of(m, 2000) == POLLIN && read(m, b, 1) == 1 && *b == 'y');
 	close(s2), close(m);
+
+	test("the terminal goes away");
+	c = session(&m, leader);
+	CHECK(read(m, b, 4) == 4 && !memcmp(b, "go\r\n", 4));
+	close(m);
+	CHECK(waitpid(c, &ws, 0) == c);
+	CHECK(ws == 0);
 
 	test("^C while output floods");
 	c = session(&m, flood);
