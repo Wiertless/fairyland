@@ -52,10 +52,7 @@ static void set_nr(pid_t p, struct user_regs_struct *r, int nr) {
 }
 #endif
 
-static void expect_stop(pid_t p, int status) {
-	CHECK(waitpid(p, &st, __WALL) == p);
-	CHECK(st == status);
-}
+#define expect_stop(p, status) do { CHECK(waitpid(p, &st, __WALL) == (p)); CHECK(st == (status)); } while (0)
 #define STOP(sig) (((sig) << 8) | 0x7f)
 #define EVENT(sig, ev) (STOP(sig) | (ev) << 16)
 
