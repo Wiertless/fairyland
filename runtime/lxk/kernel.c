@@ -240,7 +240,7 @@ static int srv_alloc(int ppid, int kind, int conn, int sibling) {
 // serve thread here), and a stream on which only the server writes: signals, child events, jobs. The stream ends when
 // either side is gone. A job is what a guest process starts from: its image (process.c) and descriptors, of which the
 // server keeps its copies until the process says hello.
-// (A struct host is not freed: who has just been given one may find that it has ended.)
+// (A struct host is not freed: who has just been given one may find that it has ended. Lock order: sl, then a host's wl.)
 #define MAXHOST 2048
 struct job { int pid, tries, nfd, *fds; void *data; size_t len; };
 enum { H_READY, H_ENDING, H_NEW, H_LEAVING };  // waits for a job; still cleans up after its last guest; starts; takes no more
@@ -263,21 +263,20 @@ static void job_free(struct job *j) {
 }
 
 // One that has stopped reading (a suspended extension) must not hold up the others: a message is dropped when there is
-// no room for it within ms. It has a KQUEUE full of them to read by then.
-static int hsend(struct host *h, const struct kmsg *m, const int *fds, int nfd, const void *more, size_t len, int ms) {
+// no room for it within ms. It has a KQUEUE full of them to read by then. Caller holds h->wl
+static int hsend_(struct host *h, const struct kmsg *m, const int *fds, int nfd, const void *more, size_t len, int ms) {
 	struct iovec iov[2] = {{(void *)m, sizeof *m}, {(void *)more, len}}, *v = iov;
 	union kfds u;
 	struct msghdr msg = {.msg_iov = v, .msg_iovlen = len ? 2 : 1};
 	size_t all = sizeof *m + len, left = all;
 	int e = 0;
 	put_fds(&msg, &u, fds, nfd);
-	pthread_mutex_lock(&h->wl);
 	while (left && !e) {
 		ssize_t k = sendmsg(h->push, &msg, 0);
 		if (k < 0 && errno == EINTR) continue;
 		if (k < 0) {
 			struct pollfd p = {.fd = h->push, .events = POLLOUT};
-			e = (errno != EAGAIN && errno != ENOBUFS) || poll(&p, 1, left == all ? ms : 1000) <= 0;
+			e = (errno != EAGAIN && errno != ENOBUFS) || poll(&p, 1, left == all || ms > 1000 ? ms : 1000) <= 0;
 			if (e && left != all) shutdown(h->push, SHUT_RDWR);  // half a message: the connection is of no more use
 			continue;
 		}
@@ -286,13 +285,18 @@ static int hsend(struct host *h, const struct kmsg *m, const int *fds, int nfd, 
 		for (; k && (size_t)k >= msg.msg_iov->iov_len; msg.msg_iov++, msg.msg_iovlen--) k -= (ssize_t)msg.msg_iov->iov_len;
 		if (k) msg.msg_iov->iov_base = (char *)msg.msg_iov->iov_base + k, msg.msg_iov->iov_len -= (size_t)k;
 	}
-	if (!e) h->npush++;
-	pthread_mutex_unlock(&h->wl);
 	if (e) LOG("[lxk] server: message %u to host process %d dropped: %s", m->type, h->hpid, strerror(errno));
+	else h->npush++;
 	return e ? -1 : 0;
 }
+static int hsend(struct host *h, const struct kmsg *m, const int *fds, int nfd, int ms) {
+	pthread_mutex_lock(&h->wl);
+	int r = hsend_(h, m, fds, nfd, NULL, 0, ms);
+	pthread_mutex_unlock(&h->wl);
+	return r;
+}
 static int kpush(int conn, const struct kmsg *m, int fd) {  // under sl
-	return conn >= 0 && hosts[conn] ? hsend(hosts[conn], m, &fd, fd >= 0, NULL, 0, 1) : -1;
+	return conn >= 0 && hosts[conn] ? hsend(hosts[conn], m, &fd, fd >= 0, 1) : -1;
 }
 
 static void *serve(void *arg);
@@ -300,7 +304,7 @@ static void *serve(void *arg);
 // Starts a host process for guest pid (0: to wait for one). NULL: the system will not have another. Without sl.
 static struct host *host_start(int pid) {
 	struct host *h = calloc(1, sizeof *h);
-	int rq[2] = {-1, -1}, ps[2] = {-1, -1}, room = KQUEUE;
+	int rq[2] = {-1, -1}, ps[2] = {-1, -1}, room = KQUEUE, on = 1;
 	if (!h || !lxk_cfg->start || socketpair(AF_UNIX, SOCK_DGRAM, 0, rq) || socketpair(AF_UNIX, SOCK_STREAM, 0, ps)) goto fail;
 	for (int i = 0; i < 4; i++) {
 		int s = i < 2 ? rq[i] : ps[i - 2];
@@ -309,6 +313,7 @@ static struct host *host_start(int pid) {
 		setsockopt(s, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
 	}
 	fcntl(ps[0], F_SETFL, O_NONBLOCK);
+	setsockopt(ps[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 	*h = (struct host){.slot = -1, .state = H_LEAVING, .req = rq[0], .peer = rq[1], .push = ps[0], .img = -1, .pid = pid};
 	pthread_mutex_init(&h->wl, NULL);
 	pthread_mutex_lock(&sl);
@@ -324,7 +329,7 @@ static struct host *host_start(int pid) {
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	e = e < 0 || hsend(h, &m, &h->peer, 1, NULL, 0, 1000) || pthread_create(&th, &at, serve, h);
+	e = e < 0 || hsend(h, &m, &h->peer, 1, 1000) || pthread_create(&th, &at, serve, h);
 	pthread_attr_destroy(&at);
 	pthread_mutex_lock(&sl);
 	if (e) hosts[h->slot] = NULL;
@@ -384,15 +389,18 @@ static void host_release(int pid) {  // the guest it was kept for will not come 
 // Gives job j to h, or to any host process if NULL. -> 0, or -EAGAIN: there is none (j is gone)
 static long job_give(struct job *j, struct host *h) {
 	for (;; h = NULL) {
-		if (!h && !(h = host_take(j->pid, j->tries > 0))) { job_free(j); return -11; }
+		if (j->tries > 8 || (!h && !(h = host_take(j->pid, j->tries > 0)))) { job_free(j); return -11; }
+		j->tries++;
 		pthread_mutex_lock(&sl);
 		h->job = j;
 		pthread_mutex_unlock(&sl);
-		int e = 0, at = 0;
-		for (; j->nfd - at > KFDS && !e; at += KFDS) e = hsend(h, &(struct kmsg){.type = K_FDS}, j->fds + at, KFDS, NULL, 0, 1000);
-		struct kmsg m = {.type = K_JOB, .a = j->pid, .b = (int64_t)j->len};
-		if (!e && !hsend(h, &m, j->fds + at, j->nfd - at, j->data, j->len, 1000)) return 0;
-		pthread_mutex_lock(&sl);  // it has just ended: whoever takes the job back looks for another
+		pthread_mutex_lock(&h->wl);
+		int e = h->push < 0, at = 0;  // it has ended, and j may be gone already
+		for (; !e && j->nfd - at > KFDS; at += KFDS) e = hsend_(h, &(struct kmsg){.type = K_FDS}, j->fds + at, KFDS, NULL, 0, 10000);
+		e = e || hsend_(h, &(struct kmsg){.type = K_JOB, .a = j->pid, .b = (int64_t)j->len}, j->fds + at, j->nfd - at, j->data, j->len, 10000);
+		pthread_mutex_unlock(&h->wl);
+		if (!e) return 0;
+		pthread_mutex_lock(&sl);  // whoever takes the job back looks for another
 		int mine = h->job == j;
 		if (mine) h->job = NULL, h->pid = 0, h->state = H_LEAVING;
 		pthread_mutex_unlock(&sl);
@@ -779,7 +787,8 @@ static void srv_forget(int pid) {  // a process that never ran (failed fork): no
 	if (cg_id >= 0) lx_cg_proc_del(cg_id);
 }
 
-// A host process ended by itself (it crashed, or iOS took it), and the guest on it, if any, with its vfork children
+// Whatever still runs on this host process ends with it (it crashed, or iOS took it), or with the guest there that had
+// it as a vfork child
 static void srv_gone(int conn) {
 	for (;;) {
 		int pid = 0;
@@ -1340,9 +1349,9 @@ static void host_says(struct host *h, const struct kmsg *m) {
 	pthread_mutex_unlock(&sl);
 	uint64_t cpu[3];
 	memcpy(cpu, m->d + 8, sizeof cpu);
-	if (m->type == K_EXITED) proc_die(pid, (int)m->b, cpu);
-	if (quit) hsend(h, &(struct kmsg){.type = K_QUIT}, NULL, 0, NULL, 0, 1000);
-	if (j && (j->tries++, pid = j->pid, job_give(j, NULL))) proc_die(pid, 9, NULL);
+	if (m->type == K_EXITED) proc_die(pid, (int)m->b, cpu), srv_gone(h->slot);  // and vfork children on it
+	if (quit) hsend(h, &(struct kmsg){.type = K_QUIT}, NULL, 0, 1000);
+	if (j && (pid = j->pid, job_give(j, NULL))) proc_die(pid, 9, NULL);
 }
 
 static void *serve(void *arg) {
@@ -1399,21 +1408,22 @@ static void *serve(void *arg) {
 	free(more);
 	if (sent >= 0) close(sent);
 	while (ngot) close(got[--ngot]);
+	pthread_mutex_lock(&h->wl);  // nobody is still sending it a job, and nobody will
+	close(h->push), close(h->peer);
+	h->push = h->peer = -1;
+	pthread_mutex_unlock(&h->wl);
 	pthread_mutex_lock(&sl);
 	struct job *j = h->job;
 	h->job = NULL, h->state = H_LEAVING;
 	pthread_mutex_unlock(&sl);
 	int pid = j ? j->pid : 0;
-	if (j && (j->tries++ >= 8 ? (job_free(j), 1) : job_give(j, NULL))) proc_die(pid, 9, NULL);
+	if (j && job_give(j, NULL)) proc_die(pid, 9, NULL);
 	srv_gone(h->slot);
 	pthread_mutex_lock(&sl);
 	hosts[h->slot] = NULL;
 	pthread_mutex_unlock(&sl);
-	pthread_mutex_lock(&h->wl);
-	close(h->push), close(h->req), close(h->peer);
-	if (h->img >= 0) close(h->img);
-	h->push = h->req = h->peer = h->img = -1;
-	pthread_mutex_unlock(&h->wl);
+	close(h->req);
+	if (h->img >= 0) close(h->img);  // (a fork for it that is under way has its own descriptor)
 	return NULL;
 }
 
@@ -1857,7 +1867,7 @@ void lx_kproc_ro_mounts(int n) {
 	struct kmsg m = {.type = K_ROMNT, .a = n};
 	pthread_mutex_lock(&sl);
 	atomic_store(&lx_ro_mounts, n);
-	for (int i = 0; i < nhosts; i++) if (hosts[i]) hsend(hosts[i], &m, NULL, 0, NULL, 0, 1);
+	for (int i = 0; i < nhosts; i++) if (hosts[i]) hsend(hosts[i], &m, NULL, 0, 1);
 	pthread_mutex_unlock(&sl);
 }
 

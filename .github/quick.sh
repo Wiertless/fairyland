@@ -1,74 +1,32 @@
 # What quick.yml runs on the Mac; edit it on your branch (not merged), then: git push -f origin HEAD:q/NAME
-sw_vers | tr '\n' ' '; sysctl hw.model hw.ncpu hw.memsize hw.perflevel0.logicalcpu hw.perflevel1.logicalcpu 2>/dev/null | tr '\n' ' '; echo
-csrutil status; sudo -n true && echo "sudo works"
-# older builds, in the background, for the question what made subshells slower
-repo=$PWD; mkdir -p "$w/v"
-( for s in c20ca6e48007637e4144779ee13f33e22f09f9b0 dad49d2469349ce3e80038d8707ed97d19efbc7e; do git fetch -q --depth 1 origin $s; done
-  git worktree add -q --detach "$w/v/0" c20ca6e48007637e4144779ee13f33e22f09f9b0
-  for i in 1 2 3; do git worktree add -q --detach "$w/v/$i" dad49d2469349ce3e80038d8707ed97d19efbc7e; done
-  sed -i '' 's/if (nofollow_any < 0) nofollow_probe();/nofollow_any = 0;/' "$w/v/2/runtime/lxk/fs.c"
-  sed -i '' 's/^static void mnt_gen_map(void) {/&\
-	return;/' "$w/v/3/runtime/lxk/mount.c" ) > "$LOGS/worktrees.txt" 2>&1
-for i in 1 2 3; do (cd "$w/v/$i" && git diff | grep '^[+-]'); done
-cd "$here"
-cc -O2 -o "$w/hc" hostcost.c
-cc -O2 -o "$w/hc-foundation" hostcost.c -framework Foundation
-cc -O2 -o "$w/hc-metal" hostcost.c -framework Metal -framework Foundation
-cc -O2 -o "$w/hc-capstone" hostcost.c -L"$(brew --prefix)/lib" -Wl,-needed-lcapstone
-cc -O2 -o "$w/hc-all" hostcost.c -L"$(brew --prefix)/lib" -Wl,-needed-lcapstone -framework Metal -framework Foundation -lresolv
-otool -L "$run" | tail -n +2 | cut -c1-90
-for k in 1 2; do
-for i in /usr/bin/true "/bin/sh -c :" "$w/hc --exit" "$w/hc-foundation --exit" "$w/hc-metal --exit" "$w/hc-capstone --exit" "$w/hc-all --exit"; do "$w/hc" --spawn $i; done
-"$w/hc" --spawn "$run" 2>/dev/null
-done
-g 60 /bin/sh -c 'for i in 1 2 3; do /bin/true; done; python3 -c "import ssl, hashlib"; git --version'
-mkdir -p "$w/mnt/hc"
-"$w/hc" "$w/mnt/hc" $(ls -S "$cache"/*.lxw | sed -n '1p;3p;$p') 2>&1
-echo "== idle processes"
-( "$run" "$root" "$cache" /bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do sleep 25 & done; python3 -c "import time; time.sleep(20)" & sleep 20' & ) ; for i in 1 2 3; do sleep 30 & done; sleep 6
-ps -axo pid,ppid,rss,vsz,command | grep -E 'lxkrun|sleep' | grep -v grep | cut -c1-150
-footprint -p lxkrun 2>&1 | grep -E 'Footprint|footprint' | head -20; footprint -p sleep 2>&1 | grep -E 'ootprint' | head -4
-p=$(pgrep -f 'lxkrun --fork-child' | tail -1); vmmap -summary $p 2>&1 | tail -45
-pkill -9 -f lxkrun; pkill sleep
-echo "== bench, native"
-cc -O2 -w -o "$w/bench-mac" guest/bench.c && "$w/bench-mac" sys thr fs ipc mem cmd proc
-echo "== bench"
-LINES_OUT=300 g 400 /opt/lxtest/bench sys thr fs ipc mem cmd proc
-echo "== timing"
+sw_vers | tr '\n' ' '; sysctl hw.model hw.ncpu hw.memsize | tr '\n' ' '; echo
+sudo mdutil -a -i off > "$LOGS/mdutil.txt" 2>&1; touch "$w/mnt/.metadata_never_index"  # Spotlight took most of the machine
+repo=$PWD; mkdir -p "$w/v/1/runtime/lxk/test"
+( git fetch -q --depth 1 origin $(cat .github/old) && git worktree add -q --detach "$w/v/0" $(cat .github/old) ) > "$LOGS/worktrees.txt" 2>&1
+cp "$run" "$w/v/1/runtime/lxk/test/lxkrun"
+echo "== sanity"
+LINES_ERR=30 g 20 /bin/true
 export LXK_TIMING=1
-LINES_ERR=40 g 60 /bin/sh -c 'export LXK_TIMING=1; i=0; while [ $i -lt 6 ]; do /bin/true; x=$(echo $i); i=$((i+1)); done'
+LINES_ERR=60 g 30 /bin/sh -c 'export LXK_TIMING=1; i=0; while [ $i -lt 6 ]; do /bin/true; x=$(echo $i); i=$((i+1)); done; echo ok $x'
 unset LXK_TIMING
-echo "== what the tools here can see"
-cat > "$w/sys.d" <<'D'
-#pragma D option quiet
-#pragma D option bufsize=16m
-syscall:::entry /execname == "lxkrun"/ { self->t = timestamp; }
-syscall:::return /self->t/ { @n[probefunc] = count(); @s[probefunc] = sum((timestamp - self->t) / 1000); self->t = 0; }
-END { printf("%-32s %8s %12s\n", "call", "count", "us"); printa("%-32s %@8d %@12d\n", @n, @s); }
-D
-sudo dtrace -s "$w/sys.d" -c "$run $root $cache /opt/lxtest/bench run true 100 /bin/true" > "$LOGS/dtrace.txt" 2>&1; echo "dtrace rc $?"; sort -k3 -n -r "$LOGS/dtrace.txt" | head -60
-which xctrace; (sleep 1; xctrace record --template 'Time Profiler' --all-processes --time-limit 6s --output "$w/t.trace" > "$LOGS/xctrace.txt" 2>&1; echo "xctrace rc $?") &
-g 60 /opt/lxtest/bench run true 1000 /bin/true
-wait; tail -3 "$LOGS/xctrace.txt"
-if [ -d "$w/t.trace" ]; then
-  xctrace export --input "$w/t.trace" --toc > "$LOGS/toc.xml" 2>&1; grep -o 'schema="[^"]*"' "$LOGS/toc.xml" | sort | uniq -c | head -40
-  xctrace export --input "$w/t.trace" --xpath '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]' > "$w/tp.xml" 2>&1; ls -la "$w/tp.xml"; head -c 3000 "$w/tp.xml"
-  gzip -c "$w/tp.xml" > "$LOGS/tp.xml.gz"
-fi
-echo "== subshells, builds: 0 before the speed branch, 1 after it, 2 without NOFOLLOW_ANY, 3 without the mapped mount counter, 4 now"
-for i in 0 1 2 3; do (cd "$w/v/$i" && make -C runtime/lxk test/lxkrun > "$LOGS/make$i.txt" 2>&1 || echo "build $i failed") & done; wait
-mkdir -p "$w/v/4/runtime/lxk/test"; cp "$run" "$w/v/4/runtime/lxk/test/lxkrun"
-s='i=0; while [ $i -lt 40 ]; do x=$(echo $i); i=$((i+1)); done'
-for round in 0 1 2 3 4 5 6 7 8 9; do for k in 0 1 2 3 4; do
-  i=$(( (k + round) % 5 ))
-  limited 60 "$w/v/$i/runtime/lxk/test/lxkrun" "$root" "$w/cache$i" /bin/sh -c "/opt/lxtest/bench run subsh 5 /bin/sh -c '$s'; /opt/lxtest/bench run true 20 /bin/true"
-  sed "s/^/v$i /" "$w/out" | tr '\n' ' '; echo "rc $rc"
-done; done | tee "$LOGS/subsh.txt"
-python3 -I - "$LOGS/subsh.txt" <<'PY'
+LINES_ERR=30 g 30 /bin/sh -c 'ls / | sort | tail -3 | tr "\n" " "; (exit 7); echo $?; sh -c "kill -9 \$\$"; echo $?; sleep 1 & wait; echo waited'
+echo "== guest tests"
+( cd "$repo" && sh runtime/lxk/test/run.sh "$tar" ) > "$LOGS/run.txt" 2>&1; echo "run.sh rc $?"; grep -c '^PASS' "$LOGS/run.txt"; grep -A12 -E '^(FAIL|TIMEOUT)' "$LOGS/run.txt" | cut -c1-300 | head -150
+cc -O2 -w -o "$w/bench-mac" guest/bench.c
+(cd "$w/v/0" && make -C runtime/lxk test/lxkrun > "$LOGS/make0.txt" 2>&1 || echo "build of the old one failed")
+echo "== old (v0) and new (v1)"
+for round in 1 2 3 4; do for k in 0 1; do
+  i=$(( (k + round) % 2 ))
+  limited 200 "$w/v/$i/runtime/lxk/test/lxkrun" "$root" "$w/cache$i" /opt/lxtest/bench proc cmd
+  sed "s/^/v$i /" "$w/out"; echo "rc $rc"; tail -3 "$w/err" | sed "s/^/! v$i /"
+done; "$w/bench-mac" proc cmd | sed 's/^/mac /'; done > "$LOGS/proc.txt" 2>&1
+python3 -I - "$LOGS/proc.txt" <<'PY'
 import re, statistics, sys
 v = {}
 for l in open(sys.argv[1]):
-    for b, n, x in re.findall(r"(v\d) bench (\S+)\s+([\d.]+) ms", l): v.setdefault((n, b), []).append(float(x))
-for k in sorted(v): print(k, "median %.1f  min %.1f  max %.1f  n %d" % (statistics.median(v[k]), min(v[k]), max(v[k]), len(v[k])))
+    m = re.match(r"(\w+) bench (\S+)\s+([\d.]+) (\S+)", l)
+    if m: v.setdefault((m[2], m[4]), {}).setdefault(m[1], []).append(float(m[3]))
+for k in v: print("%-22s %-6s" % k + "  ".join("%s %9.2f (%.2f-%.2f)" % (b, statistics.median(x), min(x), max(x)) for b, x in sorted(v[k].items())))
 PY
+grep -h '^rc [^0]' "$LOGS/proc.txt" | sort | uniq -c
 cd "$repo"
