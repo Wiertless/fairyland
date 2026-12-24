@@ -1,7 +1,7 @@
 // macOS arm64 test driver: lxkrun [-s] ROOT CACHE GUEST_PATH [ARGS...]. Ad-hoc signs wrappers (no dev cert).
 // lxkrun --untar TAR DIR imports a rootfs as the app does (untar.c: owners and set-id bits).
-// fork: the guest's child is this binary again (posix_spawn), as `lxkrun --fork-child ROOT CACHE NFDS STRACE`
-// with the image on fd 3, the status pipe on fd 4, the kernel connection on 5, stderr on 2, guest fd i on 10+i.
+// A host process for the guest's children is this binary again (posix_spawn), as `lxkrun --host ROOT CACHE STRACE`
+// with its connection on fd 3.
 #include "lxk.h"
 #include "macho.h"
 #include "untar.h"
@@ -401,37 +401,26 @@ static void *(*angle_init(void))(const char *) {
 	return angle_proc;
 }
 
-static int spawn_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
-	// Sources move to fds >= 2048 first, so no dup2 below overwrites a source that is needed later.
-	int hi[LX_MAXFD + 3], n = 0, r;
+static int start_host(const struct lxk_config *cfg, int sock) {
 	posix_spawn_file_actions_t fa;
 	posix_spawnattr_t at;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawnattr_init(&at);
 	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
-	hi[n] = fcntl(img, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 3);
-	hi[n] = fcntl(swfd, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 4);
-	hi[n] = fcntl(kfd, F_DUPFD_CLOEXEC, 2048); posix_spawn_file_actions_adddup2(&fa, hi[n++], 5);
+	posix_spawn_file_actions_adddup2(&fa, sock, 3);
 	posix_spawn_file_actions_adddup2(&fa, 2, 2);
-	for (int i = 0; i < nfds; i++) {
-		if (fds[i] < 0) continue;
-		hi[n] = fcntl(fds[i], F_DUPFD_CLOEXEC, 2048);
-		posix_spawn_file_actions_adddup2(&fa, hi[n++], 10 + i);
-	}
-	char nf[16], st[4];
-	snprintf(nf, sizeof nf, "%d", nfds);
+	char st[4];
 	snprintf(st, sizeof st, "%d", cfg->strace);
-	char *argv[] = {self, "--fork-child", (char *)cfg->root, (char *)cfg->cache, nf, st, NULL};
+	char *argv[] = {self, "--host", (char *)cfg->root, (char *)cfg->cache, st, NULL};
 	pid_t pid;
-	r = posix_spawn(&pid, self, &fa, &at, argv, environ);
-	while (n) close(hi[--n]);
+	int r = posix_spawn(&pid, self, &fa, &at, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	posix_spawnattr_destroy(&at);
-	return r ? (int)lx_err(r) : pid;
+	return r ? (int)lx_err(r) : 0;
 }
 
 int main(int argc, char **argv) {
-	signal(SIGCHLD, SIG_IGN);  // guest processes report over pipes: host zombies would only fill the process table
+	signal(SIGCHLD, SIG_IGN);  // host processes report over their connections: zombies would only fill the process table
 	uint32_t sl = sizeof self;
 	if (_NSGetExecutablePath(self, &sl)) return 2;
 	static struct lx_signer adhoc_;
@@ -442,13 +431,10 @@ int main(int argc, char **argv) {
 		if (n < 0) fprintf(stderr, "lxkrun: %s: %s\n", argv[2], fd < 0 ? strerror(errno) : err);
 		return n < 0;
 	}
-	if (argc == 6 && !strcmp(argv[1], "--fork-child")) {
-		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[5]), .log = logf_,
-		                         .signer = &adhoc_, .spawn = spawn_child, .gl_proc = angle_init()};
-		int nfds = atoi(argv[4]), fds[LX_MAXFD];
-		for (int i = 0; i < nfds && i < LX_MAXFD; i++) fds[i] = fcntl(10 + i, F_GETFD) < 0 ? -1 : 10 + i;
-		int st = lxk_fork_child(&cfg, 3, fds, nfds, 4, 5);
-		return st < 0 ? 128 + (st <= -1000 ? -1000 - st : 1) : st;
+	if (argc == 5 && !strcmp(argv[1], "--host")) {
+		struct lxk_config cfg = {.root = argv[2], .cache = argv[3], .strace = atoi(argv[4]), .log = logf_,
+		                         .signer = &adhoc_, .gl_proc = angle_init()};
+		return lxk_host(&cfg, 3) < 0;
 	}
 	int strace = argc > 1 && !strcmp(argv[1], "-s");
 	if (strace) argv++, argc--;
@@ -458,7 +444,7 @@ int main(int argc, char **argv) {
 	static struct lx_signer adhoc;  // sign == NULL: ad-hoc
 	adhoc.ident = "fairyland.lx";
 	struct lxk_config cfg = {.root = argv[1], .cache = argv[2], .strace = strace, .log = logf_, .signer = &adhoc,
-	                         .spawn = spawn_child, .present = present, .gl_proc = angle_init(),
+	                         .start = start_host, .spares = 2, .present = present, .gl_proc = angle_init(),
 	                         .audio_start = sink_start, .audio_stop = sink_stop};
 	char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
 	pthread_t th[2];

@@ -76,6 +76,9 @@ int main(void) {
 	CHECK(setxattr("/tmp/xa-dir", "user.d", "1", 1, 0) == 0 && getxattr("/tmp/xa-dir", "user.d", b, 1) == 1);
 	CHECK(removexattr("/tmp/xa-dir", "user.d") == 0 && rmdir("/tmp/xa-dir") == 0);
 	// capabilities and ACLs: none
+	if (!setxattr(f, "trusted.t", "tr", 2, 0)) {  // root's (EPERM natively in a user namespace)
+		CHECK(getxattr(f, "trusted.t", b, sizeof b) == 2 && !memcmp(b, "tr", 2) && !removexattr(f, "trusted.t"));
+	}
 	CHECK(getxattr(f, "security.capability", b, sizeof b) == -1 && (errno == ENODATA || errno == EOPNOTSUPP));
 	CHECK(getxattr(f, "system.posix_acl_access", b, sizeof b) == -1 && (errno == ENODATA || errno == EOPNOTSUPP));
 	// a socket has no attributes

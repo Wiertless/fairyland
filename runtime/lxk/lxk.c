@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
@@ -18,17 +19,7 @@ char lx_exe_path[1024];
 static sigjmp_buf done;
 static int status;
 static struct lx_thread main_thr;
-static int status_wfd = -1;
 
-// Linux wait status of `status` (exit code, or -1000-signal), sent to the parent's wait4.
-static void report_status(void) {
-	if (status_wfd < 0) return;
-	struct { int32_t ws, xsig; uint64_t cpu[3]; } m = {lx_wait_status(status), lx_xsig, {0}};
-	lx_cpu_total(m.cpu);
-	(void)!write(status_wfd, &m, sizeof m);
-	close(status_wfd);
-	status_wfd = -1;
-}
 struct lx_thread *lx_main_thread = &main_thr;
 void lx_thread_init(struct lx_thread *t);
 void lxk_set_status(int s) { status = s; }
@@ -59,7 +50,7 @@ int lxk_claim_slot(void) {
 // lxk_entry: called by svc stubs with x16 = lx_thread*, x30 = stub return, guest x0-x8 live, guest x16/x30 at
 // [sp]/[sp+8], guest sp = sp + the stub's push size (LX_STUB_SP; 16 in binaries converted before lxconv format v6,
 // which stay converted on disk: read from the stub's own `ldp x16, x30, [sp], #push` at x30). Runs entirely on the lxk stack (lx_thread.pad[0], set before any guest
-// code runs: lxk_run, lxk_fork_child, thread_main): Linux never writes below a guest's sp, and guest stacks can be
+// code runs: lxk_run, run_job, thread_main): Linux never writes below a guest's sp, and guest stacks can be
 // tiny (goroutines). Saves x0-x30, sp, nzcv (struct lx_regs) and q0-q31 (C code may clobber the upper halves of
 // v8-v15 too) there, calls lxk_syscall, returns x0 with everything else restored from the frame. The guest sp may
 // be misaligned (lxconv could not tell): it is only read through x9, never used as a base.
@@ -302,70 +293,88 @@ int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]
 	return status;
 }
 
-// After lxk_fork_child returned: can this host process take another guest process? Not while guest threads are
-// left. If yes, drops what is left of this
-// guest (kernel connection, arena contents) and returns 0.
-int lxk_child_recycle(void) {
-	for (int i = 0; i < 20 && lx_thread_others(); i++) usleep(10000);  // threads leaving after exit_group
-	if (lx_thread_others()) return -1;
-	lx_kernel_client_fini();
-	lx_tty_recycle();
+// What the guest process before left behind goes, so that its host process can run another. Called again when that is
+// here: a last message for the old one may have come meanwhile, and the server sends nothing for it after the job.
+static void clean(void) {
 	lx_signal_recycle();
+	lx_signalfd_recycle();
+	lx_tty_recycle();
+	lx_net_recycle();
 	lx_plk_recycle();
 	lx_itimer_reset();
-	lx_vm_reset(0, 0);
-	return 0;
+	lx_vdso_forget();
+	lx_perm_off(0), lx_perm_real_ids(0);
 }
 
-int lxk_fork_child(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd) {
-	uint64_t tc0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // the image says whether phases are logged
-	lxk_cfg = cfg;
+static void run_job(const struct lxk_config *cfg, struct lx_job *j) {
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);  // the image says whether phases are logged
+	int pid = j->pid;
+	clean();
 	lx_strace = cfg->strace;
-	lx_timing = 0;  // a reused process
-	status_wfd = swfd;
+	lx_timing = 0;
 	status = -1;
-	lx_cpu_start();
-	lx_fs_init();
-	lx_pt_free(main_thr.pt);  // of a recycled process's last guest
+	const uint64_t *used = lx_cpu_start();
+	lx_fs_reset();
+	lx_pt_free(main_thr.pt);  // of the last guest
 	memset(&main_thr, 0, sizeof main_thr);
 	lx_thread_entries(&main_thr);
+	lx_pid = pid;
 	lx_thread_init(&main_thr);
-	pthread_key_t key = LX_IOS_TSD_SLOT;
 	static struct { struct lx_regs r; uint8_t q[512]; } regs;
-	int mode = pthread_setspecific(key, &main_thr) ? -1 : lx_fork_restore(img, fds, nfds, &main_thr, &regs);
-	if (mode < 0) {
-		LOG("[lxk] fork child setup failed");
-		close(img);
-		report_status();
-		return -1;
+	int mode = lx_image_restore(j, &main_thr, &regs);
+	if (mode < 0) LOG("[lxk] guest process %d could not be set up", pid);
+	else {
+		uint64_t t1 = lx_now();
+		main_thr.host = (void *)pthread_self();
+		lx_signal_init();
+		if (!mode) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
+		lk_hello(pid, used);
+		if (!mode && *main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
+		if (lx_timing)
+			LOG("[lxk t] child %d (%s): image %u us, on its way %u us, restore %u us, hello %u us, total %u us", pid,
+			    mode ? "exec" : "fork", lx_us(lx_t_fork, lx_t_image), lx_us(lx_t_image, t0), lx_us(t0, t1),
+			    lx_us(t1, lx_now()), lx_us(lx_t_fork, lx_now()));
+		lx_set_kstack(&main_thr);
+		if (!sigsetjmp(done, 1)) {
+			int first = lx_pt_start(&main_thr);
+			if (mode == 1) lx_pt_exec(&main_thr, regs.r.pad, regs.r.sp);  // (both nothing when not traced)
+			else if (first) lx_pt_first_stop(&main_thr, &regs.r);
+			if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
+			lxk_resume_q(&regs.r);
+		}
+		lx_threads_stop();  // before the fd table goes
+		lx_signal_fini();
 	}
-	close(img);
-	uint64_t tc1 = lx_now();
-	main_thr.host = (void *)pthread_self();
-	lx_signal_init();
-	if (mode != 1) lx_signal_fork_resumed();  // before the hello: signals queued for us arrive with it
-	lx_kernel_client_init(kfd, lx_pid);  // after signal setup: signals queued for us arrive with the hello
-	if (mode == 1) {  // exec image: lx_load could not tell the server yet
-		lx_proc_push();
-		lk_setcred();  // a set-id image
-	} else if (*main_thr.comm) lx_proc_set_comm(main_thr.comm);  // forked by a thread with its own name
-	if (lx_timing)
-		LOG("[lxk t] child %d (%s): image %u us, host process %u us, restore %u us, connect %u us, total %u us", lx_pid,
-		    mode == 1 ? "exec" : "fork", lx_us(lx_t_fork, lx_t_image), lx_us(lx_t_image, tc0), lx_us(tc0, tc1),
-		    lx_us(tc1, lx_now()), lx_us(lx_t_fork, lx_now()));
-	lx_set_kstack(&main_thr);
-	if (!sigsetjmp(done, 1)) {
-		int first = lx_pt_start(&main_thr);
-		if (mode == 1) lx_pt_exec(&main_thr, regs.r.pad, regs.r.sp);  // (both nothing when not traced)
-		else if (first) lx_pt_first_stop(&main_thr, &regs.r);
-		if (mode == 1) lxk_enter(regs.r.sp, regs.r.pad);  // exec image
-		lxk_resume_q(&regs.r);
-	}
-	lx_threads_stop();  // before the fd table and the kernel connection go
-	lx_signal_fini();
 	lx_fd_fini();
 	main_thr.host = NULL;
-	report_status();  // the server takes it from here (zombie, orphans, a session leader's pty hangs up)
-	return status;
+	uint64_t cpu[3];
+	lx_cpu_total(cpu);
+	lk_exited(pid, lx_wait_status(status), lx_xsig, cpu);  // the server takes it from here (zombie, orphans, a session leader's pty hangs up)
 }
 
+int lxk_host(const struct lxk_config *cfg, int sock) {
+	lxk_cfg = cfg;
+	lx_strace = cfg->strace;
+	int nice = getpriority(PRIO_PROCESS, 0), ok = 1;
+	if (pthread_setspecific(LX_IOS_TSD_SLOT, &main_thr)) { LOG("[lxk] TSD slot %d not claimed", LX_IOS_TSD_SLOT); return -1; }
+	if (lk_connect(sock)) return -1;
+	lx_fs_init();
+	for (struct lx_job j; ok && !lk_next_job(&j); lk_idle(ok)) {
+		if (!lx_image_fits(&j)) {
+			while (j.nfd) close(j.fds[--j.nfd]);
+			free(j.fds), free(j.data);
+			lk_nofit(j.pid);
+			continue;
+		}
+		run_job(cfg, &j);
+		// Another guest here? Not with threads of the last one, graphics state that is not taken down or a nice value
+		// that an app cannot take back; nor with too much former code in the way
+		for (int i = 0; i < 20 && lx_thread_others(); i++) usleep(10000);  // threads leaving after exit_group
+		ok = !lx_thread_others() && !lx_gl_used && !lx_drm_used && getpriority(PRIO_PROCESS, 0) == nice;
+		if (!ok) continue;
+		clean();
+		lx_vm_reset(0, 0);
+		ok = lx_nvma < 500;
+	}
+	return 0;
+}

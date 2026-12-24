@@ -274,6 +274,23 @@ static void proc_of_others(void) {
 	// (its own environ is closed to it too on Linux: not dumpable after setresuid without exec; lxk does not model that)
 }
 
+// Four processes of one user make the same directories and use them at once: they are theirs from the first moment
+static void together(void) {
+	for (int k = 0; k < 4; k++) {
+		if (fork()) continue;
+		if (setgid(G) || setuid(U)) _exit(2);
+		for (int i = 0; i < 400; i++) {
+			char d[64], f[80];
+			snprintf(d, sizeof d, "work/r%d", i), snprintf(f, sizeof f, "%s/%d", d, k);
+			if (mkdir(d, 0700) && errno != EEXIST) { printf("perms: FAIL mkdir %s (errno %d)\n", d, errno); _exit(3); }
+			if (mkdir(f, 0700)) { printf("perms: FAIL mkdir %s (errno %d)\n", f, errno); fflush(stdout); _exit(4); }
+		}
+		_exit(0);
+	}
+	for (int k = 0, st; k < 4; k++) CHECK(wait(&st) > 0 && st == 0);
+	CHECK(!system("rm -rf work/r*"));
+}
+
 int main(int argc, char **argv) {
 	if (argc > 1 && !strcmp(argv[1], "exit7")) return 7;
 	CHECK(getuid() == 0);
@@ -292,6 +309,7 @@ int main(int argc, char **argv) {
 	put("noread/f", "x", 0644, 0, 0);
 	dir("empty", 0777, 0, 0);
 	dir("work", 0755, U, G);
+	together();
 	dir("sgid", 02777, 0, OTHER);
 	dir("sticky", 01777, 0, 0);
 	put("sticky/theirs", "x", 0666, 0, 0);

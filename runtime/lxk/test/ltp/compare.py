@@ -118,7 +118,7 @@ def main(ref_path, out):
         print("%s: %d run, %d as Linux, %d different, %d hang, %d known (%d more do not count: Linux skips or fails them; %d not run)"
               % (k, run, as_linux, run - as_linux - hang - stay, hang, stay, moot, missing))
     ok = set(same)
-    lost = [t for t in lines(os.path.join(here, "expected")) if t in names and t not in ok and ref.get(t, {}).get("st") == "0"]
+    lost = [t for t in " ".join(lines(os.path.join(here, "expected"))).split() if t in names and t not in ok and ref.get(t, {}).get("st") == "0"]
     if lost:
         print("FAIL: no longer as Linux: " + " ".join(lost))
     return 1 if lost else 0

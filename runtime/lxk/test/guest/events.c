@@ -3,10 +3,12 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -186,8 +188,49 @@ static int vectors(void) {
 	return 0;
 }
 
+// a timerfd ends when it is due: PipeWire's graph runs on one (lxk's were tens of ms late: gaps in the sound)
+static int cmp(const void *a, const void *b) { return (int)(*(const long *)a - *(const long *)b); }
+static int punctual(void) {
+	int t = timerfd_create(CLOCK_MONOTONIC, 0);
+	if (t < 0) FAIL("timerfd");
+	for (int ms = 5; ms <= 20; ms += 15) {
+		long late[21];
+		for (int i = 0; i < 21; i++) {
+			struct itimerspec its = {.it_value = {0, ms * 1000000}};
+			struct timespec a, b;
+			uint64_t n;
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (timerfd_settime(t, 0, &its, NULL) || read(t, &n, 8) != 8) FAIL("timerfd");
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			late[i] = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 - ms * 1000;
+		}
+		qsort(late, 21, sizeof *late, cmp);
+		if (late[10] > 8000) FAIL("a %d ms timerfd is %ld us late (median)", ms, late[10]);
+	}
+	close(t);
+	// sleeps, poll and a condition variable's timeout too
+	static const char *const what[] = {"nanosleep", "poll", "futex timeout"};
+	for (int k = 0; k < 3; k++) {
+		long late[21];
+		for (int i = 0; i < 21; i++) {
+			struct timespec a, b, w = {0, 8000000};
+			static int word;
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (k == 0) nanosleep(&w, NULL);
+			else if (k == 1) poll(NULL, 0, 8);
+			else syscall(SYS_futex, &word, 128, 0, &w, NULL, 0);
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			late[i] = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 - 8000;
+		}
+		qsort(late, 21, sizeof *late, cmp);
+		printf("late: %s %ld us (worst %ld)\n", what[k], late[10], late[20]);
+		if (late[0] < 0 || late[10] > 5000) FAIL("an 8 ms %s is %ld us late (median)", what[k], late[10]);
+	}
+	return 0;
+}
+
 int main(void) {
-	if (vectors()) return 1;
+	if (vectors() || punctual()) return 1;
 	if (epoll_semantics()) return 1;
 	int ep = epoll_create1(EPOLL_CLOEXEC), p[2];
 	if (ep < 0 || pipe(p)) FAIL("epoll_create1");

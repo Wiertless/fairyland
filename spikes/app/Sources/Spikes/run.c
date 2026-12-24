@@ -25,7 +25,7 @@ __attribute__((format(printf, 1, 2))) static void spike_log(const char *fmt, ...
 	va_list ap; va_start(ap, fmt); vsnprintf(line + n, sizeof line - n - 1, fmt, ap); va_end(ap);
 	size_t len = strlen(line);
 	line[len] = '\n';
-	if (log_fd >= 0) { write(log_fd, line, len + 1); fsync(log_fd); }  // fsync: the next step may kill us
+	if (log_fd >= 0) write(log_fd, line, len + 1);  // (what is written outlives this process, not a crash of iOS)
 	line[len] = 0;
 	if (sink) sink(line);
 }

@@ -41,7 +41,7 @@ end_session() {
 	echo "[suite] end" >> "$logs/$sess.lxkrun.log"  # what fails after this fails because it is being killed
 	if [ -n "${LXKRUN:-}" ]; then kill $spid; wait $spid  # not on a machine that others use too: only our own process
 	else  # children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
-		pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid
+		pkill -9 -f 'lxkrun --host'; pkill -9 -f lxkrun; wait $spid
 	fi 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
 	[ -f "$root/tmp/messages" ] && cp "$root/tmp/messages" "$logs/$sess.syslog"

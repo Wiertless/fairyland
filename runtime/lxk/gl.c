@@ -13,7 +13,9 @@ static uint64_t missing(void) { return 0; }
 static void *resolve(unsigned idx, const char *name);
 void *lx_gl_tab[LX_GL_SLOTS] = {[LX_GL_RESOLVE] = (void *)resolve, [LX_GL_MISSING] = (void *)missing};
 
+int lx_gl_used;
 static void *resolve(unsigned idx, const char *name) {
+	lx_gl_used = 1;
 	if (idx < LX_GL_EGL_BASE || idx >= LX_GL_SLOTS) return (void *)missing;
 	void *f = NULL;
 	if (!strcmp(name, "lxDmabufTexture")) f = (void *)lx_mtl_dmabuf_texture;  // lxk's own (metal.m), LX_GL_LXK_*

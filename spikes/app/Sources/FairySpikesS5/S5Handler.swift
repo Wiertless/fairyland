@@ -5,8 +5,8 @@ import SpikeKit
 import Spikes
 import os
 
-/// A guest process (lxk fork/exec child): job from the app over the auxiliary connection, then lxk until it exits.
-private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtensionContext) {
+/// A host process for lxk's guest processes: runs one after the other until it is not needed any more.
+private func lxHost(_ id: Int, _ info: [AnyHashable: Any], _ context: NSExtensionContext) {
     var stale = false
     let lib = (info["lib"] as? Data).flatMap { try? URL(resolvingBookmarkData: $0, bookmarkDataIsStale: &stale) }
     _ = lib?.startAccessingSecurityScopedResource()
@@ -16,26 +16,13 @@ private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtens
     let libPath = lib.map { $0.deletingLastPathComponent().path } ?? (info["libPath"] as? String ?? "")  // bookmark = Library/fairyland
     let ctx = Unmanaged.passUnretained(context).toOpaque()
     DispatchQueue.global().async {
-        // One guest process per job; when lxk can reset this process after one, it waits as a spare for the next
-        // (no new process launch for the app's next fork).
-        var job = Int32(job), runs = 0
-        while true {
-            let r = spike_lxchild_prepare(ctx, job, libPath)
-            if r != 0 {
-                if r != -7 { spike_note("[lxproc pid \(getpid())] job \(job): fetch failed \(r) (lib \(lib != nil))") }
-                break
-            }
-            guard let app = info["appExecutable"] as? String else { break }
+        let r = spike_lxchild_prepare(ctx, Int32(id), libPath)
+        if r == 0, let app = info["appExecutable"] as? String {
             app.withCString { p in
                 spike_ents_source = p  // code signed here must carry the app's entitlements + identifier (S5)
                 run(SPIKE_LXCHILD, identity: loadIdentity() ?? bundledIdentity())
             }
-            runs += 1
-            // every reuse leaves the last guest's code ranges dead in the arena: a bound keeps it from filling
-            let rc = runs >= 32 ? -9 : spike_lxchild_recycle()
-            if rc != 0 { break }
-            job = -2
-        }
+        } else { spike_note("[lxproc pid \(getpid())] host process \(id): no socket (\(r), lib \(lib != nil))") }
         context.completeRequest(returningItems: nil)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { exit(0) }
     }
@@ -44,7 +31,7 @@ private func lxChild(_ job: Int, _ info: [AnyHashable: Any], _ context: NSExtens
 @objc(S5Handler) final class S5Handler: NSObject, NSExtensionRequestHandling {
     func beginRequest(with context: NSExtensionContext) {
         let info = (context.inputItems.first as? NSExtensionItem)?.userInfo ?? [:]
-        if let job = info["lxjob"] as? Int { lxChild(job, info, context); return }
+        if let id = info["lxhost"] as? Int { lxHost(id, info, context); return }
         let idx = info["idx"] as? Int ?? -1
         let s6 = info["s6"] as? Bool ?? false
         let s9 = info["s9"] as? Bool ?? false

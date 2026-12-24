@@ -80,12 +80,10 @@ struct lxk_config {
 	const void *signer;
 	int stdio[3];            // host fds that become guest fds 0-2 (dup'd); -1 = closed. All 0 = host 0,1,2
 	int stdio_tty;           // bit i: guest fd i is the lxk tty (lxk_tty_create)
-	// Starts a host process that runs lxk_fork_child(cfg', image_fd', fds', nfds, status_wfd') with copies of these
-	// fds (fds[i] = host fd of guest fd i, -1 = closed). Returns the new process's pid (= guest pid) or -errno.
-	// NULL: fork fails with ENOSYS.
-	// kfd: the child's connection to the kernel server (lxk_fork_child's kfd).
-	int (*spawn)(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
-	void *spawn_ctx;
+	// Starts a host process that calls lxk_host(cfg', sock') with a copy of sock (it may take its time: what the server
+	// says meanwhile waits in the socket). Returns 0 or -errno. NULL: the guest cannot make processes (ENOSYS).
+	int (*start)(const struct lxk_config *cfg, int sock);
+	int spares;              // host processes to keep waiting for the next guest process
 	// Display (kernel server only): show a frame. fd: a file holding the pixels at `offset`, rows `pitch` bytes
 	// apart, DRM fourcc `format` (XR24/AR24 = BGRX/BGRA in memory). Called on the presenting guest's request
 	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. fd -1, w 0: the guest switched the screen off.
@@ -118,18 +116,10 @@ int lxk_claim_slot(void);
 // -1000-signal for a fault, -1 for a load failure.
 int lxk_run(const struct lxk_config *cfg, char *const argv[], char *const envp[]);
 
-// Continues a forked guest in this (new) host process; returns like lxk_run. Writes the Linux wait status to
-// status_wfd when the guest ends. Takes ownership of the fds.
-int lxk_fork_child(const struct lxk_config *cfg, int image_fd, const int *fds, int nfds, int status_wfd, int kfd);
-// After lxk_fork_child: 0 = this host process may run another lxk_fork_child (state of the last guest dropped).
-// A recycled process keeps the last guest's code ranges dead (iOS: never mappable again), so it can take only
-// images that choose their own layout: exec images, not fork images (which need the parent's addresses).
-int lxk_child_recycle(void);
-int lxk_image_is_exec(int image_fd);
-// In a recycled process: can it restore this image (its memory layout clear of the dead code ranges)?
-int lxk_image_place(int image_fd);  // the same for a new process: 0 = its address space has no room, use another
-int lxk_image_fits(int image_fd);
-int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino);
+// In a host process started by lxk_config.start: runs guest processes, one after the other, until it is not needed any
+// more or not fit for another. Ends the process when the app (the kernel server) is gone.
+int lxk_host(const struct lxk_config *cfg, int sock);
+int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off);
 
 // ---- internal ----
 extern const struct lxk_config *lxk_cfg;
@@ -163,8 +153,22 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 // Maps a converted ELF's executable segment from its signed wrapper (signs + caches on first use).
 // Returns the mapped address or -errno.
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
-int lx_exec_open(const char *wrapper_path, char *own_path);  // the wrapper's copy in exec_cache (made if missing)
-int lx_wrapper_register(int w, const char *path, uint64_t sig_off);
+long lx_map_head(int fd, uint64_t len, int prot);  // a library's first mapping when it is not code. -1: it is none
+int lx_wrapper_open(const char *path, char *own, uint64_t sigoff);  // of any cache; own: where it is in this process's
+
+// Each program and library has one address in every process: then a fork child finds the place of its code free, or
+// taken by that very code, whatever its host process has run before, and code that an earlier guest left mapped there
+// is taken over without a file, a signature or a mapping (vm.c adopt). The table is in memory all processes share; only
+// the server writes to it. A file that has no entry, or whose place is taken, is mapped wherever there is room.
+struct lx_place {
+	uint64_t dev, ino, size, mtime, len;  // which file, and how much address space it takes
+	uint8_t sha[32];                      // its wrapper's name
+	_Atomic uint64_t addr;                // 0: a free entry. Written last
+};
+#define LX_NPLACE 16384
+extern const struct lx_place *lx_places;  // NULL: no table
+const struct lx_place *lx_place_find(const struct lx_place *k);  // len 0: whatever it is. The free entry if there is none, NULL: full
+uint64_t lk_place(const struct lx_place *k);  // the file gets one. -> its address, or 0
 // execfn: the name execve was given (AT_EXECFN, comm), guest_path: the ELF to load (a script's interpreter)
 int lx_load(const char *guest_path, const char *execfn, char *const argv[], char *const envp[], uint64_t *entry,
             uint64_t *sp);
@@ -177,15 +181,20 @@ void lx_exec_take(struct lx_thread *t);        // main thread: carry out another
 // vm.c: guest address space (arena + mapping records)
 enum { LX_VMA_ANON, LX_VMA_EXEC, LX_VMA_SHARED, LX_VMA_DEAD };  // private (copied on fork), signed wrapper code,
                                                                 // shared, unusable former code (see vm.c)
-struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff, ino; int sparse, shm, nowrite, wipe; };
+struct lx_vma { uint64_t start, end; int prot, kind; int64_t off; int fd; char *path; uint64_t sigoff; int sparse, shm, nowrite, wipe; };
 // fd: shared memory's file (every LX_VMA_SHARED record has its own). shm: System V segment id + 1, 0 = none
 // nowrite: a SHM_RDONLY attach, which mprotect may not make writable. wipe: MADV_WIPEONFORK
-// ino: the wrapper's inode (EXEC, and DEAD with a path: former code still mapped, see vm.c adopt)
+// path: the wrapper (EXEC, and DEAD: former code still mapped, see vm.c adopt)
 // sparse: what a page fork does not copy reads as. 0: unknown (fork copies every page); LX_SPARSE_ZERO: anonymous
-// memory, a page never touched is zero; LX_SPARSE_IMG: private mapping of this process's fork image (lx_img_fd), a
-// page that is neither touched nor data in that file is zero
+// memory, a page never touched is zero; LX_SPARSE_IMG: a fork child's memory, a page that is neither touched nor in
+// lx_img_runs is zero
 enum { LX_SPARSE_ZERO = 1, LX_SPARSE_IMG };
-extern int lx_img_fd;  // the fork image the LX_SPARSE_IMG ranges map, -1 once none is left
+struct lx_run { uint64_t start, end, off; };  // off: where it was in the file it came through
+extern struct lx_run *lx_img_runs;  // what of the LX_SPARSE_IMG ranges came from the parent, in address order
+extern int lx_img_nruns;
+void lx_vm_set_runs(struct lx_run *r, int n);  // takes r over
+long lx_vm_map_image(uint64_t addr, uint64_t len, int prot, int fd, const struct lx_run *r, int n);
+long lx_vm_map_at(uint64_t at, uint64_t len, int prot, int fd, const char *wrapper);  // a library's place. -1: taken
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
 extern int lx_nvma;
@@ -201,6 +210,7 @@ int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too)
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
 int lx_vm_has_shm(void);
+void lx_vm_lock(int on);  // the records stay as they are (a fork reads them); no other lx_vm_ call meanwhile
 void lx_vm_set_nowrite(uint64_t addr);  // the record mapped at addr may not become writable
 int lx_vm_shared_writable(uint64_t dev, uint64_t ino);  // is that file mapped shared through a writable fd?
 long lx_vm_shmdt(uint64_t addr);
@@ -232,7 +242,6 @@ uint64_t lx_vm_data(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
 int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
-void lx_vm_add_dead(uint64_t start, uint64_t end);
 // jit.c: JIT window (lx_jit_on only after lx_jit_init succeeded)
 extern int lx_jit_on;
 int lx_jit_init(int mib);
@@ -308,9 +317,13 @@ int lx_thread_set_comm(int tid, const char *name);
 #define LX_EXECING 2  // lx_exiting: not ending, but every thread but the main one leaves for execve
 extern _Atomic int lx_exiting;  // the guest is ending (exit_group seen) or LX_EXECING; reset by the next guest
 extern _Atomic int lx_main_leaving;  // the main thread is past lxk_exit_main (tearing the process down)
-void lx_kernel_client_fini(void);
 void lx_tty_recycle(void);
-void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
+void lx_signal_recycle(void);
+void lx_signalfd_recycle(void);
+void lx_net_recycle(void);
+extern int lx_gl_used, lx_drm_used;  // this process has state of theirs that is not taken down
+void lx_vdso_forget(void);
+void lx_fs_reset(void);
 // What clone or clone3 asked for. stack: the child's sp (0: the parent's). pidfd, ptid: guest addresses.
 struct lx_clone { uint64_t flags, stack, ptid, ctid, tls, pidfd; int xsig; };
 long lx_fork(struct lx_regs *r, const struct lx_clone *c);   // fork-type clone
@@ -324,7 +337,9 @@ void lx_vfork_exit(struct lx_thread *t, int status) __attribute__((noreturn));
 uint64_t lx_vfork_mask(const struct lx_thread *t);  // the signal mask of the process whose vfork child runs on t
 int lx_wait_status(int status);  // exit code or -1000-signal -> Linux wait status
 extern uint64_t lx_t_fork, lx_t_image;  // of the image restored: when fork or execve began, when it was written
-int lx_fork_restore(int img, const int *fds, int nfds, struct lx_thread *t, void *regs);
+struct lx_job { int pid; void *data; size_t len; int *fds, nfd; };  // what a guest process starts from: image, descriptors
+int lx_image_fits(const struct lx_job *j);  // can this host process, after its earlier guests, take it?
+int lx_image_restore(struct lx_job *j, struct lx_thread *t, void *regs);  // -> 0 a fork, 1 an exec image, -1. Uses j up
 extern _Atomic int lx_ppid;  // getppid: the server says when it changes (reparenting)
 // a child ended, stopped or continued (code: CLD_*): wakes wait4, raises SIGCHLD (at exit: xsig, the child's)
 void lx_child_event(int pid, int code, int status, int xsig);
@@ -357,10 +372,16 @@ void lx_tty_set_pgrp(int pid);
 extern int lx_pid;
 int lx_getpid(void);  // the caller's guest pid (a vfork child's own pid while it runs)
 void lx_kernel_server_init(void);
-void lx_kernel_client_init(int fd, int pid);
+int lk_connect(int sock);  // a host process and the server; the functions are in the order they are used in
+int lk_next_job(struct lx_job *j);
+void lk_nofit(int pid);
+void lk_hello(int pid, const uint64_t used[2]);  // used: CPU time of this host process before the guest, ns
+void lk_exited(int pid, int ws, int xsig, const uint64_t cpu[3]);
+void lk_idle(int ok);
 int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
-void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
-long lk_watch(int pid, int xsig, int fd);  // the server takes pid's status pipe (read end, not consumed)
+void lk_die(int pid, int ws);  // a vfork child, on its parent's host process, ended
+int lk_alloc_fork(int sibling, int *img);  // a pid as kind 0, and the file for its memory
+long lk_spawn(int pid, int exec, int xsig, const void *data, size_t len, const int *fds, int nfd);
 struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[3]; };  // of a reaped child; cpu: its lx_cpu_total
 long lk_wait(int pid, int options, int discard, struct lk_wstat *w);  // -> pid, 0 nothing yet, -ECHILD
 void lk_reap(int pid);
@@ -400,8 +421,6 @@ uint64_t lx_sock_so(int h);     // the kernel's id of a socket, the same in ever
 void lk_regsock(uint64_t so);   // this process owns the unix socket with kernel id so (connect/accept)
 long lk_sockpid(uint64_t so);   // -> guest pid that registered so, 0 if none
 long lk_peerpid(int hpid);  // guest pid running in host process hpid, 0 if none
-void lk_pending(int pid, int exec);  // pid's process is starting: hold its signals until it connects
-int lk_newconn(void);
 long lk_sockop(int connect_, int fd, const void *addr, unsigned len);  // bind/connect fd in the kernel server
 long lk_tty(int id, unsigned long req, void *arg, size_t len);
 void lx_tty_slaves_check(void);  // tty.c, server: a slave may have been the last one
@@ -492,6 +511,7 @@ void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_EVENTFD 110
 #define LX_DEV_MQ 121  // .. 126: a message queue: + access mode (0-2) + 3 if O_NONBLOCK
+void lx_mq_closed(int h);  // fd.c: the fd of a message queue is going
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_peer_gone(int s);         // the other end of this datagram socketpair is closed
@@ -602,6 +622,7 @@ void lx_fd_exec(void);
 void lx_fd_fini(void);
 void lx_fd_vfork_copy(struct lx_file *out);  // out: dups of the calling thread's table (a vfork child's own)
 void lx_fd_vfork_drop(struct lx_file *in);   // closes a vfork child's table
+int lx_fd_fork(int out[LX_MAXFD]);
 void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it, the kernel server knows everyone's
 void lx_nice_set(int v);
@@ -621,6 +642,7 @@ void lx_perm_off(int on);            // lxk's own path lookups
 void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow);  // host stat -> the guest's
 void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 long lx_may(const struct stat *st, int want);  // rwx bits; st as the guest sees it
+long lx_may_at(const char *hp, int nofollow, struct stat *st, int want);
 long lx_may_path(const char *hp, int want);    // a missing file passes
 long lx_may_search(const char *hp);           // a directory on the way
 long lx_may_create(const char *hp);
@@ -671,6 +693,7 @@ long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
 void lx_mnt_forget(void);
+_Atomic uint32_t *lx_futex_sleepers(uint64_t a);  // mount.c: how many sleep on shared futexes at a's place in a page, NULL: not known
 int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 extern _Atomic int lx_ro_mounts;  // how many mounts are read-only: known in every process (K_ROMNT), so that none costs nothing
 int lx_mnt_readonly(const char *guest_path);
@@ -695,15 +718,13 @@ int lx_proc_tmp(void);  // an unlinked temp file (in cfg->cache), or -errno
 // Process info /proc shows for other processes, held by the kernel server: a process pushes it at exec (also as
 // the first thing after connecting, for an exec image), chdir and PR_SET_NAME; fork copies the parent's.
 void lx_proc_exec(const char *exe, const char *execfn, char *const argv[], char *const envp[]);
-void lx_proc_forget(void);  // forked child: drop the last guest's name (reused host process)
-void lx_proc_push(void);  // the last exec's info again (exec image: lx_load ran before the connection)
+void lx_proc_forget(void);  // a new guest process: drop the last one's name
 void lx_proc_set_comm(const char *name);
 const char *lx_proc_comm(void);
 void lx_proc_cwd_changed(void);
 void lx_vma_name(uint64_t addr, uint64_t len, const char *name);  // prctl(PR_SET_VMA), NULL: unnamed
 int lx_fd_guest_path(int g, char *out, size_t cap);  // fs.c: what /proc/self/fd/g links to
 enum { LK_INFO_COMM, LK_INFO_CWD, LK_INFO_EXEC };
-#define LK_INFO_MAX 16384
 struct lk_pinfo {  // K_PROCINFO record, then (full) exe, cwd, cmdline, environ: len[i] bytes each, NUL-terminated
 	int32_t pid, ppid, pgid, sid, starting, state;  // state: 'Z', 'T', 'R', 'S', 0 not known
 	int32_t nice, pad_;
@@ -730,8 +751,9 @@ long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 _Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_DGRAM && LX_DEV_SEQPACKET < LX_DEV_MQ,
                "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
+int lx_nap(const struct timespec *t, struct timespec *rem);  // nanosleep, on time
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
-void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
+const uint64_t *lx_cpu_start(void);          // a guest process starts here: its CPU times and children's from 0. -> the host process's, ns
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children; largest rss, KiB (reported at exit)
 void lx_cpu_reaped(const uint64_t *us);      // wait reaped a child that used this much (its lx_cpu_total)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage);  // Linux struct rusage, 144 bytes

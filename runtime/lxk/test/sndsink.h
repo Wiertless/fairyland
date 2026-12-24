@@ -1,5 +1,8 @@
 // The test driver's sound host: takes and gives frames at the clock's pace. What is played goes to
 // $LXK_WAV/NN-RATE-CHANNELS.wav (one file per start, always 16 bit); the microphone hears a 1 kHz triangle.
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -24,6 +27,17 @@ static uint64_t sink_ns(void) {
 	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+// A sound card's clock is punctual: real-time, as CoreAudio's threads. Without, a 5 ms sleep can end 50 ms late
+// and the sink then takes all of it at once, which no player with a small buffer survives
+static void sink_realtime(void) {
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	uint32_t ms = (uint32_t)(1000000ull * tb.denom / tb.numer);
+	struct thread_time_constraint_policy p = {5 * ms, ms, 2 * ms, 1};
+	thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p,
+	                  THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+
 static void sink_header(struct sink *s) {  // rewritten after every chunk: the file is complete at any moment
 	struct { char riff[4]; uint32_t size; char wave[4], fmt[4]; uint32_t flen; uint16_t tag, ch; uint32_t rate, byterate;
 	         uint16_t align, bits; char data[4]; uint32_t dlen; } h = {
@@ -40,6 +54,7 @@ static void *sink_main(void *arg) {
 	int capture = s->token & 1;
 	uint64_t from = sink_ns(), done = 0, phase = 0;
 	static _Thread_local uint8_t buf[9600 * 8];
+	sink_realtime();
 	while (!atomic_load(&s->quit)) {
 		usleep(5000);
 		uint64_t due = (sink_ns() - from) * s->rate / 1000000000u;

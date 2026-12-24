@@ -2,6 +2,8 @@
 #include "lxk.h"
 #include <sys/resource.h>
 #include <errno.h>
+#include <stdatomic.h>
+#include <sys/event.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -24,6 +26,7 @@ static clockid_t clock_of(long id) {
 	}
 }
 
+static uint64_t sec_ns(uint64_t s) { return (s < 4000000000u ? s : 4000000000u) * 1000000000u; }  // "never" must not wrap
 static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
 
 // ---- relative timeouts ----
@@ -51,6 +54,23 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 	if (!dl) return;
 	int pr = lx_vm_prot(g);
 	if (pr > 0 && pr & 2) *(struct timespec *)g = expired ? (struct timespec){0, 0} : mono_left(*dl);
+}
+
+// nanosleep, but on time: Darwin ends sleeps and condition waits tens of ms late to batch them (animations stutter), a
+// wait on a kqueue only a fraction of one. Nothing is ever watched by this one
+int lx_nap(const struct timespec *t, struct timespec *rem) {
+	static _Atomic int kq = -1;
+	int q = atomic_load(&kq), none = -1;
+	if (t->tv_sec >= 100 || t->tv_nsec < 0 || t->tv_nsec >= 1000000000 || t->tv_sec < 0) return nanosleep(t, rem);
+	if (q < 0 && (q = kqueue()) >= 0 && !atomic_compare_exchange_strong(&kq, &none, q)) close(q), q = none;
+	if (q < 0) return nanosleep(t, rem);
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), want = (uint64_t)t->tv_sec * 1000000000u + (uint64_t)t->tv_nsec;
+	struct kevent none_;
+	int r = kevent(q, NULL, 0, &none_, 1, t);
+	if (r >= 0) return 0;
+	uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, left = took < want ? want - took : 0;
+	if (rem) *rem = (struct timespec){(time_t)(left / 1000000000u), (long)(left % 1000000000u)};
+	return -1;
 }
 
 static int ms_of(struct timespec t) {  // for poll; rounded up: 0.5 ms must not poll once
@@ -136,10 +156,11 @@ static void cpu_host(uint64_t *us, struct rusage *ru) {
 	us[0] = tv_ns(ru->ru_utime);
 	us[1] = tv_ns(ru->ru_stime);
 }
-void lx_cpu_start(void) {
+const uint64_t *lx_cpu_start(void) {
 	struct rusage ru;
 	cpu_host(cpu_base, &ru);
 	cpu_kids[0] = cpu_kids[1] = cpu_kids[2] = 0;
+	return cpu_base;
 }
 void lx_cpu_self(uint64_t *us) {
 	struct rusage ru;
@@ -350,14 +371,14 @@ void lx_cpu_limit(void) {
 }
 
 static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
-static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
+static uint64_t tv_get(const uint64_t *tv) { return sec_ns(tv[0]) + tv[1] * 1000; }
 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer(int which, const uint64_t *nv, uint64_t *old) {
 	if (which < 0 || which > 2) return -22;
 	uint64_t n[4] = {0}, o[4];  // the guest's memory is not touched with the lock held
 	if (nv) memcpy(n, nv, sizeof n);
-	if (n[1] >= 1000000 || n[3] >= 1000000) return -22;
+	if (n[1] >= 1000000 || n[3] >= 1000000 || (int64_t)n[0] < 0 || (int64_t)n[2] < 0) return -22;
 	pthread_mutex_lock(&itl);
 	// VIRT: this process's user time (the clock id of pid 0, type VIRT)
 	tm[which].clk = which == T_REAL ? CLK_MONO : which == T_VIRT ? (long)(int)((~0u << 3) | 1) : 2;
@@ -416,13 +437,13 @@ static long posix_timer(long nr, const uint64_t *a) {
 	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
-		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
+		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u || (int64_t)nv[0] < 0 || (int64_t)nv[2] < 0) r = -22;
 		else {
 			ts_put(o, tm[i].every); ts_put(o + 2, left(i));
-			uint64_t v = nv[2] * 1000000000u + nv[3];
+			uint64_t v = sec_ns(nv[2]) + nv[3];
 			if (tm[i].clk == CLK_MONO || tm[i].clk == CLK_WALL) tm[i].clk = tm[i].rt && (a[1] & 1) ? CLK_WALL : CLK_MONO;
 			if (v && !(a[1] & 1)) v += timer_now(tm[i].clk);  // TIMER_ABSTIME is on the timer's own clock already
-			arm(i, v, nv[0] * 1000000000u + nv[1]);
+			arm(i, v, sec_ns(nv[0]) + nv[1]);
 		}
 	}
 	pthread_mutex_unlock(&itl);
@@ -437,7 +458,9 @@ void lx_timers_exec(void) {  // execve: POSIX timers go, the itimers stay
 	pthread_mutex_unlock(&itl);
 }
 
+static int cleared, read_done;  // of the kernel log (syslog_)
 void lx_itimer_reset(void) {  // a reused host process: the next guest starts disarmed
+	cleared = read_done = 0;
 	pthread_mutex_lock(&itl);
 	memset(tm, 0, sizeof tm);
 	pthread_cond_signal(&itc);
@@ -566,7 +589,6 @@ void lx_cred_exec(const char *hp) {
 // clearing is this process's.
 #define LOG_BUF 16384
 static long syslog_(int op, char *buf, int len) {
-	static int cleared, read_done;
 	if (!lx_capable(CAP_SYSLOG) && op != 3 && op != 10) return -1;
 	char log[1024];
 	uint64_t total = 0, avail = 0;
@@ -800,11 +822,19 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else return -22;
 		return 0;
 	}
-	case 169: return gettimeofday((struct timeval *)a[0], NULL) ? lx_err(errno) : 0;
+	case 169: {  // gettimeofday(tv, tz); Darwin's tv_usec has 32 bits only
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		if (a[0]) ((int64_t *)a[0])[0] = tv.tv_sec, ((int64_t *)a[0])[1] = tv.tv_usec;
+		if (a[1]) *(uint64_t *)a[1] = 0;
+		return 0;
+	}
 	case 101: case 115: {  // nanosleep(req, rem), clock_nanosleep(clock, flags, req, rem)
 		int absolute = nr == 115 && (a[1] & 1);
 		struct timespec t = *(const struct timespec *)a[nr == 101 ? 0 : 2];
 		long clk = nr == 115 ? (long)(int)a[0] : 1;
+		if (clk >= 4 && clk <= 6) return -95;  // MONOTONIC_RAW, the COARSE ones: not to sleep on
+		if (clk == 10 || clk > 11) return -22;
 		if (is_cpu_clock(clk)) {  // until the clock gets there; shortcut: looks every 1-10 ms
 			uint64_t now, end;
 			if (clk == 3) return -22;
@@ -826,7 +856,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 				if (now >= end) return 0;
 				uint64_t d = end - now > 100000000 ? 100000000 : end - now;
 				struct timespec nap = {0, (long)d};
-				if (nanosleep(&nap, NULL)) return lx_err(errno);
+				if (lx_nap(&nap, NULL)) return lx_err(errno);
 			}
 		}
 		if (!absolute && ts_valid(&t)) {  // made again after a stop: until the same deadline, whatever req holds now
@@ -842,7 +872,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			if (t.tv_sec < 0) return 0;
 		}
 		struct timespec *rem = absolute ? NULL : (struct timespec *)a[nr == 101 ? 1 : 3];  // relative only
-		return nanosleep(&t, rem) ? lx_err(errno) : 0;
+		return lx_nap(&t, rem) ? lx_err(errno) : 0;
 	}
 	case 124: sched_yield(); return 0;
 	case 278: {  // getrandom(buf, n, flags): NONBLOCK 1, RANDOM 2, INSECURE 4

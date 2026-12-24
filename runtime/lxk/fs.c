@@ -38,7 +38,7 @@ static void nofollow_probe(void) {
 	nofollow_any = 0;
 	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
 	snprintf(l, sizeof l, "%s/.nofollow", c);
-	if (symlink(".", l) && errno != EEXIST) return;
+	if (lstat(l, &st) && symlink(".", l) && errno != EEXIST) return;  // (making one may wait for the file system)
 	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
 	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
 	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
@@ -80,6 +80,9 @@ void lx_fs_init(void) {
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	if (nofollow_any < 0) nofollow_probe();
 	lx_mnt_forget();
+	lx_fs_reset();
+}
+void lx_fs_reset(void) {  // a new guest process
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;
@@ -354,7 +357,7 @@ static long open_check(const char *hp, long fl) {
 	if ((creat && (fl & 0200)) || S_ISLNK(st.st_mode) || (S_ISDIR(st.st_mode) ? want & 2 : fl & 040000)) return 0;
 	lx_meta_apply(&st, -1, hp, nofollow);
 	if (fl & 01000000 && st.st_uid != lx_cred.u[3]) return -1;  // O_NOATIME: the owner's (it does nothing here)
-	return lx_may(&st, want);
+	return lx_may_at(hp, nofollow, &st, want);
 }
 
 // rename and link do not cross mounts, though here they all are one disk
@@ -426,6 +429,7 @@ static __attribute__((noinline)) long large_rw(long nr, struct lx_regs *r, int *
 		const struct iovec *in = (const struct iovec *)A(1);
 		uint64_t left = MAXRW;
 		int n = 0;
+		for (int i = 0; i < (int)A(2) && i < 1024; i++) if ((int64_t)in[i].iov_len < 0) return -22;
 		for (; n < (int)A(2) && n < 1024 && left; n++) {
 			v[n] = in[n];
 			if (v[n].iov_len > left) v[n].iov_len = left;
@@ -441,6 +445,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	int rc;
 	*handled = 1;
 	if (nr >= 63 && nr <= 68 && too_large(nr, r)) return large_rw(nr, r, handled);
+	if ((nr == 65 || nr == 66) && !A(2)) return H(0) < 0 ? -9 : 0;  // no pieces: Darwin's EINVAL
 	int ty = nr >= 63 && nr <= 66 ? lx_fd_tty((int)A(0)) : 0;
 	if (ty == LX_DEV_SEQPACKET || ty == LX_DEV_DGRAM) return lx_sock_rw(nr, r, H(0), ty);
 	switch (nr) {
@@ -618,7 +623,14 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		char gbuf[1200];
 		const char *g = NULL;
 		if (nr == 44) {
-			if (fstatfs(H(0), &d)) return lx_err(errno);
+			if (fstatfs(H(0), &d)) {
+				struct stat st;
+				if (errno == EBADF || fstat(H(0), &st) || (!S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode))) return lx_err(errno);
+				uint64_t *o = (uint64_t *)A(1);  // Darwin: EINVAL
+				memset(o, 0, 120);
+				o[0] = S_ISFIFO(st.st_mode) ? 0x50495045 : 0x534f434b, o[1] = o[9] = 4096, o[8] = 255;  // PIPEFS_MAGIC, SOCKFS_MAGIC
+				return 0;
+			}
 			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') g = gbuf;
 		} else {
 			char hp[PATH_MAX];
@@ -759,6 +771,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 61: return getdents64((int)A(0), (uint8_t *)A(1), A(2));
 	case 78: {  // readlinkat
+		if (!*S(1) && (int)A(0) != -100) {  // the symlink an O_PATH fd is
+			struct stat st;
+			if (H(0) < 0) return -9;
+			if (fstat(H(0), &st) || !S_ISLNK(st.st_mode) || fcntl(H(0), F_GETPATH, hp)) return -2;
+			if ((int)A(3) <= 0) return -22;
+			RET(readlink(hp, (char *)A(2), A(3)));
+		}
 		if ((rc = path_at((long)A(0), S(1), 0, hp, sizeof hp))) return rc;
 		const char *g = lx_guest_of_host(hp);
 		long pv = g ? lx_proc_readlink(g, (char *)A(2), A(3)) : 1;  // /proc/self/exe, /proc/PID/fd/N, ...
@@ -923,6 +942,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((rc = file_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
 		return lx_chmod(-1, hp, (mode_t)A(2));
 	case 452: {  // fchmodat2: AT_SYMLINK_NOFOLLOW (symlinks have no mode on Linux: EOPNOTSUPP), AT_EMPTY_PATH
+		if (A(3) & ~0x1100ull) return -22;
 		if ((A(3) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chmod(H(0), NULL, (mode_t)A(2));
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;
@@ -994,14 +1014,14 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 82: case 83: {  // fsync, fdatasync; no pipes or sockets (Darwin: ENOTSUP), no /dev/null (Darwin: 0)
 		struct stat st;
 		int h = H(0);
-		if (!fsync(h)) return !fstat(h, &st) && S_ISCHR(st.st_mode) ? -22 : 0;
+		if (!fsync(h)) return !fstat(h, &st) && (S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode)) ? -22 : 0;
 		return errno == ENOTSUP ? -22 : lx_err(errno);
 	}
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);
 	case 24:  // dup3
-		if (A(0) == A(1)) return -22;
+		if (A(0) == A(1) || A(2) & ~02000000ull) return -22;
 		if ((long)A(1) < 0 || A(1) >= LX_MAXFD || A(1) >= lx_rlim_cur(7)) return -9;
 		return lx_fd_dup((int)A(0), 0, (int)A(1), (A(2) & 02000000) != 0);
 	case 59: {  // pipe2
@@ -1057,6 +1077,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (f & O_APPEND) l |= 02000;
 			if (f & O_NONBLOCK) l |= 04000;
 			if (lx_aio_on(g)) l |= 020000;  // O_ASYNC
+			if (lx_fd_tty(g) == LX_DEV_PIDFD_NB) l |= 04000;
 			return l;
 		}
 		case 4:

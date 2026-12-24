@@ -1,5 +1,6 @@
 // Threads (clone with CLONE_VM|CLONE_THREAD on a host pthread), futex, thread exit, thread names (execve: exec.c).
 #include "lxk.h"
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -185,7 +186,7 @@ static void unregister(struct lx_thread *t) {
 // WAKE takes); shortcut: O(waiters) per wake, fine until profiles say otherwise.
 // Shared (non-FUTEX_PRIVATE) waits sleep in the host kernel instead (futex_wait_shared) and are listed only so
 // lx_futex_kick and a private wake of the same address reach them (os: 1).
-struct waiter { uint64_t addr; pthread_cond_t cv; int woken, os, pi; uint32_t bits; struct waiter *next; };
+struct waiter { uint64_t addr; pthread_cond_t cv; int woken, os, pi; uint32_t bits; uint64_t due; struct waiter *next; };  // due: wall ns, 0 none
 static pthread_mutex_t fx = PTHREAD_MUTEX_INITIALIZER;
 static struct waiter *waiters;
 
@@ -194,10 +195,16 @@ static int os_sync_ok(void) {
 	return 0;
 }
 
-// Wakes up to n host-kernel waiters on a (this and other processes); returns how many (all past 64: counts 64).
+// Wakes up to n host-kernel waiters on a (this and other processes); returns how many (all past 64: counts 64). Darwin says
+// "woken" again and again until the thread has run, so no more than sleep are counted. shortcut: those on a futex at the
+// same place in another page count too, and one that has not run by the next call is counted twice
 static long os_wake(uint64_t a, long n) {
 	long k = 0;
 	if (n <= 0) return 0;
+	atomic_thread_fence(memory_order_seq_cst);  // after the guest's write to the futex
+	_Atomic uint32_t *sl = lx_futex_sleepers(a);
+	long c = sl ? atomic_load(sl) : n;
+	if (n > c) n = c ? c : 1;
 	if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
 		while (k < n && k < 64 && !os_sync_wake_by_address_any((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED)) k++;
 		if (k == 64 && n > 64) os_sync_wake_by_address_all((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
@@ -206,6 +213,40 @@ static long os_wake(uint64_t a, long n) {
 }
 
 enum { ANY = 0xffffffff };  // FUTEX_BITSET_MATCH_ANY
+// Timeouts, on time: Darwin ends condition waits tens of ms late to batch them. One strict timer for the nearest; the
+// waits keep their own timeout as well. Under fx
+static dispatch_source_t due_timer;
+static uint64_t due_next;  // wall ns, 0: not set
+static void due_set(uint64_t at) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_REALTIME);
+	due_next = at;
+	dispatch_source_set_timer(due_timer, dispatch_time(DISPATCH_TIME_NOW, at > now ? (int64_t)(at - now) : 0), DISPATCH_TIME_FOREVER, 0);
+}
+static void due_fired(void *arg) {
+	pthread_mutex_lock(&fx);
+	uint64_t now = clock_gettime_nsec_np(CLOCK_REALTIME), next = 0;
+	for (struct waiter *w = waiters; w; w = w->next) {
+		if (!w->due) continue;
+		if (w->due <= now) pthread_cond_signal(&w->cv);
+		else if (!next || w->due < next) next = w->due;
+	}
+	due_next = 0;
+	if (next) due_set(next);
+	pthread_mutex_unlock(&fx);
+}
+static void due_add(struct waiter *w, const struct timespec *at) {
+	uint64_t t = (uint64_t)at->tv_sec * 1000000000u + (uint64_t)at->tv_nsec;
+	if (at->tv_sec < 0 || t > clock_gettime_nsec_np(CLOCK_REALTIME) + 2000000000u) return;  // longer ones: a little late does not show
+	if (!due_timer) {
+		due_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+		if (!due_timer) return;
+		dispatch_source_set_event_handler_f(due_timer, due_fired);
+		dispatch_activate(due_timer);
+	}
+	w->due = t;
+	if (!due_next || t < due_next) due_set(t);
+}
+
 static atomic_int npi;  // waits for priority-inheritance futexes
 
 static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt, uint32_t bits, int pi) {
@@ -217,8 +258,11 @@ static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt,
 	pthread_cond_init(&w.cv, NULL);
 	waiters = &w;
 	int rc = 0;
-	while (!w.woken && !rc && !atomic_load(&lx_exiting) && !lx_signal_deliverable(self))
+	if (abs_rt) due_add(&w, abs_rt);
+	while (!w.woken && !rc && !atomic_load(&lx_exiting) && !lx_signal_deliverable(self)) {
 		rc = abs_rt ? pthread_cond_timedwait(&w.cv, &fx, abs_rt) : pthread_cond_wait(&w.cv, &fx);
+		if (!rc && w.due && w.due <= clock_gettime_nsec_np(CLOCK_REALTIME)) rc = ETIMEDOUT;  // (woken goes first below)
+	}
 	for (struct waiter **p = &waiters; *p; p = &(*p)->next)
 		if (*p == &w) { *p = w.next; break; }
 	pthread_mutex_unlock(&fx);
@@ -303,6 +347,8 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 	struct waiter w = {.addr = (uint64_t)a, .os = 1, .bits = bits, .pi = pi, .next = waiters};
 	waiters = &w;
 	pthread_mutex_unlock(&fx);
+	_Atomic uint32_t *sl = lx_futex_sleepers((uint64_t)a);
+	if (sl) atomic_fetch_add(sl, 1);
 	long rc;
 	for (;;) {
 		if (atomic_load(&lx_exiting) || lx_signal_deliverable(self)) { rc = -4; break; }
@@ -320,6 +366,7 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 		if (k >= 0) { rc = 0; break; }  // woken, or the value changed
 		if (errno != ETIMEDOUT && errno != EINTR) { rc = lx_err(errno); break; }
 	}
+	if (sl) atomic_fetch_sub(sl, 1);
 	pthread_mutex_lock(&fx);
 	for (struct waiter **p = &waiters; *p; p = &(*p)->next)
 		if (*p == &w) { *p = w.next; break; }

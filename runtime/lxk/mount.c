@@ -147,6 +147,8 @@ static void norm_guest(const char *in, char *out, size_t cap) {
 
 // <cache>/.mntgen, mapped by every process and counted up at each publish: whether the table changed is read from
 // memory, not asked of the host at every stat. NULL: it could not be mapped (then the file's mtime is looked at)
+// The second page counts the sleepers on futexes that processes share (thread.c), by the futex's place in its page
+#define SHARED 32768
 static _Atomic uint64_t *mnt_gen;
 static _Atomic int mnt_gen_tried;
 static void mnt_gen_map(void) {
@@ -156,9 +158,14 @@ static void mnt_gen_map(void) {
 	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
 	if (fd < 0) return;
 	struct stat st;  // grown once: truncating in every process would write the inode each time
-	void *m = (fstat(fd, &st) || st.st_size < 8) && ftruncate(fd, 8) ? MAP_FAILED : mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	void *m = (fstat(fd, &st) || st.st_size < SHARED) && ftruncate(fd, SHARED) ? MAP_FAILED : mmap(NULL, SHARED, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	close(fd);
 	if (m != MAP_FAILED) mnt_gen = m;
+}
+
+_Atomic uint32_t *lx_futex_sleepers(uint64_t a) {
+	mnt_gen_map();
+	return mnt_gen ? (_Atomic uint32_t *)((char *)mnt_gen + SHARED / 2 + (a & (SHARED / 2 - 1) & ~3ull)) : NULL;
 }
 
 static void mnt_publish_locked(void) {
@@ -507,6 +514,7 @@ void lx_mnt_server_init(const char *root) {
 	while (rl > 1 && srv_root[rl - 1] == '/') srv_root[--rl] = 0;
 	memset(srv_mnts, 0, sizeof srv_mnts);
 	atomic_store(&lx_ro_mounts, 0);
+	if (lx_futex_sleepers(0)) memset((void *)lx_futex_sleepers(0), 0, SHARED / 2);  // an earlier guest's, if it was killed
 	next_mnt_id = 1;
 	memset(croots, 0, sizeof croots);
 	// Built-in mounts (order matches parent-child hierarchy).
@@ -764,7 +772,7 @@ long lx_cg_op(int op, int caller, int pid, char *d, int *fd_out) {
 // ---- client mount cache ----
 // A new guest in this host process, before it has threads: the cache directory may have been made again since
 void lx_mnt_forget(void) {
-	if (mnt_gen) munmap((void *)mnt_gen, 8);
+	if (mnt_gen) munmap((void *)mnt_gen, SHARED);
 	mnt_gen = NULL;
 	mnt_gen_tried = 0;
 	cli_n = 0;

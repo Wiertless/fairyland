@@ -51,6 +51,7 @@ static void release(struct lx_file *f) {  // caller holds lock
 	if (f->reg && f->host >= 0 && !f->tty && !lx_vview() && !ofd_elsewhere(f)) lx_inotify_closed(f->host);
 	if (f->dir) closedir(f->dir);  // owns a dup of host
 	int pts = f->host >= 0 && f->tty > 1 && f->tty < LX_DEV_DRM ? f->tty : 0;
+	if (f->host >= 0 && f->tty >= LX_DEV_MQ && f->tty < LX_DEV_MQ + 6) lx_mq_closed(f->host);
 	if (f->host >= 0) { lx_passcred_closed(f->host); lx_epoll_closed(f); close(f->host); }
 	*f = (struct lx_file){.host = -1};
 	if (!pts) return;
@@ -129,6 +130,16 @@ void lx_fd_vfork_copy(struct lx_file *out) {
 		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty, .aio = f[i].aio,
 		                                     .anon = f[i].anon, .pipesz = f[i].pipesz, .ofd = f[i].ofd};
 	pthread_mutex_unlock(&lock);
+}
+
+// The host fds as they are now (-1: none), for a fork child. -> 1: they are dups, the caller's to close, because another
+// thread may close its own meanwhile
+int lx_fd_fork(int out[LX_MAXFD]) {
+	int others = !lx_vview() && lx_thread_others();
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) out[i] = others && lx_files[i].host >= 0 ? fcntl(lx_files[i].host, F_DUPFD_CLOEXEC, 3) : lx_files[i].host;
+	pthread_mutex_unlock(&lock);
+	return others;
 }
 
 void lx_fd_vfork_drop(struct lx_file *in) {
