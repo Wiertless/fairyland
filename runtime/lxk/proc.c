@@ -644,6 +644,11 @@ static void gen_pid(FILE *f, int pid, int tid, const char *what) {
 		off_t pos = lseek(lx_fd_host(g), 0, SEEK_CUR);
 		fprintf(f, "pos:\t%lld\nflags:\t0%lo\nmnt_id:\t1\n", pos < 0 ? 0ll : (long long)pos,
 		        (fl < 0 ? 0 : fl) | (lx_ftab()[g].cloexec ? 02000000 : 0));
+		int pf = lx_fd_tty(g) == LX_DEV_PROCDIR ? -1 : lx_pidfd_pid(g);
+		if (pf > 0) {  // a pidfd, also one from a socket: logind learns there whose it is
+			if (lk_getpgid(pf) < 0) pf = -1;  // reaped
+			fprintf(f, "Pid:\t%d\nNSpid:\t%d\n", pf, pf);
+		}
 		return;
 	}
 	if (!strcmp(what, "oom_score_adj")) { long v = lk_oom(pid, 0, 0); fprintf(f, "%ld\n", v < 0 ? 0 : v - 1000); return; }

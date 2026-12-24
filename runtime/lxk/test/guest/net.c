@@ -100,8 +100,14 @@ int main(void) {
 	int ts = socket(AF_INET, SOCK_STREAM, 0), on = 1;
 	CHECK(ts >= 0 && setsockopt(ts, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) == 0);
 	struct sockaddr_in si = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	int ac = -1;  // sd_is_socket() asks this; without an answer sd-bus passes no descriptors
+	socklen_t sl = sizeof ac;
+	CHECK(getsockopt(ts, SOL_SOCKET, SO_ACCEPTCONN, &ac, &sl) == 0 && ac == 0);
 	CHECK(bind(ts, (struct sockaddr *)&si, sizeof si) == 0 && listen(ts, 4) == 0);
-	socklen_t sl = sizeof si;
+	CHECK(getsockopt(ts, SOL_SOCKET, SO_ACCEPTCONN, &ac, &sl) == 0 && ac == 1);
+	CHECK(getsockopt(a2, SOL_SOCKET, SO_ACCEPTCONN, &ac, &sl) == 0 && ac == 0);
+	CHECK(getsockopt(s2, SOL_SOCKET, SO_ACCEPTCONN, &ac, &sl) == 0 && ac == 1);
+	sl = sizeof si;
 	CHECK(getsockname(ts, (struct sockaddr *)&si, &sl) == 0 && si.sin_family == AF_INET && si.sin_port != 0);
 	int tc = socket(AF_INET, SOCK_STREAM, 0);
 	CHECK(connect(tc, (struct sockaddr *)&si, sizeof si) == 0);

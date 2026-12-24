@@ -86,7 +86,8 @@ struct lxk_config {
 	int spares;              // host processes to keep waiting for the next guest process
 	// Display (kernel server only): show a frame. fd: a file holding the pixels at `offset`, rows `pitch` bytes
 	// apart, DRM fourcc `format` (XR24/AR24 = BGRX/BGRA in memory). Called on the presenting guest's request
-	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. NULL: frames are dropped.
+	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. fd -1, w 0: the guest switched the screen off.
+	// NULL: frames are dropped.
 	void (*present)(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
 	                uint32_t offset);
 	// GL/EGL for the guest thunk libraries (gfx/thunk): the host's function for an EGL/GLES entry point name, or
@@ -513,6 +514,8 @@ long sys_events(long nr, struct lx_regs *r, int *handled);
 void lx_mq_closed(int h);  // fd.c: the fd of a message queue is going
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
+int lx_peer_gone(int s);         // the other end of this datagram socketpair is closed
+void lx_dev_tag(int host, int kind);  // lx_file.tty for whoever gets this socket
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
 long lx_inotify_read(int host, void *buf, size_t n);
 long lx_signalfd_read(int host, void *buf, size_t n);
@@ -528,6 +531,7 @@ int lx_input_path(const char *g);
 // Feeds an evdev event to /dev/input/eventN readers (host UI; the process that runs lxk_run). n: 0 keyboard,
 // 1 pointer, 2 touchscreen (multitouch protocol B). A frame ends with lxk_input_event(n, 0, 0, 0) (SYN_REPORT).
 void lxk_input_event(int n, int type, int code, int value);  // op 0: new pty (-> id, master fd), 1: its slave fd
+extern _Atomic int lx_screen_off;
 int lk_is_server(void);
 void lk_tty_signal(int pgrp, int sig);
 // ptrace.c: the tracee and tracer sides. Who traces whom is the server's (kernel.c, K_PTRACE: lk_ptrace).

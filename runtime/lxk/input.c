@@ -62,20 +62,33 @@ long lx_input_local(int n, int *fd_out) {
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
+	int big = 256 << 10;  // the default holds a few dozen events, less than a swipe while a compositor starts
+	setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+	setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
 	pthread_mutex_lock(&lock);
 	int i = 0;
-	while (i < NSUB && subs[n][i] > 0) i++;
+	while (i < NSUB && subs[n][i] > 0 && !lx_peer_gone(subs[n][i])) i++;
+	if (i < NSUB && subs[n][i] > 0) close(subs[n][i]);  // its reader has closed it
 	if (i == NSUB) { pthread_mutex_unlock(&lock); close(sv[0]); close(sv[1]); return -24; }
 	subs[n][i] = sv[1];
 	pthread_mutex_unlock(&lock);
+	lx_dev_tag(sv[0], LX_DEV_INPUT + n);
 	*fd_out = sv[0];
 	return 0;
 }
 
+_Atomic int lx_screen_off;  // server: the guest has switched its screen off (kernel.c)
+
 // Public (host UI, in the process running lxk_run): one evdev event for device n; a frame ends with
-// EV_SYN/SYN_REPORT (type 0, code 0, value 0). Readers that are gone or full are dropped / skip the event.
+// EV_SYN/SYN_REPORT (type 0, code 0, value 0). Readers that are gone or full are dropped / skip the event
+// (shortcut: without SYN_DROPPED).
 void lxk_input_event(int n, int type, int code, int value) {
 	if (n < 0 || n >= NDEV) return;
+	if (n == 2 && lx_screen_off && type == EV_KEY && value) {
+		// Tap to wake, as touchscreens that can do it report it. Compositors ignore touches while the screen is off
+		// (phones have a power button), and an iPad has no other key.
+		for (int down = 1; down >= 0; down--) lxk_input_event(0, EV_KEY, 143 /* KEY_WAKEUP */, down), lxk_input_event(0, 0, 0, 0);
+	}
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);  // libinput sets EVIOCSCLOCKID CLOCK_MONOTONIC
 	struct { int64_t sec, usec; uint16_t type, code; int32_t value; } ev = {
@@ -218,6 +231,9 @@ void lx_input_sysfs(void) {
 		_Static_assert(sizeof id / sizeof *id == NDEV, "one udev class per device");
 		snprintf(p, sizeof p, "/run/udev/data/c13:%d", 64 + n);
 		snprintf(t, sizeof t, "I:1\nE:ID_INPUT=1\nE:%s\nG:seat\nQ:seat\nV:1\n", id[n]); lx_sysfs_put(p, t);
+		// the parent has one too: logind hands out an event node only if its input device belongs to the seat
+		snprintf(p, sizeof p, "/run/udev/data/+input:input%d", n); lx_sysfs_put(p, t);
+		snprintf(p, sizeof p, "/run/udev/tags/seat/+input:input%d", n); lx_sysfs_touch(p);
 	}
 }
 

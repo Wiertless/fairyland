@@ -185,6 +185,15 @@ int main(int argc, char **argv) {
 	CHECK(slurp("/proc/self/mountinfo", b, sizeof b) > 0 && strstr(b, " /tmp/cg-test-mnt ") != NULL);
 	CHECK(umount2(mp, 0) == 0);
 	CHECK(slurp("/proc/mounts", b, sizeof b) > 0 && strstr(b, " /tmp/cg-test-mnt ") == NULL);
+	// on an open directory, as logind mounts /run/user/N: the options say whose it is
+	int mfd = open(mp, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+	char via[64];
+	snprintf(via, sizeof via, "/proc/self/fd/%d", mfd);
+	CHECK(mfd >= 0 && mount("tmpfs", via, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0700,uid=1000,gid=1000,size=1m") == 0);
+	CHECK(stat(mp, &s1) == 0 && s1.st_uid == 1000 && (s1.st_mode & 07777) == 0700);
+	CHECK(slurp("/proc/mounts", b, sizeof b) > 0 && strstr(b, " /tmp/cg-test-mnt tmpfs ") != NULL);
+	close(mfd);
+	CHECK(umount2(mp, MNT_DETACH) == 0);
 	rmdir(mp);
 
 	// unsupported fstype -> ENODEV; non-root mount -> EPERM

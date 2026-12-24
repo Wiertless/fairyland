@@ -382,7 +382,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *gout, int max, const stru
 }
 
 // ---- what a socket stands for ----
-enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL, TAG_MQ };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd
+enum { TAG_EVENT = 435, TAG_TIMER, TAG_INOTIFY, TAG_SIGNAL, TAG_MQ, TAG_DEV = 450 };  // tv_usec of SO_SNDTIMEO; 434 is a pidfd, 440..443 sound
 
 static int tag(int fd, int id, int magic) {
 	struct timeval tv = {.tv_sec = id, .tv_usec = magic};
@@ -392,7 +392,8 @@ static int tag(int fd, int id, int magic) {
 static int tag_of(int host, int *id) {  // -> magic, or 0
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
-	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_MQ) return 0;
+	if (host < 0 || getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) ||
+	    ((tv.tv_usec < TAG_EVENT || tv.tv_usec > TAG_MQ) && tv.tv_usec != TAG_DEV)) return 0;
 	*id = (int)tv.tv_sec;
 	return (int)tv.tv_usec;
 }
@@ -401,9 +402,11 @@ static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magi
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
-	int k = m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
+	int k = m == TAG_DEV ? id : m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
 	return k ? k : lx_tty_kind(host);
 }
+// /dev/dri/card0 and /dev/input/event*: logind opens them and sends them to the compositor
+void lx_dev_tag(int host, int kind) { tag(host, kind, TAG_DEV); }
 
 // ---- eventfd and timerfd: the server side ----
 // The guest holds one end of a stream socketpair that has a byte queued exactly while a read would return
@@ -808,7 +811,7 @@ static void watch(struct sigfd *s) {  // a new mask; caller holds lock
 }
 
 // A datagram socketpair has no EOF: its closed peer shows as ENOTCONN. [VERIFY] on iOS.
-static int peer_gone(int s) {
+int lx_peer_gone(int s) {
 	struct sockaddr_storage a;
 	socklen_t n = sizeof a;
 	return getpeername(s, (struct sockaddr *)&a, &n) != 0;
@@ -819,7 +822,7 @@ static long sigfd_new(uint64_t mask) {
 	static int next = 1;
 	pthread_mutex_lock(&lock);
 	for (int k = 0; k < NSIGFD; k++)
-		if (sigfds[k].w > 0 && peer_gone(sigfds[k].w)) { close(sigfds[k].w); sigfds[k].w = 0; }
+		if (sigfds[k].w > 0 && lx_peer_gone(sigfds[k].w)) { close(sigfds[k].w); sigfds[k].w = 0; }
 	int i = 0, one = 1, sv[2];
 	while (i < NSIGFD && sigfds[i].w > 0) i++;
 	if (i == NSIGFD || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) { pthread_mutex_unlock(&lock); return -24; }
@@ -1258,7 +1261,7 @@ static int inst_of(int id) {  // caller holds lock
 
 static void inotify_gc(void) {  // instances nothing holds any more; caller holds lock
 	for (int i = 0; i < NINO; i++) {
-		if (inos[i].w <= 0 || !peer_gone(inos[i].w)) continue;
+		if (inos[i].w <= 0 || !lx_peer_gone(inos[i].w)) continue;
 		for (int j = 0; j < wtop; j++) if (watches[j] && watches[j]->inst == i) in_free(j);
 		close(inos[i].w);
 		if (inos[i].over) nover--;

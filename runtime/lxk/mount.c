@@ -1127,7 +1127,7 @@ long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	if (nr == 39) {  // umount2(target, flags)
 		const char *t = (const char *)r->x[0];
 		char hp[1200];
-		long e = lx_path(-100, t, hp, sizeof hp);
+		long e = lx_path_file(-100, t, hp, sizeof hp);
 		if (e < 0) return e;
 		const char *g = lx_guest_of_host(hp);
 		if (!g) return -22;
@@ -1141,7 +1141,7 @@ long sys_mount(long nr, struct lx_regs *r, int *handled) {
 	const char *data = (const char *)r->x[4];
 	if (!tgt) return -14;  // EFAULT
 	char hp[1200];
-	long e = lx_path(-100, tgt, hp, sizeof hp);
+	long e = lx_path_file(-100, tgt, hp, sizeof hp);  // systemd and elogind mount on /proc/self/fd/N
 	if (e < 0) return e;
 	const char *g = lx_guest_of_host(hp);
 	if (!g) return -22;

@@ -22,6 +22,7 @@
 #include "sndsink.h"
 
 extern char **environ;
+int proc_listallpids(void *buf, int size);  // libproc.h (not in the iOS SDK)
 static char self[1024];
 
 __attribute__((constructor(101))) static void claim(void) {
@@ -82,11 +83,16 @@ static void *reader(void *p) {
 //       at N | sleep N                         seconds since start | from now
 //       tap X Y | hold X Y MS | swipe X1 Y1 X2 Y2 [MS]     touchscreen
 //       type TEXT | key [ctrl+|alt+|shift+|super+]NAME     US keyboard
+//       click X Y | wheel X Y N                trackpad: click, scroll N notches (up: positive)
 //       shot PATH                              the latest frame as PNG
-static struct { pthread_mutex_t m; int fd; uint32_t w, h, pitch, offset; long n; } shot = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, 0};
+//       mark TEXT                              logs the time since start and the number of frames shown so far
+//       pids PATH                              "HOST GUEST" process ids, one pair a line
+static struct { pthread_mutex_t m; int fd; uint32_t w, h, pitch, offset; long n; int off; } shot = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, 0, 0};
 
 static void shot_keep(int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t offset) {
 	pthread_mutex_lock(&shot.m);  // held while a shot is read: the flip's reply waits, the buffer is not redrawn
+	shot.off = !w;
+	if (!w) { pthread_mutex_unlock(&shot.m); return; }
 	if (shot.fd >= 0) close(shot.fd);
 	shot.fd = fcntl(fd, F_DUPFD_CLOEXEC, 100);
 	shot.w = w, shot.h = h, shot.pitch = pitch, shot.offset = offset, shot.n++;
@@ -134,6 +140,7 @@ static void shot_write(const char *path) {
 	uint32_t w = shot.w, h = shot.h, pitch = shot.pitch;
 	uint8_t *px = shot.fd >= 0 ? malloc((size_t)pitch * h) : NULL;
 	if (px && pread(shot.fd, px, (size_t)pitch * h, shot.offset) != (ssize_t)((size_t)pitch * h)) free(px), px = NULL;
+	if (px && shot.off) memset(px, 0, (size_t)pitch * h);
 	long frame = shot.n;
 	pthread_mutex_unlock(&shot.m);
 	if (!px) { logf_("[lxkrun] shot %s: no frame", path); return; }
@@ -210,6 +217,38 @@ static void touch_at(int x, int y) {
 	ev(2, 3, 0x35, (int)((long)x * 32767 / (disp_w - 1)));  // ABS_MT_POSITION_X
 	ev(2, 3, 0x36, (int)((long)y * 32767 / (disp_h - 1)));
 }
+static double since_start(void) {
+	static double t0;
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	double now = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+	if (!t0) t0 = now;
+	return now - t0;
+}
+
+static void pointer_at(int x, int y) {
+	ev(1, 3, 0, (int)((long)x * 32767 / (disp_w - 1)));
+	ev(1, 3, 1, (int)((long)y * 32767 / (disp_h - 1)));
+	ev(1, 0, 0, 0);
+	usleep(30000);
+}
+
+static void press_button(void) {
+	ev(1, 1, 0x110, 1), ev(1, 0, 0, 0);
+	usleep(60000);
+	ev(1, 1, 0x110, 0), ev(1, 0, 0, 0);
+}
+
+static void write_pids(const char *path) {
+	int pids[4096], n = proc_listallpids(pids, sizeof pids);
+	FILE *f = fopen(path, "w");
+	for (int i = 0; f && i < n; i++) {
+		long g = lk_peerpid(pids[i]);
+		if (g > 0) fprintf(f, "%d %ld\n", pids[i], g);
+	}
+	if (f) fclose(f);
+}
+
 static void swipe(int x1, int y1, int x2, int y2, int ms) {
 	static int id;
 	ev(2, 3, 0x2f, 0), ev(2, 3, 0x39, ++id & 0xffff);
@@ -249,6 +288,7 @@ static void type_text(const char *s) {
 static void key(char *name) {
 	static const struct { const char *n; int c; } k[] = {{"Return", 28}, {"Tab", 15}, {"Escape", 1}, {"BackSpace", 14},
 	    {"space", 57}, {"Up", 103}, {"Down", 108}, {"Left", 105}, {"Right", 106}, {"F4", 62}, {"ctrl", 29}, {"alt", 56},
+	    {"power", 116}, {"volup", 115}, {"voldown", 114}, {"mute", 113}, {"brightup", 225}, {"brightdown", 224},
 	    {"shift", 42}, {"super", 125}};
 	int held[8], nh = 0, code = 0;
 	for (char *t = strtok(name, "+"); t; t = strtok(NULL, "+")) {
@@ -295,6 +335,13 @@ static void *injector(void *p) {
 		else if (!strncmp(line, "type ", 5)) type_text(line + 5);
 		else if (!strncmp(line, "key ", 4)) key(line + 4);
 		else if (!strncmp(line, "shot ", 5)) shot_write(line + 5);
+		else if (!strncmp(line, "mark ", 5)) logf_("[lxkrun] mark %s t=%.3f frames=%ld", line + 5, since_start(), shot.n);
+		else if (!strncmp(line, "pids ", 5)) write_pids(line + 5);
+		else if (sscanf(line, "click %d %d", &x, &y) == 2) pointer_at(x, y), press_button(), pointer_at(x, y);
+		else if (sscanf(line, "wheel %d %d %d", &x, &y, &x2) == 3) {
+			pointer_at(x, y);
+			for (int i = 0; i < abs(x2); i++) ev(1, 2, 8, x2 > 0 ? 1 : -1), ev(1, 0, 0, 0), usleep(16000);
+		}
 		else logf_("[lxkrun] input: unknown command");
 	}
 	return NULL;
@@ -308,6 +355,7 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
                     uint32_t offset) {
 	(void)cfg;
 	if (getenv("LXKRUN_SHOTS") || getenv("LXKRUN_INPUT")) shot_keep(fd, w, h, pitch, offset);
+	if (!w) { logf_("[lxkrun] screen off at %.3f s", since_start()); return; }
 	static void *seen[64];
 	static int nseen;
 	void *tex = lx_mtl_scanout_texture(NULL, fd, w, h, pitch, format, offset);
@@ -329,8 +377,8 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
 	if (frames++ % 60 && !changed) return;
 	uint32_t up = 0;
 	if (pread(fd, &up, 4, (off_t)offset + (off_t)pitch * (h / 4) + (off_t)(w / 2) * 4) != 4) up = 0;
-	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x tex %s%08x buffers %d", frames, w,
-	      h, format, sum, got && n > w / 2 ? row[w / 2] : 0, up, tex ? "" : "none ", texc, nseen);
+	logf_("[lxkrun] present #%d %ux%u fmt %08x mid-row sum %08x centre %08x upper %08x tex %s%08x buffers %d at %.3f s", frames, w,
+	      h, format, sum, got && n > w / 2 ? row[w / 2] : 0, up, tex ? "" : "none ", texc, nseen, since_start());
 }
 
 // GL for guest thunk libraries: $LXK_ANGLE = directory with ANGLE's libEGL.dylib + libGLESv2.dylib (macOS build).
@@ -411,6 +459,7 @@ int main(int argc, char **argv) {
 	cfg.jit_mib = getenv("LXK_JIT") ? atoi(getenv("LXK_JIT")) : 0;  // JIT mode: window MiB
 	const char *size = getenv("LXKRUN_SIZE"), *shots = getenv("LXKRUN_SHOTS"), *input = getenv("LXKRUN_INPUT");
 	if (size && sscanf(size, "%ux%u", &disp_w, &disp_h) == 2) lx_drm_set_size(disp_w, disp_h);
+	since_start();
 	pthread_t ui_th;
 	if (shots) pthread_create(&ui_th, NULL, shooter, (void *)shots);
 	if (input) pthread_create(&ui_th, NULL, injector, (void *)input);

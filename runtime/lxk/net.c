@@ -650,7 +650,7 @@ static long dgram_send(int h, const struct msghdr *m, long lflags) {
 // Real where Darwin has the thing; kept (set succeeds and is told back, nothing changes) where it only tunes; else
 // ENOPROTOOPT, as a kernel without the feature. Darwin answers booleans with the option's bit, Linux with 1.
 
-enum { OPT_NONE, OPT_INT, OPT_BOOL, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_KEPT, OPT_DOMAIN, OPT_PROTOCOL, OPT_PEERCRED,
+enum { OPT_NONE, OPT_INT, OPT_BOOL, OPT_TV, OPT_LINGER, OPT_ERROR, OPT_KEPT, OPT_DOMAIN, OPT_LISTENS, OPT_PROTOCOL, OPT_PEERCRED,
        OPT_PASSCRED };
 struct opt { int level, name, kind, def; };
 
@@ -677,7 +677,7 @@ static struct opt opt_of(long level, long name) {
 		case 18: O(SOL_SOCKET, SO_RCVLOWAT, OPT_INT);
 		case 20: O(SOL_SOCKET, SO_RCVTIMEO, OPT_TV);
 		case 21: O(SOL_SOCKET, SO_SNDTIMEO, OPT_TV);
-		case 30: O(SOL_SOCKET, SO_ACCEPTCONN, OPT_BOOL);
+		case 30: O(0, 0, OPT_LISTENS);
 		case 38: O(0, 0, OPT_PROTOCOL);
 		case 39: O(0, 0, OPT_DOMAIN);
 		case 49: KEPT(-1);  // INCOMING_CPU: unknown
@@ -940,6 +940,11 @@ uint64_t lx_sock_so(int h) {
 	memcpy(&id, b + 160, 8);
 	return id;
 }
+// SO_ACCEPTCONN, which Darwin's getsockopt does not know (sd-bus asks before it sends a descriptor): psi.soi_options, 188
+static int lx_sock_listens(int h) {
+	uint8_t b[792];
+	return proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) == (int)sizeof b && b[188] & SO_ACCEPTCONN;
+}
 static uint64_t sock_id(int h, int peer) {
 	uint8_t b[792];
 	if (proc_pidfdinfo(getpid(), h, 3 /* PROC_PIDFDSOCKETINFO */, b, sizeof b) != (int)sizeof b) return 0;
@@ -1051,6 +1056,7 @@ static long getsockopt_(int h, int kind, long level, long name, void *val, uint3
 		else iv = fam == L_AF_UNIX ? 0 : type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? IPPROTO_UDP : 0;
 		break;
 	}
+	case OPT_LISTENS: iv = lx_sock_listens(h); break;
 	case OPT_TV: {
 		struct timeval tv;
 		socklen_t tl = sizeof tv;

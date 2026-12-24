@@ -1,0 +1,27 @@
+systemd|pam_systemd is getting used
+The name (org\.gnome\.Calls|org\.usbguard1|net\.hadess\.SensorProxy) was not provided
+org\.gnome\.Mutter\.X11
+RFKILL control device
+localsearch-3
+usr/share/backgrounds/
+/usr/share/backgrounds
+squeekboard/keyboards/
+xkbcomp|Could not resolve keysym|maximum keycode|cannot support keycodes|multiply defined
+xprop: not found
+ibus daemon
+_IceTransmkdir
+X11-unix ourselves
+Error registering network agent
+\(gsd-keyboard\): GLib-CRITICAL \*\*: g_variant_unref
+The name sm\.puri\.OSK0 was not provided
+invalid hint flags
+Failed to play sound
+Gvc-WARNING \*\*: Failed to connect context
+Couldn't connect to PipeWire
+org\.freedesktop\.RealtimeKit1
+Failed to set gamma
+Stacked surface phosh top-panel background
+squeekboard\): GLib-GObject-CRITICAL \*\*: g_object_unref
+Error reading events from display: Broken pipe
+Supported EGL (display|client) extensions
+libseat/.*seatd
