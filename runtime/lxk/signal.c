@@ -591,6 +591,7 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	t->in_sys = 2;
 	t->blocked = f->uc.uc_sigmask & ~UNBLOCKABLE;
 	t->x18 = f->uc.uc_mcontext.regs[18];
+	if (t->pt) lx_pt_leave(t, r, (long)f->uc.uc_mcontext.regs[0]);  // (a tracer counts entries and exits)
 	static __thread struct l_sigcontext out;
 	const struct l_sigcontext *cur = &f->uc.uc_mcontext;
 	int sig;
