@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static __thread int real_ids;  // access(): asked with the real ids
@@ -111,16 +112,31 @@ long lx_may(const struct stat *st, int want) {
 	return want & ~bits & 7 ? -13 : 0;
 }
 
+// The same for host path hp, of which st is the stat. Who makes something writes its owner down a moment after it is
+// there; another process that looks in between sees root's (two of postgres's workers making one directory). So a no for
+// something brand new is asked again
+long lx_may_at(const char *hp, int nofollow, struct stat *st, int want) {
+	long e = lx_may(st, want);
+	for (int i = 0; e && !st->st_uid && i < 20; i++) {
+		int64_t age = (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME) - ((int64_t)st->st_birthtimespec.tv_sec * 1000000000 + st->st_birthtimespec.tv_nsec);
+		if (age < 0 || age > 200000000) break;
+		usleep(500);
+		if (guest_stat(hp, nofollow, st)) break;
+		e = lx_may(st, want);
+	}
+	return e;
+}
+
 // Of host path hp (symlinks followed). A missing file passes: the host call reports it.
 long lx_may_path(const char *hp, int want) {
 	struct stat st;
-	return lx_privileged() || guest_stat(hp, 0, &st) ? 0 : lx_may(&st, want);
+	return lx_privileged() || guest_stat(hp, 0, &st) ? 0 : lx_may_at(hp, 0, &st, want);
 }
 
 // A directory a path goes through (anything else is the host's ENOTDIR or ENOENT)
 long lx_may_search(const char *hp) {
 	struct stat st;
-	return lx_privileged() || guest_stat(hp, 0, &st) || !S_ISDIR(st.st_mode) ? 0 : lx_may(&st, 1);
+	return lx_privileged() || guest_stat(hp, 0, &st) || !S_ISDIR(st.st_mode) ? 0 : lx_may_at(hp, 0, &st, 1);
 }
 
 static void parent_of(const char *hp, char *out, size_t cap) {
@@ -129,25 +145,27 @@ static void parent_of(const char *hp, char *out, size_t cap) {
 	if (s && s != out) *s = 0;
 }
 
-static int parent_stat(const char *hp, struct stat *st) {
+// -> 1: hp has no parent directory (the host will say so), else may the caller write and search it?
+static long may_parent(const char *hp, struct stat *st) {
 	char p[1200];
 	parent_of(hp, p, sizeof p);
-	return guest_stat(p, 0, st) || !S_ISDIR(st->st_mode) ? -1 : 0;
+	return guest_stat(p, 0, st) || !S_ISDIR(st->st_mode) ? 1 : lx_may_at(p, 0, st, 3);
 }
 
 // Making a name at hp: write and search on the directory (an existing one is the host's EEXIST)
 long lx_may_create(const char *hp) {
 	struct stat st, d;
-	if (lx_privileged() || !lstat(hp, &st) || parent_stat(hp, &d)) return 0;
-	return lx_may(&d, 3);
+	if (lx_privileged() || !lstat(hp, &st)) return 0;
+	long e = may_parent(hp, &d);
+	return e > 0 ? 0 : e;
 }
 
 // Removing the name hp: the same, and in a sticky directory the file or the directory must be the caller's
 long lx_may_delete(const char *hp) {
 	struct stat st, d;
-	if (lx_privileged() || guest_stat(hp, 1, &st) || parent_stat(hp, &d)) return 0;
-	long e = lx_may(&d, 3);
-	if (e) return e;
+	if (lx_privileged() || guest_stat(hp, 1, &st)) return 0;
+	long e = may_parent(hp, &d);
+	if (e) return e > 0 ? 0 : e;
 	return d.st_mode & 01000 && st.st_uid != fsuid() && d.st_uid != fsuid() ? -1 : 0;
 }
 

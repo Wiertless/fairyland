@@ -357,7 +357,7 @@ static long open_check(const char *hp, long fl) {
 	if ((creat && (fl & 0200)) || S_ISLNK(st.st_mode) || (S_ISDIR(st.st_mode) ? want & 2 : fl & 040000)) return 0;
 	lx_meta_apply(&st, -1, hp, nofollow);
 	if (fl & 01000000 && st.st_uid != lx_cred.u[3]) return -1;  // O_NOATIME: the owner's (it does nothing here)
-	return lx_may(&st, want);
+	return lx_may_at(hp, nofollow, &st, want);
 }
 
 // rename and link do not cross mounts, though here they all are one disk

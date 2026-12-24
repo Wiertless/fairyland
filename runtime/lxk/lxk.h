@@ -638,6 +638,7 @@ void lx_perm_off(int on);            // lxk's own path lookups
 void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow);  // host stat -> the guest's
 void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 long lx_may(const struct stat *st, int want);  // rwx bits; st as the guest sees it
+long lx_may_at(const char *hp, int nofollow, struct stat *st, int want);
 long lx_may_path(const char *hp, int want);    // a missing file passes
 long lx_may_search(const char *hp);           // a directory on the way
 long lx_may_create(const char *hp);
