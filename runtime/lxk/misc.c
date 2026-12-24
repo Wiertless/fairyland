@@ -2,6 +2,8 @@
 #include "lxk.h"
 #include <sys/resource.h>
 #include <errno.h>
+#include <stdatomic.h>
+#include <sys/event.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -52,6 +54,23 @@ static void put_left(uint64_t g, const struct timespec *dl, int expired) {
 	if (!dl) return;
 	int pr = lx_vm_prot(g);
 	if (pr > 0 && pr & 2) *(struct timespec *)g = expired ? (struct timespec){0, 0} : mono_left(*dl);
+}
+
+// nanosleep, but on time: Darwin ends sleeps and condition waits tens of ms late to batch them (animations stutter), a
+// wait on a kqueue only a fraction of one. Nothing is ever watched by this one
+int lx_nap(const struct timespec *t, struct timespec *rem) {
+	static _Atomic int kq = -1;
+	int q = atomic_load(&kq), none = -1;
+	if (t->tv_sec >= 100 || t->tv_nsec < 0 || t->tv_nsec >= 1000000000 || t->tv_sec < 0) return nanosleep(t, rem);
+	if (q < 0 && (q = kqueue()) >= 0 && !atomic_compare_exchange_strong(&kq, &none, q)) close(q), q = none;
+	if (q < 0) return nanosleep(t, rem);
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), want = (uint64_t)t->tv_sec * 1000000000u + (uint64_t)t->tv_nsec;
+	struct kevent none_;
+	int r = kevent(q, NULL, 0, &none_, 1, t);
+	if (r >= 0) return 0;
+	uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, left = took < want ? want - took : 0;
+	if (rem) *rem = (struct timespec){(time_t)(left / 1000000000u), (long)(left % 1000000000u)};
+	return -1;
 }
 
 static int ms_of(struct timespec t) {  // for poll; rounded up: 0.5 ms must not poll once
@@ -837,7 +856,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 				if (now >= end) return 0;
 				uint64_t d = end - now > 100000000 ? 100000000 : end - now;
 				struct timespec nap = {0, (long)d};
-				if (nanosleep(&nap, NULL)) return lx_err(errno);
+				if (lx_nap(&nap, NULL)) return lx_err(errno);
 			}
 		}
 		if (!absolute && ts_valid(&t)) {  // made again after a stop: until the same deadline, whatever req holds now
@@ -853,7 +872,7 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 			if (t.tv_sec < 0) return 0;
 		}
 		struct timespec *rem = absolute ? NULL : (struct timespec *)a[nr == 101 ? 1 : 3];  // relative only
-		return nanosleep(&t, rem) ? lx_err(errno) : 0;
+		return lx_nap(&t, rem) ? lx_err(errno) : 0;
 	}
 	case 124: sched_yield(); return 0;
 	case 278: {  // getrandom(buf, n, flags): NONBLOCK 1, RANDOM 2, INSECURE 4

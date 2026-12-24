@@ -746,6 +746,7 @@ long sys_extra2(long nr, struct lx_regs *r, int *handled);  // extra2.c
 _Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_DGRAM && LX_DEV_SEQPACKET < LX_DEV_MQ,
                "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
+int lx_nap(const struct timespec *t, struct timespec *rem);  // nanosleep, on time
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
 const uint64_t *lx_cpu_start(void);          // a guest process starts here: its CPU times and children's from 0. -> the host process's, ns
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children; largest rss, KiB (reported at exit)

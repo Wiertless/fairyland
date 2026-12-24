@@ -8,6 +8,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -207,6 +208,24 @@ static int punctual(void) {
 		if (late[10] > 8000) FAIL("a %d ms timerfd is %ld us late (median)", ms, late[10]);
 	}
 	close(t);
+	// sleeps, poll and a condition variable's timeout too
+	static const char *const what[] = {"nanosleep", "poll", "futex timeout"};
+	for (int k = 0; k < 3; k++) {
+		long late[21];
+		for (int i = 0; i < 21; i++) {
+			struct timespec a, b, w = {0, 8000000};
+			static int word;
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (k == 0) nanosleep(&w, NULL);
+			else if (k == 1) poll(NULL, 0, 8);
+			else syscall(SYS_futex, &word, 128, 0, &w, NULL, 0);
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			late[i] = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 - 8000;
+		}
+		qsort(late, 21, sizeof *late, cmp);
+		printf("late: %s %ld us (worst %ld)\n", what[k], late[10], late[20]);
+		if (late[0] < 0 || late[10] > 5000) FAIL("an 8 ms %s is %ld us late (median)", what[k], late[10]);
+	}
 	return 0;
 }
 
