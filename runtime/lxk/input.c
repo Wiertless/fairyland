@@ -220,6 +220,9 @@ void lx_input_sysfs(void) {
 		_Static_assert(sizeof id / sizeof *id == NDEV, "one udev class per device");
 		snprintf(p, sizeof p, "/run/udev/data/c13:%d", 64 + n);
 		snprintf(t, sizeof t, "I:1\nE:ID_INPUT=1\nE:%s\nG:seat\nQ:seat\nV:1\n", id[n]); lx_sysfs_put(p, t);
+		// the parent has one too: logind hands out an event node only if its input device belongs to the seat
+		snprintf(p, sizeof p, "/run/udev/data/+input:input%d", n); lx_sysfs_put(p, t);
+		snprintf(p, sizeof p, "/run/udev/tags/seat/+input:input%d", n); lx_sysfs_touch(p);
 	}
 }
 

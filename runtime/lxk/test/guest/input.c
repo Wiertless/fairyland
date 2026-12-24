@@ -121,6 +121,13 @@ int main(void) {
 	if (!f || !fgets(buf, sizeof buf, f)) FAIL("sysfs props");
 	fclose(f);
 	if (strcmp(buf, "2\n")) FAIL("sysfs props [%s]", buf);
+	// logind gives a compositor only devices whose input device (the parent) has udev's tag "seat"
+	FILE *db = fopen("/run/udev/data/+input:input0", "r");
+	char line[128];
+	int seat = 0;
+	while (db && fgets(line, sizeof line, db)) seat |= !strcmp(line, "Q:seat\n");
+	if (!seat) FAIL("no seat tag for input0");
+	if (db) fclose(db);
 	int rk = sent("/dev/input/event0");
 	char rn[64] = "";
 	struct stat rs;
