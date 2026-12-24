@@ -2,12 +2,12 @@
 # The stock Phosh session on lxk (macOS arm64), used as a person would: greetd logs a normal user in (PAM, elogind),
 # phosh-session runs phoc, gnome-session, gnome-settings-daemon, phosh and squeekboard; lxkrun injects touches and keys
 # and takes screenshots. The rootfs is a converted Alpine with test/phosh/packages. Usage: sh test/phosh.sh ROOT.tar
-# [PART...]   (parts: phoc session cost starts; default all). Coordinates are display pixels at 2388x1668, scale 2.
+# [PART...]   (parts: phoc login session cost starts; default all). Coordinates are display pixels at 2388x1668, scale 2.
 # Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs). test/phosh/known.txt: complaints that the same
 # session has on real Linux.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=${LXKRUN:-$here/lxkrun}
-tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc session cost starts}
+tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc login session cost starts}
 w=$(mktemp -d /tmp/lxp.XXXXXX); root=$w/root
 logs=${GITHUB_WORKSPACE:-$PWD}/phosh-logs; mkdir -p "$logs"
 if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 16g -type SPARSE -fs "Case-sensitive APFS" -volname lxphosh "$w/disk" &&
@@ -38,9 +38,12 @@ session() {
 }
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
-	# children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
-	{ pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid; } 2>/dev/null
+	if [ -n "${LXKRUN:-}" ]; then kill $spid; wait $spid  # not on a machine that others use too: only our own process
+	else  # children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
+		pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid
+	fi 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
+	[ -f "$root/tmp/messages" ] && cp "$root/tmp/messages" "$logs/$sess.syslog"
 }
 alive() { kill -0 $spid 2>/dev/null; }
 input() { echo "$*" >> "$logs/$sess.input"; }
@@ -106,6 +109,20 @@ if part phoc; then for r in pixman gles2; do
 	check $? phoc-$r-keyboard "injected keys reach the client ($(cat "$root/tmp/foot-typed" 2>/dev/null))"
 	end_session; rm -f "$root/tmp/phosh.log"
 done; fi
+
+# --- a login without the desktop: greetd, PAM, elogind
+if part login; then
+	session login 'sh /opt/phosh/login.sh > /tmp/login.all 2>&1; echo $? > /tmp/login.rc; sleep 60'
+	waitf 60 /tmp/login.rc; out=$(cat "$root/tmp/login.all" 2>/dev/null)
+	echo "$out" | grep -q '^XDG_RUNTIME_DIR=/run/user/1000' && echo "$out" | grep -q '^writable' && echo "$out" | grep -q '^Class=user' && echo "$out" | grep -q '^Active=yes'
+	check $? login "greetd and PAM open a session of elogind's: $(echo "$out" | grep -E '^(XDG_S|Name|Class|State|Seat|Active|0::)' | tr '\n' ' ')"
+	end_session; for f in messages login.elogind login.greetd login.all; do cp "$root/tmp/$f" "$logs/$f.txt" 2>/dev/null; done
+	if ! echo "$out" | grep -q '^Active=yes'; then  # once more with every syscall logged
+		echo "$out" | head -20; tail -25 "$logs/messages.txt" | cut -c1-250; grep -vE 'Controller|sd-device|Registering bus' "$logs/login.elogind.txt" | tail -40 | cut -c1-250
+		session login-trace 'TRACE="env LXK_STRACE=1" sh /opt/phosh/login.sh > /tmp/login.all 2>&1; sleep 60'; waitf 60 /tmp/login.elogind; sleep 25; end_session
+		for f in login.elogind login.greetd; do cp "$root/tmp/$f" "$logs/$f.trace.txt" 2>/dev/null; done
+	fi
+fi
 
 # --- the stock session
 stock_session() {

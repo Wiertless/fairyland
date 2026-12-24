@@ -11,4 +11,5 @@ fi
 cp /opt/phosh/phoshdebug /home/user/.phoshdebug 2>/dev/null
 rm -rf /tmp/agent /tmp/ragent; mkdir -p /tmp/agent /tmp/ragent; mkfifo /tmp/agent/fifo /tmp/ragent/fifo; chown -R user /tmp/agent
 sh /opt/phosh/agent.sh /tmp/ragent &
+rm -f /tmp/messages; syslogd -O /tmp/messages  # what PAM, elogind and others say
 exec startphosh user
