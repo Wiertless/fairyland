@@ -63,6 +63,8 @@ short lx_poll_fix(int h, int kind, short events, short re) {
 	if (re & POLLNVAL && fcntl(h, F_GETFL) >= 0) return (short)(events & (POLLIN | POLLOUT | POLLRDNORM));
 	int ty = 0;
 	socklen_t tl = sizeof ty;
+	// Darwin gives it for any data in a pipe and at any end; on Linux it is a socket's urgent byte
+	if (re & POLLPRI && (re & POLLHUP || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl))) re &= ~POLLPRI;
 	if (!(re & POLLHUP)) {
 		int n = 0, err = 0;
 		if (kind != LX_DEV_DGRAM || !(re & (POLLIN | POLLERR)) || ioctl(h, FIONREAD, &n) || n ||
@@ -294,8 +296,10 @@ static int left_until(const struct timespec *end, struct timespec *left) {
 	return 1;
 }
 
-static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struct timespec *ts) {
+static long epoll_wait_(int epg, struct l_epoll_event *gout, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
+	struct l_epoll_event out[256];  // the guest's is filled when nothing is locked any more
+	if (max > 256) max = 256;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
@@ -330,7 +334,6 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			return lx_err(errno);
 		}
 		pthread_mutex_lock(&eplock);
-		th->held = &eplock;  // out is the guest's
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident;
 			struct reg *g = find_reg(ep, fd);
@@ -358,7 +361,6 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			}
 		}
 		if (m == max && max <= 8) other_half(ep, out, m);
-		th->held = NULL;
 		pthread_mutex_unlock(&eplock);
 		// full, or everything there was: kqueue hands level-triggered events out again and again, so a batch without a
 		// new fd (64 of them are ready) is the end as well
@@ -376,7 +378,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 		}
 	}
 	for (int j = 0; j < m; j++) out[j].pad = 0;
-	return m;
+	return m && lx_copy(gout, out, (size_t)m * sizeof *out) ? -14 : m;
 }
 
 // ---- what a socket stands for ----
@@ -400,7 +402,8 @@ static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magi
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
-	return m == TAG_DEV ? id : m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
+	int k = m == TAG_DEV ? id : m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
+	return k ? k : lx_tty_kind(host);
 }
 // /dev/dri/card0 and /dev/input/event*: logind opens them and sends them to the compositor
 void lx_dev_tag(int host, int kind) { tag(host, kind, TAG_DEV); }
@@ -945,7 +948,7 @@ long lx_signalfd_read(int host, void *buf, size_t n) {
 #define NCHILDFD 4096     // files in watched directories with a descriptor; the rest report changes at their close
 #define NOTE_ALL (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_LINK)
 static struct ino_inst { int id, w, nextwd, over; } inos[NINO];
-struct child { ino_t ino; int dir, fd, seen; off_t size; struct timespec mt; char name[256]; };
+struct child { ino_t ino; int dir, fifo, fd, seen; off_t size; struct timespec mt; char name[256]; };
 struct watch {
 	int inst, wd, dir, fd; uint32_t mask; dev_t dev; ino_t ino; struct timespec mt;
 	struct child *c; int nc;
@@ -989,8 +992,8 @@ static int in_watch_fd(int fd, int wi) {
 
 static void child_open(struct watch *w, int wi, struct child *c) {  // caller holds lock
 	c->fd = -1;
-	if (c->dir || !(w->mask & (IN_MODIFY | IN_ATTRIB)) || nchildfd >= NCHILDFD) return;
-	int fd = openat(w->fd, c->name, O_EVTONLY | O_CLOEXEC | O_SYMLINK);
+	if (c->dir || c->fifo || !(w->mask & (IN_MODIFY | IN_ATTRIB)) || nchildfd >= NCHILDFD) return;  // (a FIFO would have a reader)
+	int fd = openat(w->fd, c->name, O_EVTONLY | O_NONBLOCK | O_CLOEXEC | O_SYMLINK);
 	if (fd < 0) return;
 	if (in_watch_fd(fd, wi)) { close(fd); return; }
 	c->fd = fd;
@@ -1028,7 +1031,7 @@ static int scan(int dirfd, struct child **out) {
 	while ((de = readdir(d))) {
 		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
 		if (n == cap) c = realloc(c, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *c);
-		c[n] = (struct child){.ino = de->d_ino, .dir = de->d_type == DT_DIR, .fd = -1};
+		c[n] = (struct child){.ino = de->d_ino, .dir = de->d_type == DT_DIR, .fifo = de->d_type == DT_FIFO, .fd = -1};
 		snprintf(c[n++].name, sizeof c->name, "%s", de->d_name);
 	}
 	closedir(d);
@@ -1296,7 +1299,7 @@ static long inotify_new(int *fd_out) {  // caller holds lock
 static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller holds lock
 	int in = inst_of(id), free_ = -1;
 	if (in < 0) return -22;
-	int fd = open(hp, O_EVTONLY | O_CLOEXEC | (mask & IN_DONT_FOLLOW ? O_SYMLINK : 0));
+	int fd = open(hp, O_EVTONLY | O_NONBLOCK | O_CLOEXEC | (mask & IN_DONT_FOLLOW ? O_SYMLINK : 0));  // (nonblocking: FIFOs)
 	if (fd < 0) return lx_err(errno);
 	struct stat st;
 	if (fstat(fd, &st)) { close(fd); return -5; }
@@ -1608,7 +1611,7 @@ static int mq_fd(int g, int *acc, int *nb) {  // -> host fd, or -EBADF
 static long mq_call(struct lx_ipc *q, const void *data, size_t n, int *fd_out) {
 	int fd = lx_proc_tmp();
 	if (fd < 0) return fd;
-	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : -28;
+	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : errno == EFAULT ? -14 : -28;
 	close(fd);
 	return e;
 }

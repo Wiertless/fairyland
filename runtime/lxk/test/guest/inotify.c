@@ -33,7 +33,9 @@ static int await(uint32_t mask, const char *name) {
 int main(void) {
 	const char *d = "/tmp/inotify-t";
 	mkdir(d, 0755);
-	unlink("/tmp/inotify-t/f"); unlink("/tmp/inotify-t/g");
+	unlink("/tmp/inotify-t/f"); unlink("/tmp/inotify-t/g"); unlink("/tmp/inotify-t/p"); unlink("/tmp/inotify-t/q");
+	// FIFOs in the folder, before and after: nobody waits for a writer, and the watch is not their reader
+	if (mkfifo("/tmp/inotify-t/p", 0600)) FAIL("mkfifo");
 	fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (fd < 0) FAIL("init1 errno %d", errno);
 	char b[64];
@@ -48,6 +50,11 @@ int main(void) {
 	close(f);
 	if (rename("/tmp/inotify-t/f", "/tmp/inotify-t/g") || await(IN_MOVED_TO, "g")) FAIL("IN_MOVED_TO");
 	if (unlink("/tmp/inotify-t/g") || await(IN_DELETE, "g")) FAIL("IN_DELETE");
+	if (mkfifo("/tmp/inotify-t/q", 0600) || await(IN_CREATE, "q")) FAIL("IN_CREATE of a FIFO");
+	for (int i = 0; i < 2; i++)
+		if (open(i ? "/tmp/inotify-t/q" : "/tmp/inotify-t/p", O_WRONLY | O_NONBLOCK) != -1 || errno != ENXIO) FAIL("FIFO %d has a reader", i);
+	unlink("/tmp/inotify-t/p"); unlink("/tmp/inotify-t/q");
+	if (await(IN_DELETE, "q")) FAIL("IN_DELETE of a FIFO");
 	if (read(fd, b, 4) != -1 || (errno != EINVAL && errno != EAGAIN)) FAIL("short read");
 	if (inotify_rm_watch(fd, wd) || await(IN_IGNORED, NULL)) FAIL("rm_watch");
 	if (inotify_rm_watch(fd, wd) != -1 || errno != EINVAL) FAIL("rm again");

@@ -177,6 +177,22 @@ int main(int argc, char **argv) {
 	shm[5] = 1;
 	CHECK(!madvise(shm, pg, MADV_REMOVE) && !shm[5] && madvise(mem, pg, MADV_REMOVE) == -1 && errno == EINVAL);
 	CHECK(mmap(NULL, pg, PROT_READ, MAP_SHARED_VALIDATE | MAP_ANONYMOUS | 1 << 10, -1, 0) == MAP_FAILED);
+	// /dev/zero maps as zeros, shared and private; /dev/null does not
+	int zf = open("/dev/zero", O_RDWR), nf = open("/dev/null", O_RDWR);
+	for (int i = 0; i < 2; i++) {
+		char *z = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, i ? MAP_SHARED : MAP_PRIVATE, zf, 0);
+		CHECK(z != MAP_FAILED && !z[0] && !z[pg]);
+		if (!(kid = fork())) { z[pg] = 7; _exit(0); }
+		waitpid(kid, &ws, 0);
+		CHECK(z[pg] == (i ? 7 : 0) && !munmap(z, 2 * pg));
+	}
+	CHECK(mmap(NULL, pg, PROT_READ, MAP_PRIVATE, nf, 0) == MAP_FAILED && errno == ENODEV);
+	// neither can be synced; a directory fd that is none
+	struct stat sb;
+	CHECK(fsync(nf) == -1 && errno == EINVAL && fdatasync(zf) == -1 && errno == EINVAL);
+	CHECK(fstatat(nf, "x", &sb, 0) == -1 && errno == ENOTDIR && fstatat(777, "x", &sb, 0) == -1 && errno == EBADF);
+	CHECK(syscall(SYS_newfstatat, AT_FDCWD, "/", &sb, 9999) == -1 && errno == EINVAL);
+	close(zf), close(nf);
 	// an exec without arguments has an empty argv[0]
 	char *noarg[] = {NULL};
 	if (!(kid = fork())) { execve("/proc/self/exe", noarg, noarg); _exit(9); }

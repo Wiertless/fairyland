@@ -21,7 +21,11 @@ static char **dupvec(char *const *v) {
 	while (v && v[n]) bytes += strlen(v[n++]) + 1;
 	char **out = malloc(sizeof *out * (n + 1) + bytes), *s = (char *)(out + n + 1);
 	if (!out) return NULL;
-	for (size_t i = 0; i < n; i++) { out[i] = s; s = stpcpy(s, v[i]) + 1; }
+	for (size_t i = 0; i < n; i++) {  // (as long as they were: another thread may be changing them)
+		size_t l = bytes >= n - i ? strnlen(v[i], bytes - (n - i)) : 0;
+		out[i] = memcpy(s, v[i], l);
+		s[l] = 0, s += l + 1, bytes -= l + 1;
+	}
 	out[n] = NULL;
 	return out;
 }

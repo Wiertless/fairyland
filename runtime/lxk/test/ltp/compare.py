@@ -49,7 +49,7 @@ def lxk_notes(out):
                 if l.startswith("== "):
                     test = l[3:].strip()
                     continue
-                m = re.search(r"((?:lxk|guest) fault: signal \d+ at \S+|\S+\(\d+\)\([^)]*\) = -38 \(unimplemented\)|fork failed: -\d+|"
+                m = re.search(r"(BUG: .*|(?:lxk|guest) fault: signal \d+ at \S+|\S+\(\d+\)\([^)]*\) = -38 \(unimplemented\)|fork failed: -\d+|"
                               r"mapping failed|a thread did not end)", l)
                 if m and test:
                     s = re.sub(r"\(0x[^)]*\) = -38 ", " ", m.group(1))
@@ -101,6 +101,9 @@ def main(ref_path, out):
                 print("  %-20s   lxk: %s" % ("", x[:200]))
     with open(os.path.join(out, "as-linux"), "w", encoding="utf-8") as f:
         f.writelines(t + "\n" for t in same)
+    bugs = ["  %s: %s" % (t, x) for t in names for x in notes.get(t, []) if x.startswith("BUG")]
+    if bugs:
+        print("== locks left behind (lxk.h LX_LOCKCHECK)\n" + "\n".join(bugs))
     if stays:
         print("== known differences")
         for w, ts in stays.items():
