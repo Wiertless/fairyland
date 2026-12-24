@@ -263,6 +263,22 @@ static int msg_in(long f) {
 }
 // libwayland sends with MSG_DONTWAIT on blocking sockets: a compositor would hang on one client that does not read
 static int send_in(long f) { return msg_in(f) | (f & 0x40 ? LX_SEND_NOW : 0); }
+static int is_unix(int h);
+// sendmsg on a stream. Darwin says EMSGSIZE when the control data do not fit now (a unix socket's limit shrinks as its
+// peer's queue fills): Linux waits for room, or says EAGAIN
+static ssize_t stream_sendmsg(int h, const struct msghdr *m, int flags) {
+	for (;;) {
+		ssize_t v = sendmsg(h, m, flags);
+		int full = 0;
+		socklen_t l = sizeof full;
+		if (v >= 0 || errno != EMSGSIZE || !m->msg_controllen) return v;
+		if (!is_unix(h) || getsockopt(h, SOL_SOCKET, SO_SNDBUF, &full, &l) || m->msg_controllen > (socklen_t)full) return errno = EMSGSIZE, -1;  // (tells the whole size)
+		if (flags & MSG_DONTWAIT || fcntl(h, F_GETFL) & O_NONBLOCK) return errno = EAGAIN, -1;
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return errno = EINTR, -1;
+		struct pollfd p = {.fd = h, .events = POLLOUT};
+		poll(&p, 1, 100);
+	}
+}
 static int msg_out(int f) {
 	int o = f & 7;
 	if (f & MSG_TRUNC) o |= 0x20;
@@ -447,7 +463,7 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	memcpy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v);
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
-	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
+	ssize_t k = stream_sendmsg(h, &o, now ? LX_SEND_NOW : 0);
 	if (k < 0) e = lx_err(errno);
 	else {
 		iov_skip(&vp, &cnt, (size_t)k);
@@ -1198,7 +1214,7 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 		r = dgram_send(h, &m, lflags);
 		if (r == -2 && m.msg_name && a.abs) r = -111;  // a name nobody has bound yet: refused, not ENOENT
 	} else {
-		ssize_t v = sendmsg(h, &m, send_in(lflags));
+		ssize_t v = stream_sendmsg(h, &m, send_in(lflags));
 		r = pipe_check(v < 0 ? lx_err(errno) : v, lflags);
 	}
 	while (r < 0 && nheld) lk_unhold(held[--nheld]);

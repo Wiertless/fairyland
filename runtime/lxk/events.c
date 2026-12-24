@@ -63,6 +63,8 @@ short lx_poll_fix(int h, int kind, short events, short re) {
 	if (re & POLLNVAL && fcntl(h, F_GETFL) >= 0) return (short)(events & (POLLIN | POLLOUT | POLLRDNORM));
 	int ty = 0;
 	socklen_t tl = sizeof ty;
+	// Darwin gives it for any data in a pipe and at any end; on Linux it is a socket's urgent byte
+	if (re & POLLPRI && (re & POLLHUP || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl))) re &= ~POLLPRI;
 	if (!(re & POLLHUP)) {
 		int n = 0, err = 0;
 		if (kind != LX_DEV_DGRAM || !(re & (POLLIN | POLLERR)) || ioctl(h, FIONREAD, &n) || n ||

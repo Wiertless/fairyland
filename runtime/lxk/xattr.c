@@ -55,7 +55,7 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 	} else {
 		if (!r->x[0]) return -14;
 		long e = how ? lx_path_nofollow(-100, (const char *)r->x[0], t.path, sizeof t.path)
-		             : lx_path(-100, (const char *)r->x[0], t.path, sizeof t.path);
+		             : lx_path_file(-100, (const char *)r->x[0], t.path, sizeof t.path);
 		if (e) return e;
 	}
 	struct stat st;

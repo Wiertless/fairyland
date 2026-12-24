@@ -77,6 +77,9 @@ int main(void) {
 	IS(open("ff", O_WRONLY | O_NONBLOCK), ENXIO); IS(unlink("ff"), 0);
 	IS(mknod("so", S_IFSOCK | 0600, 0), 0); IS(lstat("so", &l), 0); TRUE(S_ISSOCK(l.st_mode)); IS(open("so", O_RDWR), ENXIO); IS(unlink("so"), 0);
 	snprintf(name, sizeof name, "/proc/self/fd/%d", p);
+	IS(chmod(name, 0640), 0); IS(stat("../f", &st), 0); TRUE((st.st_mode & 07777) == 0640);  // through a /proc link
+	IS(access(name, R_OK), 0); IS(utimensat(AT_FDCWD, name, NULL, 0), 0); IS(linkat(AT_FDCWD, name, AT_FDCWD, "viafd", AT_SYMLINK_FOLLOW), 0);
+	IS(lstat("viafd", &l), 0); TRUE(l.st_ino == st.st_ino); IS(unlink("viafd"), 0);
 	int again = open(name, O_RDWR);
 	TRUE(again >= 0 && pread(again, buf, 1, 1 << 20) == 1 && buf[0] == 1);
 	// the working directory under another name, and gone

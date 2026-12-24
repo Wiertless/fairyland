@@ -103,10 +103,10 @@ long lx_fd_dup(int g, int min, int at, int cloexec) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
 	if (at == g) return g;
-	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz, reg = lx_files[g].reg;
+	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz, reg = lx_files[g].reg, path = lx_files[g].path;
 	uint32_t ofd = lx_files[g].ofd;  // the open file's, so the new fd's too
 	long n = lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
-	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz, lx_files[n].ofd = ofd, lx_files[n].reg = reg;
+	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz, lx_files[n].ofd = ofd, lx_files[n].reg = reg, lx_files[n].path = path;
 	return n;
 }
 
