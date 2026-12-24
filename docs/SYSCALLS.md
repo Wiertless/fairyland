@@ -99,6 +99,18 @@ when it died, following an exec made by a thread other than the main one, seccom
 ## Extended attributes, async I/O signals
 
 `user.*` attributes are stored on the host file (names up to 111 bytes after the host's 127-byte limit and lxk's
-prefix; Linux allows 255). Capabilities and ACLs answer as absent. SIGIO (O_ASYNC) comes from the process that asked
+prefix; Linux allows 255). `security.*` and `trusted.*` are kept the same way for root, but an exec does not look at `security.capability`. ACLs answer as absent. SIGIO (O_ASYNC) comes from the process that asked
 for it: once it has closed the file, others sharing it get nothing unless they are the owner; only sockets and pipes
 (so ttys too) can signal.
+
+## How this is checked: the Linux Test Project
+
+`.github/workflows/ltp.yml` (push to `ltp` or `full/ltp`) builds LTP's system call tests and its Open POSIX tests for
+aarch64 musl, runs them on the runner's own Linux, then the same binaries converted on lxk (macOS), and prints what passes
+there and not here, by call. Linux there has 4 KiB pages, lxk 16 KiB. Tests that Linux skips or fails do not count.
+
+- `runtime/lxk/test/ltp.sh ROOT.tar REFERENCE OUT [PATTERN...]` runs it on a Mac, `ltp.sh --reference LTPDIR OUT [PATTERN...]`
+  on a Linux machine with docker or podman. LTP itself (GPL-2.0) is fetched by `ltp/build.sh` and not kept here.
+- `ltp/expected`: tests that must pass; the run fails when one no longer does.
+- `ltp/known`: tests that differ and stay so, by reason. `ltp/skip` and `ltp/nobuild`: what is not run or built, and why.
+- The build of lxkrun there has `EXTRA=-DLX_LOCKCHECK` (lxk.h): it tells when a call ends with a lock held.
