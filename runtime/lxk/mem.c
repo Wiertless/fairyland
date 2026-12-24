@@ -35,7 +35,7 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		uint64_t off = r->x[5];
 		int fixed = (fl & (L_MAP_FIXED | L_MAP_FIXED_NOREPLACE)) != 0;
 		if (!(fl & 3) || !len) return -22;  // needs SHARED, PRIVATE or SHARED_VALIDATE; MAP_NORESERVE/GROWSDOWN/STACK/POPULATE etc. are accepted and ignored
-		if ((fl & 3) == 3 && fl & ~0xfc17f933l) return -95;  // SHARED_VALIDATE: no flags we do not know (MAP_SYNC)
+		if ((fl & 3) == 3 && (fl & L_MAP_ANON || fl & ~0xfc17f933l)) return fl & L_MAP_ANON ? -22 : -95;  // SHARED_VALIDATE: of files, with no flags we do not know (MAP_SYNC)
 		if (!(fl & L_MAP_ANON) && (off & (PG - 1))) return -22;
 		if (fixed && (addr & (PG - 1))) return -22;
 		if ((fl & L_MAP_FIXED_NOREPLACE) && !(fl & L_MAP_FIXED) && lx_vm_overlaps(addr, addr + ((len + PG - 1) & ~(PG - 1))))
@@ -84,10 +84,13 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		if (a > 0) return a;
 		a = lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed, sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
 		struct stat st, z;
-		if (a == -19 && !(fl & L_MAP_ANON) && !fstat(fd, &st) && !stat("/dev/zero", &z) && st.st_rdev == z.st_rdev) {
-			struct lx_regs q = *r;  // Darwin does not map /dev/zero: that is anonymous memory
-			q.x[3] |= L_MAP_ANON;
-			return sys_mem(222, &q, handled);
+		if (a < 0 && !(fl & L_MAP_ANON) && !fstat(fd, &st) && !S_ISREG(st.st_mode)) {
+			if (S_ISCHR(st.st_mode) && !stat("/dev/zero", &z) && st.st_rdev == z.st_rdev) {
+				struct lx_regs q = *r;  // Darwin does not map /dev/zero: that is anonymous memory
+				q.x[3] |= L_MAP_ANON;
+				return sys_mem(222, &q, handled);
+			}
+			if (a == -22) a = -19;  // pipes, sockets, directories: ENODEV
 		}
 		if (a >= 0 && sealed) lx_vm_set_nowrite((uint64_t)a);
 		return a;

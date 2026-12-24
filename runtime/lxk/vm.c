@@ -291,7 +291,7 @@ static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64
 	// Memory near the guest's code cannot be had by a hint: that half is for places, and a JIT that got some there (LuaJIT
 	// asks around its own code) would only then find that it cannot make it executable, too late to do without
 	if (!fixed) addr = addr >= lx_arena_lo + (lx_arena_hi - lx_arena_lo) / 2 && range_free(TRUNC(addr), TRUNC(addr) + len) ? TRUNC(addr) : find(len);
-	if (!addr || addr < lx_arena_lo || addr + len > lx_arena_hi) {
+	if (!addr || addr < lx_arena_lo || addr > lx_arena_hi - len) {  // (addr + len may wrap)
 		LOG("[lxk] vm: no room for %#llx bytes (hint %#llx fixed %d, %d mappings)", (unsigned long long)len,
 		    (unsigned long long)addr, fixed, lx_nvma);
 		pthread_mutex_unlock(&lock);

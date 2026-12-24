@@ -1,5 +1,5 @@
 // Extended attributes: user.* stored on the host file under a private prefix, so that lxk's own com.fairyland.* and
-// Apple's names never show. Capabilities, ACLs and the other namespaces answer as a filesystem without them.
+// Apple's names never show; security.* and trusted.* likewise, for root. ACLs (system.*) answer as a filesystem without them.
 #include "lxk.h"
 #include <errno.h>
 #include <stdio.h>
@@ -25,7 +25,7 @@ static long list(const struct target *t, char *out, size_t cap) {
 	size_t got = 0, pl = strlen(PRE);
 	for (size_t i = 0, l; i < (size_t)n; i += l) {
 		l = strnlen(all + i, (size_t)n - i) + 1;
-		if (strncmp(all + i, PRE, pl)) continue;
+		if (strncmp(all + i, PRE, pl) || (!strncmp(all + i + pl, "trusted.", 8) && !lx_capable(CAP_SYS_ADMIN))) continue;
 		if (cap) {
 			if (got + l - pl > cap) { free(all); return -34; }  // ERANGE
 			if (lx_copy(out + got, all + i + pl, l - pl)) { free(all); return -14; }
@@ -42,7 +42,7 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 	int how = (int)(nr - 5) % 3;  // 0 path, 1 l*, 2 f*
 	const char *name = (const char *)r->x[1];
 	struct target t = {.fd = -1, .opt = how == 1 ? XATTR_NOFOLLOW : 0};
-	int user = 0;
+	int user = 0, priv = 0;  // priv: 1 security.*, 2 trusted.*
 	if (op == SET && r->x[4] & ~3ull) return -22;
 	if (op != LIST) {
 		if (!name) return -14;
@@ -66,7 +66,7 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		st.st_mode = S_IFCHR;  // made up by lxk: no attributes (ls -l asks). shortcut: also for names that are not there
 	}
 	if (op == LIST) {
-		if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+		if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 0;  // Darwin keeps none there
 		return list(&t, (char *)r->x[1], r->x[2] > SIZE_MAX_ ? SIZE_MAX_ : r->x[2]);
 	}
 	if (!strncmp(name, "user.", 5)) {
@@ -74,13 +74,15 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		user = 1;
 	}
 	if (!user) {
-		if (op == SET || !strncmp(name, "system.", 7)) return -95;  // EOPNOTSUPP
-		return !strncmp(name, "security.", 9) || !strncmp(name, "trusted.", 8) ? -61 : -95;
+		// kept for root (cp -a, tar, rsync, setcap); shortcut: an exec does not look at security.capability
+		priv = !strncmp(name, "security.", 9) ? 1 : !strncmp(name, "trusted.", 8) ? 2 : 0;
+		if (!priv) return -95;  // EOPNOTSUPP: system.* (ACLs) and unknown ones
+		if (!lx_capable(CAP_SYS_ADMIN) && (op != GET || priv == 2)) return op == GET ? -61 : -1;
 	}
-	if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return op == GET ? -61 : -1;  // as Linux: files and dirs only
+	if (user && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return op == GET ? -61 : -1;  // as Linux: files and dirs only
 	long ro = op == GET ? 0 : lx_may_change(t.fd, t.path);
 	if (ro) return ro;
-	if (!lx_privileged()) {
+	if (user && !lx_privileged()) {
 		lx_meta_apply(&st, t.fd, t.path, how == 1);
 		long e = lx_may(&st, op == GET ? 4 : 2);
 		if (e) return e;

@@ -39,7 +39,7 @@ jobs:
       - run: |
           make -C tools/lxconv lxconv
           mkdir extra && cp -R ltp-build/opt extra/
-          FAIRY_WORK=/tmp/fw FAIRY_EXTRA="$PWD/extra" sh rootfs/mkroot.sh root-ltp.tar && xz -T0 -1 root-ltp.tar
+          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_EXTRA="$PWD/extra" sh rootfs/mkroot.sh root-ltp.tar && xz -T0 -1 root-ltp.tar
           cp ltp-build/reference/results reference
       - uses: actions/upload-artifact@v4
         with:
@@ -63,6 +63,10 @@ jobs:
         with: {name: root-ltp}
       - run: brew install capstone pkg-config xz
       - run: xz -d root-ltp.tar.xz && make -C runtime/lxk test/lxkrun EXTRA=-DLX_LOCKCHECK && sh runtime/lxk/test/ltp.sh "$PWD/root-ltp.tar" "$PWD/reference" "$PWD/ltp-out"
+      - name: guest tests with the lock check
+        if: always()
+        run: sh runtime/lxk/test/quick.sh "$PWD/root-ltp.tar" runtime/lxk/test/ltp/guest.sh "$PWD/ltp-out/guest"
+        timeout-minutes: 10
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: ltp-results, path: ltp-out, retention-days: 7, if-no-files-found: ignore}

@@ -844,6 +844,10 @@ static long proc_open(const char *g, long fl, int *dir) {
 				if (e) return e;
 				return lx_above_std(open(path, lx_open_flags(fl & ~0100L)));
 			}
+			if (fl & 01000 && !fstat(h, &a) && S_ISREG(a.st_mode) && a.st_size) {
+				if (lx_seals(h) > 0 && lx_seals(h) & 2) return -1;  // F_SEAL_SHRINK
+				if (ftruncate(h, 0)) return lx_err(errno);
+			}
 			return lx_above_std(fcntl(h, F_DUPFD_CLOEXEC, 3));
 		}
 		if (!strncmp(p, "ns/", 3)) return lx_proc_tmp();  // only its identity matters (setns is EPERM)

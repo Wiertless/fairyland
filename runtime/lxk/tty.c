@@ -538,7 +538,7 @@ long lx_tty_ioctl(int id, int master, int fd, unsigned long req, void *arg) {
 	}
 	case 0x5420: if (!master || !okid(id)) break; atomic_store(&packet[id], *(int32_t *)arg != 0); return 0;  // TIOCPKT
 	case 0x80045430: if (!master) break; *(int32_t *)arg = id - 1; return 0;  // TIOCGPTN
-	case 0x40045431: if (!master) break; return 0;                           // TIOCSPTLCK: never locked
+	case 0x40045431: { int32_t v; if (!master) break; return lx_copy(&v, arg, sizeof v); }  // TIOCSPTLCK: never locked
 	case 0x5441: {  // TIOCGPTPEER: the slave, without its name
 		if (!master) break;
 		int h = -1, fl = (int)(intptr_t)arg;

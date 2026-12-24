@@ -114,7 +114,8 @@ static long enqueue(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		struct sq *e = *pp;
 		// an expiration of a timer whose signal still waits counts as an overrun
 		if (si->code == SI_TIMER_ && e->t == t && e->sig == sig && e->si.code == SI_TIMER_ && (uint32_t)e->si.a == (uint32_t)si->a) {
-			e->si.a += ((si->a >> 32) + 1) << 32;
+			uint64_t n = (e->si.a >> 32) + (si->a >> 32) + 1;
+			e->si.a = (uint32_t)e->si.a | (n > 0x7fffffff ? 0x7fffffff : n) << 32;
 			return 0;
 		}
 	}
@@ -1081,7 +1082,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 		long pid = (long)(int)a[0];
 		int sig = (int)a[1];
 		if (sig < 0 || sig > 64) return -22;
-		if (pid != lx_getpid()) return lk_kill((int)pid, sig);  // other processes / groups: kernel server
+		if (pid != lx_getpid() && (pid <= 0 || t->vfork || !lx_find_thread((int)pid))) return lk_kill((int)pid, sig);  // other processes / groups: kernel server
 		if (!sig) return 0;
 		struct lk_sinfo si = from_self(0 /* SI_USER */);
 		return lx_signal_send(t->vfork ? t : NULL, sig, &si);  // a vfork child's own: not the parent's
@@ -1101,6 +1102,7 @@ long sys_signal(long nr, struct lx_regs *r, int *handled) {
 	case 138: case 240: {  // rt_sigqueueinfo(tgid, sig, uinfo), rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
 		int pid = (int)a[0], tid = (int)(nr == 138 ? a[0] : a[1]), sig = (int)(nr == 138 ? a[1] : a[2]);
 		const struct l_siginfo *ui = (const struct l_siginfo *)(nr == 138 ? a[2] : a[3]);
+		if (nr == 138 && pid > 0 && !t->vfork && lx_find_thread(pid)) pid = tid = lx_getpid();  // any thread stands for its process
 		if (nr == 240 && (pid <= 0 || tid <= 0)) return -22;
 		// only queued codes may be made up for another process (not kill's, the kernel's or tgkill's)
 		if ((ui->code >= 0 || ui->code == -6) && pid != lx_getpid()) return -1;

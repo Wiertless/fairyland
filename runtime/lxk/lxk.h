@@ -510,6 +510,7 @@ void lx_epoll_restore(const struct lx_epsave *in, int n, const int16_t *fdfl);
 long sys_events(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_EVENTFD 110
 #define LX_DEV_MQ 121  // .. 126: a message queue: + access mode (0-2) + 3 if O_NONBLOCK
+void lx_mq_closed(int h);  // fd.c: the fd of a message queue is going
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
@@ -687,6 +688,7 @@ long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
 void lx_mnt_forget(void);
+_Atomic uint32_t *lx_futex_sleepers(uint64_t a);  // mount.c: how many sleep on shared futexes at a's place in a page, NULL: not known
 int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 extern _Atomic int lx_ro_mounts;  // how many mounts are read-only: known in every process (K_ROMNT), so that none costs nothing
 int lx_mnt_readonly(const char *guest_path);
