@@ -214,10 +214,16 @@ alive; check $? session-alive "the session is still running"
 # log out from the panel's power menu, then the greeter, and in again
 panel; input "tap 2314 71"; input "sleep 1.5"; shot power-menu
 g 10 'gnome-session-quit --logout --no-prompt'
-gr 40 'i=0; while pgrep -x phosh >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; pgrep -x phosh; i=0; until pgrep -x phrog || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done; sleep 3; loginctl --no-legend; ps -eo pid,user,stat,args | tail -n +2'
+gr 40 'i=0; while pgrep -x phosh >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; pgrep -x phosh; pkill -f "agent.sh /tmp/agent\$"; i=0; until pgrep -x phrog || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done; sleep 3; loginctl --no-legend; ps -eo pid,user,stat,args | tail -n +2'
 echo "$out" > "$logs/ps-greeter.txt"; input "sleep 3"; shot greeter
 echo "$out" | grep -q '/phrog'; check $? logout "the session ends, the greeter comes ($(echo "$out" | grep -E 'greetd.*seat0|seat0.*greetd' | head -1))"
 p=$(png flat "$logs/greeter.png" 0 0 1 1); ge "$p" 0.1; check $? greeter "it draws ($p%)"
+# in again with the password: the shell comes up unlocked, and PAM has opened the keyring with it
+input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 2"; shot greeter-pin; input "type 147147"; input "key Return"
+g 60 'echo secret | timeout 20 secret-tool store --label=suite suite key 2>&1; timeout 10 secret-tool lookup suite key'; r=$rc; o=$out
+input "sleep 2"; shot second-login
+p=$(png flat "$logs/second-login.png" 0 0.12 0.7 0.25); [ $r = 0 ] && ge "$p" 5; check $? greeter-login "the greeter logs in, the shell is unlocked ($p%)"
+[ "$o" = secret ]; check $? keyring "gnome-keyring keeps a secret without asking ($(echo $o | cut -c1-150))"
 end_session
 
 # complaints: what the same session on real Linux does not say (phosh/known.txt: regular expressions)
