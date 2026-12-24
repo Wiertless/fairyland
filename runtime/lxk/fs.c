@@ -38,7 +38,7 @@ static void nofollow_probe(void) {
 	nofollow_any = 0;
 	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
 	snprintf(l, sizeof l, "%s/.nofollow", c);
-	if (symlink(".", l) && errno != EEXIST) return;
+	if (lstat(l, &st) && symlink(".", l) && errno != EEXIST) return;  // (making one may wait for the file system)
 	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
 	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
 	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
@@ -80,6 +80,9 @@ void lx_fs_init(void) {
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	if (nofollow_any < 0) nofollow_probe();
 	lx_mnt_forget();
+	lx_fs_reset();
+}
+void lx_fs_reset(void) {  // a new guest process
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;

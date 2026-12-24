@@ -136,10 +136,11 @@ static void cpu_host(uint64_t *us, struct rusage *ru) {
 	us[0] = tv_ns(ru->ru_utime);
 	us[1] = tv_ns(ru->ru_stime);
 }
-void lx_cpu_start(void) {
+const uint64_t *lx_cpu_start(void) {
 	struct rusage ru;
 	cpu_host(cpu_base, &ru);
 	cpu_kids[0] = cpu_kids[1] = cpu_kids[2] = 0;
+	return cpu_base;
 }
 void lx_cpu_self(uint64_t *us) {
 	struct rusage ru;
@@ -437,7 +438,9 @@ void lx_timers_exec(void) {  // execve: POSIX timers go, the itimers stay
 	pthread_mutex_unlock(&itl);
 }
 
+static int cleared, read_done;  // of the kernel log (syslog_)
 void lx_itimer_reset(void) {  // a reused host process: the next guest starts disarmed
+	cleared = read_done = 0;
 	pthread_mutex_lock(&itl);
 	memset(tm, 0, sizeof tm);
 	pthread_cond_signal(&itc);
@@ -566,7 +569,6 @@ void lx_cred_exec(const char *hp) {
 // clearing is this process's.
 #define LOG_BUF 16384
 static long syslog_(int op, char *buf, int len) {
-	static int cleared, read_done;
 	if (!lx_capable(CAP_SYSLOG) && op != 3 && op != 10) return -1;
 	char log[1024];
 	uint64_t total = 0, avail = 0;

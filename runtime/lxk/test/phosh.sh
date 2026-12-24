@@ -34,7 +34,7 @@ session() {
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
 	# children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
-	pkill -9 -f 'lxkrun --fork-child' 2>/dev/null; pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
+	pkill -9 -f 'lxkrun --host' 2>/dev/null; pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
 }
 alive() { kill -0 $spid 2>/dev/null; }

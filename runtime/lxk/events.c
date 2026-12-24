@@ -878,6 +878,11 @@ void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl)
 	}
 }
 
+void lx_signalfd_recycle(void) {  // the last guest's
+	for (int i = 0; i < NSIGFD; i++) if (sigfds[i].w > 0) close(sigfds[i].w), sigfds[i].w = 0;
+	atomic_store(&watched, 0);
+}
+
 // read(signalfd): pending signals of the mask, a struct signalfd_siginfo each, taken from the reading thread
 long lx_signalfd_read(int host, void *buf, size_t n) {
 	if (n < 128) return -22;

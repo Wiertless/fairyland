@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +127,16 @@ int main(void) {
 	int hp = 0;
 	while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "Hugepagesize:", 13)) hp = 1;
 	CHECK(hp, "meminfo Hugepagesize");
+	// a JIT looks for memory near its code (LuaJIT: within 62 MiB): what it gets there can become executable
+	uint32_t seed = 1;
+	for (int i = 0; i < 64; i++) {
+		seed = seed * 1103515245 + 12345;
+		intptr_t code = (intptr_t)(i & 1 ? (void *)main : (void *)printf) & ~0xffffl, range = (64 << 20) - (2 << 20);
+		char *hint = (char *)(code - range + (seed >> 4) % (2 * range / 65536) * 65536), *p = mmap(hint, 65536, RW, ANON, -1, 0);
+		CHECK(p != MAP_FAILED, "mmap with a hint");
+		if (labs((intptr_t)p - code) < range) CHECK(!mprotect(p, 65536, PROT_READ | PROT_EXEC), "memory near the code: mprotect rx: %s", strerror(errno));
+		munmap(p, 65536);
+	}
 	puts("mem ok");
 	return 0;
 }

@@ -1691,3 +1691,10 @@ void lx_net_resolv_conf(void) {
 	if (!got) { LOG("[lxk] dns: host resolver lists no usable servers"); return; }
 	if ((f = fopen(p, "w"))) { fputs(out, f); fclose(f); }
 }
+
+void lx_net_recycle(void) {  // no socket of the last guest's is left
+	memset(seq_busy, 0, sizeof seq_busy), memset(seq_raised, 0, sizeof seq_raised);
+	memset(kept, 0, sizeof kept);
+	memset(passcred_ids, 0, sizeof passcred_ids), passcred_n = 0;
+	for (int i = 0; i < 8; i++) atomic_store(&refused[i], 0);
+}

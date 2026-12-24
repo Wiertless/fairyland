@@ -77,7 +77,7 @@ worker() {
         [ $rc = 124 ] && $engine rm -f "ltp-ref-$$-$i" >/dev/null 2>&1
       else
         watched "$d/$o/now" "$out/lxk/$n" "$run" "$root" "$w/c$i" /opt/ltp/ltprun -t $limit $env /ltp/list "/ltp/$o"; rc=$?
-        pkill -9 -f "lxkrun --fork-child $root " 2>/dev/null
+        pkill -9 -f "lxkrun --host $root " 2>/dev/null
       fi
       cat "$d/$o/results" >> "$out/results" 2>/dev/null
       cp "$d/$o/log/"* "$out/log/" 2>/dev/null

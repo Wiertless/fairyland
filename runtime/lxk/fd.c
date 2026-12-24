@@ -131,6 +131,16 @@ void lx_fd_vfork_copy(struct lx_file *out) {
 	pthread_mutex_unlock(&lock);
 }
 
+// The host fds as they are now (-1: none), for a fork child. -> 1: they are dups, the caller's to close, because another
+// thread may close its own meanwhile
+int lx_fd_fork(int out[LX_MAXFD]) {
+	int others = !lx_vview() && lx_thread_others();
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) out[i] = others && lx_files[i].host >= 0 ? fcntl(lx_files[i].host, F_DUPFD_CLOEXEC, 3) : lx_files[i].host;
+	pthread_mutex_unlock(&lock);
+	return others;
+}
+
 void lx_fd_vfork_drop(struct lx_file *in) {
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < LX_MAXFD; i++) if (in[i].host >= 0) release(&in[i]);

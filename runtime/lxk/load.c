@@ -4,6 +4,7 @@
 #include "macho.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,7 @@ static uint8_t *slurp_fd(int fd, size_t *n) {
 }
 
 // Opens the wrapper `src` (any cache) from this process's exec cache, cloning or copying it there first.
-int lx_exec_open(const char *src, char *own) {
+static int exec_open(const char *src, char *own) {
 	const char *dir = lxk_cfg->exec_cache ? lxk_cfg->exec_cache : lxk_cfg->cache;
 	const char *base = strrchr(src, '/');
 	base = base ? base + 1 : src;
@@ -69,6 +70,7 @@ int lx_exec_open(const char *src, char *own) {
 // The wrapper is named by the ELF's sha256. Hashing a big library (libLLVM: 130 MB) costs ~0.3 s per process, so
 // <cache>/idx/<dev>.<ino>.<mtime>.<size> (a symlink to the wrapper) remembers the hash of a file that did not change.
 static int wrapper_make(int fd, char *path, size_t *np, const char *key);
+static int wrapper_register(int w, const char *path, uint64_t sig_off);
 static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
 	struct stat st;
 	char key[1300];
@@ -87,10 +89,10 @@ static int wrapper_fd(int fd, char *path, uint64_t *sigoff) {
 	if (lxk_cfg->exec_cache) {
 		close(w);
 		char own[1200];
-		if ((w = lx_exec_open(path, own)) < 0) return w;
+		if ((w = exec_open(path, own)) < 0) return w;
 		snprintf(path, 1200, "%s", own);
 	}
-	return lx_wrapper_register(w, path, *sigoff);
+	return wrapper_register(w, path, *sigoff);
 }
 
 // Hashes the ELF, creates its wrapper if missing and records it in the index (key "" = none). Returns an open fd.
@@ -132,7 +134,7 @@ static int wrapper_make(int fd, char *path, size_t *np, const char *key) {
 }
 
 // Registers the signature of the wrapper open at w (in this process). Returns w, or -errno (w closed).
-int lx_wrapper_register(int w, const char *path, uint64_t sig_off) {
+static int wrapper_register(int w, const char *path, uint64_t sig_off) {
 	struct stat st;
 	fstat(w, &st);
 	struct fs_sigs sg = {0, (void *)(uintptr_t)sig_off, (size_t)st.st_size - sig_off, 0, 0, 0};
@@ -144,51 +146,135 @@ int lx_wrapper_register(int w, const char *path, uint64_t sig_off) {
 	return w;
 }
 
-static long map_code(int w, const char *wpath, uint64_t sigoff, uint64_t addr, size_t len, uint64_t off, int fixed) {
-	long a = lx_vm_map(addr, len, PROT_READ | PROT_EXEC, 0, w, (int64_t)(off + LXW_ELF_OFFSET), fixed, LX_VMA_EXEC, wpath);
-	if (a > 0) {
-		struct lx_vma *v = (struct lx_vma *)lx_vm_find((uint64_t)a);
-		if (v) v->sigoff = sigoff;
-	}
-	return a;
+int lx_wrapper_open(const char *path, char *own, uint64_t sigoff) {
+	int w = exec_open(path, own);
+	return w < 0 ? w : wrapper_register(w, own, sigoff);
 }
 
-long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
+// ---- places (struct lx_place) ----
+const struct lx_place *lx_places;
+
+const struct lx_place *lx_place_find(const struct lx_place *k) {
+	uint64_t h = (k->ino ^ k->mtime * 0x9e3779b97f4a7c15ull ^ k->size << 32) * 0xff51afd7ed558ccdull;
+	for (unsigned i = 0; lx_places && i < 64; i++) {
+		const struct lx_place *p = &lx_places[((h >> 40) + i) % LX_NPLACE];
+		if (!atomic_load_explicit(&p->addr, memory_order_acquire)) return p;
+		if (p->ino == k->ino && p->mtime == k->mtime && p->size == k->size && p->dev == k->dev && (!k->len || p->len == k->len)) return p;
+	}
+	return NULL;
+}
+
+// The code of an ELF file: its wrapper (w: -1 until it is needed), and where the file goes (0: anywhere)
+struct code { int w; char path[1200]; uint64_t sigoff, at; };
+
+static int place_key(int fd, uint64_t len, struct lx_place *k) {
+	struct stat st;
+	if (fstat(fd, &st)) return -1;
+	*k = (struct lx_place){(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
+	                       (uint64_t)st.st_mtimespec.tv_sec * 1000000000u + (uint64_t)st.st_mtimespec.tv_nsec, len, {0}, 0};
+	return 0;
+}
+
+// len: the address space the file takes, 0 if it has its place already. -> 0, or -errno
+static int code_find(int fd, uint64_t len, struct code *c) {
+	struct lx_place k;
+	c->w = -1, c->at = 0;
+	const struct lx_place *p = place_key(fd, (len + PG - 1) & ~(PG - 1), &k) ? NULL : lx_place_find(&k);
+	if (p && p->addr) {
+		int n = snprintf(c->path, sizeof c->path - 80, "%s/", lxk_cfg->exec_cache ? lxk_cfg->exec_cache : lxk_cfg->cache);
+		for (int i = 0; i < 32; i++) n += snprintf(c->path + n, 3, "%02x", p->sha[i]);
+		strcpy(c->path + n, ".lxw");
+		c->sigoff = (LXW_ELF_OFFSET + k.size + PG - 1) & ~(PG - 1);
+		c->at = lx_jit_on ? 0 : p->addr;  // (a JIT asks for memory near its program: beside the window, at the arena's top)
+		return 0;
+	}
 	// ENOEXEC: musl's ld.so then says "Error loading shared library X: Exec format error"
 	// shortcut: only the "failed" mark is checked here; an unconverted file whose converted copy could not be written
 	// (read-only file) still maps raw. Check the ELF itself if that shows up.
 	if (lx_conv_failed_fd(fd)) return -8;
-	char wpath[1200];
-	uint64_t sigoff;
-	int w = wrapper_fd(fd, wpath, &sigoff);
-	if (w < 0) return w;
-	// musl's ld.so maps a whole library at once with the first LOAD's protection (r-x for GNU ld output), then
-	// MAP_FIXEDs the other segments over that span. Signed code cannot be replaced on iOS, so only the executable
-	// segment's pages become code; the rest of the span is reserved for those MAP_FIXEDs.
-	uint64_t code = len;
-	if (!fixed) {
+	if ((c->w = wrapper_fd(fd, c->path, &c->sigoff)) < 0) return c->w;
+	const char *name = strrchr(c->path, '/') + 1;
+	for (int i = 0; i < 32; i++) sscanf(name + 2 * i, "%2hhx", &k.sha[i]);
+	if (p && len && !lx_jit_on) c->at = lk_place(&k);
+	return 0;
+}
+
+static long map_code(struct code *c, uint64_t addr, size_t len, uint64_t off) {
+	long a = lx_vm_map(addr, len, PROT_READ | PROT_EXEC, 0, c->w, (int64_t)(off + LXW_ELF_OFFSET), 1, LX_VMA_EXEC, c->path);
+	if (a == -11 && c->w < 0) {  // not there from an earlier guest
+		char src[1300];  // the wrapper of the common cache, for the first time in this process's
+		snprintf(src, sizeof src, "%s/%s", lxk_cfg->cache, strrchr(c->path, '/') + 1);
+		if ((c->w = lx_wrapper_open(src, c->path, c->sigoff)) < 0) { long e = c->w; c->w = -1; return e; }
+		a = lx_vm_map(addr, len, PROT_READ | PROT_EXEC, 0, c->w, (int64_t)(off + LXW_ELF_OFFSET), 1, LX_VMA_EXEC, c->path);
+	}
+	if (a > 0) {
+		struct lx_vma *v = (struct lx_vma *)lx_vm_find((uint64_t)a);
+		if (v) v->sigoff = c->sigoff;
+	}
+	return a;
+}
+
+static int read_phdrs(int fd, Elf64_Ehdr *eh, Elf64_Phdr ph[64]) {  // -> how many, or -1: no aarch64 ELF
+	if (pread(fd, eh, sizeof *eh, 0) != sizeof *eh || memcmp(eh->e_ident, "\x7f" "ELF", 4) || eh->e_machine != 183 || eh->e_phnum > 64) return -1;
+	return pread(fd, ph, eh->e_phnum * sizeof *ph, (off_t)eh->e_phoff) == (ssize_t)(eh->e_phnum * sizeof *ph) ? eh->e_phnum : -1;
+}
+
+long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
+	struct code c;
+	int e = code_find(fd, fixed || addr || off ? 0 : len, &c);
+	if (e) return e;
+	long a = -1;
+	if (fixed) a = map_code(&c, addr, len, off);
+	else {
+		// musl's ld.so maps a whole library at once with the first LOAD's protection (r-x for GNU ld output), then
+		// MAP_FIXEDs the other segments over that span. Signed code cannot be replaced on iOS, so only the executable
+		// segment's pages become code; the rest of the span is reserved for those MAP_FIXEDs.
+		uint64_t code = len;
 		Elf64_Ehdr eh;
 		Elf64_Phdr ph[64];
-		if (pread(w, &eh, sizeof eh, LXW_ELF_OFFSET) == sizeof eh && eh.e_phnum <= 64 &&
-		    pread(w, ph, eh.e_phnum * sizeof *ph, (off_t)(LXW_ELF_OFFSET + eh.e_phoff)) == (ssize_t)(eh.e_phnum * sizeof *ph))
-			for (int i = 0; i < eh.e_phnum; i++) {
-				uint64_t lo = ph[i].p_offset & ~(uint64_t)(PG - 1), hi = ph[i].p_offset + ph[i].p_filesz;
-				if (ph[i].p_type != 1 || !(ph[i].p_flags & 1) || off < lo || off >= hi) continue;
-				hi = (hi + PG - 1) & ~(uint64_t)(PG - 1);
-				if (hi - off < code) code = hi - off;
-				break;
-			}
-	}
-	long a;
-	if (code < len) {
-		a = lx_vm_map(addr, len, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
-		if (a > 0) {
-			long c = map_code(w, wpath, sigoff, (uint64_t)a, code, off, 1);
-			if (c < 0) { lx_vm_unmap((uint64_t)a, len); a = c; }
+		for (int i = 0, n = read_phdrs(fd, &eh, ph); i < n; i++) {
+			uint64_t lo = ph[i].p_offset & ~(uint64_t)(PG - 1), hi = ph[i].p_offset + ph[i].p_filesz;
+			if (ph[i].p_type != 1 || !(ph[i].p_flags & 1) || off < lo || off >= hi) continue;
+			hi = (hi + PG - 1) & ~(uint64_t)(PG - 1);
+			if (hi - off < code) code = hi - off;
+			break;
 		}
-	} else a = map_code(w, wpath, sigoff, addr, len, off, fixed);
-	close(w);
+		if (c.at && !addr && !off) a = lx_vm_map_at(c.at, len, PROT_NONE, -1, c.path);
+		if (a < 0) a = lx_vm_map(addr, len, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+		long r = a < 0 ? a : map_code(&c, (uint64_t)a, code, off);
+		if (a > 0 && r < 0) lx_vm_unmap((uint64_t)a, len);
+		a = r;
+	}
+	if (c.w >= 0) close(c.w);
 	return a;
+}
+
+// The first mapping of a library that begins with read-only data (ld.lld): all of its address space, which its other
+// segments then go over. Known by its length: what ld.so asks for, not a program that reads the file.
+long lx_map_head(int fd, uint64_t len, int prot) {
+	struct lx_place k;
+	struct code c;
+	if (!lx_places || lx_jit_on || place_key(fd, (len + PG - 1) & ~(PG - 1), &k)) return -1;
+	const struct lx_place *p = lx_place_find(&k);
+	if (!p) return -1;
+	if (!p->addr) {
+		Elf64_Ehdr eh;
+		Elf64_Phdr ph[64];
+		uint64_t lo = ~0ull, hi = 0, al = PG;
+		int code = 0, n = read_phdrs(fd, &eh, ph);
+		for (int i = 0; i < n; i++) {
+			if (ph[i].p_type != PT_LOAD) continue;
+			if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
+			if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
+			if (ph[i].p_align > al) al = ph[i].p_align;
+			code |= ph[i].p_flags & PF_X;
+		}
+		hi = ((hi + PG - 1) & ~(PG - 1)) - (lo & ~(PG - 1));
+		if (n < 0 || !code || eh.e_type != 3 || (k.len != hi && k.len != ((hi + al + PG - 1) & ~(PG - 1)))) return -1;  // glibc: room to align it
+	}
+	if (code_find(fd, len, &c)) return -1;
+	if (c.w >= 0) close(c.w);
+	return c.at ? lx_vm_map_at(c.at, len, prot, fd, c.path) : -1;
 }
 
 struct image { uint64_t base, entry, phdr; uint16_t phnum, rebased; char interp[256]; };
@@ -255,16 +341,10 @@ static int map_image(const char *hp, struct image *im) {
 	if (fd < 0) return (int)lx_err(errno);
 	Elf64_Ehdr eh;
 	Elf64_Phdr ph[64];
-	if (pread(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.e_ident, "\x7f" "ELF", 4) || eh.e_machine != 183) {
-		close(fd);
-		return -8;  // ENOEXEC
-	}
+	if (read_phdrs(fd, &eh, ph) < 0) { close(fd); return -8; }  // ENOEXEC
 	if (eh.e_type != 3) { LOG("[lxk] %s: not PIE (e_type %d)", hp, eh.e_type); close(fd); return -8; }
-	if (eh.e_phnum > 64 || pread(fd, ph, eh.e_phnum * sizeof *ph, (off_t)eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) {
-		close(fd);
-		return -8;
-	}
 	uint64_t lo = ~0ull, hi = 0;
+	int code = 0;
 	im->interp[0] = 0;
 	im->phdr = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
@@ -276,15 +356,16 @@ static int map_image(const char *hp, struct image *im) {
 		if ((ph[i].p_vaddr - ph[i].p_offset) % PG) { LOG("[lxk] %s: PT_LOAD not 16K-congruent", hp); close(fd); return -8; }
 		if (ph[i].p_vaddr < lo) lo = ph[i].p_vaddr;
 		if (ph[i].p_vaddr + ph[i].p_memsz > hi) hi = ph[i].p_vaddr + ph[i].p_memsz;
+		code |= ph[i].p_flags & PF_X;
 	}
 	lo &= ~(PG - 1);
 	hi = (hi + PG - 1) & ~(PG - 1);
-	long res = lx_vm_map(0, hi - lo, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
-	if (res < 0) { close(fd); return -12; }
+	struct code c = {.w = -1};
+	if (code && code_find(fd, hi - lo, &c)) { close(fd); return -8; }
+	long res = c.at ? lx_vm_map_at(c.at, hi - lo, PROT_NONE, -1, c.path) : -1;
+	if (res < 0) res = lx_vm_map(0, hi - lo, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+	if (res < 0) { if (c.w >= 0) close(c.w); close(fd); return -12; }
 	uint64_t base = (uint64_t)res - lo;
-	int w = -1;
-	char wpath[1200];
-	uint64_t sigoff = 0;
 	for (int i = 0; i < eh.e_phnum; i++) {
 		const Elf64_Phdr *p = &ph[i];
 		if (p->p_type == PT_PHDR) im->phdr = base + p->p_vaddr;
@@ -298,8 +379,7 @@ static int map_image(const char *hp, struct image *im) {
 		long m = 0;
 		if (p->p_flags & PF_X) {
 			if (p->p_flags & PF_W) { LOG("[lxk] %s: W+X segment", hp); goto fail; }
-			if (w < 0 && (w = wrapper_fd(fd, wpath, &sigoff)) < 0) { w = -1; goto fail; }
-			m = map_code(w, wpath, sigoff, base + start, fend - start, foff, 1);
+			m = map_code(&c, base + start, fend - start, foff);
 		} else if (p->p_filesz) {
 			m = lx_vm_map(base + start, fend - start, prot | PROT_WRITE, 0, fd, (int64_t)foff, 1, LX_VMA_ANON, NULL);
 		}
@@ -323,14 +403,14 @@ static int map_image(const char *hp, struct image *im) {
 			lx_vm_protect(base + (p->p_vaddr & ~(PG - 1)), ((p->p_vaddr + p->p_memsz + PG - 1) & ~(PG - 1)) - (p->p_vaddr & ~(PG - 1)),
 			              p->p_flags & PF_R ? PROT_READ : 0);
 	}
-	if (w >= 0) close(w);
+	if (c.w >= 0) close(c.w);
 	close(fd);
 	im->base = base;
 	im->entry = base + eh.e_entry;
 	im->phnum = eh.e_phnum;
 	return 0;
 fail:
-	if (w >= 0) close(w);
+	if (c.w >= 0) close(c.w);
 	close(fd);
 	lx_vm_unmap((uint64_t)res, hi - lo);
 	return -8;
@@ -363,6 +443,7 @@ static uint64_t vdso_at;  // this process's mapping; 0 in a fork child until loo
 
 // Where a handler without SA_RESTORER returns to: the vDSO's sigreturn stub, found by content in a fork child
 // (it inherits the guest's vDSO mapping but not lxk's variables).
+void lx_vdso_forget(void) { vdso_at = 0; }  // a new guest process
 uint64_t lx_vdso_sigreturn(void) {
 	if (!vdso_at)
 		for (int i = 0; i < lx_nvma && !vdso_at; i++) {
@@ -415,6 +496,14 @@ static uint64_t map_vdso(void) {
 	memcpy(img + CODE, vdso_code, sizeof vdso_code);
 	_Static_assert(STR + sizeof strs <= VERSYM && VERSYM + 4 <= VERDEF && VERDEF + 2 * 28 <= CODE, "vdso layout");
 
+	static struct code c;  // once a process: what every guest process in it gets
+	if (c.at) {
+		long a = lx_vm_map_at(c.at, sizeof img, PROT_NONE, -1, c.path);
+		if (a > 0 && (c.w = -1, a = map_code(&c, (uint64_t)a, sizeof img, 0)) > 0) {
+			if (c.w >= 0) close(c.w);
+			return vdso_at = (uint64_t)a;
+		}
+	}
 	char path[1200], tmp[1300];
 	snprintf(path, sizeof path, "%s/vdso.so", lxk_cfg->cache);
 	uint8_t have[sizeof img + 1];
@@ -429,13 +518,13 @@ static uint64_t map_vdso(void) {
 		fd = open(path, O_RDONLY | O_CLOEXEC);
 	}
 	if (fd < 0) return 0;
-	char wpath[1200];
-	uint64_t sigoff;
-	int w = wrapper_fd(fd, wpath, &sigoff);
+	int e = code_find(fd, sizeof img, &c);
 	close(fd);
-	if (w < 0) return 0;
-	long a = map_code(w, wpath, sigoff, 0, sizeof img, 0, 0);
-	close(w);
+	if (e) { c.at = 0; return 0; }
+	long a = c.at ? lx_vm_map_at(c.at, sizeof img, PROT_NONE, -1, c.path) : -1;
+	if (a < 0) a = lx_vm_map(0, sizeof img, PROT_NONE, 0, -1, 0, 0, LX_VMA_ANON, NULL);
+	if (a > 0) a = map_code(&c, (uint64_t)a, sizeof img, 0);
+	if (c.w >= 0) close(c.w);
 	return vdso_at = a > 0 ? (uint64_t)a : 0;
 }
 
