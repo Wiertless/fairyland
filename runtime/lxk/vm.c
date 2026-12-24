@@ -140,10 +140,6 @@ static int insert(const struct lx_vma *nv) {  // caller holds lock; [start,end) 
 // file: EACCES; iPadOS 27). So code ranges, once
 // unmapped, stay as LX_VMA_DEAD records that the allocator skips. [VERIFY] whether this is XNU's permanent-entry
 // rule for executable mappings; on macOS the range does come back, but we treat it the same way everywhere.
-static int kill_exec(uint64_t s, uint64_t e) {  // caller holds lock; call after carve(s, e)
-	return insert(&(struct lx_vma){.start = s, .end = e, .kind = LX_VMA_DEAD, .fd = -1});
-}
-
 // So former code is never munmapped: it stays mapped (the guest no longer sees it) and its DEAD record keeps the
 // wrapper's path and offset. A later MAP_FIXED of the same wrapper bytes at the same place (a guest process whose host
 // process has run another before) takes that mapping over.
@@ -281,7 +277,7 @@ static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64
 		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
 	}
 	int adopted = 0;
-	if (has_exec(addr, addr + len)) {  // see kill_exec
+	if (has_exec(addr, addr + len)) {  // see unmap_range
 		if (!(fixed && kind == LX_VMA_EXEC && path && adopt(addr, addr + len, path, off))) {
 			LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
 			pthread_mutex_unlock(&lock);
