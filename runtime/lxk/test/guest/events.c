@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
@@ -186,8 +187,31 @@ static int vectors(void) {
 	return 0;
 }
 
+// a timerfd ends when it is due: PipeWire's graph runs on one (lxk's were tens of ms late: gaps in the sound)
+static int cmp(const void *a, const void *b) { return (int)(*(const long *)a - *(const long *)b); }
+static int punctual(void) {
+	int t = timerfd_create(CLOCK_MONOTONIC, 0);
+	if (t < 0) FAIL("timerfd");
+	for (int ms = 5; ms <= 20; ms += 15) {
+		long late[21];
+		for (int i = 0; i < 21; i++) {
+			struct itimerspec its = {.it_value = {0, ms * 1000000}};
+			struct timespec a, b;
+			uint64_t n;
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (timerfd_settime(t, 0, &its, NULL) || read(t, &n, 8) != 8) FAIL("timerfd");
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			late[i] = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 - ms * 1000;
+		}
+		qsort(late, 21, sizeof *late, cmp);
+		if (late[10] > 8000) FAIL("a %d ms timerfd is %ld us late (median)", ms, late[10]);
+	}
+	close(t);
+	return 0;
+}
+
 int main(void) {
-	if (vectors()) return 1;
+	if (vectors() || punctual()) return 1;
 	if (epoll_semantics()) return 1;
 	int ep = epoll_create1(EPOLL_CLOEXEC), p[2];
 	if (ep < 0 || pipe(p)) FAIL("epoll_create1");

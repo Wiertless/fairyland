@@ -500,7 +500,8 @@ static long obj_new(int magic, uint64_t init, int sema, int *fd_out) {  // event
 	if (magic == TAG_EVENT) o->count = init;
 	else if (magic == TAG_TIMER) {
 		o->clock = (int)init;
-		o->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, tq);
+		// STRICT: Darwin delays other timers by tens of ms to batch them, Linux does not. [VERIFY] on iOS
+		o->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, tq);
 		dispatch_source_set_event_handler(o->timer, ^{ expired(id); });
 		arm(o, 0);
 		dispatch_resume(o->timer);
