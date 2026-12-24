@@ -328,7 +328,7 @@ echo "-- lxk's own complaints"
 cat "$logs"/*.lxkrun.log "$logs"/*.phosh.log | grep '(unimplemented)' | sed -E 's/^\[lxk [0-9/]+\] ([^(]*\([0-9]+\)).* = (-?[0-9]+).*/unimplemented \1/' | sort | uniq -c | sort -rn | head -20
 cat "$logs"/*.lxkrun.log "$logs"/*.phosh.log | grep -E '^\[lxk.*(conversion failed|fatal signal|signal [0-9]+ to guest handler: addr|not available|mapping failed)' | sed -E 's/^\[lxk [0-9/]+\]//' | sort | uniq -c | sort -rn | head -20 | cut -c1-300
 
-kill $dog 2>/dev/null
+{ kill $dog; wait $dog; } 2>/dev/null
 echo "phosh: $npass passed, $nfail failed in $(($(date +%s) - start))s${failed:+:$failed}"
 hdiutil detach -quiet -force "$w/mnt" 2>/dev/null
 rm -rf "$w"
