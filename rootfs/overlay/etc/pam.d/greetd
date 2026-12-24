@@ -1,0 +1,4 @@
+# As for Phosh's lock screen (/etc/pam.d/phosh): the iPad's own lock guards the device, any PIN logs in.
+auth     required  pam_permit.so
+account  include   base-account
+session  include   base-session

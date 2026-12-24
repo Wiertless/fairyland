@@ -1,28 +1,38 @@
 #!/bin/sh
-# Phosh (phoc compositor + phosh shell + squeekboard OSK) on lxk's DRM, like startdesktop does for labwc. docs/PHOSH.md
-# Log: /tmp/phosh.log. Renderer: gles2 (ANGLE/Metal) by default: GTK4 apps draw with GL and need its linux-dmabuf
-# (pixman offers none, so their windows never showed); WLR_RENDERER=pixman startphosh composites on the CPU.
-# Packages: apk add phosh squeekboard libudev-zero font-dejavu gnome-console elogind
-# No gnome-session, no logind: phoc runs this script again (--session) as its startup command, which starts the
-# OSK and execs phosh. Phosh logs warnings for the missing login1 / SessionManager / system services [VERIFY].
-if [ "$1" = --session ]; then
-  # no lock screen on idle (the one phosh shows at start unlocks with any PIN: /etc/pam.d/phosh); the OSK on text input
-  gsettings set org.gnome.desktop.screensaver lock-enabled false
-  gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true
-  command -v squeekboard >/dev/null && squeekboard &  # first: phosh talks to it (sm.puri.OSK0) as it starts
-  [ -n "$PHOSH_AUTOSTART" ] && sh "$PHOSH_AUTOSTART" &  # the user's (and the CI suite's) own session program
-  exec /usr/libexec/phosh
+# The stock Phosh session, as a phone with Alpine starts it: greetd logs a normal user in (PAM, elogind) and runs
+# phosh-session: phoc, gnome-session, gnome-settings-daemon, phosh, squeekboard. After a logout phrog, Phosh's
+# greeter, asks who comes next. docs/PHOSH.md
+# Usage (as root): startphosh [USER]   (default: the first normal user; without one, "user" is created).
+# Log: /tmp/phosh.log. Settings for one session (WLR_RENDERER=pixman, G_MESSAGES_DEBUG=all): export them in
+# ~/.phoshdebug, which phosh-session reads.
+pkgs="phosh squeekboard elogind greetd greetd-phrog font-dejavu adwaita-icon-theme gnome-console"
+for c in phosh-session greetd dbus-daemon; do
+  command -v $c >/dev/null || { echo "startphosh: no $c. Install: apk add $pkgs" >&2; exit 1; }
+done
+user=${1:-$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1; exit }' /etc/passwd)}
+if [ -z "$user" ]; then
+  user=user
+  adduser -D "$user"  # no password: `passwd user` sets one
+  for g in wheel audio video input netdev plugdev feedbackd; do addgroup "$user" $g 2>/dev/null; done
 fi
-mkdir -p /tmp/xdg && chmod 700 /tmp/xdg
-export GLYCIN_DISABLE_SANDBOX=1 MOZ_FAKE_NO_SANDBOX=1 XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput \
-  WLR_RENDERER=${WLR_RENDERER:-gles2} WLR_NO_HARDWARE_CURSORS=1 HOME=/root GDK_BACKEND=wayland \
-  XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh NO_AT_BRIDGE=1 GTK_A11Y=none
+# What OpenRC's dbus service does. /run outlives the app: a socket left by an earlier run's daemon answers nothing, so
+# ask the bus itself. elogind, polkit and upower are started by the bus when somebody asks for them.
 dbus-uuidgen --ensure=/etc/machine-id
-# system bus: optional (upower, NetworkManager; login1: elogind, activated on demand); phosh copes without it [VERIFY]
-# /run outlives the app: a socket left by an earlier run's daemon answers nothing (Settings then aborts on its
-# NULL proxies), so ask the bus itself
-if [ -z "$NO_SYSTEM_BUS" ] && ! dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+if ! dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; then
   rm -f /run/dbus/system_bus_socket /run/dbus/dbus.pid
-  mkdir -p /run/dbus && dbus-daemon --system --fork || echo "startphosh: no system bus" >&2
+  mkdir -p /run/dbus && dbus-daemon --system --fork
 fi
-exec dbus-run-session -- phoc -v -S -C /etc/phosh/phoc.ini -E "/usr/local/bin/startphosh --session" > /tmp/phosh.log 2>&1
+home=$(awk -F: '$1 == "greetd" { print $6 }' /etc/passwd); mkdir -p "$home" && chown greetd:greetd "$home"
+install -o "$user" -m 644 /dev/null /tmp/phosh.log
+# vt: lxk has no virtual terminals. The variables are what a greeter takes from wayland-sessions/phosh.desktop.
+cat > /run/greetd-phosh.toml <<E
+[terminal]
+vt = "none"
+[default_session]
+command = "/usr/libexec/phrog-greetd-session"
+user = "greetd"
+[initial_session]
+command = "env XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=phosh XDG_CURRENT_DESKTOP=Phosh:GNOME DESKTOP_SESSION=phosh phosh-session > /tmp/phosh.log 2>&1"
+user = "$user"
+E
+exec greetd --config /run/greetd-phosh.toml
