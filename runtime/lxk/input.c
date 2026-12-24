@@ -62,6 +62,9 @@ long lx_input_local(int n, int *fd_out) {
 	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)) return lx_err(errno);
 	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
+	int big = 256 << 10;  // the default holds a few dozen events, less than a swipe while a compositor starts
+	setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+	setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
 	pthread_mutex_lock(&lock);
 	int i = 0;
 	while (i < NSUB && subs[n][i] > 0 && !lx_peer_gone(subs[n][i])) i++;
@@ -74,10 +77,18 @@ long lx_input_local(int n, int *fd_out) {
 	return 0;
 }
 
+_Atomic int lx_screen_off;  // server: the guest has switched its screen off (kernel.c)
+
 // Public (host UI, in the process running lxk_run): one evdev event for device n; a frame ends with
-// EV_SYN/SYN_REPORT (type 0, code 0, value 0). Readers that are gone or full are dropped / skip the event.
+// EV_SYN/SYN_REPORT (type 0, code 0, value 0). Readers that are gone or full are dropped / skip the event
+// (shortcut: without SYN_DROPPED).
 void lxk_input_event(int n, int type, int code, int value) {
 	if (n < 0 || n >= NDEV) return;
+	if (n == 2 && lx_screen_off && type == EV_KEY && value) {
+		// Tap to wake, as touchscreens that can do it report it. Compositors ignore touches while the screen is off
+		// (phones have a power button), and an iPad has no other key.
+		for (int down = 1; down >= 0; down--) lxk_input_event(0, EV_KEY, 143 /* KEY_WAKEUP */, down), lxk_input_event(0, 0, 0, 0);
+	}
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);  // libinput sets EVIOCSCLOCKID CLOCK_MONOTONIC
 	struct { int64_t sec, usec; uint16_t type, code; int32_t value; } ev = {

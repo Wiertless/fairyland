@@ -1565,6 +1565,7 @@ void lk_nl_kick(void) { struct kmsg m = {.type = K_NLKICK}; request(&m, NULL); }
 long lk_input(int n, int *fd_out) { struct kmsg m = {.type = K_INPUT, .a = n}; return request(&m, fd_out); }
 
 long lx_drm_present_local(int fd, const uint32_t geo[5]) {
+	lx_screen_off = !geo[0];
 	if (lxk_cfg && lxk_cfg->present) lxk_cfg->present(lxk_cfg, fd, geo[0], geo[1], geo[2], geo[3], geo[4]);
 	return 0;
 }
