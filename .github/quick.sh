@@ -19,7 +19,7 @@ cc -O2 -o "$w/hc-all" hostcost.c -L"$(brew --prefix)/lib" -Wl,-needed-lcapstone 
 otool -L "$run" | tail -n +2 | cut -c1-90
 for k in 1 2; do
 for i in /usr/bin/true "/bin/sh -c :" "$w/hc --exit" "$w/hc-foundation --exit" "$w/hc-metal --exit" "$w/hc-capstone --exit" "$w/hc-all --exit"; do "$w/hc" --spawn $i; done
-"$w/hc" --spawn "$w/hc" --fail; "$w/hc" --spawn "$run"
+"$w/hc" --spawn "$run" 2>/dev/null
 done
 g 60 /bin/sh -c 'for i in 1 2 3; do /bin/true; done; python3 -c "import ssl, hashlib"; git --version'
 mkdir -p "$w/mnt/hc"
@@ -59,8 +59,8 @@ echo "== subshells, builds: 0 before the speed branch, 1 after it, 2 without NOF
 for i in 0 1 2 3; do (cd "$w/v/$i" && make -C runtime/lxk test/lxkrun > "$LOGS/make$i.txt" 2>&1 || echo "build $i failed") & done; wait
 mkdir -p "$w/v/4/runtime/lxk/test"; cp "$run" "$w/v/4/runtime/lxk/test/lxkrun"
 s='i=0; while [ $i -lt 40 ]; do x=$(echo $i); i=$((i+1)); done'
-for round in 0 1 2 3 4 5 6 7 8 9; do for k in 0 1 2 3 4 0; do
-  i=$(( (k + round) % 5 )); [ $k = 5 ] && i=0
+for round in 0 1 2 3 4 5 6 7 8 9; do for k in 0 1 2 3 4; do
+  i=$(( (k + round) % 5 ))
   limited 60 "$w/v/$i/runtime/lxk/test/lxkrun" "$root" "$w/cache$i" /bin/sh -c "/opt/lxtest/bench run subsh 5 /bin/sh -c '$s'; /opt/lxtest/bench run true 20 /bin/true"
   sed "s/^/v$i /" "$w/out" | tr '\n' ' '; echo "rc $rc"
 done; done | tee "$LOGS/subsh.txt"
