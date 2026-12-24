@@ -713,10 +713,7 @@ static long msgrcv_call(int id, void *msg, uint64_t room, int64_t type, int flag
 	if (fd < 0) return fd;
 	struct lx_ipc q = {.op = OP_MSGRCV, .id = id, .a = (int64_t)room, .b = type, .c = flags};
 	long r = msg_call(&q, fd);
-	if (r >= 0) {
-		*(int64_t *)msg = q.b;
-		if (pread(fd, (char *)msg + 8, (size_t)r, 0) != r) r = -14;
-	}
+	if (r >= 0 && (lx_copy(msg, &q.b, 8) || pread(fd, (char *)msg + 8, (size_t)r, 0) != r)) r = -14;
 	close(fd);
 	return r;
 }
@@ -747,10 +744,11 @@ int lx_sysv_proc(const char *name, FILE *f) {
 	return 1;
 }
 
-static long semop_call(int id, const struct sop *ops, size_t n, const struct timespec *timeout) {
+static long semop_call(int id, const struct sop *gops, size_t n, const struct timespec *timeout) {
 	if (!n || id < 0) return -22;
 	if (n > SEMOPM) return -7;  // E2BIG
-	if (!ops) return -14;
+	struct sop ops[SEMOPM];
+	if (lx_copy(ops, gops, n * sizeof *ops)) return -14;
 	struct timespec dl = {0}, now;
 	if (timeout) {
 		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return -22;

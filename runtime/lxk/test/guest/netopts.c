@@ -1,6 +1,8 @@
 // Control messages and socket options (avahi, dnsmasq, mDNS, QUIC, DHCP clients, servers) and TCP half-close.
 // Loopback only. Prints "netopts ok".
 #define _GNU_SOURCE
+#include <sys/ioctl.h>
+#include <signal.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <net/if.h>
@@ -188,8 +190,46 @@ static void tcp(void) {
 	close(sv[1]);
 }
 
+// Sends on sockets that are not, not yet or otherwise connected
+static volatile sig_atomic_t pipes;
+static void on_pipe(int s) { (void)s, pipes++; }
+static void sends(void) {
+	struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, b = a;
+	socklen_t l = sizeof a;
+	char c[8] = "x";
+	signal(SIGPIPE, on_pipe);
+	int t = socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(send(t, c, 1, 0) == -1 && errno == EPIPE && pipes == 1);
+	CHECK(write(t, c, 1) == -1 && errno == EPIPE && pipes == 2);
+	CHECK(send(t, c, 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes == 2);
+	int m;
+	CHECK(ioctl(t, SIOCATMARK, &m) == 0 || errno == EINVAL);
+	close(t);
+	signal(SIGPIPE, SIG_DFL);
+	// while connecting: not yet, rather than an error (192.0.2.0/24 answers nobody; without a route: refused at once)
+	a.sin_addr.s_addr = htonl(0xc0000201), a.sin_port = htons(9);
+	t = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	if (connect(t, (struct sockaddr *)&a, sizeof a) == -1 && errno == EINPROGRESS) {
+		ssize_t k = send(t, c, 1, MSG_NOSIGNAL);
+		CHECK(k == -1 && (errno == EAGAIN || errno == EHOSTUNREACH || errno == ENETUNREACH || errno == ECONNREFUSED));
+	}
+	close(t);
+	// a connected UDP socket sends to its peer and, asked to, elsewhere; it stays connected
+	int s = socket(AF_INET, SOCK_DGRAM, 0), p = socket(AF_INET, SOCK_DGRAM, 0), q = socket(AF_INET, SOCK_DGRAM, 0);
+	a = b;
+	CHECK(!bind(p, (struct sockaddr *)&a, sizeof a) && !getsockname(p, (struct sockaddr *)&a, &l));
+	CHECK(!bind(q, (struct sockaddr *)&b, sizeof b) && !getsockname(q, (struct sockaddr *)&b, &l));
+	CHECK(!connect(s, (struct sockaddr *)&a, sizeof a));
+	CHECK(sendto(s, "p", 1, 0, (struct sockaddr *)&a, sizeof a) == 1 && recv(p, c, 8, 0) == 1 && c[0] == 'p');
+	CHECK(sendto(s, "q", 1, 0, (struct sockaddr *)&b, sizeof b) == 1 && recv(q, c, 8, 0) == 1 && c[0] == 'q');
+	CHECK(send(s, "r", 1, 0) == 1 && recv(p, c, 8, 0) == 1 && c[0] == 'r');
+	CHECK(sendto(s, "s", 1, 0, (struct sockaddr *)&b, (socklen_t)-1) == -1 && errno == EINVAL);
+	close(s), close(p), close(q);
+}
+
 int main(void) {
 	alarm(60);
+	sends();
 	udp4();
 	udp6();
 	multicast();

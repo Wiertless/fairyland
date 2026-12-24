@@ -1289,13 +1289,13 @@ static long transfer(int host, int capture, uint8_t *buf, void *const *bufs, uin
 				size_t unit = bufs ? sample : x.frame_bytes;
 				uint8_t *u = bufs ? bufs[c] : buf;
 				if (u) u += done * unit;
-				if (capture) { if (u) memcpy(u, r, x.n * unit); }
-				else if (u) memcpy(r, u, x.n * unit);
-				else memset(r, 0, x.n * unit);
+				if (!u) { if (!capture) memset(r, 0, x.n * unit); }
+				else if (capture ? lx_copy(u, r, x.n * unit) : lx_copy(r, u, x.n * unit)) err = -14;
 			}
 		}
 		pthread_mutex_unlock(&maplock);
-		if (!ring) { err = -77; break; }
+		if (!ring) err = -77;
+		if (err) break;
 		err = ask(SND_COMMIT, host, (int64_t)x.n, (int64_t)x.gen, NULL, 0);
 		if (err) break;
 		done += x.n;

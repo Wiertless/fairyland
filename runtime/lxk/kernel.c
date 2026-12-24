@@ -847,7 +847,7 @@ static long srv_wait(int caller, int pid, int options, int discard, struct lk_ws
 		struct kproc *p = pg ? find(e->pid) : NULL;
 		if (e->tracer != caller || (pid > 0 && e->tid != pid) || (pg && (!p || p->pgid != pg))) continue;
 		traced = 1;
-		if (!e->report || (e->exited && !(options & 4))) continue;
+		if (e->exited ? !(options & 4) : !e->report) continue;  // (exit status 0 is a report too)
 		r = e->tid;
 		*w = (struct lk_wstat){.ws = e->report};
 		if (!(options & 0x1000000)) { e->report = 0; if (e->exited) pt_remove(e); }

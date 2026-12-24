@@ -28,7 +28,7 @@ static long list(const struct target *t, char *out, size_t cap) {
 		if (strncmp(all + i, PRE, pl)) continue;
 		if (cap) {
 			if (got + l - pl > cap) { free(all); return -34; }  // ERANGE
-			memcpy(out + got, all + i + pl, l - pl);
+			if (lx_copy(out + got, all + i + pl, l - pl)) { free(all); return -14; }
 		}
 		got += l - pl;
 	}
@@ -55,11 +55,16 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 	} else {
 		if (!r->x[0]) return -14;
 		long e = how ? lx_path_nofollow(-100, (const char *)r->x[0], t.path, sizeof t.path)
-		             : lx_path(-100, (const char *)r->x[0], t.path, sizeof t.path);
+		             : lx_path_file(-100, (const char *)r->x[0], t.path, sizeof t.path);
 		if (e) return e;
 	}
 	struct stat st;
-	if (t.fd >= 0 ? fstat(t.fd, &st) : how ? lstat(t.path, &st) : stat(t.path, &st)) return lx_err(errno);
+	if (t.fd >= 0 ? fstat(t.fd, &st) : how ? lstat(t.path, &st) : stat(t.path, &st)) {
+		int e = errno;
+		const char *g = t.fd >= 0 ? NULL : lx_guest_of_host(t.path);
+		if (!g || (strncmp(g, "/proc/", 6) && strncmp(g, "/dev/", 5))) return lx_err(e);
+		st.st_mode = S_IFCHR;  // made up by lxk: no attributes (ls -l asks). shortcut: also for names that are not there
+	}
 	if (op == LIST) {
 		if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
 		return list(&t, (char *)r->x[1], r->x[2] > SIZE_MAX_ ? SIZE_MAX_ : r->x[2]);

@@ -69,7 +69,7 @@ int main(void) {
 	// O_PATH: names a file, and nothing else
 	int p = open("f", O_PATH), s = open("sf", O_PATH | O_NOFOLLOW), dp = open("d", O_PATH | O_DIRECTORY);
 	TRUE(p >= 0 && s >= 0 && dp >= 0);
-	IS(read(p, buf, 1), EBADF); IS(write(p, "x", 1), EBADF); IS(fchmod(p, 0600), EBADF); IS(fchown(p, 0, 0), EBADF);
+	IS(read(p, buf, 1), EBADF); IS(write(p, "x", 1), EBADF); IS(syscall(SYS_fchmod, p, 0600), EBADF); IS(syscall(SYS_fchown, p, 0, 0), EBADF);
 	IS(fstat(p, &st), 0); TRUE(st.st_size == 4 << 20); IS(fstat(s, &l), 0); TRUE(S_ISLNK(l.st_mode));
 	TRUE(fcntl(p, F_GETFL) & O_PATH);
 	IS(openat(dp, "x", O_CREAT | O_WRONLY, 0644), 0); IS(unlinkat(dp, "x", 0), 0); IS(fchdir(dp), 0);
@@ -77,6 +77,9 @@ int main(void) {
 	IS(open("ff", O_WRONLY | O_NONBLOCK), ENXIO); IS(unlink("ff"), 0);
 	IS(mknod("so", S_IFSOCK | 0600, 0), 0); IS(lstat("so", &l), 0); TRUE(S_ISSOCK(l.st_mode)); IS(open("so", O_RDWR), ENXIO); IS(unlink("so"), 0);
 	snprintf(name, sizeof name, "/proc/self/fd/%d", p);
+	IS(chmod(name, 0640), 0); IS(stat("../f", &st), 0); TRUE((st.st_mode & 07777) == 0640);  // through a /proc link
+	IS(access(name, R_OK), 0); IS(utimensat(AT_FDCWD, name, NULL, 0), 0); IS(linkat(AT_FDCWD, name, AT_FDCWD, "viafd", AT_SYMLINK_FOLLOW), 0);
+	IS(lstat("viafd", &l), 0); TRUE(l.st_ino == st.st_ino); IS(unlink("viafd"), 0);
 	int again = open(name, O_RDWR);
 	TRUE(again >= 0 && pread(again, buf, 1, 1 << 20) == 1 && buf[0] == 1);
 	// the working directory under another name, and gone

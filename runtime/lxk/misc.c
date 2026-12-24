@@ -398,8 +398,12 @@ static long posix_timer(long nr, const uint64_t *a) {
 		if (i < NTIMERS) { if (!ev) p.val = (uint64_t)(i - T_POSIX); tm[i] = p; overrun[i] = 0; }
 		pthread_mutex_unlock(&itl);
 		if (i == NTIMERS) return -11;  // EAGAIN, as past RLIMIT_SIGPENDING
-		*(int32_t *)a[2] = i - T_POSIX;
-		return 0;
+		int32_t id = i - T_POSIX;
+		if (!lx_copy((void *)a[2], &id, sizeof id)) return 0;
+		pthread_mutex_lock(&itl);
+		tm[i] = (struct ptimer){0};
+		pthread_mutex_unlock(&itl);
+		return -14;
 	}
 	if (a[0] >= NTIMERS - T_POSIX) return -22;
 	int i = (int)a[0] + T_POSIX;
