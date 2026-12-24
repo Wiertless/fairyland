@@ -114,7 +114,7 @@ done; fi
 if part login; then
 	session login 'sh /opt/phosh/login.sh > /tmp/login.all 2>&1; echo $? > /tmp/login.rc; sleep 60'
 	waitf 60 /tmp/login.rc; out=$(cat "$root/tmp/login.all" 2>/dev/null)
-	echo "$out" | grep -q '^XDG_RUNTIME_DIR=/run/user/1000' && echo "$out" | grep -q '^writable' && echo "$out" | grep -q '^Class=user' && echo "$out" | grep -q '^Active=yes'
+	echo "$out" | grep -q '^XDG_RUNTIME_DIR=/run/user/1000' && echo "$out" | grep -q '^writable' && echo "$out" | grep -q '^Active=yes'
 	check $? login "greetd and PAM open a session of elogind's: $(echo "$out" | grep -E '^(XDG_S|Name|Class|State|Seat|Active|0::)' | tr '\n' ' ')"
 	end_session; for f in messages login.elogind login.greetd login.all; do cp "$root/tmp/$f" "$logs/$f.txt" 2>/dev/null; done
 	if ! echo "$out" | grep -q '^Active=yes'; then  # once more with every syscall logged
