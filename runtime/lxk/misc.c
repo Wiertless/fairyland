@@ -64,7 +64,37 @@ static short ev_out(short asked, short re) {
 }
 // poll() until there is something Linux would report. hp[i] is guest fd gfd[i * step]'s; until: the deadline that ms
 // stands for, NULL: none. -> how many have events, or -errno
+static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until);
+// Darwin tells only the last of several entries for one file (they are one knote). -> is there a file twice?
+static int twice(const struct pollfd *hp, nfds_t n) {
+	uint64_t seen[4] = {0};
+	for (nfds_t i = 0; i < n; i++) {
+		if (hp[i].fd < 0) continue;
+		uint64_t *w = &seen[hp[i].fd >> 6 & 3], b = 1ull << (hp[i].fd & 63);
+		if (*w & b) for (nfds_t j = 0; j < i; j++) if (hp[j].fd == hp[i].fd) return 1;  // (or 256 apart)
+		*w |= b;
+	}
+	return 0;
+}
+static long poll_twice(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until) {
+	struct pollfd one[1024];
+	uint16_t at[1024];
+	memcpy(one, hp, n * sizeof *hp);
+	for (nfds_t i = 0; i < n; i++) {
+		nfds_t j = 0;
+		while (j < i && (hp[i].fd < 0 || hp[j].fd != hp[i].fd)) j++;
+		at[i] = (uint16_t)j;
+		if (j < i) one[j].events |= hp[i].events, one[i].fd = -1;
+	}
+	long v = poll_(one, n, gfd, step, ms, until), k = 0;
+	for (nfds_t i = 0; i < n && v >= 0; i++) {
+		hp[i].revents = hp[i].fd < 0 ? 0 : (short)(one[at[i]].revents & (hp[i].events | POLLERR | POLLHUP | POLLNVAL));
+		k += !!hp[i].revents;
+	}
+	return v < 0 ? v : k;
+}
 static long poll_(struct pollfd *hp, nfds_t n, const int *gfd, int step, int ms, const struct timespec *until) {
+	if (n > 1 && twice(hp, n)) return poll_twice(hp, n, gfd, step, ms, until);
 	for (int rounds = 0;; rounds++) {
 		int v;
 		if (lx_strace && ms < 0) {  // debugging hangs: wake every 2 s and log what each fd holds

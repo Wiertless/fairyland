@@ -18,7 +18,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define CHECK(c) do { if (!(c)) { printf("ptrace FAIL line %d: %s (errno %d, status %#x)\n", __LINE__, #c, errno, st); exit(1); } } while (0)
+static volatile int at;
+#define CHECK(c) do { at = __LINE__; if (!(c)) { printf("ptrace FAIL line %d: %s (errno %d, status %#x)\n", __LINE__, #c, errno, st); exit(1); } } while (0)
 static int st;
 
 struct info {  // struct ptrace_syscall_info (PTRACE_GET_SYSCALL_INFO 0x420e)
@@ -286,9 +287,17 @@ static void attach(void) {
 	CHECK(waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 21);
 }
 
+static void late(int sig) {
+	(void)sig;
+	char b[60];
+	int n = snprintf(b, sizeof b, "ptrace FAIL: hangs at line %d\n", at);
+	(void)!write(1, b, (size_t)n);
+	_exit(1);
+}
+
 int main(int argc, char **argv) {
 	if (argc > 1) return 12;
-	alarm(60);
+	signal(SIGALRM, late), alarm(45);
 	traceme();
 	follow(argv[0]);
 	attach();

@@ -188,12 +188,15 @@ void lx_signal_retarget(struct lx_thread *t, uint64_t sigs) {
 		if (u && u != t) lx_kick_thread(u);
 	}
 }
-void lx_signal_thread_gone(struct lx_thread *t) {  // past unregistering
+void lx_signal_thread_drop(struct lx_thread *t, int gone) {  // what was sent to t alone; gone: and all that will be
 	pthread_mutex_lock(&ql);
 	drop(t, 0, ~0ull);
 	atomic_store(&t->pending, 0);
-	t->gone = 1;
+	t->gone = (uint8_t)gone;
 	pthread_mutex_unlock(&ql);
+}
+void lx_signal_thread_gone(struct lx_thread *t) {  // past unregistering
+	lx_signal_thread_drop(t, 1);
 	lx_signal_retarget(t, ~t->blocked);
 }
 void lx_signal_move(struct lx_thread *from, struct lx_thread *to) {  // execve from another thread keeps its signals

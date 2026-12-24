@@ -13,12 +13,22 @@
 #include <unistd.h>
 
 static int fails;
-#define IS(call, want) do { errno = 0; long r_ = (call); int e_ = r_ < 0 ? errno : 0; if (e_ != (want)) { fails++; printf("%d %s: %ld errno %d, want %d\n", __LINE__, #call, r_, e_, want); } } while (0)
-#define TRUE(x) do { if (!(x)) { fails++; printf("%d not: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
+static volatile int at;
+#define IS(call, want) do { at = __LINE__, errno = 0; long r_ = (call); int e_ = r_ < 0 ? errno : 0; if (e_ != (want)) { fails++; printf("%d %s: %ld errno %d, want %d\n", __LINE__, #call, r_, e_, want); } } while (0)
+#define TRUE(x) do { at = __LINE__; if (!(x)) { fails++; printf("%d not: %s (errno %d)\n", __LINE__, #x, errno); } } while (0)
+
+static void late(int sig) {
+	(void)sig;
+	char b[60];
+	int n = snprintf(b, sizeof b, "paths FAIL: hangs at line %d\n", at);
+	(void)!write(1, b, (size_t)n);
+	_exit(1);
+}
 
 int main(void) {
 	char dir[] = "/tmp/paths.XXXXXX", buf[PATH_MAX], name[300];
 	struct stat st, l;
+	signal(SIGALRM, late), alarm(45);
 	TRUE(mkdtemp(dir) && !chdir(dir));
 	IS(mkdir("d", 0755), 0);
 	int f = open("f", O_CREAT | O_RDWR, 0644);
@@ -42,7 +52,7 @@ int main(void) {
 	IS(stat("missing/../f", &st), ENOENT); IS(stat("d/../f", &st), 0); IS(stat("sd/../f", &st), 0);
 	IS(rmdir("d/."), EINVAL); IS(rmdir("d/.."), ENOTEMPTY); IS(unlink("d/."), EISDIR); IS(rename("d/.", "e"), EBUSY);
 	IS(unlink("d"), EISDIR); IS(rmdir("f"), ENOTDIR);
-	IS(unlinkat(AT_FDCWD, "f", 0x10000), EINVAL); IS(readlink("sf", buf, 0) < 0 ? -1 : 0, EINVAL);
+	IS(unlinkat(AT_FDCWD, "f", 0x10000), EINVAL); IS(syscall(SYS_readlinkat, AT_FDCWD, "sf", buf, 0), EINVAL);  // (musl hides it)
 	IS(open("sn", O_CREAT | O_EXCL | O_RDWR, 0644), EEXIST);
 	// a hard link to a symlink is one to the symlink itself, unless asked otherwise
 	IS(link("sf", "lsf"), 0); IS(lstat("lsf", &l), 0); TRUE(S_ISLNK(l.st_mode));
@@ -63,7 +73,7 @@ int main(void) {
 	IS(fstat(p, &st), 0); TRUE(st.st_size == 4 << 20); IS(fstat(s, &l), 0); TRUE(S_ISLNK(l.st_mode));
 	TRUE(fcntl(p, F_GETFL) & O_PATH);
 	IS(openat(dp, "x", O_CREAT | O_WRONLY, 0644), 0); IS(unlinkat(dp, "x", 0), 0); IS(fchdir(dp), 0);
-	IS(mkfifo("ff", 0600), 0); IS(open("ff", O_PATH), 0);  // does not wait for a writer
+	IS(mkfifo("ff", 0600), 0); { int o = open("ff", O_PATH); TRUE(o >= 0 && !close(o)); }  // does not wait for a writer
 	IS(open("ff", O_WRONLY | O_NONBLOCK), ENXIO); IS(unlink("ff"), 0);
 	IS(mknod("so", S_IFSOCK | 0600, 0), 0); IS(lstat("so", &l), 0); TRUE(S_ISSOCK(l.st_mode)); IS(open("so", O_RDWR), ENXIO); IS(unlink("so"), 0);
 	snprintf(name, sizeof name, "/proc/self/fd/%d", p);

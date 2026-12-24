@@ -45,8 +45,9 @@ long lx_err(int e) {
 int lx_open_flags(long f) {
 	int o = (int)(f & 3);
 	// O_PATH: a descriptor to name a file with, which cannot be read or written; with O_NOFOLLOW a symlink's own.
-	// Nothing of the kind blocks (a FIFO) or needs rights to the file. [VERIFY] on iOS
-	if (f & 010000000) return O_EVTONLY | O_CLOEXEC | (f & L_O_NOFOLLOW ? O_SYMLINK : 0) | (f & L_O_DIRECTORY ? O_DIRECTORY : 0);
+	// Nothing of the kind blocks (a FIFO, hence O_NONBLOCK) or needs rights to the file. [VERIFY] on iOS
+	// shortcut: a FIFO counts it as a reader, so that writers do not wait for a real one
+	if (f & 010000000) return O_EVTONLY | O_NONBLOCK | O_CLOEXEC | (f & L_O_NOFOLLOW ? O_SYMLINK : 0) | (f & L_O_DIRECTORY ? O_DIRECTORY : 0);
 	if (f & L_O_CREAT) o |= O_CREAT;
 	if (f & L_O_EXCL) o |= O_EXCL;
 	if (f & L_O_NOCTTY) o |= O_NOCTTY;

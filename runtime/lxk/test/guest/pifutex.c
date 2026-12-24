@@ -13,7 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CHECK(x) do { if (!(x)) { printf("pifutex: FAIL %s (line %d, errno %d)\n", #x, __LINE__, errno); return 1; } } while (0)
+static volatile int at;
+#define CHECK(x) do { at = __LINE__; if (!(x)) { printf("pifutex: FAIL %s (line %d, errno %d)\n", #x, __LINE__, errno); return 1; } } while (0)
 enum { WAIT = 0, WAKE = 1, WAKE_OP = 5, LOCK_PI = 6, UNLOCK_PI = 7, TRYLOCK_PI = 8, WAIT_BITSET = 9, WAKE_BITSET = 10,
        WAIT_REQUEUE_PI = 11, CMP_REQUEUE_PI = 12, LOCK_PI2 = 13, PRIVATE = 128 };
 #define WAITERS 0x80000000u
@@ -277,8 +278,16 @@ static int bitsets(void) {
 	return 0;
 }
 
+static void late(int sig) {
+	(void)sig;
+	char b[60];
+	int n = snprintf(b, sizeof b, "pifutex FAIL: hangs at line %d\n", at);
+	(void)!write(1, b, (size_t)n);
+	_exit(1);
+}
+
 int main(void) {
-	alarm(50);
+	signal(SIGALRM, late), alarm(45);
 	if (basics() || orphan() || contend() || interrupted() || mutexes() || requeue() || bitsets()) return 1;
 	puts("pifutex ok");
 	return 0;
