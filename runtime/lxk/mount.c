@@ -156,9 +156,17 @@ static void mnt_gen_map(void) {
 	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
 	if (fd < 0) return;
 	struct stat st;  // grown once: truncating in every process would write the inode each time
-	void *m = (fstat(fd, &st) || st.st_size < 8) && ftruncate(fd, 8) ? MAP_FAILED : mmap(NULL, 8, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	void *m = (fstat(fd, &st) || st.st_size < 16) && ftruncate(fd, 16) ? MAP_FAILED : mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	close(fd);
 	if (m != MAP_FAILED) mnt_gen = m;
+}
+uint64_t lx_dirs_gen(void) {
+	mnt_gen_map();
+	return mnt_gen ? atomic_load(&mnt_gen[1]) + 1 : 0;
+}
+void lx_dirs_changed(void) {
+	mnt_gen_map();
+	if (mnt_gen) atomic_fetch_add(&mnt_gen[1], 1);
 }
 
 static void mnt_publish_locked(void) {
@@ -176,6 +184,7 @@ static void mnt_publish_locked(void) {
 	close(fd);
 	rename(tmp, p);
 	if (mnt_gen) atomic_fetch_add(mnt_gen, 1);  // after the rename: whoever sees the count finds the new table
+	lx_dirs_changed();
 }
 
 static int find_parent_mnt_locked(const char *target) {

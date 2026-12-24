@@ -7,6 +7,7 @@
 #include "meta.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -71,8 +72,9 @@ static int rec_set(int fd, const char *hp, int nofollow, const struct stat *st, 
 	return side_write(p, m);
 }
 
-// Host stat -> what the guest sees
-void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
+// Host stat -> what the guest sees. none: the file has no xattr (lx_stat_x), so no record either
+void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow) { lx_meta_apply_x(st, fd, hp, nofollow, 0); }
+void lx_meta_apply_x(struct stat *st, int fd, const char *hp, int nofollow, int none) {
 	if (S_ISCHR(st->st_mode)) {  // host_dev passthrough: Linux's numbers (elogind and udisks check /dev/null's)
 		int mj = major(st->st_rdev), mn = minor(st->st_rdev);
 		st->st_rdev = makedev(1, mj == 3 ? (mn == 2 ? 3 : 5) : mn ? 9 : 8);  // Darwin: null 3:2, zero 3:3, random M:0, urandom M:1
@@ -80,15 +82,20 @@ void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow) {
 		st->st_uid = st->st_gid = 0;
 		return;
 	}
-	struct lx_meta m;
-	rec_get(fd, hp, nofollow, st, &m);
+	struct lx_meta m = {0, 0, 0};
+	if (!none) rec_get(fd, hp, nofollow, st, &m);
 	st->st_uid = m.uid; st->st_gid = m.gid;
 	st->st_mode = (st->st_mode & S_IFMT) | lx_meta_perm(st->st_mode, &m, S_ISDIR(st->st_mode));
 }
 
 static int guest_stat(const char *hp, int nofollow, struct stat *st) {
-	if (nofollow ? lstat(hp, st) : stat(hp, st)) return -1;
-	lx_meta_apply(st, -1, hp, nofollow);
+	int x = lx_stat_x(-1, hp, st);
+	if (x < 0 && (errno == ENOENT || errno == ENOTDIR)) return -1;
+	if (x < 0 || (!nofollow && S_ISLNK(st->st_mode))) {
+		x = 0;
+		if (nofollow ? lstat(hp, st) : stat(hp, st)) return -1;
+	}
+	lx_meta_apply_x(st, -1, hp, nofollow, x);
 	return 0;
 }
 
@@ -121,6 +128,48 @@ long lx_may_path(const char *hp, int want) {
 long lx_may_search(const char *hp) {
 	struct stat st;
 	return lx_privileged() || guest_stat(hp, 0, &st) || !S_ISDIR(st.st_mode) ? 0 : lx_may(&st, 1);
+}
+
+// The directories that a path goes through: may the guest search all of them, from the first `from` bytes of host path
+// hp on? (hp has no symlinks.) Asked at every path of a normal user, so a yes is remembered until a process changes a
+// directory's owner, mode or name (lx_dirs_changed), or this one its ids.
+#define NWALK 128
+static struct { uint64_t gen; uint32_t uid, gid, from, len; char path[232]; } walks[NWALK];
+static pthread_mutex_t wl = PTHREAD_MUTEX_INITIALIZER;
+void lx_walks_forget(void) { pthread_mutex_lock(&wl); memset(walks, 0, sizeof walks); pthread_mutex_unlock(&wl); }  // the groups changed, or the guest
+
+long lx_may_walk(char *hp, size_t from) {
+	char *end = strrchr(hp, '/');
+	size_t len = (size_t)(end - hp);
+	if (len < from || !end[1]) return 0;  // nothing is looked up
+	uint64_t gen = lx_dirs_gen(), h = from;
+	int keep = gen && !off && len < sizeof walks->path;
+	for (size_t i = 0; keep && i < len; i += 8) {
+		uint64_t w = 0;
+		memcpy(&w, hp + i, len - i < 8 ? len - i : 8);
+		h = (h ^ w) * 0x9e3779b97f4a7c15ull, h ^= h >> 29;
+	}
+	__typeof__(walks[0]) *w = &walks[h % NWALK];
+	uint32_t u = fsuid(), g = fsgid();
+	if (keep) {
+		pthread_mutex_lock(&wl);
+		int hit = w->gen == gen && w->uid == u && w->gid == g && w->from == from && w->len == len && !memcmp(w->path, hp, len);
+		pthread_mutex_unlock(&wl);
+		if (hit) return 0;
+	}
+	for (char *s = hp + from; s <= end && (s = strchr(s, '/')); s++) {
+		*s = 0;
+		long e = lx_may_search(hp);
+		*s = '/';
+		if (e) return e;
+	}
+	if (keep) {
+		pthread_mutex_lock(&wl);
+		w->gen = gen, w->uid = u, w->gid = g, w->from = (uint32_t)from, w->len = (uint32_t)len;
+		memcpy(w->path, hp, len);
+		pthread_mutex_unlock(&wl);
+	}
+	return 0;
 }
 
 static void parent_of(const char *hp, char *out, size_t cap) {

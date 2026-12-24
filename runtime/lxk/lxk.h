@@ -635,6 +635,11 @@ int lx_privileged(void);             // fsuid 0: no checks
 void lx_perm_real_ids(int on);       // access(): check with the real ids
 void lx_perm_off(int on);            // lxk's own path lookups
 void lx_meta_apply(struct stat *st, int fd, const char *hp, int nofollow);  // host stat -> the guest's
+void lx_meta_apply_x(struct stat *st, int fd, const char *hp, int nofollow, int none);  // none: it has no xattrs
+long lx_may_walk(char *hp, size_t from);
+void lx_walks_forget(void);
+uint64_t lx_dirs_gen(void);     // counts lx_dirs_changed() in all processes. 0: not known
+void lx_dirs_changed(void);     // a directory's owner, mode or name, or the mounts, after it was done
 void lx_fs_owner(const char *hp, uint32_t *uid, uint32_t *gid, uint32_t *setid);
 long lx_may(const struct stat *st, int want);  // rwx bits; st as the guest sees it
 long lx_may_path(const char *hp, int want);    // a missing file passes

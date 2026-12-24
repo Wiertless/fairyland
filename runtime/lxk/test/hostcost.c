@@ -4,6 +4,7 @@
 // hostcost --exit: does nothing (to time a process start); --spawn PROGRAM ARGS: times starting PROGRAM.
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <mach/mach.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
@@ -25,6 +26,7 @@
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+#include "../meta.h"
 
 #define PG 16384ull
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -62,6 +64,39 @@ static int getattrs(int dir, const char *p, struct attrs *a) {  // what stat giv
 		.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DEVTYPE,
 		.forkattr = ATTR_CMNEXT_EXT_FLAGS};
 	return getattrlistat(dir, p, &l, a, sizeof *a, FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY | FSOPT_ATTR_CMN_EXTENDED | FSOPT_PACK_INVAL_ATTRS);
+}
+
+// Does lx_stat_x (meta.h) say what lstat and listxattr say?
+static struct { int files, wrong, none, some, liar, cannot; } xs;
+static int same_stat(const char *p, const struct stat *was, int type, struct FTW *w) {
+	(void)was, (void)type, (void)w;
+	struct stat a, b;
+	if (lstat(p, &a)) return 0;
+	int fd = S_ISREG(a.st_mode) ? open(p, O_RDONLY) : -1;
+	for (int k = 0; k < (fd < 0 ? 1 : 2); k++) {
+		int x = lx_stat_x(k ? fd : -1, p, &b);
+		xs.files++;
+		if (x < 0) { if (xs.cannot++ < 5) note("xstat: %s (%o): %s", p, a.st_mode, strerror(errno)); continue; }
+		ssize_t n = listxattr(p, NULL, 0, XATTR_NOFOLLOW);
+		if (x) xs.none++; else xs.some++;
+		if (x && n > 0 && xs.liar++ < 5) note("xstat: %s has xattrs, but it was not said", p);
+#define F(f) (a.f != b.f)
+		if (F(st_dev) || F(st_mode) || F(st_nlink) || F(st_ino) || F(st_uid) || F(st_gid) || F(st_size) || F(st_blocks) || F(st_blksize) || F(st_flags) ||
+		    F(st_mtimespec.tv_sec) || F(st_mtimespec.tv_nsec) || F(st_ctimespec.tv_sec) || F(st_ctimespec.tv_nsec) || F(st_atimespec.tv_sec) ||
+		    F(st_atimespec.tv_nsec) || F(st_birthtimespec.tv_sec))
+			if (xs.wrong++ < 12) note("xstat: %s%s: dev %d/%d mode %o/%o nlink %d/%d size %lld/%lld blocks %lld/%lld blksize %d/%d flags %#x/%#x mtime %ld/%ld ctime %ld/%ld", p, k ? " (fd)" : "",
+			                          a.st_dev, b.st_dev, a.st_mode, b.st_mode, a.st_nlink, b.st_nlink, a.st_size, b.st_size, a.st_blocks, b.st_blocks, a.st_blksize, b.st_blksize,
+			                          a.st_flags, b.st_flags, a.st_mtimespec.tv_sec, b.st_mtimespec.tv_sec, a.st_ctimespec.tv_sec, b.st_ctimespec.tv_sec);
+	}
+	if (fd >= 0) close(fd);
+	return xs.files > 60000;
+}
+static void check_xstat(const char *dir) {
+	char d[1024];
+	memset(&xs, 0, sizeof xs);
+	if (!realpath(dir, d)) return;
+	nftw(d, same_stat, 32, FTW_PHYS);
+	note("xstat: %s: %d looked at, %d differ, %d cannot be asked, %d without xattrs, %d may have some, %d wrongly without", d, xs.files, xs.wrong, xs.cannot, xs.none, xs.some, xs.liar);
 }
 
 static void files(const char *dir) {
@@ -103,8 +138,10 @@ static void files(const char *dir) {
 	note("cost: getattrlistat = %d (%s), length %u, common %#x file %#x ext %#x", e, e ? strerror(errno) : "ok", a.len, a.ret.commonattr, a.ret.fileattr, a.ret.forkattr);
 	COST("getattrlistat deep (stat+EF)", n, getattrs(AT_FDCWD, q, &a));
 	COST("getattrlistat from the last dir", n, getattrs(last, "f", &a));
+	COST("lx_stat_x deep", n, lx_stat_x(-1, q, &st));
 	int fd = open(q, O_RDWR), xfd = open(x, O_RDWR);
 	COST("fstat", n, fstat(fd, &st));
+	COST("lx_stat_x of an fd", n, lx_stat_x(fd, NULL, &st));
 	COST("fgetxattr missing, none", n, fgetxattr(fd, "com.fairyland.meta", b, 12, 0, 0));
 	COST("fgetxattr missing, another", n, fgetxattr(xfd, "com.fairyland.meta", b, 12, 0, 0));
 	COST("F_GETPATH", n, fcntl(fd, F_GETPATH, path));
@@ -440,6 +477,11 @@ static void put(const char *s) { puts(s); fflush(stdout); }
 int main(int argc, char **argv) {
 	say = put;
 	if (argc > 1 && !strcmp(argv[1], "--exit")) return 0;
+	if (argc > 2 && !strcmp(argv[1], "--xstat")) {
+		say = put;
+		for (int i = 2; i < argc; i++) check_xstat(argv[i]);
+		return 0;
+	}
 	if (argc > 2 && !strcmp(argv[1], "--spawn")) {
 		char nm[200] = "start";
 		for (int i = 2; i < argc; i++) { const char *b = strrchr(argv[i], '/'); snprintf(nm + strlen(nm), sizeof nm - strlen(nm), " %s", b && b[1] ? b + 1 : argv[i]); }
