@@ -1,10 +1,13 @@
 #!/bin/sh
-# The real Phosh session on lxk (macOS arm64): phoc, phosh, squeekboard and GNOME apps from a converted Alpine rootfs
-# holding test/phosh/packages, with input injected and screenshots taken by lxkrun. Usage: sh test/phosh.sh ROOT.tar
-# Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs).
+# The stock Phosh session on lxk (macOS arm64), used as a person would: greetd logs a normal user in (PAM, elogind),
+# phosh-session runs phoc, gnome-session, gnome-settings-daemon, phosh and squeekboard; lxkrun injects touches and keys
+# and takes screenshots. The rootfs is a converted Alpine with test/phosh/packages. Usage: sh test/phosh.sh ROOT.tar
+# [PART...]   (parts: phoc session cost starts; default all). Coordinates are display pixels at 2388x1668, scale 2.
+# Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs). test/phosh/known.txt: complaints that the same
+# session has on real Linux.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
-tar=${1:?usage: phosh.sh ROOT.tar}
+tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc session cost starts}
 w=$(mktemp -d /tmp/lxp.XXXXXX); root=$w/root
 logs=${GITHUB_WORKSPACE:-$PWD}/phosh-logs; mkdir -p "$logs"
 if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 16g -type SPARSE -fs "Case-sensitive APFS" -volname lxphosh "$w/disk" &&
@@ -12,6 +15,7 @@ if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 16g -type SPARSE -fs "
 else echo "phosh: no case-sensitive volume, using $w"; fi
 mkdir "$root"; "$run" --untar "$tar" "$root" || exit 1  # the app's importer: owners, set-id bits
 cp -R "$here/../../../rootfs/overlay/." "$root/"  # the checkout's overlay: a cached rootfs may be older
+rm -f "$root/etc/pam.d/phosh" "$root/etc/pam.d/greetd"  # stock PAM: the password counts
 mkdir -p "$root/opt" && cp -R "$here/phosh" "$root/opt/phosh"
 cache=$w/cache
 export LXKRUN_SIZE=2388x1668  # 11" iPad; phoc.ini scales by 2
@@ -22,11 +26,12 @@ fail() { echo "FAIL $1: $2 [$(($(date +%s) - start))s]"; nfail=$((nfail+1)); fai
 check() { if [ "$1" = 0 ]; then pass "$2" "$3"; else fail "$2" "$3"; fi; }  # check $? NAME TEXT
 ge() { awk -v a="${1:-0}" -v b="$2" 'BEGIN { exit !(a >= b) }'; }
 png() { python3 -I "$here/phosh/png.py" "$@"; }
+part() { case " $parts " in *" $1 "*) ;; *) return 1 ;; esac; }
 
 # session NAME SHELL-COMMAND: one lxkrun in the background; its input script, log and shots are named after it
 session() {
-	sess=$1; : > "$logs/$sess.input"; mkdir -p "$w/shots-$sess"
-	rm -rf "$root/tmp/agent" && mkdir -p "$root/tmp/agent"; an=0
+	sess=$1; : > "$logs/$sess.input"; mkdir -p "$w/shots-$sess"; an=0
+	rm -rf "$root/tmp/agent" "$root/tmp/ragent"
 	LXKRUN_INPUT=$logs/$sess.input LXKRUN_SHOTS=$w/shots-$sess LXKRUN_SHOT_EVERY=20 \
 		"$run" "$root" "$cache" /bin/sh -c "$2" > "$logs/$sess.lxkrun.log" 2>&1 &
 	spid=$!
@@ -34,27 +39,30 @@ session() {
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
 	# children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
-	pkill -9 -f 'lxkrun --fork-child' 2>/dev/null; pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
+	{ pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid; } 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
 }
 alive() { kill -0 $spid 2>/dev/null; }
 input() { echo "$*" >> "$logs/$sess.input"; }
 shots() { grep -cE "^\[lxkrun\] shot $logs/$1.png(:| \()" "$logs/$sess.lxkrun.log"; }  # written so far
-# shot NAME: the frame on screen now -> $logs/NAME.png
+# shot NAME: the frame on screen once the input before it is through -> $logs/NAME.png
 shot() {
 	rm -f "$logs/$1.png"; sn=$(shots $1); input "shot $logs/$1.png"
-	si=0; while [ $si -lt 60 ] && [ "$(shots $1)" = "$sn" ]; do sleep 0.5; si=$((si+1)); alive || break; done
+	si=0; while [ $si -lt 150 ] && [ "$(shots $1)" = "$sn" ]; do sleep 0.2; si=$((si+1)); alive || break; done
 	[ -f "$logs/$1.png" ]
 }
 # waitf SECONDS FILE: a guest file appears
-waitf() { i=0; while [ ! -e "$root$2" ] && [ $i -lt $(($1 * 2)) ]; do sleep 0.5; i=$((i+1)); alive || break; done; [ -e "$root$2" ]; }
-# g SECONDS SCRIPT: run in the session (agent.sh) -> $out, $rc (124: timed out)
-g() {
-	an=$((an+1)); a=$root/tmp/agent
-	echo "$1" > "$a/$an.lim"; printf '%s\n' "$2" > "$a/$an.tmp"; mv "$a/$an.tmp" "$a/$an.sh"
-	if waitf $(($1 + 20)) /tmp/agent/$an.rc; then rc=$(cat "$a/$an.rc"); else rc=124; fi
+waitf() { i=0; while [ ! -e "$root$2" ] && [ $i -lt $(($1 * 5)) ]; do sleep 0.2; i=$((i+1)); alive || break; done; [ -e "$root$2" ]; }
+# ask DIR SECONDS SCRIPT: run by the agent of DIR (phosh/agent.sh) -> $out, $rc (124: timed out)
+ask() {
+	an=$((an+1)); a=$root$1; waitf 30 $1/fifo; printf '%s\n' "$3" > "$a/$an.sh"
+	(echo "$an $2" > "$a/fifo") & wp=$!  # waits here until the agent runs
+	if waitf $(($2 + 25)) $1/$an.rc; then rc=$(cat "$a/$an.rc"); else rc=124; fi
+	{ kill $wp; wait $wp; } 2>/dev/null
 	out=$(cat "$a/$an.out" 2>/dev/null)
 }
+g() { ask /tmp/agent "$@"; }    # as the user, inside the session
+gr() { ask /tmp/ragent "$@"; }  # as root
 # draws NAME SECONDS x0 y0 x1 y1: waits until the region of the screen is more than one flat colour (>= 0.1 %)
 draws() {
 	n=$1; t0=$(date +%s); lim=$2; shift 2
@@ -63,150 +71,204 @@ draws() {
 		ge "$p" 0.1 && return 0  # the lock screen's thin clock is 0.5 %
 		[ $(($(date +%s) - t0)) -ge $lim ] && return 1
 		alive || return 1
-		sleep 5
+		sleep 1
 	done
 }
+differ() { png diff "$logs/$1.png" "$logs/$2.png" $3; }  # differ A B "x0 y0 x1 y1": % of the region
+at() { grep -oE "$1.* at [0-9.]+ s" "$logs/$sess.lxkrun.log" | head -1 | grep -oE '[0-9.]+ s$' | cut -d' ' -f1; }
+# marks NAME: seconds and frames between the marks NAME-a and NAME-b -> $secs $frames $fps
+marks() {
+	i=0; until grep -q "mark $1-b t=" "$logs/$sess.lxkrun.log" || [ $i = 150 ]; do sleep 0.2; i=$((i+1)); done
+	set -- $(grep -E "mark $1-[ab] t=" "$logs/$sess.lxkrun.log" | tail -2 | sed -E 's/.* t=([0-9.]+) frames=([0-9]+).*/\1 \2/')
+	secs=$(awk "BEGIN { printf \"%.2f\", ${3:-0} - ${1:-0} }"); frames=$((${4:-0} - ${2:-0}))
+	fps=$(awk "BEGIN { printf \"%.0f\", $secs > 0 ? $frames / $secs : 0 }")
+}
+login() {  # the lock screen: swipe up, PIN
+	input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 1.5"; [ -n "${1:-}" ] && shot $1
+	input "type ${2:-147147}"; input "key Return"; input "sleep 3"
+}
+overview() { input "swipe $((W/2)) $((H-6)) $((W/2)) $((H/4)) 300"; input "sleep 1.5"; }
+panel() { input "swipe $((W/2)) 8 $((W/2)) 1100 300"; input "sleep 1.5"; }
+nopanel() { input "swipe $((W/2)) $((H-40)) $((W/2)) 200 250"; input "sleep 1"; }
+windows() { g 15 "wlrctl toplevel list"; }
 
 # --- phoc alone with a simple client, both renderers
-for r in pixman gles2; do
+if part phoc; then for r in pixman gles2; do
 	[ $r = gles2 ] && [ -z "${LXK_ANGLE:-}" ] && { echo "SKIP phoc-gles2 (no LXK_ANGLE)"; continue; }
 	rm -f "$root/tmp/foot-up" "$root/tmp/foot-typed"
 	session phoc-$r "mkdir -p /tmp/xdg && chmod 700 /tmp/xdg; export XDG_RUNTIME_DIR=/tmp/xdg LIBSEAT_BACKEND=noop \
-		WLR_BACKENDS=drm,libinput WLR_RENDERER=$r WLR_NO_HARDWARE_CURSORS=1 GDK_BACKEND=wayland; \
+		WLR_BACKENDS=drm,libinput WLR_RENDERER=$r GDK_BACKEND=wayland; \
 		exec dbus-run-session -- phoc -C /etc/phosh/phoc.ini -E 'foot sh /opt/phosh/foot.sh' > /tmp/phosh.log 2>&1"
 	waitf 120 /tmp/foot-up; check $? phoc-$r-client "foot starts under phoc"
-	sleep 3; draws phoc-$r 30 0 0 1 1; check $? phoc-$r-draws "a frame with content ($(png flat "$logs/phoc-$r.png" 0 0 1 1 2>&1)%)"
+	sleep 2; draws phoc-$r 30 0 0 1 1; check $? phoc-$r-draws "a frame with content ($(png flat "$logs/phoc-$r.png" 0 0 1 1 2>&1)%)"
 	input "type typed-in-foot"; input "key Return"
 	waitf 20 /tmp/foot-typed && [ "$(cat "$root/tmp/foot-typed")" = typed-in-foot ]
 	check $? phoc-$r-keyboard "injected keys reach the client ($(cat "$root/tmp/foot-typed" 2>/dev/null))"
-	end_session
+	end_session; rm -f "$root/tmp/phosh.log"
+done; fi
+
+# --- the stock session
+if part session; then
+session phosh 'exec sh /opt/phosh/root.sh'
+draws lock 90 0.3 0.35 0.7 0.6; check $? phosh-draws "first frame at $(at 'present #1 ') s, a clock on the lock screen after $(($(date +%s) - start)) s"
+g 60 'echo up; env | grep -E "^(XDG|WAYLAND|DBUS|DESKTOP|DISPLAY)" | sort'; env=$out
+check $rc session-up "gnome-session has started the autostart programs"
+[ $rc = 0 ] || { gr 20 'ps -eo pid,ppid,user,stat,time,args; tail -40 /tmp/phosh.log; loginctl'; echo "$out" | cut -c1-200; }
+gr 20 'loginctl --no-legend; for s in $(loginctl --no-legend | awk "{ print \$1 }"); do loginctl show-session $s; done; ps -eo pid,ppid,user,stat,rss,args'
+echo "$env" > "$logs/session.txt"; echo "$out" >> "$logs/session.txt"
+echo "$out" | grep -q '^Type=wayland' && echo "$out" | grep -q '^State=active' && echo "$out" | grep -q '^Seat=seat0' && echo "$out" | grep -q '^Class=user'
+check $? login1-session "elogind has the user's session: $(echo "$out" | grep -E '^(Name|Type|Class|State|Seat|Service)=' | tr '\n' ' ')"
+missing=; for p in phoc gnome-session-binary phosh squeekboard gnome-keyring-daemon at-spi-bus-launcher feedbackd dconf-service polkitd upowerd \
+	gsd-a11y-settings gsd-color gsd-datetime gsd-housekeeping gsd-keyboard gsd-media-keys gsd-power gsd-print-notifications gsd-rfkill \
+	gsd-screensaver-proxy gsd-sharing gsd-smartcard gsd-sound gsd-usb-protection gsd-wwan; do
+	echo "$out" | grep -qE "(^| |/)$p( |\$)" || missing="$missing $p"
 done
+[ -z "$missing" ]; check $? processes "everything the session has on real Linux runs (missing:${missing:- none})"
+g 15 'gsettings set org.gnome.desktop.session idle-delay 0'  # stock: 60 s, then the screen goes off and locks (tested below)
 
-# --- the Phosh session
-# the system bus and what it starts (elogind, upowerd, polkitd) with their syscalls logged
-session phosh 'mkdir -p /run/dbus; dbus-uuidgen --ensure=/etc/machine-id; LXK_STRACE=1 dbus-daemon --system --fork
-	PHOSH_AUTOSTART=/opt/phosh/agent.sh exec /usr/local/bin/startphosh'
-g 30 'echo ready; env | grep -E "^(WAYLAND|DBUS|XDG)"'
-g 90 'i=0; until pgrep -x phosh >/dev/null && pgrep -x squeekboard >/dev/null; do sleep 1; i=$((i+1)); [ $i -lt 80 ] || break; done; pgrep -lx "phoc|phosh|squeekboard"'
-echo "$out" | grep -q ' phosh$' && echo "$out" | grep -q ' squeekboard$'; check $? processes "phosh and squeekboard run: $(echo $out)"
-draws lock 120 0 0 1 1; check $? phosh-draws "first frame of the shell"
-sleep 10
-shot lock
-p=$(png flat "$logs/lock.png" 0.3 0.35 0.7 0.6); q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1)
-ge "$p" 0.5 && ge "$q" 0.1; check $? lockscreen "clock and the slide-up hint ($p%, $q%)"
-# login1: elogind, started by the system bus when phosh asks
-g 40 'dbus-send --system --print-reply --reply-timeout=30000 --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.ListSessions 2>&1'
-login=$rc; echo "$out" | grep -q 'method return'; check $? login1 "elogind answers on the system bus ($(echo $out | cut -c1-200))"
-if [ $login != 0 ] || ! echo "$out" | grep -q 'method return'; then
-	g 40 'for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; ls -l /proc/$p/fd | tail -n +2 | awk "{print \$(NF-2), \$NF}"; done
-		pkill -x elogind-daemon; rm -f /run/elogind.pid; sleep 1
-		LXK_STRACE=1 /usr/libexec/elogind/elogind --daemon; sleep 8
-		dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.DBus.Properties.GetAll string:org.freedesktop.login1.Session 2>&1
-		for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; done'
-	echo "$out" | head -40
-fi
-# unlock: swipe the clock away, type a PIN (any one: /etc/pam.d/phosh)
-input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 3"; shot keypad
-input "type 1234"; input "key Return"; input "sleep 5"
-sleep 8; shot unlocked
-# no app runs: phosh shows the app grid
-p=$(png flat "$logs/unlocked.png" 0 0.12 0.7 0.25); ge "$p" 2; check $? unlock "swipe + PIN unlocks to the app grid ($p%)"
-p=$(png flat "$logs/unlocked.png" 0 0 1 0.035); ge "$p" 0.3; check $? top-bar "top strip is not flat ($p%)"
+q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1); ge "$q" 0.1; check $? lockscreen "the slide-up hint ($q%)"
+login keypad 000000; sleep 1; shot wrong-pin
+login "" ; shot home
+p=$(png flat "$logs/wrong-pin.png" 0 0.12 0.7 0.25); ! ge "$p" 5; check $? wrong-pin "a wrong PIN does not unlock ($p%)"
+p=$(png flat "$logs/home.png" 0 0.12 0.7 0.25); ge "$p" 5; check $? unlock "the right one does: app grid ($p%)"
+p=$(png flat "$logs/home.png" 0 0 1 0.035); ge "$p" 0.3; check $? top-bar "top strip is not flat ($p%)"
 
-# what runs before any app: whatever is added and stays after closing them is a leftover
-procs='ps -eo pid=,stat=,comm= | grep -vE " (ps|grep|sh|sleep|timeout)$"'
-sleep 5; g 20 "$procs"; before=$out; echo "$before" > "$logs/ps-before.txt"
-
-# app NAME PROCESS APPID SECONDS COMMAND: starts it, waits for its toplevel, shot
-app() {
-	name=$1; proc=$2; id=$3; lim=$4
-	g 10 "$5 > /tmp/$name.log 2>&1 & echo started"
-	g $lim "until wlrctl toplevel list | grep -i '$id'; do sleep 1; done"
-	mapped=$rc
-	sleep 6; shot $name
-	if [ $mapped = 0 ]; then pass $name "window mapped: $(echo "$out" | grep -i "$id" | head -1)"
-	else
-		g 10 "tail -30 /tmp/$name.log; wlrctl toplevel list; pgrep -af $proc"; fail $name "no window after ${lim}s: $out"
-		# again with debug output and lxk's syscall log (in the session's lxkrun.log)
-		g 40 "pkill -9 -x $proc; G_MESSAGES_DEBUG=all LXK_STRACE=1 timeout 25 env $5 > /tmp/$name.debug 2>&1; echo rc=\$?"; echo "$out"
-		cp "$root/tmp/$name.debug" "$logs/$name.debug" 2>/dev/null
-	fi
+# open_app NAME WORD APPID SECONDS Y: from the app grid by its search field (at height Y), as a person does
+open_app() {
+	name=$1
+	input "tap 900 $5"; input "sleep 0.7"; input "type $2"; input "sleep 1"; shot $name-search
+	input "tap 172 $(($5 + 147))"
+	g $4 "until wlrctl toplevel list | grep -i '$3'; do sleep 0.3; done"; mapped=$rc
+	input "sleep 2.5"; shot $name
+	[ $mapped = 0 ]; check $? $name "opens from the app grid: $(echo "$out" | grep -i "$3" | head -1)"
 }
-close() {  # close NAME PROCESS APPID
-	comm=$(echo "$2" | cut -c1-15)
-	g 30 "wlrctl toplevel close app_id:$3; i=0; while pgrep -x $comm >/dev/null && [ \$i -lt 20 ]; do sleep 1; i=\$((i+1)); done; pgrep -lx $comm"
-	[ $rc != 0 ] && [ $rc != 124 ] && [ -z "$out" ]; check $? $1-close "process gone after closing ($out)"
-	g 10 "pkill -9 -x $comm"; g 10 "cat /tmp/$1.log"; echo "$out" > "$logs/$1.log"
-}
-
-app console kgx Console 90 kgx
-input "type echo typed-in-console > /tmp/console-typed"; input "key Return"
+open_app console conso org.gnome.Console 60 145
+input "type echo typed-in-console > /tmp/console-typed; id"; input "key Return"
 waitf 30 /tmp/console-typed && grep -q typed-in-console "$root/tmp/console-typed"
 check $? console-command "a typed command runs in gnome-console"
-shot console-typed
-# the home bar dragged up over an app: the overview
-input "swipe $((W/2)) $((H-8)) $((W/2)) $((H/4)) 300"; input "sleep 4"; sleep 6; shot overview
-p=$(png diff "$logs/console-typed.png" "$logs/overview.png" 0 0.1 1 0.9); ge "$p" 5; check $? overview "swiping the home bar up changes the screen ($p%)"
-input "key Escape"; input "sleep 2"
-close console kgx org.gnome.Console
+input "sleep 0.5"; shot console-typed
+overview; shot overview
+p=$(differ console-typed overview "0 0.1 1 0.9"); ge "$p" 5; check $? overview "swiping the home bar up shows the overview ($p%)"
+open_app calculator calcu org.gnome.Calculator 60 862
+input "type 6*7"; input "key Return"; input "sleep 1"; shot calculator-42
+overview; shot overview2
+open_app gtk3 "gtk+ d" gtk3-demo 60 862
+overview; shot overview3
 
-app calculator gnome-calculator Calculator 90 gnome-calculator
-p=$(png flat "$logs/calculator.png" 0.1 0.1 0.9 0.6); ge "$p" 0.3; check $? calculator-draws "GSK default renderer draws ($p%)"
-close calculator gnome-calculator org.gnome.Calculator
-app calculator-cairo gnome-calculator Calculator 60 'GSK_RENDERER=cairo gnome-calculator'
-p=$(png flat "$logs/calculator-cairo.png" 0.1 0.1 0.9 0.6); ge "$p" 0.3; check $? calculator-cairo-draws "GSK cairo renderer draws ($p%)"
-close calculator-cairo gnome-calculator org.gnome.Calculator
-app text-editor gnome-text-editor TextEditor 90 gnome-text-editor
-# its text view has the focus: the on-screen keyboard must be up
-input "tap $((W/2)) $((H/3))"; input "sleep 4"; sleep 5; shot osk
+# closing apps from the overview: the thumbnail thrown up
+windows; n0=$(echo "$out" | grep -c .)
+input "swipe $((W/2)) 500 $((W/2)) 20 200"; input "sleep 2"; shot closed1; windows; n1=$(echo "$out" | grep -c .)
+input "swipe $((W/2)) 500 $((W/2)) 20 200"; input "sleep 2"; input "swipe $((W/2)) 500 $((W/2)) 20 200"; input "sleep 2"; shot closed3
+windows; n3=$(echo "$out" | grep -c .)
+[ $n1 -lt $n0 ] && [ $n3 = 0 ]; check $? close-apps "thumbnails thrown away close the apps ($n0, $n1, $n3 windows)"
+sleep 2; gr 15 'ps -eo pid,user,stat,comm | grep -E "kgx|gnome-calc|gtk3-demo| Z"'
+[ -z "$(echo "$out" | grep -v grep)" ]; check $? leftovers "their processes are gone ($(echo $out))"
+
+# the panel: quick settings, sliders, notifications
+g 10 'notify-send -a Suite "Hello from the guest" "A notification with some text"'; input "sleep 0.7"; shot banner
+p=$(differ closed3 banner "0.3 0 0.7 0.15"); ge "$p" 3; check $? notification-banner "a notification slides in ($p%)"
+panel; shot panel
+p=$(differ home panel "0.1 0.05 0.9 0.4"); ge "$p" 5; check $? panel "swiping down from the top opens the panel ($p%)"
+gr 10 'cat /sys/class/backlight/*/brightness; cat /sys/class/power_supply/BAT0/capacity; upower -i $(upower -e | grep -i bat | head -1) | grep -E "state|percentage"'
+echo "info: brightness, battery: $(echo $out)"
+nopanel; shot panel-closed
+# the on-screen keyboard: typed with fingers into a terminal
+open_app editor "text edi" org.gnome.TextEditor 60 145
+input "tap $((W/2)) $((H/3))"; input "sleep 1.5"; shot osk
 g 20 'dbus-send --session --print-reply --dest=sm.puri.OSK0 /sm/puri/OSK0 org.freedesktop.DBus.Properties.Get string:sm.puri.OSK0 string:Visible'
-echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard says it is visible ($(echo "$out" | tail -1))"
-p=$(png diff "$logs/text-editor.png" "$logs/osk.png" 0 0.65 1 0.95); ge "$p" 10; check $? osk-drawn "the keyboard covers the bottom of the editor ($p%)"
-close text-editor gnome-text-editor org.gnome.TextEditor
-# a large app. Not nautilus: it exits at once for uid 0 (ENOTSUP), and the session runs as root
-app settings gnome-control-center org.gnome.Settings 90 gnome-control-center
-close settings gnome-control-center org.gnome.Settings
+echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard shows for a text field ($(echo "$out" | tail -1))"
+# h i (row 2 key 6, row 1 key 8 of the keyboard in osk.png)
+input "tap 1432 1290"; input "sleep 0.3"; input "tap 1793 1151"; input "sleep 0.3"; input "tap 1194 1569"; input "sleep 1"; shot osk-typed
+p=$(differ osk osk-typed "0 0.08 0.1 0.2"); ge "$p" 0.3; check $? osk-types "its keys write into the editor ($p%)"
+g 10 'pkill -f gnome-text-editor'; input "sleep 1"
 
-# No Firefox: even with every JS JIT off it asks for executable anonymous memory at startup and aborts without it
-# (that needs JIT mode, docs/JIT.md).
+# lock from the panel, unlock
+panel; input "tap 71 71"; input "sleep 2.5"; shot locked
+p=$(png flat "$logs/locked.png" 0.3 0.35 0.7 0.6); q=$(png flat "$logs/locked.png" 0 0.12 0.3 0.25)
+g 10 'dbus-send --session --print-reply --dest=org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver.GetActive'
+ge "$p" 0.5 && ! ge "$q" 3; check $? lock "the lock button in the panel locks ($p%, $q%, $(echo "$out" | tail -1))"
+login; shot unlocked
+p=$(png flat "$logs/unlocked.png" 0 0.12 0.7 0.25); ge "$p" 5; check $? unlock-again "and the PIN unlocks ($p%)"
+# idle: the screen goes off and locks; a touch brings it back
+g 15 'gsettings set org.gnome.desktop.session idle-delay 5'; input "sleep 22"; shot idle; input "tap 1194 834"; input "sleep 2"; shot woken
+g 15 'gsettings set org.gnome.desktop.session idle-delay 0'
+p=$(png flat "$logs/woken.png" 0.3 0.35 0.7 0.6); ge "$p" 0.5; check $? idle "after the idle delay the screen is locked, a touch wakes it ($p%)"
+login
 
-sleep 15; g 20 "$procs"; echo "$out" > "$logs/ps-after.txt"
-left=$(echo "$out" | awk '{print $3}' | grep -E 'kgx|gnome-calc|gnome-text|gnome-contro|^bash|^ash')
-zombies=$(echo "$out" | awk '$2 ~ /^Z/ {print $3}')
-[ -n "$before" ] && [ -z "$left$zombies" ]; check $? leftovers "no app processes or zombies left (${left:-none} / ${zombies:-none})"
-new=$(printf '%s\n' "$before" | awk '{print $1}' > "$w/pids"; echo "$out" | awk 'NR==FNR {old[$1]=1; next} !($1 in old) {print $3}' "$w/pids" - | tr '\n' ' ')
-echo "info: processes started since (services stay): ${new:-none}"
-
-# TLS as GNOME apps do it (glib-networking: GnuTLS)
-tls='timeout 20 gnutls-cli -p 443 example.com </dev/null >/tmp/tls.log 2>&1; echo rc=$?; grep -iE "handshake|fatal|error|description" /tmp/tls.log | head -5'
-g 30 "$tls"
-echo "$out" | grep -q 'Handshake was completed'; check $? tls "a GnuTLS handshake completes ($(echo $out))"
-if ! echo "$out" | grep -q 'Handshake was completed'; then
-	# which part: CPU acceleration (GnuTLS's, nettle's), the protocol version
-	for v in GNUTLS_CPUID_OVERRIDE=1 NETTLE_FAT_OVERRIDE=none; do g 30 "export $v; $tls"; echo "  $v: $(echo $out)"; done
-	g 30 'timeout 20 gnutls-cli --priority NORMAL:-VERS-ALL:+VERS-TLS1.2 -p 443 example.com </dev/null 2>&1 | grep -iE "handshake|fatal|error" | head -5'; echo "  TLS 1.2: $(echo $out)"
-	g 40 'timeout 30 gnutls-cli -d 5 -p 443 example.com </dev/null >/tmp/tls.debug 2>&1'; cp "$root/tmp/tls.debug" "$logs/tls.debug" 2>/dev/null
-fi
+# services
+gr 20 'busctl --no-legend list 2>/dev/null || dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames'; echo "$out" > "$logs/system-bus.txt"
+g 20 'dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames'; echo "$out" > "$logs/session-bus.txt"
 g 20 'gsettings set org.gnome.desktop.interface clock-format 12h && gsettings get org.gnome.desktop.interface clock-format'
 echo "$out" | grep -q 12h; check $? settings-set "gsettings writes through dconf ($out)"
-g 30 'free -m; df -h /; ps -eo pid,ppid,stat,rss,comm,args'; echo "$out" > "$logs/ps-full.txt"
+g 30 'timeout 20 gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.ReadOne org.freedesktop.appearance color-scheme'
+echo "$out" | grep -q uint32; check $? portal "xdg-desktop-portal answers ($out)"
+gr 30 'free -m; df -h /; ps -eo pid,ppid,user,stat,time,rss,args'; echo "$out" > "$logs/ps-full.txt"
 alive; check $? session-alive "the session is still running"
+
+# log out from the panel's power menu, then the greeter, and in again
+panel; input "tap 2314 71"; input "sleep 1.5"; shot power-menu
+g 10 'gnome-session-quit --logout --no-prompt'
+gr 40 'i=0; while pgrep -x phosh >/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; pgrep -x phosh; i=0; until pgrep -x phrog || [ $i -ge 30 ]; do sleep 1; i=$((i+1)); done; sleep 3; loginctl --no-legend; ps -eo pid,user,stat,args | tail -n +2'
+echo "$out" > "$logs/ps-greeter.txt"; input "sleep 3"; shot greeter
+echo "$out" | grep -q '/phrog'; check $? logout "the session ends, the greeter comes ($(echo "$out" | grep -E 'greetd.*seat0|seat0.*greetd' | head -1))"
+p=$(png flat "$logs/greeter.png" 0 0 1 1); ge "$p" 0.1; check $? greeter "it draws ($p%)"
 end_session
 
-# --- the session again: settings are kept, /run's leftovers do not get in the way
-session restart 'PHOSH_AUTOSTART=/opt/phosh/agent.sh exec /usr/local/bin/startphosh'
-g 90 'i=0; until pgrep -x phosh >/dev/null; do sleep 1; i=$((i+1)); [ $i -lt 80 ] || break; done; gsettings get org.gnome.desktop.interface clock-format'
-echo "$out" | grep -q 12h; check $? settings-kept "the setting survives a session restart ($out)"
-draws restart 90 0 0 1 0.035; check $? restart-draws "the shell draws again"
-end_session
+# complaints: what the same session on real Linux does not say (phosh/known.txt: regular expressions)
+sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+: ?//; s/([a-z-]+):[0-9]+\)/\1)/; s/\[[0-9]+\]//' "$logs/phosh.phosh.log" |
+	grep -iE 'warning|critical|error|fail|could not|cannot|unable|denied|not found|not supported|unavailable' |
+	grep -vE -f "$here/phosh/known.txt" | sort | uniq -c | sort -rn > "$logs/new-complaints.txt"
+echo "-- complaints real Linux does not have: $(grep -c . "$logs/new-complaints.txt")"; head -40 "$logs/new-complaints.txt" | cut -c1-300
+[ ! -s "$logs/new-complaints.txt" ]; check $? complaints "the session's log has only what real Linux has too"
+fi
 
-# --- services: what phosh and the rest could not reach
-cat "$logs"/phosh.phosh.log 2>/dev/null | grep -iE 'ServiceUnknown|not provided by any|NameHasNoOwner|Failed to (get|create|connect|acquire)|Could not connect|Spawn\.|activat.*fail' |
-	sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?//g' | sort | uniq -c | sort -rn > "$logs/services.txt"
-echo "-- service complaints"; head -40 "$logs/services.txt" | cut -c1-300
-! grep -qE 'sm\.puri|ca\.desrt|dconf|org\.freedesktop\.login1|session bus|system_bus_socket' "$logs/services.txt"
-check $? services "no complaint about the buses, dconf, the OSK or login1"
-grep -qE 'phoc|phosh' "$logs/phosh.phosh.log" 2>/dev/null
+# --- what it costs
+if part cost; then for r in gles2 pixman; do
+	echo "export WLR_RENDERER=$r" > "$root/opt/phosh/phoshdebug"
+	session cost-$r 'exec sh /opt/phosh/root.sh'
+	draws cost-lock-$r 90 0.3 0.35 0.7 0.6; g 60 'gsettings set org.gnome.desktop.session idle-delay 0; echo up'
+	[ $rc = 0 ] || { fail cost-$r "no session"; end_session; continue; }
+	login; shot cost-home-$r; sleep 5
+	gr 45 'sh /opt/phosh/cpu.sh 20'; echo "cost $r: idle, ms of CPU per second:"; echo "$out" | head -12
+	input "pids $w/pids"; gr 10 'ps -eo pid,comm'; echo "$out" > "$w/comm"
+	if [ $r = gles2 ]; then  # what still works while nothing happens: host stacks
+		sleep 1; for p in $(ps -axo pid,time,args | grep '[l]xkrun' | awk '{ print $1 }'); do echo "$p $(ps -o cputime= -p $p)"; done > "$w/t1"; sleep 10
+		for p in $(cut -d' ' -f1 "$w/t1"); do echo "$p $(ps -o cputime= -p $p)"; done > "$w/t2"
+		paste -d' ' "$w/t1" "$w/t2" | awk '{ split($2, a, "[:.]"); split($4, b, "[:.]"); print (b[1]*60+b[2]+b[3]/100) - (a[1]*60+a[2]+a[3]/100), $1 }' | sort -rn | head -4 |
+			while read -r d p; do gp=$(awk -v p=$p '$1 == p { print $2 }' "$w/pids"); c=$(awk -v p="$gp" '$1 == p { print $2 }' "$w/comm")
+				echo "  host $p = guest $gp $c: $d s in 10 s"; sample $p 3 -mayDie > "$logs/idle-$c-$gp.sample" 2>&1; done
+		for p in $(cut -d' ' -f1 "$w/pids"); do footprint -p $p 2>/dev/null | grep -m1 -oE 'Footprint: [0-9.]+ [KMG]B' | sed "s/^/$p /"; done > "$w/fp"
+		echo "cost: memory (footprint) per process:"
+		while read -r p x v u; do gp=$(awk -v p=$p '$1 == p { print $2 }' "$w/pids"); echo "$v $u $(awk -v p="$gp" '$1 == p { print $2 }' "$w/comm")"; done < "$w/fp" |
+			awk '{ m = $1 * ($2 == "KB" ? 1/1024 : $2 == "GB" ? 1024 : 1); all += m; n++; printf "%7.1f MB %s\n", m, $3 } END { printf "%7.1f MB all %d\n", all, n }' | sort -rn | tee "$logs/memory.txt" | head -14
+	fi
+	# frames while something moves: the overview's swipe, a long text dragged for 2 s
+	for i in 1 2 3; do input "mark shell$i-a"; input "swipe $((W/2)) 8 $((W/2)) 1200 1000"; input "mark shell$i-b"; input "sleep 1"; nopanel; done; marks shell2
+	echo "cost $r: panel pulled down for $secs s: $frames frames, $fps per second"
+	g 10 'seq 1 20000 | sed "s/$/ the quick brown fox jumps over the lazy dog/" > /tmp/long.txt; (gnome-text-editor /tmp/long.txt >/dev/null 2>&1 &)'
+	g 40 'until wlrctl toplevel list | grep -i texteditor; do sleep 0.3; done'; input "sleep 3"
+	for i in 1 2 3; do input "mark scroll$i-a"; input "swipe $((W/2)) 1400 $((W/2)) 200 2000"; input "mark scroll$i-b"; input "sleep 1.5"; done; shot cost-scroll-$r; marks scroll2
+	echo "cost $r: text scrolled for $secs s: $frames frames, $fps per second"; ge "$fps" 20; check $? scroll-$r "scrolling text: $fps frames per second"
+	gr 20 'sh /opt/phosh/cpu.sh 6' & cp=$!; for i in 4 5; do input "swipe $((W/2)) 1400 $((W/2)) 200 2000"; input "swipe $((W/2)) 200 $((W/2)) 1400 2000"; done; wait $cp
+	end_session
+done; rm -f "$root/opt/phosh/phoshdebug"; fi
+
+# --- ten starts in a row
+if part starts; then
+	ok=0; : > "$w/times"
+	for k in 1 2 3 4 5 6 7 8 9 10; do
+		session start$k 'exec sh /opt/phosh/root.sh'
+		draws start$k 60 0.3 0.35 0.7 0.6; d=$?
+		g 40 'echo up; pgrep -c gsd-'
+		[ $d = 0 ] && [ $rc = 0 ] && ok=$((ok+1)) || { echo "start $k: draws $d, agent $rc"; tail -5 "$logs/start$k.lxkrun.log" | cut -c1-200; }
+		input "mark up$k-a"; input "mark up$k-b"; marks up$k
+		echo "$(at 'present #1 ') $(grep -oE "mark up$k-a t=[0-9.]+" "$logs/$sess.lxkrun.log" | cut -d= -f2) $(echo $out)" >> "$w/times"
+		end_session; [ $k = 1 ] || rm -f "$logs/start$k.input" "$logs/start$k-last.png"
+	done
+	echo "starts: seconds to the first frame, to a complete session, gsd processes:"; cat "$w/times"
+	[ $ok = 10 ]; check $? starts "$ok of 10 starts in a row show the lock screen and a complete session"
+fi
+
 ! grep -hE 'fatal signal (4|5|6|7|8|11) |Segmentation fault|core dumped|\*\*:? *ERROR \*\*|-ERROR \*\*' "$logs"/*.phosh.log "$logs"/*.lxkrun.log | sort | uniq -c | head -20 | grep .
 check $? crashes "no crash or fatal error in the logs"
 echo "-- lxk's own complaints"

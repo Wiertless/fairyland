@@ -1,1 +1,1 @@
-phosh squeekboard libudev-zero font-dejavu adwaita-icon-theme gnome-console gnome-calculator gnome-text-editor gnome-control-center elogind foot wlrctl procps-ng gnutls-utils
+phosh squeekboard elogind polkit-elogind upower greetd greetd-phrog font-dejavu adwaita-icon-theme gnome-console gnome-calculator gnome-text-editor gnome-control-center gnome-keyring at-spi2-core xdg-desktop-portal xdg-desktop-portal-phosh xdg-desktop-portal-gtk pipewire wireplumber pipewire-pulse networkmanager openrc gtk+3.0-demo gtk4.0-demo foot wlrctl libnotify procps-ng gnutls-utils
