@@ -30,17 +30,17 @@ part() { case " $parts " in *" $1 "*) ;; *) return 1 ;; esac; }
 
 # session NAME SHELL-COMMAND: one lxkrun in the background; its input script, log and shots are named after it
 session() {
-	sess=$1; : > "$logs/$sess.input"; mkdir -p "$w/shots-$sess"; an=0
+	sess=$1; : > "$logs/$sess.input"; : > "$logs/$sess.lxkrun.log"; mkdir -p "$w/shots-$sess"; an=0
 	rm -rf "$root/tmp/agent" "$root/tmp/ragent"
 	LXKRUN_INPUT=$logs/$sess.input LXKRUN_SHOTS=$w/shots-$sess LXKRUN_SHOT_EVERY=20 \
-		"$run" "$root" "$cache" /bin/sh -c "$2" > "$logs/$sess.lxkrun.log" 2>&1 &
+		"$run" "$root" "$cache" /bin/sh -c "$2" >> "$logs/$sess.lxkrun.log" 2>&1 &
 	spid=$!
 }
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
+	echo "[suite] end" >> "$logs/$sess.lxkrun.log"  # what fails after this fails because it is being killed
 	if [ -n "${LXKRUN:-}" ]; then kill $spid; wait $spid  # not on a machine that others use too: only our own process
 	else  # children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
-		kill -STOP $spid  # greetd, in the root process, would start a greeter for a session that is gone
 		pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid
 	fi 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
@@ -97,6 +97,19 @@ overview() { input "swipe $((W/2)) $((H-6)) $((W/2)) $((H/4)) 300"; input "sleep
 panel() { input "swipe $((W/2)) 8 $((W/2)) 1100 300"; input "sleep 1.5"; }
 nopanel() { input "swipe $((W/2)) $((H-40)) $((W/2)) 200 250"; input "sleep 1"; }
 windows() { g 15 "wlrctl toplevel list"; }
+
+# A guest that runs wild takes the whole machine with it, logs included: stop everything first, and say what it was
+[ -n "${LXKRUN:-}" ] || ( n=0; while sleep 5; do
+	n=$((n+5)); procs=$(pgrep -f lxkrun | wc -l | tr -d ' '); kb=$(du -sk "$logs" | cut -f1); disk=$(df -k "$w" | awk 'END { print $4 }')
+	swap=$(sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9]+).*/\1/'); why=
+	[ $((n % 20)) = 0 ] && echo "$n s: $procs processes, logs $kb KB, disk free $disk KB, swap $swap MB, load $(sysctl -n vm.loadavg)" >> "$logs/watch.txt"
+	[ $n -gt 1300 ] && why="too long"; [ "$procs" -gt 350 ] && why="$procs processes"; [ "$kb" -gt 1500000 ] && why="logs of $kb KB"
+	[ "$disk" -lt 1500000 ] && why="disk full"; [ "${swap:-0}" -gt 5000 ] && why="swap $swap MB"
+	[ -z "$why" ] && continue
+	echo "FAIL watchdog: $why, everything stopped"; tail -4 "$logs/watch.txt"; ps -axo pid,rss,time,args | sort -k2 -rn | head -8 | cut -c1-120
+	f=$(ls -t "$logs"/*.lxkrun.log | head -1); echo "$f:"; grep -v ' arena ' "$f" | tail -25 | cut -c1-200
+	pkill -9 -f lxkrun; for f in "$logs"/*.log; do tail -c 20000000 "$f" > "$w/t" && cp "$w/t" "$f"; done; kill -9 $$; exit
+done ) & dog=$!
 
 # --- phoc alone with a simple client, both renderers
 if part phoc; then for r in pixman gles2; do
@@ -306,12 +319,14 @@ if part starts; then
 	[ $ok = 10 ]; check $? starts "$ok of 10 starts in a row show the lock screen and a complete session"
 fi
 
-! grep -hE 'fatal signal (4|5|6|7|8|11) |Segmentation fault|core dumped|\*\*:? *ERROR \*\*|-ERROR \*\*' "$logs"/*.phosh.log "$logs"/*.lxkrun.log | sort | uniq -c | head -20 | grep .
+crash='fatal signal (4|5|6|7|8|11) |Segmentation fault|core dumped|\*\*:? *ERROR \*\*|-ERROR \*\*'
+! { for f in "$logs"/*.lxkrun.log; do sed '/^\[suite\] end/,$d' "$f"; done; cat "$logs"/*.phosh.log; } 2>/dev/null | grep -E "$crash" | sort | uniq -c | head -20 | grep .
 check $? crashes "no crash or fatal error in the logs"
 echo "-- lxk's own complaints"
 cat "$logs"/*.lxkrun.log "$logs"/*.phosh.log | grep '(unimplemented)' | sed -E 's/^\[lxk [0-9/]+\] ([^(]*\([0-9]+\)).* = (-?[0-9]+).*/unimplemented \1/' | sort | uniq -c | sort -rn | head -20
 cat "$logs"/*.lxkrun.log "$logs"/*.phosh.log | grep -E '^\[lxk.*(conversion failed|fatal signal|signal [0-9]+ to guest handler: addr|not available|mapping failed)' | sed -E 's/^\[lxk [0-9/]+\]//' | sort | uniq -c | sort -rn | head -20 | cut -c1-300
 
+kill $dog 2>/dev/null
 echo "phosh: $npass passed, $nfail failed in $(($(date +%s) - start))s${failed:+:$failed}"
 hdiutil detach -quiet -force "$w/mnt" 2>/dev/null
 rm -rf "$w"
