@@ -190,7 +190,8 @@ again:;
 	lx_signal_traced_stop(t, 1);
 	int sig = -1;
 	while (sig < 0) {
-		struct pollfd pf = {.fd = sv[0], .events = POLLIN};
+		// listening: the tracer has let go of its end, and there is nothing to serve
+		struct pollfd pf = {.fd = listen ? -1 : sv[0], .events = POLLIN};
 		int v = poll(&pf, 1, listen ? 10 : 100);
 		if (lx_signal_pending() & 1ull << (SIGKILL_ - 1) || atomic_load(&lx_exiting)) { sig = dflt; break; }
 		if (listen && group && lx_signal_pending() & 1ull << (SIGCONT_ - 1)) {  // the group stop ended
@@ -199,6 +200,10 @@ again:;
 			group = listen = 0;
 			p->signo = 0, p->op = INFO_NONE;
 			goto again;
+		}
+		if (listen) {
+			if (atomic_load(&p->dead)) { forget(t, 1); sig = dflt; break; }  // shortcut: it runs on, though the group stop lasts
+			if (atomic_exchange(&p->intr, 0)) { close(sv[0]); listen = 0; goto again; }  // PTRACE_INTERRUPT: it stops anew
 		}
 		if (v > 0) sig = serve(t, sv[0], g, fp, &listen);
 	}

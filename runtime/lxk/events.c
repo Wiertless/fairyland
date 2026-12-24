@@ -298,8 +298,8 @@ static int left_until(const struct timespec *end, struct timespec *left) {
 
 static long epoll_wait_(int epg, struct l_epoll_event *gout, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
-	struct l_epoll_event out[256];  // the guest's is filled when nothing is locked any more
-	if (max > 256) max = 256;
+	struct l_epoll_event out[LX_MAXFD];  // the guest's is filled when nothing is locked any more
+	if (max > LX_MAXFD) max = LX_MAXFD;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;

@@ -52,10 +52,7 @@ static void set_nr(pid_t p, struct user_regs_struct *r, int nr) {
 }
 #endif
 
-static void expect_stop(pid_t p, int status) {
-	CHECK(waitpid(p, &st, __WALL) == p);
-	CHECK(st == status);
-}
+#define expect_stop(p, status) do { CHECK(waitpid(p, &st, __WALL) == (p)); CHECK(st == (status)); } while (0)
 #define STOP(sig) (((sig) << 8) | 0x7f)
 #define EVENT(sig, ev) (STOP(sig) | (ev) << 16)
 
@@ -137,6 +134,7 @@ static void follow(const char *self) {
 		char c;
 		close(go[1]);
 		if (read(go[0], &c, 1) != 1) _exit(1);
+		signal(SIGUSR1, on_usr1), raise(SIGUSR1);  // sigreturn is entered and left as any other call
 		pid_t f = fork();
 		if (!f) _exit(11);
 		int s;
@@ -169,8 +167,14 @@ static void follow(const char *self) {
 		if (ev == PTRACE_EVENT_EXEC) execs++;
 		if (ev == PTRACE_EVENT_EXIT) { CHECK(!ptrace(PTRACE_GETEVENTMSG, p, 0, &msg) && !(msg & 0xff)); ev_exits++; }
 		if (ev == PTRACE_EVENT_STOP) { CHECK(sig == SIGTRAP); news++; }
-		if (!ev && sig == (SIGTRAP | 0x80)) entries++;
-		else if (!ev) { CHECK(sig == SIGCHLD); deliver = sig; }
+		if (!ev && sig == (SIGTRAP | 0x80)) {
+			static unsigned char last[4096];  // by pid: entry and exit take turns
+			struct info in;
+			memset(&in, 0, sizeof in);
+			CHECK(GET_INFO(p, in) > 0 && (in.op == 1 || in.op == 2) && in.op != last[p % 4096]);
+			last[p % 4096] = in.op;
+			entries++;
+		} else if (!ev) { CHECK(sig == SIGCHLD || sig == SIGUSR1); deliver = sig; }
 		CHECK(!ptrace(PTRACE_SYSCALL, p, 0, (void *)(long)deliver));
 	}
 	CHECK(forks == 1 && vforks == 1 && clones == 1 && execs == 1 && news == 3);
