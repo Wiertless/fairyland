@@ -181,6 +181,7 @@ static long vm_rw(int write_, struct lx_regs *r) {
 	int pid = (int)A(0);
 	const struct iovec *l = (const struct iovec *)A(1), *m = (const struct iovec *)A(3);
 	if (A(5) || A(2) > 1024 || A(4) > 1024) return -22;
+	for (uint64_t i = 0; i < A(2) + A(4); i++) if ((int64_t)(i < A(2) ? l[i] : m[i - A(2)]).iov_len < 0) return -22;
 	if (!sched_target(pid) || !pid) {  // another process: a tracee's, else EPERM
 		long k = pid > 0 ? lx_pt_vm(write_, pid, l, A(2), m, A(4)) : -3;
 		return k != -3 ? k : pid > 0 && lk_getpgid(pid) >= 0 ? -1 : -3;

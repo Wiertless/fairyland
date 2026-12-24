@@ -455,7 +455,9 @@ static void iov_skip(struct iovec **v, int *cnt, size_t n) {
 // unmap it meanwhile
 static int iov_touch(const struct iovec *v, int cnt, int w) {
 	for (int i = 0; i < cnt; i++)
-		for (uint64_t a = (uint64_t)v[i].iov_base, e = a + v[i].iov_len; a < e; a = (a | 16383) + 1) {
+		for (uint64_t a = (uint64_t)v[i].iov_base, e; v[i].iov_len; a = (a | 16383) + 1) {
+			if (__builtin_add_overflow((uint64_t)v[i].iov_base, v[i].iov_len, &e)) return 1;
+			if (a >= e) break;
 			char c;
 			int prot = w ? lx_vm_prot(a) : -1;
 			if (lx_copy(&c, (void *)a, 1) || (prot >= 0 && !(prot & 2))) return 1;

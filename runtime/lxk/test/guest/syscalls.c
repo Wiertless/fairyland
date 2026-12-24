@@ -206,6 +206,16 @@ int main(int argc, char **argv) {
 	shm[5] = 1;
 	CHECK(!madvise(shm, pg, MADV_REMOVE) && !shm[5] && madvise(mem, pg, MADV_REMOVE) == -1 && errno == EINVAL);
 	CHECK(mmap(NULL, pg, PROT_READ, MAP_SHARED_VALIDATE | MAP_ANONYMOUS | 1 << 10, -1, 0) == MAP_FAILED);
+	// nothing is mapped at the end of the address space, and what is mapped then does not suffer
+	char *last = mmap((void *)-pg, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0), *next[3];
+	CHECK(last == MAP_FAILED && (errno == ENOMEM || errno == EINVAL));
+	for (int i = 0; i < 3; i++) {
+		CHECK((next[i] = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED);
+		memset(next[i], 1, pg);
+	}
+	struct iovec bad1 = {next, (size_t)-1}, good1 = {pst, 8};
+	CHECK(syscall(SYS_process_vm_readv, getpid(), &good1, 1, &bad1, 1, 0) == -1 && errno == EINVAL);
+	for (int i = 0; i < 3; i++) munmap(next[i], pg);
 	// oom_score_adj keeps what is written, and children start with it
 	const char *oom = "/proc/self/oom_score_adj";
 	int adj = 0, was = 0, of = open(oom, O_WRONLY);
