@@ -49,6 +49,10 @@ thread that had vforked as gone, and it lost its signals. Only the macOS run sho
 - Moving `spikes/app/` to `app/` waits for the iPad tests.
 
 ### The sound suite on the shared Macs (Dec 24)
-`sound` in apps fails now and then (5 of 10 runs in 51527583438, with and without `lx_nap`): one tone, mostly one through
-dmix, has the wrong peak (about double) or, once, the wrong length. Likely, not proven: the player is held up for longer
-than dmix's ring lasts, and what it adds late lies over the next round. The iPad has to show whether it happens there.
+`sound` in apps fails now and then, with and without `lx_nap` (run 51527583438). Two things, both through dmix
+(its ring: 16384 frames, 341 ms):
+- A tone's peak is about double. Traced (run 51538540256, 1 of 60): under 10 ms are loud, exactly one ring after the
+  start. So the player most likely filled the ring's first frames only after they had been played and silenced, and the
+  next round was added to them. A stall of a few ms at the start is enough. Not compared with Linux.
+- A tone is 1.66 s long instead of 2 (runs 51520177965, 51534857000): exactly one ring is missing. Cause unknown; it did
+  not come in those 60. Open.
