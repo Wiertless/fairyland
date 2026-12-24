@@ -239,7 +239,13 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 	}
 	case 0xC06864A2: {  // MODE_SETCRTC
 		if (u[3] != CRTC_ID) { r = -2; break; }
-		if (u[4] == 0 || u[4] == (uint32_t)-1) { if (!u[4]) cur_fb = 0; break; }  // disable / keep fb
+		if (u[4] == (uint32_t)-1) break;  // keep fb
+		if (!u[4]) {  // off
+			static const uint32_t none[5];
+			if (cur_fb) lk_drm_present(-1, none);
+			cur_fb = 0;
+			break;
+		}
 		r = show(u[4]);
 		break;
 	}

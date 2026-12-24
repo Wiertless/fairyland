@@ -49,6 +49,7 @@ static int linux_key(long hid) {
 @property(nonatomic) CAMetalLayer *metal;
 @property(nonatomic) id<MTLCommandQueue> queue;
 @property(nonatomic) uint32_t buttons;
+@property(nonatomic) CALayer *cover;
 @end
 
 @implementation LXDisplayView
@@ -220,6 +221,11 @@ static void show_view(void) {  // main thread
 	view.metal.contentsGravity = kCAGravityResizeAspect;
 	view.queue = [view.metal.device newCommandQueue];
 	view.backgroundColor = UIColor.blackColor;
+	view.cover = [CALayer layer];  // spike_display_present: shown while the guest's screen is off
+	view.cover.backgroundColor = UIColor.blackColor.CGColor;
+	view.cover.frame = CGRectMake(0, 0, 8192, 8192);
+	view.cover.hidden = YES;
+	[view.layer addSublayer:view.cover];
 	view.multipleTouchEnabled = YES;  // fingers are touchscreen slots
 	[view addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:view action:@selector(hover:)]];
 	UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:view action:@selector(scroll:)];
@@ -251,6 +257,11 @@ static void show_view(void) {  // main thread
 void spike_display_present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch,
                            uint32_t format, uint32_t offset) {
 	(void)cfg;  // XR24/AR24: BGRA bytes, as the layer wants (alpha ignored: opaque layer)
+	static _Atomic int off;  // the guest switched its screen off (idle): black, touches still reach it
+	if (off != !w) {
+		int o = off = !w;
+		dispatch_async(dispatch_get_main_queue(), ^{ view.cover.hidden = !o; });
+	}
 	if (!w || !h || w > 16384 || h > 16384 || pitch < w * 4) return;
 	// [VERIFY on iPad: no-copy MTLBuffer over a MAP_SHARED mapping of a file made by the extension process, in the
 	// app process; NULL here = copy fallback, logged once]

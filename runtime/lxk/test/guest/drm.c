@@ -192,6 +192,10 @@ int main(void) {
 		close(o);
 	}
 
+	struct crtc off = {.crtc_id = crtc_id};  // the screen off, as wlroots does when idle, and on again
+	if (IO(fd, 0xC06864A2, &off) || IO(fd, 0xC06864A1, &g) || g.fb_id || g.valid) FAIL("crtc off");
+	if (IO(fd, 0xC06864A2, &c) || IO(fd, 0xC06864A1, &g) || g.fb_id != f.id) FAIL("crtc on again");
+
 	uint32_t id = f.id;
 	if (IO(fd, 0xC00464AF, &id)) FAIL("rmfb");
 	printf("drm ok %ux%u\n", w, h);

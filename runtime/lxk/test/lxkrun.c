@@ -87,10 +87,12 @@ static void *reader(void *p) {
 //       shot PATH                              the latest frame as PNG
 //       mark TEXT                              logs the time since start and the number of frames shown so far
 //       pids PATH                              "HOST GUEST" process ids, one pair a line
-static struct { pthread_mutex_t m; int fd; uint32_t w, h, pitch, offset; long n; } shot = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, 0};
+static struct { pthread_mutex_t m; int fd; uint32_t w, h, pitch, offset; long n; int off; } shot = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, 0, 0};
 
 static void shot_keep(int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t offset) {
 	pthread_mutex_lock(&shot.m);  // held while a shot is read: the flip's reply waits, the buffer is not redrawn
+	shot.off = !w;
+	if (!w) { pthread_mutex_unlock(&shot.m); return; }
 	if (shot.fd >= 0) close(shot.fd);
 	shot.fd = fcntl(fd, F_DUPFD_CLOEXEC, 100);
 	shot.w = w, shot.h = h, shot.pitch = pitch, shot.offset = offset, shot.n++;
@@ -138,6 +140,7 @@ static void shot_write(const char *path) {
 	uint32_t w = shot.w, h = shot.h, pitch = shot.pitch;
 	uint8_t *px = shot.fd >= 0 ? malloc((size_t)pitch * h) : NULL;
 	if (px && pread(shot.fd, px, (size_t)pitch * h, shot.offset) != (ssize_t)((size_t)pitch * h)) free(px), px = NULL;
+	if (px && shot.off) memset(px, 0, (size_t)pitch * h);
 	long frame = shot.n;
 	pthread_mutex_unlock(&shot.m);
 	if (!px) { logf_("[lxkrun] shot %s: no frame", path); return; }
@@ -352,6 +355,7 @@ static void present(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h
                     uint32_t offset) {
 	(void)cfg;
 	if (getenv("LXKRUN_SHOTS") || getenv("LXKRUN_INPUT")) shot_keep(fd, w, h, pitch, offset);
+	if (!w) { logf_("[lxkrun] screen off at %.3f s", since_start()); return; }
 	static void *seen[64];
 	static int nseen;
 	void *tex = lx_mtl_scanout_texture(NULL, fd, w, h, pitch, format, offset);

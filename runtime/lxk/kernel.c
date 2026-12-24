@@ -1069,7 +1069,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 	case K_TTYCHK: lx_tty_mode((int)m->a, m->d); return lx_tty_check_local((int)m->a, caller, (int)m->b & 3, (int)m->b >> 2);
 	case K_TTY: return lx_tty_ioctl_local((int)m->b, (unsigned long)m->a, m->d, caller);
 	case K_PTY: return lx_pty_local((int)m->a, (int)m->b, fd_out);
-	case K_DRM: return fd_in < 0 ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
+	case K_DRM: return fd_in < 0 && *(const uint32_t *)m->d ? -9 : lx_drm_present_local(fd_in, (const uint32_t *)m->d);
 	case K_INPUT: return lx_input_local((int)m->a, fd_out);
 	case K_UEVENT: return lx_uevent_local((int)m->a, fd_out);
 	case K_NLKICK: lx_nl_kick(); return 0;

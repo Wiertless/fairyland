@@ -89,7 +89,8 @@ struct lxk_config {
 	void *spawn_ctx;
 	// Display (kernel server only): show a frame. fd: a file holding the pixels at `offset`, rows `pitch` bytes
 	// apart, DRM fourcc `format` (XR24/AR24 = BGRX/BGRA in memory). Called on the presenting guest's request
-	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. NULL: frames are dropped.
+	// (SETCRTC / PAGE_FLIP); the fd is only valid during the call. fd -1, w 0: the guest switched the screen off.
+	// NULL: frames are dropped.
 	void (*present)(const struct lxk_config *cfg, int fd, uint32_t w, uint32_t h, uint32_t pitch, uint32_t format,
 	                uint32_t offset);
 	// GL/EGL for the guest thunk libraries (gfx/thunk): the host's function for an EGL/GLES entry point name, or
