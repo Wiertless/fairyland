@@ -304,6 +304,10 @@ static void *pump(void *arg) {
 			if (k > 0) tty_input(T, b[id], (size_t)k);
 		}
 		if (!on && !held && !ended && p[1].revents & ~POLLOUT) {
+			pthread_mutex_lock(&tlock);
+			held = (T->stopped || T->tco) && !T->hup;  // tcflow, since we began to wait
+			pthread_mutex_unlock(&tlock);
+			if (held) continue;
 			ssize_t k = recv(T->ui_fd, b[id], sizeof b[id], MSG_DONTWAIT);
 			if (k > 0) {
 				pthread_mutex_lock(&tlock);
