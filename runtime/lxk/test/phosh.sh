@@ -81,7 +81,7 @@ marks() {
 	i=0; until grep -q "mark $1-b t=" "$logs/$sess.lxkrun.log" || [ $i = 150 ]; do sleep 0.2; i=$((i+1)); done
 	set -- $(grep -E "mark $1-[ab] t=" "$logs/$sess.lxkrun.log" | tail -2 | sed -E 's/.* t=([0-9.]+) frames=([0-9]+).*/\1 \2/')
 	secs=$(awk "BEGIN { printf \"%.2f\", ${3:-0} - ${1:-0} }"); frames=$((${4:-0} - ${2:-0}))
-	fps=$(awk "BEGIN { printf \"%.0f\", $secs > 0 ? $frames / $secs : 0 }")
+	fps=$(awk "BEGIN { printf \"%.0f\", ($secs > 0 ? $frames / $secs : 0) }")
 }
 login() {  # the lock screen: swipe up, PIN
 	input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 1.5"; [ -n "${1:-}" ] && shot $1
@@ -108,12 +108,15 @@ if part phoc; then for r in pixman gles2; do
 done; fi
 
 # --- the stock session
-if part session; then
+stock_session() {
 session phosh 'exec sh /opt/phosh/root.sh'
 draws lock 90 0.3 0.35 0.7 0.6; check $? phosh-draws "first frame at $(at 'present #1 ') s, a clock on the lock screen after $(($(date +%s) - start)) s"
 g 60 'echo up; env | grep -E "^(XDG|WAYLAND|DBUS|DESKTOP|DISPLAY)" | sort'; env=$out
 check $rc session-up "gnome-session has started the autostart programs"
-[ $rc = 0 ] || { gr 20 'ps -eo pid,ppid,user,stat,time,args; tail -40 /tmp/phosh.log; loginctl'; echo "$out" | cut -c1-200; }
+if [ $rc != 0 ]; then
+	gr 20 'ps -eo pid,ppid,user,stat,time,args; tail -40 /tmp/phosh.log; loginctl'; echo "$out" | cut -c1-200
+	grep -v ' arena ' "$logs/phosh.lxkrun.log" | tail -30 | cut -c1-250; end_session; return
+fi
 gr 20 'loginctl --no-legend; for s in $(loginctl --no-legend | awk "{ print \$1 }"); do loginctl show-session $s; done; ps -eo pid,ppid,user,stat,rss,args'
 echo "$env" > "$logs/session.txt"; echo "$out" >> "$logs/session.txt"
 echo "$out" | grep -q '^Type=wayland' && echo "$out" | grep -q '^State=active' && echo "$out" | grep -q '^Seat=seat0' && echo "$out" | grep -q '^Class=user'
@@ -220,7 +223,8 @@ sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+: ?//; s/([a-z-]+):[0-9]+\)/\1)/; s/
 	grep -vE -f "$here/phosh/known.txt" | sort | uniq -c | sort -rn > "$logs/new-complaints.txt"
 echo "-- complaints real Linux does not have: $(grep -c . "$logs/new-complaints.txt")"; head -40 "$logs/new-complaints.txt" | cut -c1-300
 [ ! -s "$logs/new-complaints.txt" ]; check $? complaints "the session's log has only what real Linux has too"
-fi
+}
+part session && stock_session
 
 # --- what it costs
 if part cost; then for r in gles2 pixman; do
@@ -260,10 +264,11 @@ if part starts; then
 		session start$k 'exec sh /opt/phosh/root.sh'
 		draws start$k 60 0.3 0.35 0.7 0.6; d=$?
 		g 40 'echo up; pgrep -c gsd-'
-		[ $d = 0 ] && [ $rc = 0 ] && ok=$((ok+1)) || { echo "start $k: draws $d, agent $rc"; tail -5 "$logs/start$k.lxkrun.log" | cut -c1-200; }
+		[ $d = 0 ] && [ $rc = 0 ] && ok=$((ok+1)) || { echo "start $k: draws $d, agent $rc"; grep -v ' arena ' "$logs/start$k.lxkrun.log" | tail -5 | cut -c1-200; }
 		input "mark up$k-a"; input "mark up$k-b"; marks up$k
 		echo "$(at 'present #1 ') $(grep -oE "mark up$k-a t=[0-9.]+" "$logs/$sess.lxkrun.log" | cut -d= -f2) $(echo $out)" >> "$w/times"
-		end_session; [ $k = 1 ] || rm -f "$logs/start$k.input" "$logs/start$k-last.png"
+		end_session; [ $k = 2 ] && [ $ok = 0 ] && break
+		[ $k = 1 ] || rm -f "$logs/start$k.input" "$logs/start$k-last.png"
 	done
 	echo "starts: seconds to the first frame, to a complete session, gsd processes:"; cat "$w/times"
 	[ $ok = 10 ]; check $? starts "$ok of 10 starts in a row show the lock screen and a complete session"
