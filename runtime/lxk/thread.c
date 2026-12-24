@@ -194,10 +194,16 @@ static int os_sync_ok(void) {
 	return 0;
 }
 
-// Wakes up to n host-kernel waiters on a (this and other processes); returns how many (all past 64: counts 64).
+// Wakes up to n host-kernel waiters on a (this and other processes); returns how many (all past 64: counts 64). Darwin says
+// "woken" again and again until the thread has run, so no more than sleep are counted. shortcut: those on a futex at the
+// same place in another page count too, and one that has not run by the next call is counted twice
 static long os_wake(uint64_t a, long n) {
 	long k = 0;
 	if (n <= 0) return 0;
+	atomic_thread_fence(memory_order_seq_cst);  // after the guest's write to the futex
+	_Atomic uint32_t *sl = lx_futex_sleepers(a);
+	long c = sl ? atomic_load(sl) : n;
+	if (n > c) n = c ? c : 1;
 	if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
 		while (k < n && k < 64 && !os_sync_wake_by_address_any((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED)) k++;
 		if (k == 64 && n > 64) os_sync_wake_by_address_all((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
@@ -303,6 +309,8 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 	struct waiter w = {.addr = (uint64_t)a, .os = 1, .bits = bits, .pi = pi, .next = waiters};
 	waiters = &w;
 	pthread_mutex_unlock(&fx);
+	_Atomic uint32_t *sl = lx_futex_sleepers((uint64_t)a);
+	if (sl) atomic_fetch_add(sl, 1);
 	long rc;
 	for (;;) {
 		if (atomic_load(&lx_exiting) || lx_signal_deliverable(self)) { rc = -4; break; }
@@ -320,6 +328,7 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 		if (k >= 0) { rc = 0; break; }  // woken, or the value changed
 		if (errno != ETIMEDOUT && errno != EINTR) { rc = lx_err(errno); break; }
 	}
+	if (sl) atomic_fetch_sub(sl, 1);
 	pthread_mutex_lock(&fx);
 	for (struct waiter **p = &waiters; *p; p = &(*p)->next)
 		if (*p == &w) { *p = w.next; break; }

@@ -1419,6 +1419,7 @@ long lx_inotify_read(int host, void *buf, size_t n) {
 		if ((size_t)k > n - got) return got ? (long)got : -22;
 		k = recv(host, (char *)buf + got, n - got, MSG_DONTWAIT);
 		if (k > 0) got += (size_t)k;  // (else another thread took it)
+		else if (k < 0 && errno == EFAULT) return got ? (long)got : -14;
 	}
 }
 
@@ -1779,7 +1780,7 @@ long sys_events(long nr, struct lx_regs *r, int *handled) {
 		return ev_new(TAG_EVENT, (uint32_t)A(0), A(1) & 1, (int)A(1), LX_DEV_EVENTFD);
 	}
 	case 85:  // timerfd_create(clockid, flags)
-		if (A(1) & ~(04000ul | 02000000)) return -22;
+		if (A(1) & ~(04000ul | 02000000) || A(0) > 9 || !(1 << A(0) & 0x383)) return -22;  // REALTIME, MONOTONIC, BOOTTIME, the ALARM ones
 		return ev_new(TAG_TIMER, (uint32_t)A(0), 0, (int)A(1), LX_DEV_TIMERFD);
 	case 86: {  // timerfd_settime(fd, flags, new, old)
 		int h = lx_fd_host((int)A(0));

@@ -20,11 +20,38 @@
 #include <signal.h>
 #include <sys/time.h>
 #include <time.h>
+#include <sys/timerfd.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
 
 struct attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t rt, dl, period; };
+
+static void *sleeper(void *a) { *(pid_t *)a = (pid_t)syscall(SYS_gettid); pause(); return NULL; }
+static void hup(int s) { (void)s; }
+// Sleepers on a futex in shared memory: a wake says how many there were, and wakes each. Readers of a pipe all hear its end
+static int sleepers(void) {
+	enum { N = 5 };
+	volatile uint32_t *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	for (int round = 0; round < 20; round++) {
+		m[1] = 0;
+		for (int i = 0; i < N; i++)
+			if (!fork()) { __atomic_add_fetch(&m[1], 1, __ATOMIC_SEQ_CST); _exit(syscall(SYS_futex, &m[7], 0, 0, NULL, NULL, 0) != 0); }
+		while (__atomic_load_n(&m[1], __ATOMIC_SEQ_CST) < N) usleep(100);
+		long woken = 0;
+		for (int t = 0; t < 2000 && woken < N; t++) woken += syscall(SYS_futex, &m[7], 1, INT32_MAX, NULL, NULL, 0), usleep(1000);
+		if (woken != N) { printf("round %d: %ld woken\n", round, woken); return 1; }
+		for (int ws, i = 0; i < N; i++) if (wait(&ws) < 0 || ws) return 1;
+	}
+	int p[2];
+	if (pipe(p)) return 1;
+	for (int i = 0; i < N; i++) if (!fork()) { char c; close(p[1]); _exit(read(p[0], &c, 1) != 0); }
+	usleep(100000);
+	close(p[0]), close(p[1]);
+	for (int ws, i = 0; i < N; i++) if (wait(&ws) < 0 || ws) return 1;
+	return 0;
+}
 
 int main(int argc, char **argv) {
 	if (argc == 1 && argv[0] && !argv[0][0]) return 77;
@@ -188,6 +215,30 @@ int main(int argc, char **argv) {
 	waitpid(kid, &ws, 0);
 	CHECK(!ws && (f = fopen(oom, "w")) && fprintf(f, "%d", was + 20) > 0 && !fclose(f));
 	CHECK((f = fopen(oom, "r")) && fscanf(f, "%d", &adj) == 1 && adj == was + 20 && !fclose(f));
+	CHECK(!sleepers());
+	// all 64 bits of tv_usec; no pieces to read or write; what a pipe's file system is
+	int64_t tv[2] = {-1, -1};
+	int pi[2];
+	struct { long type; char rest[256]; } fs = {0};
+	CHECK(!syscall(SYS_gettimeofday, tv, NULL) && tv[0] > 1700000000 && tv[1] >= 0 && tv[1] < 1000000);
+	CHECK(!pipe(pi) && !readv(pi[0], NULL, 0) && !writev(pi[1], NULL, 0) && !syscall(SYS_fstatfs, pi[0], &fs) && fs.type == 0x50495045);
+	CHECK(syscall(SYS_dup3, pi[0], 50, -1) == -1 && errno == EINVAL && timerfd_create(12345, 0) == -1 && errno == EINVAL);
+	close(pi[0]), close(pi[1]);
+	// a signal for a thread's number is one for its process
+	pthread_t th;
+	volatile pid_t tid2 = 0;
+	signal(SIGHUP, hup);
+	CHECK(!pthread_create(&th, NULL, sleeper, (void *)&tid2));
+	while (!tid2) usleep(100);
+	CHECK(!kill(tid2, 0) && !kill(tid2, SIGHUP));
+	siginfo_t si = {.si_code = SI_QUEUE, .si_signo = SIGHUP};
+	CHECK(!syscall(SYS_rt_sigqueueinfo, tid2, SIGHUP, &si));
+	pthread_cancel(th), pthread_join(th, NULL);
+	// the name in a symlink's own descriptor
+	unlink("/tmp/sc-ln");
+	int sl = symlink("/tmp/sc-none", "/tmp/sc-ln") ? -1 : open("/tmp/sc-ln", O_PATH | O_NOFOLLOW);
+	char nm[64] = "";
+	CHECK(sl >= 0 && readlinkat(sl, "", nm, sizeof nm) == 12 && !strcmp(nm, "/tmp/sc-none") && !close(sl));
 	// /dev/zero maps as zeros, shared and private; /dev/null does not
 	int zf = open("/dev/zero", O_RDWR), nf = open("/dev/null", O_RDWR);
 	for (int i = 0; i < 2; i++) {

@@ -803,7 +803,13 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		} else return -22;
 		return 0;
 	}
-	case 169: return gettimeofday((struct timeval *)a[0], NULL) ? lx_err(errno) : 0;
+	case 169: {  // gettimeofday(tv, tz); Darwin's tv_usec has 32 bits only
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		if (a[0]) ((int64_t *)a[0])[0] = tv.tv_sec, ((int64_t *)a[0])[1] = tv.tv_usec;
+		if (a[1]) *(uint64_t *)a[1] = 0;
+		return 0;
+	}
 	case 101: case 115: {  // nanosleep(req, rem), clock_nanosleep(clock, flags, req, rem)
 		int absolute = nr == 115 && (a[1] & 1);
 		struct timespec t = *(const struct timespec *)a[nr == 101 ? 0 : 2];

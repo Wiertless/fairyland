@@ -688,6 +688,7 @@ long lk_mntinfo(int mountinfo, int *fd_out);
 long lk_cg(int op, int pid, char *path, int *fd_out);
 void lx_mnt_client_refresh(void);
 void lx_mnt_forget(void);
+_Atomic uint32_t *lx_futex_sleepers(uint64_t a);  // mount.c: how many sleep on shared futexes at a's place in a page, NULL: not known
 int lx_mnt_stat(const char *guest_path, struct stat *st);  // 1: the root mount, st unchanged
 extern _Atomic int lx_ro_mounts;  // how many mounts are read-only: known in every process (K_ROMNT), so that none costs nothing
 int lx_mnt_readonly(const char *guest_path);
