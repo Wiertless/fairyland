@@ -21,7 +21,7 @@ jobs:
       - run: |
           python3 gfx/thunkgen/thunkgen.py --selftest && make -C tools/lxconv lxconv
           FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_SCRIPTS=1 \
-            FAIRY_PKGS="$(cat runtime/lxk/test/apps/packages runtime/lxk/test/phosh/packages | tr '\n' ' ') dropbear dropbear-ssh labwc luajit wayland-libs-egl firefox" \
+            FAIRY_PKGS="$(cat runtime/lxk/test/apps/packages runtime/lxk/test/phosh/packages | tr '\n' ' ') dropbear labwc luajit wayland-libs-egl firefox" \
             sh rootfs/mkroot.sh root-ipad.tar
           ls -l root-ipad.tar && xz -T0 -2 root-ipad.tar && ls -l root-ipad.tar.xz
       - uses: actions/upload-artifact@v4
