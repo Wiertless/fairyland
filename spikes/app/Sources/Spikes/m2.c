@@ -26,9 +26,10 @@ static int rm_one(const char *p, const struct stat *st, int type, struct FTW *f)
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-int lxproc_spawn(const struct lxk_config *cfg, int img, const int *fds, int nfds, int swfd, int kfd);
+int lxproc_start(const struct lxk_config *cfg, int sock);
+#define LXSPARES 3  // host processes kept waiting: starting one takes about 0.1 s [VERIFY: how much memory each costs]
 void lxproc_host_init(const char *lib, const char *docs);
-int lxproc_ext_fetch(void *context, int job, int *img, int *status, int *kfd, int *fds, int *nfds);
+int lxproc_ext_sock(void *context, int id);
 
 // Guest GL/EGL thunks (gfx/thunk) get ANGLE's functions by name through eglGetProcAddress (S9: in an extension a
 // direct gl* import binds to the other embedded libGLESv2 copy); core EGL functions also via dlsym if ANGLE omits them.
@@ -128,7 +129,7 @@ void spike_jit(spike_log_fn log, const struct spike_signer *ss, const char *docs
 	struct lx_signer s;
 	memcpy(&s, ss, sizeof s);
 	lxproc_host_init(lib, docs);
-	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn, .jit_mib = 64};
+	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .start = lxproc_start, .spares = LXSPARES, .jit_mib = 64};
 	// via sh: an unconverted test (pushed to Documents/lxtest) is converted when it is exec'd; exec keeps this process
 	char *envp[] = {"PATH=/usr/bin:/bin", "HOME=/root", NULL}, *argv[] = {"/bin/sh", "-c", "exec /opt/lxtest/jit", NULL};
 	double dt;
@@ -160,7 +161,7 @@ void spike_m2(spike_log_fn log, const struct spike_signer *ss, const char *docs,
 	_Static_assert(sizeof(struct lx_signer) == sizeof(struct spike_signer), "signer layout");
 	memcpy(&s, ss, sizeof s);
 	lxproc_host_init(lib, docs);
-	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .spawn = lxproc_spawn,
+	struct lxk_config cfg = {.root = root, .cache = cache, .strace = 0, .log = log, .signer = &s, .start = lxproc_start, .spares = LXSPARES,
 	                         .present = spike_display_present, .gl_proc = gl_proc,
 	                         .audio_start = spike_audio_start, .audio_stop = spike_audio_stop};
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", NULL};
@@ -243,7 +244,7 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 	bench_main(bench_native_line);
 	char dflag[1100];
 	snprintf(dflag, sizeof dflag, "%s/strace", docs);
-	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .spawn = lxproc_spawn,
+	struct lxk_config cfg = {.root = root, .cache = cache, .log = log, .signer = &s, .start = lxproc_start, .spares = LXSPARES,
 	                         .strace = flag_on(dflag), .gl_proc = gl_proc};
 	char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
 	char *argv[] = {"/opt/lxtest/bench", NULL};
@@ -268,43 +269,37 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 
 // ---- lxk processes on iOS (lxproc.m) ----
 
-static struct { int img, status, kfd, nfds, fds[LX_MAXFD]; char lib[1024]; } child;
+static struct { int sock; char lib[1024]; } host;
 
-// Extension side, before run(SPIKE_LXCHILD): fetch the job from the app. 0 = ok.
-int spike_lxchild_recycle(void) { return lxk_child_recycle(); }
-
-int spike_lxchild_prepare(void *context, int job, const char *lib) {
-	snprintf(child.lib, sizeof child.lib, "%s", lib);
-	return lxproc_ext_fetch(context, job, &child.img, &child.status, &child.kfd, child.fds, &child.nfds);
+int spike_lxchild_prepare(void *context, int id, const char *lib) {
+	snprintf(host.lib, sizeof host.lib, "%s", lib);
+	return (host.sock = lxproc_ext_sock(context, id)) < 0 ? host.sock : 0;
 }
 
-static void *child_main(void *p) {
-	lxk_fork_child(p, child.img, child.fds, child.nfds, child.status, child.kfd);
+static void *host_main(void *cfg) {
+	lxk_host(cfg, host.sock);
 	return NULL;
 }
 
 void spike_lxchild(spike_log_fn log, const struct spike_signer *ss) {
 	char root[1100], cache[1100];
-	snprintf(root, sizeof root, "%s/fairyland/root", child.lib);
-	snprintf(cache, sizeof cache, "%s/fairyland/cache", child.lib);
+	snprintf(root, sizeof root, "%s/fairyland/root", host.lib);
+	snprintf(cache, sizeof cache, "%s/fairyland/cache", host.lib);
 	struct lx_signer s;
 	memcpy(&s, ss, sizeof s);
 	char ecache[1100];  // our own container: extensions map code only from there
 	snprintf(ecache, sizeof ecache, "%s/Library/Caches/fairyland-lxw", getenv("HOME") ? getenv("HOME") : "/tmp");
 	mkdir(ecache, 0755);
-	static struct lxk_config cfg;
 	char flag[1100];
 	snprintf(flag, sizeof flag, "%s/../strace", cache);
-	cfg = (struct lxk_config){.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s,
-	                          .strace = flag_on(flag),
-	                          .spawn = lxproc_spawn, .gl_proc = gl_proc};
+	struct lxk_config cfg = {.root = root, .cache = cache, .exec_cache = ecache, .log = log, .signer = &s, .strace = flag_on(flag), .gl_proc = gl_proc};
 	// A plain pthread, not the GCD worker this request runs on: pthread_kill (lxk's signal kick) is refused for
 	// workqueue threads, so a guest there could not be interrupted by signals.
 	pthread_t th;
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setstacksize(&at, 8 << 20);
-	pthread_create(&th, &at, child_main, &cfg);
+	pthread_create(&th, &at, host_main, &cfg);
 	pthread_attr_destroy(&at);
 	pthread_join(th, NULL);
 }
@@ -337,7 +332,7 @@ void spike_term(spike_log_fn log, const struct spike_signer *ss, const char *doc
 		if (fd >= 0) { char c = (char)('0' + st); (void)!write(fd, &c, 1); close(fd); }
 	} else unlink(flag);
 	struct lxk_config cfg = {.root = root, .cache = cache, .strace = st, .log = log, .signer = &s,
-	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .spawn = lxproc_spawn,
+	                         .stdio = {term_guest, term_guest, term_guest}, .stdio_tty = 7, .start = lxproc_start, .spares = LXSPARES,
 	                         .present = spike_display_present, .gl_proc = gl_proc,
 	                         .audio_start = spike_audio_start, .audio_stop = spike_audio_stop};
 	spike_display_init();  // the guest's DRM mode = this window's size in pixels

@@ -17,14 +17,9 @@
 // S6: the extension hands the host an IOSurface it renders into with Metal.
 - (void)surface:(IOSurface *)surface reply:(void (^)(void))reply;
 @optional
-// lxk processes (lxproc.m). A job travels as one socket: its fds come over it with SCM_RIGHTS (XPC rejected
-// replies carrying arrays of NSFileHandle: error 4101).
-- (void)lxFetchJob:(int)job reply:(void (^)(NSFileHandle *sock))reply;
-- (void)lxSpare:(int)step pid:(int)pid reply:(void (^)(int job))reply;  // 0: hello (answered at once); 1: wait for a job
-- (void)lxSpawn:(NSFileHandle *)sock fresh:(int)fresh reply:(void (^)(int pid))reply;
-// A new connection to the lxk kernel server (in the app). Asked for directly: a kernel socket passed inside the
-// job socket arrived disconnected (recv 0) in some children.
-- (void)lxKernelConn:(int)job reply:(void (^)(NSFileHandle *sock))reply;  // also: job's fds received
+// lxk's host processes (lxproc.m): the socket of the one started with this id, and that it has arrived
+- (void)lxFetch:(int)id reply:(void (^)(NSFileHandle *sock))reply;
+- (void)lxGot:(int)id;
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>

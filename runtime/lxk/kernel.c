@@ -255,6 +255,7 @@ static struct host {
 	_Atomic uint32_t npush;
 } *hosts[MAXHOST];
 static int nhosts;  // the slots from here on are free
+static int unfit;   // host processes in a row that ended before they could take anything (the arena's place was taken)
 
 static void job_free(struct job *j) {
 	if (!j) return;
@@ -1319,6 +1320,7 @@ static void host_says(struct host *h, const struct kmsg *m) {
 	switch (m->type) {
 	case K_HOST:
 		h->hpid = pid;
+		unfit = 0;
 		if (h->state == H_NEW) h->state = H_READY;
 		break;
 	case K_EXITED: {  // its guest: b: wait status, d: exit signal, CPU time. Free first: the parent may fork again at once
@@ -1415,8 +1417,9 @@ static void *serve(void *arg) {
 	pthread_mutex_lock(&sl);
 	struct job *j = h->job;
 	h->job = NULL, h->state = H_LEAVING;
+	int pid = j ? j->pid : 0, again = !h->hpid && unfit++ < 20;
 	pthread_mutex_unlock(&sl);
-	int pid = j ? j->pid : 0;
+	if (again) more_hosts();
 	if (j && job_give(j, NULL)) proc_die(pid, 9, NULL);
 	srv_gone(h->slot);
 	pthread_mutex_lock(&sl);

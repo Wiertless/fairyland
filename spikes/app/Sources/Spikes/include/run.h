@@ -24,9 +24,8 @@ int spike_term_open(void);
 void spike_term_input(const char *b, size_t n);
 size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
 void spike_term_resize(int rows, int cols);
-// lxk child process (extension side): fetch the job from the app, then run(SPIKE_LXCHILD).
-int spike_lxchild_prepare(void *context, int job, const char *lib);  // job -1: wait as a spare, -2: as a recycled one
-int spike_lxchild_recycle(void);
+// An lxk host process (extension side): gets its socket from the app; then run(SPIKE_LXCHILD) until it is not needed.
+int spike_lxchild_prepare(void *context, int id, const char *lib);
 // display.m: lxk_config.present for the app (kernel server), and the DRM mode from the window size.
 struct lxk_config;
 // lxk's sound card on the iPad's audio (audio.m): cfg->audio_start / audio_stop
@@ -35,7 +34,7 @@ void spike_audio_stop(const struct lxk_config *cfg, int token);
 void spike_keep_running(int on);  // play silence, so that iOS does not suspend the app in the background
 void spike_display_present(const struct lxk_config *cfg, int fd, unsigned w, unsigned h, unsigned pitch,
                            unsigned format, unsigned offset);
-void spike_display_init(void);  // after SPIKE_LXCHILD: 0 = this process may take another job
+void spike_display_init(void);
 void spike_lxchild(spike_log_fn log, const struct spike_signer *s);
 void spike_txm(spike_log_fn log);
 #endif

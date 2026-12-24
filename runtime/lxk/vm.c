@@ -34,7 +34,7 @@ static void shm_touched(int shm) {
 // A fork child needs the same range free in a new process, whose malloc has already put its own ranges at random
 // places below 64 GiB (macOS 26: a 16 GiB arena the kernel chose was taken in nearly every child). macOS has room
 // above the GPU's reservation (up to 0x7000000000) that nothing uses. An iOS address space ends at 0xfc0000000: there
-// the kernel chooses, and a child that finds the range taken passes its job on (lxk_image_place).
+// the kernel chooses, and a host process that finds the range taken ends (lk_connect): the server starts another.
 #define ARENA_HIGH 0x8000000000ull
 
 int lx_vm_init(uint64_t want, uint64_t want_size) {
