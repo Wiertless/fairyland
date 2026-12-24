@@ -3,3 +3,6 @@
 
 # set the machine's clock: refused by lxk (it is the iPad's), and they would upset the reference's machine
 leapsec01 adjtimex01 adjtimex03 clock_adjtime0* clock_settime_*
+
+# 1000 processes at once: more than macOS gives one account (and iOS an app); it starved the systems beside it
+shm_open_23-1

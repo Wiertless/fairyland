@@ -149,6 +149,7 @@ t '^xattr ok$'       /opt/lxtest/xattr
 t '^seals ok$'       /opt/lxtest/seals
 t '^syscalls ok$'    /opt/lxtest/syscalls
 t '^efault ok$'      /opt/lxtest/efault
+t '^badptr ok$'      /opt/lxtest/badptr
 t '^paths ok$'       /opt/lxtest/paths
 t '^romount ok$'     /opt/lxtest/romount
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)

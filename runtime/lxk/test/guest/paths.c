@@ -59,7 +59,7 @@ int main(void) {
 	// O_PATH: names a file, and nothing else
 	int p = open("f", O_PATH), s = open("sf", O_PATH | O_NOFOLLOW), dp = open("d", O_PATH | O_DIRECTORY);
 	TRUE(p >= 0 && s >= 0 && dp >= 0);
-	IS(read(p, buf, 1), EBADF); IS(write(p, "x", 1), EBADF); IS(fchmod(p, 0600), EBADF); IS(fchown(p, 0, 0), EBADF);
+	IS(read(p, buf, 1), EBADF); IS(write(p, "x", 1), EBADF); IS(syscall(SYS_fchmod, p, 0600), EBADF); IS(syscall(SYS_fchown, p, 0, 0), EBADF);
 	IS(fstat(p, &st), 0); TRUE(st.st_size == 4 << 20); IS(fstat(s, &l), 0); TRUE(S_ISLNK(l.st_mode));
 	TRUE(fcntl(p, F_GETFL) & O_PATH);
 	IS(openat(dp, "x", O_CREAT | O_WRONLY, 0644), 0); IS(unlinkat(dp, "x", 0), 0); IS(fchdir(dp), 0);
