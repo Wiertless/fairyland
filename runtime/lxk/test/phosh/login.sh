@@ -2,7 +2,7 @@
 # and syslog (PAM) say if that fails. As root.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 id user >/dev/null 2>&1 || adduser -D -s /bin/ash user
-rm -f /tmp/messages /tmp/login.*; syslogd -O /tmp/messages
+rm -f /tmp/messages /tmp/login.out /tmp/login.elogind /tmp/login.greetd; syslogd -O /tmp/messages
 mkdir -p /run/dbus; dbus-uuidgen --ensure=/etc/machine-id; dbus-daemon --system --fork 2>/dev/null
 SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console $TRACE /usr/libexec/elogind/elogind > /tmp/login.elogind 2>&1 &
 i=0; until loginctl >/dev/null 2>&1 || [ $i = 20 ]; do sleep 0.5; i=$((i+1)); done
