@@ -3,7 +3,8 @@
 Untested on device. Nothing below is verified until a result is recorded here.
 Setup, in `dev`: `sudo ln -sf /run/host/run/usbmuxd /run/usbmuxd`, iPad plugged in and unlocked,
 `~/.local/opt/pmd3/bin/pymobiledevice3 mounter auto-mount` once per iPad boot.
-Run: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`runtime/lxk/test/run.sh`, see `.github/workflows/lxk.yml`).
+All at once, unattended, with a report: `bash spikes/app/ipad.sh install root guest apps bench phosh sound suspend crashes` (its head explains the parts; the first time with `root`, for a new rootfs).
+Single steps: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest suite (`runtime/lxk/test/run.sh`, see `.github/workflows/lxk.yml`).
 
 | # | What | Commit | How to check | Result |
 |---|------|--------|--------------|--------|
