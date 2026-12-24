@@ -19,7 +19,8 @@
 uint64_t lx_arena_lo, lx_arena_hi;
 struct lx_vma *lx_vmas;
 int lx_nvma;
-int lx_img_fd = -1;
+struct lx_run *lx_img_runs;
+int lx_img_nruns;
 static int cap;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int dirty[64], ndirty;  // System V segments whose attachments changed (under lock): the server's counts
@@ -116,11 +117,6 @@ static int carve(uint64_t s, uint64_t e) {
 		lx_nvma--;
 		i--;
 	}
-	if (lx_img_fd >= 0) {  // the fork image's disk space goes once nothing maps it
-		int used = 0;
-		for (int i = 0; i < lx_nvma && !used; i++) used = lx_vmas[i].sparse == LX_SPARSE_IMG;
-		if (!used) { close(lx_img_fd); lx_img_fd = -1; }
-	}
 	return 0;
 }
 
@@ -149,16 +145,20 @@ static int kill_exec(uint64_t s, uint64_t e) {  // caller holds lock; call after
 }
 
 // So former code is never munmapped: it stays mapped (the guest no longer sees it) and its DEAD record keeps the
-// wrapper's path, offset and inode. A later MAP_FIXED of the same wrapper bytes at the same place (a fork child
-// in a reused host process, lxk_child_recycle, mapping its parent's code) takes that mapping over.
+// wrapper's path and offset. A later MAP_FIXED of the same wrapper bytes at the same place (a guest process whose host
+// process has run another before) takes that mapping over.
+static int same_wrapper(const char *a, const char *b) {  // it is named by its contents, whatever cache it is in
+	const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
+	return !strcmp(x ? x + 1 : a, y ? y + 1 : b);
+}
 // Returns 1 if [s,e) is entirely such a match.
-static int adopt(uint64_t s, uint64_t e, const char *path, int64_t off, uint64_t ino) {  // caller holds lock
+static int adopt(uint64_t s, uint64_t e, const char *path, int64_t off) {  // caller holds lock
 	for (uint64_t at = s; at < e;) {
 		int hit = 0;
 		for (int i = 0; i < lx_nvma && !hit; i++) {
 			const struct lx_vma *v = &lx_vmas[i];
 			if (v->kind != LX_VMA_DEAD || !v->path || v->start > at || v->end <= at) continue;
-			if (v->ino != ino || strcmp(v->path, path) || v->off + (int64_t)(at - v->start) != off + (int64_t)(at - s))
+			if (!same_wrapper(v->path, path) || v->off + (int64_t)(at - v->start) != off + (int64_t)(at - s))
 				return 0;
 			at = v->end;
 			hit = 1;
@@ -185,7 +185,7 @@ static int unmap_range(uint64_t s, uint64_t e) {
 		if ((v->kind != LX_VMA_EXEC && v->kind != LX_VMA_DEAD) || v->end <= s || v->start >= e) continue;
 		uint64_t a = v->start > s ? v->start : s;
 		dead[nd] = (struct lx_vma){.start = a, .end = v->end < e ? v->end : e, .kind = LX_VMA_DEAD, .fd = -1,
-		                           .off = v->off + (int64_t)(a - v->start), .ino = v->ino,
+		                           .off = v->off + (int64_t)(a - v->start),
 		                           .path = v->path ? strdup(v->path) : NULL};
 		if (v->kind == LX_VMA_EXEC) mprotect((void *)dead[nd].start, dead[nd].end - dead[nd].start, PROT_NONE);
 		nd++;
@@ -280,11 +280,9 @@ static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64
 		pthread_mutex_unlock(&lock);
 		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
 	}
-	struct stat st;
-	uint64_t ino = kind == LX_VMA_EXEC && fd >= 0 && !fstat(fd, &st) ? (uint64_t)st.st_ino : 0;
 	int adopted = 0;
 	if (has_exec(addr, addr + len)) {  // see kill_exec
-		if (!(fixed && kind == LX_VMA_EXEC && path && ino && adopt(addr, addr + len, path, off, ino))) {
+		if (!(fixed && kind == LX_VMA_EXEC && path && adopt(addr, addr + len, path, off))) {
 			LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
 			pthread_mutex_unlock(&lock);
 			return -12;
@@ -303,7 +301,7 @@ static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64
 		pthread_mutex_unlock(&lock);
 		return lx_err(e);
 	}
-	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = keep, .ino = ino,
+	struct lx_vma v = {.start = addr, .end = addr + len, .prot = prot, .kind = kind, .off = off, .fd = keep,
 	                   .sparse = fd < 0 ? LX_SPARSE_ZERO : 0, .shm = shm};
 	if (path) v.path = strdup(path);
 	int e = carve(v.start, v.end);
@@ -345,13 +343,54 @@ long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int i
 	return r;
 }
 
-// Could lx_vm_map(s, e - s, ..., fixed, kind, path) with this file's inode succeed here (code ranges)?
-int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off, uint64_t ino) {
+// Is [s, e) former code that lx_vm_map(s, e - s, ..., fixed, LX_VMA_EXEC, path) would take over? Then it needs no file.
+int lx_vm_adopts(uint64_t s, uint64_t e, const char *path, int64_t off) {
+	pthread_mutex_lock(&lock);
+	int r = has_exec(s, e) && adopt(s, e, path, off);
+	pthread_mutex_unlock(&lock);
+	return r;
+}
+
+// Could lx_vm_map(s, e - s, ..., fixed, kind, path) succeed here (code ranges)?
+int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off) {
 	if (s < lx_arena_lo || e > lx_arena_hi) return 0;
 	pthread_mutex_lock(&lock);
-	int ok = !has_exec(s, e) || (kind == LX_VMA_EXEC && path && ino && adopt(s, e, path, off, ino));
+	int ok = !has_exec(s, e) || (kind == LX_VMA_EXEC && path && adopt(s, e, path, off));
 	pthread_mutex_unlock(&lock);
 	return ok;
+}
+
+// A fork child's private memory as its parent had it: zero but for these runs of it, which are in fd
+long lx_vm_map_image(uint64_t addr, uint64_t len, int prot, int fd, const struct lx_run *r, int n) {
+	int whole = n == 1 && r->start == addr && r->end == addr + len;
+	long a = lx_vm_map(addr, len, prot, 0, whole ? fd : -1, whole ? (int64_t)r->off : 0, 1, LX_VMA_ANON, NULL);
+	for (int i = 0; a > 0 && !whole && i < n; i++)
+		if (mmap((void *)r[i].start, r[i].end - r[i].start, prot, MAP_FIXED | MAP_PRIVATE, fd, (off_t)r[i].off) == MAP_FAILED) a = lx_err(errno);
+	if (a <= 0 || !n) return a;
+	pthread_mutex_lock(&lock);
+	struct lx_vma *v = (struct lx_vma *)lx_vm_find(addr);
+	v->sparse = LX_SPARSE_IMG, v->off = 0;
+	pthread_mutex_unlock(&lock);
+	return a;
+}
+void lx_vm_set_runs(struct lx_run *r, int n) { free(lx_img_runs); lx_img_runs = r, lx_img_nruns = n; }
+
+static void runs_cut(uint64_t s, uint64_t e) {  // [s, e) is not what came from the parent any more. Caller holds lock
+	for (int i = 0; i < lx_img_nruns; i++) {
+		struct lx_run *r = &lx_img_runs[i];
+		if (r->end <= s || r->start >= e) continue;
+		if (r->start < s && r->end > e) {
+			struct lx_run *n = realloc(lx_img_runs, sizeof *n * (size_t)(lx_img_nruns + 1));
+			if (!n) return;  // (then a fork copies pages that are zero)
+			lx_img_runs = n, r = &n[i];
+			memmove(r + 1, r, sizeof *r * (size_t)(lx_img_nruns++ - i));
+			r->end = s, r[1].start = e;
+			return;
+		}
+		if (r->start < s) r->end = s;
+		else if (r->end > e) r->start = e;
+		else memmove(r, r + 1, sizeof *r * (size_t)(--lx_img_nruns - i)), i--;
+	}
 }
 
 long lx_vm_unmap(uint64_t addr, uint64_t len) {
@@ -501,7 +540,6 @@ long lx_vm_protect(uint64_t addr, uint64_t len, int prot) {
 }
 
 // Drops every guest mapping except [keep_lo, keep_hi) (the stack lxk is running on during execve).
-// Drops every guest mapping except [keep_lo, keep_hi) (the stack lxk is running on during execve).
 void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 	pthread_mutex_lock(&lock);
 	if (keep_hi > keep_lo) {
@@ -520,8 +558,7 @@ void lx_vm_add_dead(uint64_t s, uint64_t e) {
 }
 
 // madvise(MADV_DONTNEED): a private anonymous page reads as zero afterwards (Go's heap scavenger relies on it;
-// Darwin's MADV_DONTNEED keeps the data). Fresh anonymous memory replaces it, which also gives the RAM back. A page
-// of the fork image (LX_SPARSE_IMG) is zeroed in place instead: fork would otherwise copy the image's old data in.
+// Darwin's MADV_DONTNEED keeps the data). Fresh anonymous memory replaces it, which also gives the RAM back.
 long lx_vm_dontneed(uint64_t addr, uint64_t len) {
 	if (addr & (PG - 1)) return -22;
 	uint64_t end = addr + ROUND(len);
@@ -531,11 +568,10 @@ long lx_vm_dontneed(uint64_t addr, uint64_t len) {
 		const struct lx_vma *v = &lx_vmas[i];
 		uint64_t s = v->start > addr ? v->start : addr, e = v->end < end ? v->end : end;
 		if (s >= e || v->kind != LX_VMA_ANON) continue;  // shared memory keeps its data, as on Linux
-		if (v->sparse == LX_SPARSE_ZERO) {
+		if (v->sparse) {
+			if (v->sparse == LX_SPARSE_IMG) runs_cut(s, e);
 			if (mmap((void *)s, e - s, v->prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED)
 				LOG("[lxk] madvise: remap %#llx+%#llx: %s", (unsigned long long)s, (unsigned long long)(e - s), strerror(errno));
-		} else if (v->sparse == LX_SPARSE_IMG && (v->prot & PROT_WRITE)) {
-			memset((void *)s, 0, e - s);
 		}
 		// shortcut: private file mappings keep their data (Linux re-reads the file); add it if a guest needs it
 	}
