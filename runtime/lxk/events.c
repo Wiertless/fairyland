@@ -423,6 +423,7 @@ struct obj {
 	uint32_t uid, gid;
 	int64_t maxmsg, msgsize, notify_value;
 	struct mqmsg *msgs;
+	uint64_t waits;  // when a blocked receiver last said so: the next message is its, without a notification
 	struct obj *next;
 };
 static struct obj *objs;
@@ -595,8 +596,7 @@ static long obj_op(struct lx_ipc *q, int fd) {
 // A queue is one of the server's objects (below eventfd's): its socketpair end, of which every mq_open gets a copy,
 // is readable while there are messages. The server keeps one copy to hand out until mq_unlink, and drops the queue
 // once all copies are closed. A descriptor's access mode and O_NONBLOCK are its lx_file.tty.
-// shortcut: poll always says writable; a waiting receiver does not hold back mq_notify; no SIGEV_THREAD (musl wants
-// the kernel to write to a netlink socket); no /dev/mqueue.
+// shortcut: poll always says writable; no SIGEV_THREAD (musl wants the kernel to write to a netlink socket); no /dev/mqueue.
 #define MQ_MAXMSG 10  // unprivileged limits and defaults (fs.mqueue.*)
 #define MQ_MSGSIZE 8192
 struct mqinfo { int64_t maxmsg, msgsize, cur; uint32_t prio, pid, sig, uid; int64_t value; };
@@ -667,7 +667,7 @@ static long mq_op(struct lx_ipc *q, int fd, int *fd_out, struct mqinfo *wake) {
 		*pp = m;
 		if (!o->count++) {
 			signal_(o);
-			if (o->notify_pid) {  // once
+			if (o->notify_pid && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - o->waits > 250000000) {  // once
 				*wake = (struct mqinfo){.pid = (uint32_t)o->notify_pid, .sig = (uint32_t)o->notify_sig, .value = o->notify_value,
 				                        .prio = in.pid, .uid = q->uid};
 				o->notify_pid = 0;
@@ -675,9 +675,11 @@ static long mq_op(struct lx_ipc *q, int fd, int *fd_out, struct mqinfo *wake) {
 		}
 		return 0;
 	}
-	case EV_MQRECV: {
-		if (q->a < o->msgsize) return -90;
+	case EV_MQRECV: {  // b: 1 the caller waits if there is none, 2 it no longer does
 		struct mqmsg *m = o->msgs;
+		if (q->b) o->waits = q->b == 1 && !m ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+		if (q->b == 2) return 0;
+		if (q->a < o->msgsize) return -90;
 		if (!m) return -11;
 		int f = lx_proc_tmp();
 		if (f < 0) return f;
@@ -1618,14 +1620,22 @@ static long mq_name(const char *name) {  // as the kernel takes it (libc strips 
 }
 
 // Waits until the request can be made again: 0, or what ends the wait
-static long mq_wait(int h, const struct timespec *abs) {
+static long mq_wait(int h, int ms, const struct timespec *abs) {
 	if (abs) {
 		if (abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000 || abs->tv_sec < 0) return -22;
 		struct timespec now;
 		clock_gettime(CLOCK_REALTIME, &now);
 		if (now.tv_sec > abs->tv_sec || (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec)) return -110;
 	}
-	return nap(h, 10);
+	return nap(h, ms);
+}
+
+// An fd of a queue is closed: the process's notification goes with any of them
+void lx_mq_closed(int h) {
+	struct mqinfo in = {.pid = (uint32_t)lx_getpid()};
+	struct lx_ipc q = {.op = EV_MQNOTIFY, .id = id_of(h, TAG_MQ)};
+	memcpy(q.d, &in, sizeof in);
+	lk_events(&q, -1, NULL);
 }
 
 static long sys_mq(long nr, struct lx_regs *r) {
@@ -1659,13 +1669,13 @@ static long sys_mq(long nr, struct lx_regs *r) {
 			memcpy(q.d, &in, sizeof in);
 			long e = mq_call(&q, (const void *)A(1), A(2), NULL);
 			if (e != -11 || nb) return e;
-			if ((e = mq_wait(-1, (const struct timespec *)A(4)))) return e;
+			if ((e = mq_wait(-1, 10, (const struct timespec *)A(4)))) return e;
 		}
 	}
 	case 183: {  // mq_timedreceive(fd, buf, len, &prio, abs_timeout)
 		if ((h = mq_fd((int)A(0), &acc, &nb)) < 0 || acc == 1) return -9;
 		for (;;) {
-			struct lx_ipc q = {.op = EV_MQRECV, .id = id_of(h, TAG_MQ), .a = A(2) > 1 << 24 ? 1 << 24 : (int64_t)A(2)};
+			struct lx_ipc q = {.op = EV_MQRECV, .id = id_of(h, TAG_MQ), .a = A(2) > 1 << 24 ? 1 << 24 : (int64_t)A(2), .b = !nb};
 			int fd = -1;
 			long e = lk_events(&q, h, &fd);
 			if (!e) {
@@ -1678,7 +1688,11 @@ static long sys_mq(long nr, struct lx_regs *r) {
 				return (long)in.cur;
 			}
 			if (e != -11 || nb) return e;
-			if ((e = mq_wait(h, (const struct timespec *)A(4)))) return e;
+			if ((e = mq_wait(h, 50, (const struct timespec *)A(4)))) {
+				q.b = 2;
+				lk_events(&q, h, NULL);
+				return e;
+			}
 		}
 	}
 	case 184: {  // mq_notify(fd, sigevent: value @0, signo @8, notify @12)

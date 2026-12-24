@@ -151,6 +151,7 @@ t '^syscalls ok$'    /opt/lxtest/syscalls
 t '^efault ok$'      /opt/lxtest/efault
 t '^badptr ok$'      /opt/lxtest/badptr
 t '^sigstorm ok$'    /opt/lxtest/sigstorm
+t '^mqueue ok$'      /opt/lxtest/mqueue
 t '^paths ok$'       /opt/lxtest/paths
 t '^romount ok$'     /opt/lxtest/romount
 # execve: #! scripts, threads (test/guest/execs.c, threadexec.c)
