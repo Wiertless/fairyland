@@ -38,11 +38,27 @@ static int put(const char *p, const char *s) {
 	return ok;
 }
 
+static int fdinfo_pid(int fd) {  // -2: not a pidfd
+	char p[64], l[128];
+	int pid = -2;
+	snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+	FILE *f = fopen(p, "r");
+	while (f && fgets(l, sizeof l, f)) sscanf(l, "Pid: %d", &pid);
+	if (f) fclose(f);
+	return pid;
+}
+
 static int pidfds(void) {
 	siginfo_t si = {0};
 	int self = po(getpid(), 0);
 	CHECK(self >= 0 && (fcntl(self, F_GETFD) & FD_CLOEXEC));
 	CHECK(ps(self, 0) == 0);
+	CHECK(fdinfo_pid(self) == getpid() && fdinfo_pid(1) == -2);
+	pid_t gone = fork();
+	if (!gone) pause();
+	int gfd = po(gone, 0);
+	CHECK(fdinfo_pid(gfd) == gone && !kill(gone, SIGKILL) && waitpid(gone, 0, 0) == gone && fdinfo_pid(gfd) == -1);
+	close(gfd);
 	FAILS(waitid(PIDFD, self, &si, WEXITED), ECHILD);
 	FAILS(po(getpid(), 1), EINVAL);
 	FAILS(po(0, 0), EINVAL);
