@@ -32,7 +32,6 @@ t 'NAME="Alpine Linux"'    /bin/grep NAME /etc/os-release
 t '^$'                     /bin/mkdir -p /tmp/x
 t '^a b c$'                /bin/sh -c 'echo a > /tmp/x/f; echo b >> /tmp/x/f; echo c >> /tmp/x/f; set --; while read l; do set -- "$@" $l; done < /tmp/x/f; echo "$@"'
 t '^f$'                    /bin/ls /tmp/x
-# no fork/exec yet (later M2 step): pipelines and external commands from sh are not tested
 t '^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$' /opt/lxtest/threads
 t '^pifutex ok$'           /opt/lxtest/pifutex
 t '^signals ok$'           /opt/lxtest/signals

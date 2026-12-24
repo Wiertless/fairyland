@@ -378,7 +378,7 @@ void lk_hello(int pid, const uint64_t used[2]);  // used: CPU time of this host 
 void lk_exited(int pid, int ws, int xsig, const uint64_t cpu[3]);
 void lk_idle(int ok);
 int lk_alloc_pid(int kind, int sibling);  // 0 a process (fork), 1 a thread id, 2 a vfork child; sibling: CLONE_PARENT
-void lk_die(int pid, int ws);  // a process without a status pipe (vfork child that exited) ended
+void lk_die(int pid, int ws);  // a vfork child, on its parent's host process, ended
 int lk_alloc_fork(int sibling, int *img);  // a pid as kind 0, and the file for its memory
 long lk_spawn(int pid, int exec, int xsig, const void *data, size_t len, const int *fds, int nfd);
 struct lk_wstat { int32_t ws; uint32_t uid; uint64_t cpu[3]; };  // of a reaped child; cpu: its lx_cpu_total
