@@ -118,4 +118,6 @@ there and not here, by call. Linux there has 4 KiB pages, lxk 16 KiB. Tests that
 
 Found by it and left: writes of 513 to 4096 bytes to a pipe may mix with those of others (Darwin keeps 512 together; asking
 for the file's type before each write costs it 40-110 %). A wake on a futex that processes share is lost if it comes just as
-the sleep ends for a signal or its time slice, unless the futex's value changed, as it does in every lock.
+the sleep ends for a signal or its time slice, unless the futex's value changed, as it does in every lock. Signals and ending
+threads wake every sleeper on a shared futex of their process, whose wait then returns 0 (futex(2) allows it): `lx_futex_kick`
+could interrupt those threads (SIGUSR2) instead.

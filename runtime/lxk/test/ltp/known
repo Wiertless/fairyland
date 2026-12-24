@@ -26,11 +26,18 @@ creat07 execve04
 # Darwin's pipes: 512 bytes at a time are kept together (Linux 4096; asking first would cost a write 40-110 %), 16-64 KiB of room
 pipeio_3 pipeio_4 pipe12 pipe2_04 fcntl30 fcntl35 fcntl37 epoll_wait06 splice06
 # Darwin's timers come up to a few ms late (coalescing; the runner is a virtual machine), and threads run by its priorities
-clock_nanosleep02 nanosleep01 epoll_wait02 epoll_pwait03 poll02 pselect01 select02 prctl09 futex_wait05 timer_gettime_1-3 nice05 pthread_create_1-6 pthread_rwlock_unlock_3-1 timer_getoverrun_2-2 sched_getattr01 sched_setattr01 prctl08
-# shared futexes sleep in the host: requeue wakes them, and a wake can meet one whose time slice or signal just ended its sleep;
-# bad addresses are not looked at by a wake. (The last two wait for a wake that comes with signals: most likely this, not proven.
-# A program that changes the futex before the wake, as they all should, is not hit)
-futex_cmp_requeue0* futex_wake05 execve05 sighold02 pidfd_send_signal01
+clock_nanosleep02 nanosleep01 epoll_wait02 epoll_pwait03 poll02 pselect01 select02 prctl09 futex_wait05 timer_gettime_1-3 nice05 pthread_create_1-6 pthread_rwlock_unlock_3-1 timer_getoverrun_2-2 timer_create_8-1 sched_getattr01 sched_setattr01 prctl08
+# shared futexes sleep in the host: requeue wakes them; bad addresses are not looked at by a wake
+futex_cmp_requeue0* futex_wake05 execve05
+# a signal or a thread's end wakes all who sleep on a shared futex of the process (lx_futex_kick), and their wait says 0, "woken".
+# futex(2) allows that, but LTP's checkpoints take it for the real wake, which then finds nobody (from the code, not proven by a run)
+rt_tgsigqueueinfo01 tgkill01 sighold02 pidfd_send_signal01
+# threads cannot be tied to a CPU
+getcpu01
+# no limit on the number of mappings, though /proc says 65530: the test maps on past the end of its own list
+munmap04
+# a memfd opened again through /proc/self/fd is a dup: it keeps the first one's access mode and offset
+memfd_create01
 # the test ends its thread before the last signal reached it and then waits for that one (Linux is faster; sigstorm shows none is lost)
 pthread_cond_wait_2-3 pthread_equal_2-1 pthread_mutex_trylock_4-3 pthread_once_6-1 pthread_kill_8-1
 # inotify: no OPEN, ACCESS, CLOSE_NOWRITE, nothing of the watched thing itself, no fdinfo; EPOLLEXCLUSIVE wakes all
@@ -42,14 +49,14 @@ accept02 connect02 getsockopt01 setsockopt04 setsockopt10 socketpair01 clone09
 # no SIGEV_THREAD for message queues
 mq_notify01 mq_notify03
 # signals for a thread of another process that is not its first
-tgkill01 tgkill03 ptrace11
+tgkill03 ptrace11
 # file systems: no inode flags (chattr), O_NOATIME does nothing, group and set-group-id of a directory are not inherited,
 # modes of symlinks, sparse files as APFS keeps them, no UTF-8 no name
 setxattr03 statx04 statx08 unlink09 open12 openat02 creat08 creat09 chmod09 fchmodat2_01 lseek11 fallocate04 ioctl_ficlone02 shm_open_37-1 copy_file_range02
 # System V: identifiers cannot be chosen, limits are the kernel's own, attributes of memory locks and MSG_COPY are not there
 msgget03 msgget04 msgget05 msgrcv03 semget05 shmget03 shmget05 shmget06 shmctl02
 # wrong arguments: refused with another errno, or something harmless is accepted
-adjtimex02 clock_nanosleep01 getdents02 ioctl01 ioctl07 ioprio_set03 mknod06 mmap08 mq_notify02 poll03 process_vm_writev01 pwritev202 realpath01 sendfile03 setpriority02 timer_gettime01 timer_settime02 utimes01 writev07
+adjtimex02 clock_nanosleep01 getdents02 ioctl01 ioctl07 ioprio_set03 mknod06 mmap08 mq_notify02 poll03 pwritev202 realpath01 sendfile03 setpriority02 timer_gettime01 timer_settime02 utimes01 writev07
 # other files of /proc: VmSwap, ns_last_pid
 getrusage03 pidfd_send_signal03
 # descriptors shared between processes (CLONE_FILES) and CLOSE_RANGE_UNSHARE

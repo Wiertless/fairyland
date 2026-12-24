@@ -1,4 +1,5 @@
-# Tests that are as on Linux, in at least two runs: ltp.sh fails when one no longer is. Made from OUT/as-linux of the runs.
+# Tests that are as on Linux in two runs, or in one since their cause was fixed: ltp.sh fails when one no longer is.
+# Made from OUT/as-linux of the runs.
 abort01 accept01 accept4_01 access01 access02 access03 access04 aio_cancel_1-1 aio_cancel_10-1 aio_cancel_2-2 aio_cancel_8-1
 aio_cancel_9-1 aio_error_1-1 aio_fsync_12-1 aio_fsync_14-1 aio_fsync_2-1 aio_fsync_3-1 aio_fsync_4-1 aio_fsync_5-1
 aio_fsync_8-1 aio_fsync_8-2 aio_fsync_8-3 aio_fsync_8-4 aio_fsync_9-1 aio_read_1-1 aio_read_11-1 aio_read_3-1 aio_read_3-2
@@ -11,67 +12,71 @@ clock_getres01 clock_getres_1-1 clock_getres_3-1 clock_getres_5-1 clock_getres_6
 clock_getres_8-1 clock_gettime01 clock_gettime02 clock_gettime04 clock_gettime_1-1 clock_gettime_1-2 clock_gettime_2-1
 clock_gettime_3-1 clock_gettime_4-1 clock_gettime_7-1 clock_gettime_8-1 clock_gettime_8-2 clock_nanosleep04
 clock_nanosleep_1-1 clock_nanosleep_1-3 clock_nanosleep_1-4 clock_nanosleep_1-5 clock_nanosleep_10-1 clock_nanosleep_11-1
-clock_nanosleep_2-1 clock_nanosleep_2-2 clock_nanosleep_2-3 clock_nanosleep_3-1 clock_nanosleep_9-1 clone01 clone03 clone04
-clone05 clone06 clone07 clone11 close01 close02 close_range02 confstr01 connect01 connect03 copy_file_range01
-copy_file_range03 creat01 creat03 creat04 creat05 creat06 ctime_1-1 difftime_1-1 dup01 dup02 dup03 dup04 dup05 dup06 dup07
-dup201 dup202 dup203 dup204 dup205 dup206 dup207 dup3_01 epoll_create01 epoll_create02 epoll_create03 epoll_create1_01
-epoll_create1_02 epoll_ctl01 epoll_ctl02 epoll_ctl03 epoll_ctl04 epoll_ctl05 epoll_ctl07 epoll_pwait01 epoll_pwait02
-epoll_pwait04 epoll_pwait05 epoll_pwait06 epoll_wait01 epoll_wait03 epoll_wait04 epoll_wait07 epoll_wait08 epoll_wait09
-epoll_wait11 epoll_wait12 epoll_wait13 epoll_wait14 eventfd01 eventfd02 eventfd03 eventfd05 eventfd2_01 eventfd2_02
-eventfd2_03 execl01 execle01 execlp01 execv01 execve01 execve02 execve03 execve06 execveat01 execveat02 execvp01 exit01
-exit02 exit_group01 faccessat01 faccessat02 faccessat201 faccessat202 fallocate01 fallocate02 fallocate03 fchdir01 fchdir02
-fchdir03 fchmod01 fchmod02 fchmod03 fchmod04 fchmod05 fchmod06 fchmodat01 fchown01 fchown02 fchown03 fchown04 fchown05
-fchownat01 fchownat02 fchownat03 fcntl01 fcntl02 fcntl03 fcntl04 fcntl05 fcntl07 fcntl08 fcntl09 fcntl10 fcntl11 fcntl12
-fcntl13 fcntl16 fcntl17 fcntl18 fcntl19 fcntl20 fcntl21 fcntl22 fcntl29 fcntl31 fcntl34 fcntl36 fdatasync01 fdatasync02
-fgetxattr01 fgetxattr03 flock01 flock02 flock04 flock06 flock07 fork01 fork03 fork06 fork07 fork08 fork10 fork11 fork_1-1
-fork_11-1 fork_12-1 fork_13-1 fork_14-1 fork_16-1 fork_18-1 fork_19-1 fork_2-1 fork_21-1 fork_22-1 fork_3-1 fork_4-1
-fork_6-1 fork_8-1 fork_9-1 fpathconf01 fremovexattr01 fremovexattr02 fsetxattr01 fstat02 fstat03 fstatat01 fstatfs02 fsync01
-fsync02 fsync_4-1 fsync_5-1 fsync_7-1 ftruncate01 ftruncate03 futex_wait01 futex_wait02 futex_wait03 futex_wait04
-futex_wait06 futex_wait07 futex_wait_bitset01 futex_wake01 futex_wake02 futex_wake03 get_robust_list01 getcpu02 getcwd01
-getcwd02 getcwd03 getcwd04 getdomainname01 getegid01 getegid02 geteuid01 geteuid02 getgid01 getgid03 getgroups01 getgroups03
-gethostname01 getitimer01 getitimer02 getpagesize01 getpeername01 getpgid01 getpgid02 getpgrp01 getpid01 getpid_1-1
-getppid01 getppid02 getpriority01 getpriority02 getrandom01 getrandom02 getrandom03 getrandom04 getrandom05 getresgid01
-getresgid02 getresgid03 getresuid01 getresuid02 getresuid03 getrlimit01 getrlimit02 getrlimit03 getrusage01 getrusage02
-getrusage04 getsid01 getsid02 getsockname01 gettid01 gettid02 getuid01 getuid03 getxattr01 gmtime_1-1 gmtime_2-1 inotify06
-inotify09 inotify_init1_01 inotify_init1_02 ioctl_ns07 ioprio_get01 ioprio_set01 ioprio_set02 kill02 kill03 kill05 kill06
-kill08 kill10 kill11 kill12 kill13 kill_1-1 kill_1-2 kill_2-1 kill_2-2 kill_3-1 killpg_1-1 killpg_1-2 killpg_2-1 killpg_4-1
-killpg_5-1 killpg_6-1 killpg_8-1 lchown01 lchown02 link02 link04 link05 link08 linkat01 lio_listio_1-1 lio_listio_10-1
+clock_nanosleep_13-1 clock_nanosleep_2-1 clock_nanosleep_2-2 clock_nanosleep_2-3 clock_nanosleep_3-1 clock_nanosleep_9-1
+clone01 clone03 clone04 clone05 clone06 clone07 clone11 close01 close02 close_range02 confstr01 connect01 connect03
+copy_file_range01 copy_file_range03 creat01 creat03 creat04 creat05 creat06 ctime_1-1 difftime_1-1 dup01 dup02 dup03 dup04
+dup05 dup06 dup07 dup201 dup202 dup203 dup204 dup205 dup206 dup207 dup3_01 dup3_02 epoll_create01 epoll_create02
+epoll_create03 epoll_create1_01 epoll_create1_02 epoll_ctl01 epoll_ctl02 epoll_ctl03 epoll_ctl04 epoll_ctl05 epoll_ctl07
+epoll_pwait01 epoll_pwait02 epoll_pwait04 epoll_pwait05 epoll_pwait06 epoll_wait01 epoll_wait03 epoll_wait04 epoll_wait05
+epoll_wait07 epoll_wait08 epoll_wait09 epoll_wait11 epoll_wait12 epoll_wait13 epoll_wait14 epoll_wait15 eventfd01 eventfd02
+eventfd03 eventfd05 eventfd2_01 eventfd2_02 eventfd2_03 execl01 execle01 execlp01 execv01 execve01 execve02 execve03
+execve06 execveat01 execveat02 execvp01 exit01 exit02 exit_group01 faccessat01 faccessat02 faccessat201 faccessat202
+fallocate01 fallocate02 fallocate03 fchdir01 fchdir02 fchdir03 fchmod01 fchmod02 fchmod03 fchmod04 fchmod05 fchmod06
+fchmodat01 fchmodat02 fchmodat2_02 fchown01 fchown02 fchown03 fchown04 fchown05 fchownat01 fchownat02 fchownat03 fcntl01
+fcntl02 fcntl03 fcntl04 fcntl05 fcntl07 fcntl08 fcntl09 fcntl10 fcntl11 fcntl12 fcntl13 fcntl14 fcntl15 fcntl16 fcntl17
+fcntl18 fcntl19 fcntl20 fcntl21 fcntl22 fcntl29 fcntl31 fcntl34 fcntl36 fdatasync01 fdatasync02 fgetxattr01 fgetxattr03
+flistxattr01 flistxattr02 flistxattr03 flock01 flock02 flock03 flock04 flock06 flock07 fork01 fork03 fork04 fork06 fork07
+fork08 fork10 fork11 fork_1-1 fork_11-1 fork_12-1 fork_13-1 fork_14-1 fork_16-1 fork_18-1 fork_19-1 fork_2-1 fork_21-1
+fork_22-1 fork_3-1 fork_4-1 fork_6-1 fork_8-1 fork_9-1 fpathconf01 fremovexattr01 fremovexattr02 fsetxattr01 fstat02 fstat03
+fstatat01 fstatfs01 fstatfs02 fsync01 fsync02 fsync03 fsync_4-1 fsync_5-1 fsync_7-1 ftruncate01 ftruncate03 futex_wait01
+futex_wait02 futex_wait03 futex_wait04 futex_wait06 futex_wait07 futex_wait_bitset01 futex_wake01 futex_wake02 futex_wake03
+get_robust_list01 getcpu02 getcwd01 getcwd02 getcwd03 getcwd04 getdomainname01 getegid01 getegid02 geteuid01 geteuid02
+getgid01 getgid03 getgroups01 getgroups03 gethostname01 getitimer01 getitimer02 getpagesize01 getpeername01 getpgid01
+getpgid02 getpgrp01 getpid01 getpid_1-1 getppid01 getppid02 getpriority01 getpriority02 getrandom01 getrandom02 getrandom03
+getrandom04 getrandom05 getresgid01 getresgid02 getresgid03 getresuid01 getresuid02 getresuid03 getrlimit01 getrlimit02
+getrlimit03 getrusage01 getrusage02 getrusage04 getsid01 getsid02 getsockname01 getsockopt02 gettid01 gettid02
+gettimeofday01 gettimeofday02 getuid01 getuid03 getxattr01 gmtime_1-1 gmtime_2-1 inotify06 inotify09 inotify_init1_01
+inotify_init1_02 ioctl_ns07 ioprio_get01 ioprio_set01 ioprio_set02 kill02 kill03 kill05 kill06 kill08 kill10 kill11 kill12
+kill13 kill_1-1 kill_1-2 kill_2-1 kill_2-2 kill_3-1 killpg_1-1 killpg_1-2 killpg_2-1 killpg_4-1 killpg_5-1 killpg_6-1
+killpg_8-1 lchown01 lchown02 lgetxattr01 lgetxattr02 link02 link04 link05 link08 linkat01 lio_listio_1-1 lio_listio_10-1
 lio_listio_12-1 lio_listio_15-1 lio_listio_3-1 lio_listio_4-1 lio_listio_6-1 lio_listio_7-1 lio_listio_8-1 lio_listio_9-1
-listen01 llseek01 llseek02 llseek03 localtime_1-1 lseek01 lseek02 lseek07 lstat01 lstat02 madvise01 madvise03 madvise05
-madvise10 memcmp01 memcpy01 memfd_create02 memset01 mincore01 mkdir02 mkdir03 mkdir04 mkdir05 mkdir09 mkdirat01 mkdirat02
-mknod02 mknod03 mknod04 mknod05 mknod07 mknod08 mknod09 mknodat01 mktime_1-1 mlock01 mlock02 mlock03 mlock04 mlock202
-mlock_10-1 mlock_12-1 mlock_5-1 mlock_8-1 mlock_speculative_12-1 mlockall01 mlockall02 mlockall03 mlockall_13-1
-mlockall_13-2 mlockall_15-1 mlockall_8-1 mlockall_speculative_15-1 mmap01 mmap02 mmap05 mmap06 mmap09 mmap13 mmap20
+listen01 listxattr01 listxattr02 listxattr03 llistxattr01 llistxattr02 llistxattr03 llseek01 llseek02 llseek03 localtime_1-1
+lremovexattr01 lseek01 lseek02 lseek07 lstat01 lstat02 madvise01 madvise03 madvise05 madvise10 memcmp01 memcpy01
+memfd_create02 memset01 mincore01 mincore04 mkdir02 mkdir03 mkdir04 mkdir05 mkdir09 mkdirat01 mkdirat02 mknod02 mknod03
+mknod04 mknod05 mknod07 mknod08 mknod09 mknodat01 mktime_1-1 mlock01 mlock02 mlock03 mlock04 mlock202 mlock_10-1 mlock_12-1
+mlock_5-1 mlock_8-1 mlock_speculative_12-1 mlockall01 mlockall02 mlockall03 mlockall_13-1 mlockall_13-2 mlockall_15-1
+mlockall_8-1 mlockall_speculative_15-1 mmap01 mmap02 mmap05 mmap06 mmap09 mmap13 mmap15 mmap17 mmap19 mmap20 mmap21_01
 mmap21_02 mmap_1-1 mmap_1-2 mmap_10-1 mmap_11-1 mmap_11-2 mmap_11-3 mmap_11-5 mmap_11-6 mmap_12-1 mmap_13-1 mmap_14-1
-mmap_19-1 mmap_24-1 mmap_24-2 mmap_27-1 mmap_3-1 mmap_32-1 mmap_6-1 mmap_6-2 mmap_6-3 mmap_6-4 mmap_6-5 mmap_6-6 mmap_7-1
-mmap_7-2 mmap_7-3 mmap_7-4 mmap_9-1 mount01 mount04 mprotect02 mprotect03 mq_close_1-1 mq_close_3-1 mq_close_3-2
-mq_close_3-3 mq_close_4-1 mq_getattr_2-1 mq_getattr_2-2 mq_getattr_3-1 mq_getattr_4-1 mq_getattr_speculative_7-1
-mq_notify_1-1 mq_notify_2-1 mq_notify_3-1 mq_notify_4-1 mq_notify_8-1 mq_notify_9-1 mq_open_1-1 mq_open_11-1 mq_open_12-1
-mq_open_13-1 mq_open_15-1 mq_open_16-1 mq_open_18-1 mq_open_19-1 mq_open_2-1 mq_open_20-1 mq_open_21-1 mq_open_23-1
-mq_open_25-2 mq_open_27-1 mq_open_27-2 mq_open_29-1 mq_open_3-1 mq_open_7-1 mq_open_7-2 mq_open_7-3 mq_open_8-1 mq_open_8-2
-mq_open_9-1 mq_open_9-2 mq_open_speculative_2-2 mq_open_speculative_2-3 mq_open_speculative_26-1 mq_open_speculative_6-1
-mq_receive_1-1 mq_receive_10-1 mq_receive_11-1 mq_receive_11-2 mq_receive_12-1 mq_receive_13-1 mq_receive_2-1 mq_receive_5-1
-mq_receive_7-1 mq_receive_8-1 mq_send_1-1 mq_send_10-1 mq_send_11-1 mq_send_11-2 mq_send_12-1 mq_send_13-1 mq_send_14-1
-mq_send_2-1 mq_send_3-1 mq_send_3-2 mq_send_4-1 mq_send_4-2 mq_send_4-3 mq_send_5-1 mq_send_5-2 mq_send_7-1 mq_send_8-1
-mq_send_9-1 mq_setattr_1-1 mq_setattr_1-2 mq_setattr_2-1 mq_setattr_5-1 mq_timedreceive01 mq_timedreceive_1-1
-mq_timedreceive_10-1 mq_timedreceive_10-2 mq_timedreceive_11-1 mq_timedreceive_13-1 mq_timedreceive_14-1
-mq_timedreceive_15-1 mq_timedreceive_17-1 mq_timedreceive_17-2 mq_timedreceive_17-3 mq_timedreceive_18-1
-mq_timedreceive_18-2 mq_timedreceive_2-1 mq_timedreceive_5-1 mq_timedreceive_5-2 mq_timedreceive_5-3 mq_timedreceive_7-1
-mq_timedreceive_8-1 mq_timedreceive_speculative_10-2 mq_timedsend01 mq_timedsend_1-1 mq_timedsend_10-1 mq_timedsend_11-1
-mq_timedsend_11-2 mq_timedsend_12-1 mq_timedsend_13-1 mq_timedsend_14-1 mq_timedsend_15-1 mq_timedsend_16-1
-mq_timedsend_18-1 mq_timedsend_19-1 mq_timedsend_2-1 mq_timedsend_20-1 mq_timedsend_3-1 mq_timedsend_3-2 mq_timedsend_4-1
-mq_timedsend_4-2 mq_timedsend_4-3 mq_timedsend_5-1 mq_timedsend_5-2 mq_timedsend_5-3 mq_timedsend_7-1 mq_timedsend_8-1
-mq_timedsend_9-1 mq_timedsend_speculative_18-2 mq_unlink01 mq_unlink_1-1 mq_unlink_2-1 mq_unlink_2-2 mq_unlink_7-1
-mq_unlink_speculative_7-2 mremap01 mremap02 mremap03 mremap04 mremap05 mremap08 mremap09 msgctl01 msgctl02 msgctl03 msgctl04
-msgctl06 msgctl12 msgget01 msgget02 msgrcv01 msgrcv02 msgrcv05 msgrcv06 msgrcv07 msgrcv08 msgsnd01 msgsnd02 msgsnd05
-msgsnd06 msync01 msync02 munlock01 munlock02 munlock_10-1 munlock_11-1 munlock_7-1 munlockall_5-1 munmap01 munmap03
-munmap_1-1 munmap_1-2 munmap_2-1 munmap_3-1 munmap_4-1 munmap_8-1 munmap_9-1 nanosleep02 nanosleep04 nanosleep_1-1
-nanosleep_1-2 nanosleep_1-3 nanosleep_10000-1 nanosleep_2-1 nanosleep_3-1 nanosleep_3-2 nanosleep_5-1 nanosleep_5-2
-nanosleep_6-1 nanosleep_7-1 nanosleep_7-2 newuname01 nice01 nice02 nice03 nice04 open01 open02 open03 open04 open06 open07
-open08 open09 open10 open15 openat01 openat201 openat202 openat203 pathconf01 pause02 personality01 personality02
-pidfd_open01 pidfd_open02 pidfd_send_signal02 pipe01 pipe03 pipe04 pipe05 pipe06 pipe07 pipe08 pipe09 pipe10 pipe11 pipe14
-pipe2_01 pipe2_02 pipeio_1 pipeio_2 pipeio_5 pipeio_6 pipeio_7 pipeio_8 poll01 poll04 posix_fadvise01 posix_fadvise02
-posix_fadvise03 posix_fadvise04 prctl01 prctl02 prctl05 prctl06 pread01 pread02 preadv01 preadv02 preadv201 preadv202
+mmap_19-1 mmap_21-1 mmap_23-1 mmap_24-1 mmap_24-2 mmap_27-1 mmap_3-1 mmap_32-1 mmap_6-1 mmap_6-2 mmap_6-3 mmap_6-4 mmap_6-5
+mmap_6-6 mmap_7-1 mmap_7-2 mmap_7-3 mmap_7-4 mmap_9-1 mount01 mount04 mprotect02 mprotect03 mq_close_1-1 mq_close_2-1
+mq_close_3-1 mq_close_3-2 mq_close_3-3 mq_close_4-1 mq_getattr_2-1 mq_getattr_2-2 mq_getattr_3-1 mq_getattr_4-1
+mq_getattr_speculative_7-1 mq_notify_1-1 mq_notify_2-1 mq_notify_3-1 mq_notify_4-1 mq_notify_5-1 mq_notify_8-1 mq_notify_9-1
+mq_open_1-1 mq_open_11-1 mq_open_12-1 mq_open_13-1 mq_open_15-1 mq_open_16-1 mq_open_18-1 mq_open_19-1 mq_open_2-1
+mq_open_20-1 mq_open_21-1 mq_open_23-1 mq_open_25-2 mq_open_27-1 mq_open_27-2 mq_open_29-1 mq_open_3-1 mq_open_7-1
+mq_open_7-2 mq_open_7-3 mq_open_8-1 mq_open_8-2 mq_open_9-1 mq_open_9-2 mq_open_speculative_2-2 mq_open_speculative_2-3
+mq_open_speculative_26-1 mq_open_speculative_6-1 mq_receive_1-1 mq_receive_10-1 mq_receive_11-1 mq_receive_11-2
+mq_receive_12-1 mq_receive_13-1 mq_receive_2-1 mq_receive_5-1 mq_receive_7-1 mq_receive_8-1 mq_send_1-1 mq_send_10-1
+mq_send_11-1 mq_send_11-2 mq_send_12-1 mq_send_13-1 mq_send_14-1 mq_send_2-1 mq_send_3-1 mq_send_3-2 mq_send_4-1 mq_send_4-2
+mq_send_4-3 mq_send_5-1 mq_send_5-2 mq_send_7-1 mq_send_8-1 mq_send_9-1 mq_setattr_1-1 mq_setattr_1-2 mq_setattr_2-1
+mq_setattr_5-1 mq_timedreceive01 mq_timedreceive_1-1 mq_timedreceive_10-1 mq_timedreceive_10-2 mq_timedreceive_11-1
+mq_timedreceive_13-1 mq_timedreceive_14-1 mq_timedreceive_15-1 mq_timedreceive_17-1 mq_timedreceive_17-2
+mq_timedreceive_17-3 mq_timedreceive_18-1 mq_timedreceive_18-2 mq_timedreceive_2-1 mq_timedreceive_5-1 mq_timedreceive_5-2
+mq_timedreceive_5-3 mq_timedreceive_7-1 mq_timedreceive_8-1 mq_timedreceive_speculative_10-2 mq_timedsend01 mq_timedsend_1-1
+mq_timedsend_10-1 mq_timedsend_11-1 mq_timedsend_11-2 mq_timedsend_12-1 mq_timedsend_13-1 mq_timedsend_14-1
+mq_timedsend_15-1 mq_timedsend_16-1 mq_timedsend_18-1 mq_timedsend_19-1 mq_timedsend_2-1 mq_timedsend_20-1 mq_timedsend_3-1
+mq_timedsend_3-2 mq_timedsend_4-1 mq_timedsend_4-2 mq_timedsend_4-3 mq_timedsend_5-1 mq_timedsend_5-2 mq_timedsend_5-3
+mq_timedsend_7-1 mq_timedsend_8-1 mq_timedsend_9-1 mq_timedsend_speculative_18-2 mq_unlink01 mq_unlink_1-1 mq_unlink_2-1
+mq_unlink_2-2 mq_unlink_7-1 mq_unlink_speculative_7-2 mremap01 mremap02 mremap03 mremap04 mremap05 mremap08 mremap09
+msgctl01 msgctl02 msgctl03 msgctl04 msgctl06 msgctl12 msgget01 msgget02 msgrcv01 msgrcv02 msgrcv05 msgrcv06 msgrcv07
+msgrcv08 msgsnd01 msgsnd02 msgsnd05 msgsnd06 msync01 msync02 munlock01 munlock02 munlock_10-1 munlock_11-1 munlock_7-1
+munlockall_5-1 munmap01 munmap03 munmap_1-1 munmap_1-2 munmap_2-1 munmap_3-1 munmap_4-1 munmap_8-1 munmap_9-1 nanosleep02
+nanosleep04 nanosleep_1-1 nanosleep_1-2 nanosleep_1-3 nanosleep_10000-1 nanosleep_2-1 nanosleep_3-1 nanosleep_3-2
+nanosleep_5-1 nanosleep_5-2 nanosleep_6-1 nanosleep_7-1 nanosleep_7-2 newuname01 nice01 nice02 nice03 nice04 open01 open02
+open03 open04 open06 open07 open08 open09 open10 open15 openat01 openat201 openat202 openat203 pathconf01 pause01 pause02
+personality01 personality02 pidfd_open01 pidfd_open02 pidfd_open03 pidfd_open04 pidfd_send_signal02 pipe01 pipe02 pipe03
+pipe04 pipe05 pipe06 pipe07 pipe08 pipe09 pipe10 pipe11 pipe13 pipe14 pipe2_01 pipe2_02 pipeio_1 pipeio_2 pipeio_5 pipeio_6
+pipeio_7 pipeio_8 poll01 poll04 posix_fadvise01 posix_fadvise02 posix_fadvise03 posix_fadvise04 ppoll01 prctl01 prctl02
+prctl03 prctl05 prctl06 pread01 pread02 preadv01 preadv02 preadv201 preadv202 process_vm_readv01 process_vm_writev01
 pselect02 pselect03 pthread_atfork_1-1 pthread_atfork_1-2 pthread_atfork_2-1 pthread_atfork_2-2 pthread_atfork_3-2
 pthread_atfork_3-3 pthread_atfork_4-1 pthread_attr_destroy_1-1 pthread_attr_destroy_2-1 pthread_attr_destroy_3-1
 pthread_attr_getdetachstate_1-1 pthread_attr_getdetachstate_1-2 pthread_attr_getinheritsched_1-1
@@ -148,38 +153,39 @@ pthread_spin_init_1-1 pthread_spin_init_2-1 pthread_spin_init_2-2 pthread_spin_i
 pthread_spin_lock_1-2 pthread_spin_lock_3-1 pthread_spin_lock_3-2 pthread_spin_trylock_1-1 pthread_spin_trylock_4-1
 pthread_spin_unlock_1-1 pthread_spin_unlock_1-2 pthread_spin_unlock_3-1 pthread_testcancel_1-1 pthread_testcancel_2-1
 ptrace01 ptrace02 ptrace03 ptrace05 ptrace06 pwrite01 pwrite02 pwrite03 pwritev01 pwritev02 pwritev201 raise_1-1 raise_1-2
-raise_10000-1 raise_2-1 raise_4-1 raise_6-1 raise_7-1 read01 read02 read03 read04 readdir01 readlink01 recv01 recvfrom01
-recvmsg01 recvmsg02 removexattr01 removexattr02 rename01 rename03 rename04 rename05 rename06 rename07 rename08 rename09
-rename10 rename12 rename13 rename14 rename15 renameat201 renameat202 rmdir01 rmdir03 rt_sigaction01 rt_sigaction02
-rt_sigaction03 rt_sigprocmask01 rt_sigprocmask02 rt_sigsuspend01 rt_sigtimedwait01 sbrk02 sched_get_priority_max01
-sched_get_priority_max02 sched_get_priority_max_1-1 sched_get_priority_max_1-2 sched_get_priority_max_1-4
-sched_get_priority_max_2-1 sched_get_priority_min01 sched_get_priority_min02 sched_get_priority_min_1-1
-sched_get_priority_min_1-2 sched_get_priority_min_1-4 sched_get_priority_min_2-1 sched_getaffinity01 sched_getattr02
-sched_getparam01 sched_getparam03 sched_getscheduler02 sched_getscheduler_5-1 sched_rr_get_interval_speculative_5-1
-sched_setaffinity01 sched_setattr02 sched_setparam01 sched_setparam04 sched_setparam05 sched_setparam_20-1
-sched_setparam_21-1 sched_setparam_21-2 sched_setscheduler01 sched_setscheduler02 sched_setscheduler03
-sched_setscheduler_15-2 sched_setscheduler_22-1 sched_setscheduler_22-2 sched_yield01 sched_yield_2-1 seccomp01 select01
-select03 select04 sem_close_1-1 sem_close_2-1 sem_close_3-1 sem_close_3-2 sem_destroy_3-1 sem_destroy_4-1 sem_getvalue_1-1
-sem_getvalue_2-1 sem_getvalue_2-2 sem_getvalue_4-1 sem_getvalue_5-1 sem_init_1-1 sem_init_2-1 sem_init_2-2 sem_init_3-1
-sem_init_3-2 sem_init_3-3 sem_init_5-1 sem_init_5-2 sem_init_6-1 sem_open_1-1 sem_open_1-2 sem_open_1-3 sem_open_1-4
-sem_open_10-1 sem_open_15-1 sem_open_2-1 sem_open_2-2 sem_open_3-1 sem_open_4-1 sem_open_5-1 sem_open_6-1 sem_post_1-1
-sem_post_1-2 sem_post_2-1 sem_post_4-1 sem_post_5-1 sem_post_6-1 sem_timedwait_1-1 sem_timedwait_10-1 sem_timedwait_11-1
-sem_timedwait_2-1 sem_timedwait_2-2 sem_timedwait_3-1 sem_timedwait_4-1 sem_timedwait_6-1 sem_timedwait_6-2
-sem_timedwait_7-1 sem_timedwait_9-1 sem_unlink_1-1 sem_unlink_2-1 sem_unlink_2-2 sem_unlink_4-2 sem_unlink_6-1
-sem_unlink_7-1 sem_unlink_9-1 sem_wait_1-1 sem_wait_1-2 sem_wait_11-1 sem_wait_12-1 sem_wait_13-1 sem_wait_3-1 sem_wait_5-1
-sem_wait_7-1 semctl01 semctl02 semctl03 semctl04 semctl05 semctl06 semctl07 semctl09 semget01 semget02 semop01 semop02
-semop03 semop04 semop05 send01 sendfile02 sendfile05 sendfile06 sendfile08 sendfile09 sendmmsg01 sendmmsg02 sendmsg02
-sendto01 set_robust_list01 set_tid_address01 setdomainname01 setdomainname02 setdomainname03 setegid01 setegid02 setfsgid01
-setfsgid02 setfsgid03 setfsuid01 setfsuid02 setfsuid03 setfsuid04 setgid01 setgid02 setgid03 setgroups01 setgroups02
-sethostname01 sethostname02 sethostname03 setitimer01 setitimer02 setpgid01 setpgid02 setpgrp01 setpgrp02 setregid01
-setregid02 setregid03 setregid04 setresgid01 setresgid02 setresgid03 setresgid04 setresuid01 setresuid02 setresuid03
-setresuid04 setresuid05 setreuid01 setreuid02 setreuid03 setreuid04 setreuid05 setreuid06 setreuid07 setrlimit01 setrlimit02
-setrlimit03 setrlimit04 setrlimit05 setrlimit06 setsid01 setsockopt01 setsockopt03 setuid01 setuid03 setuid04 setxattr01
-shm_open_1-1 shm_open_11-1 shm_open_13-1 shm_open_14-2 shm_open_15-1 shm_open_16-1 shm_open_17-1 shm_open_18-1 shm_open_20-1
-shm_open_20-2 shm_open_20-3 shm_open_21-1 shm_open_22-1 shm_open_25-1 shm_open_26-1 shm_open_26-2 shm_open_28-1
-shm_open_28-2 shm_open_28-3 shm_open_32-1 shm_open_34-1 shm_open_38-1 shm_open_39-1 shm_open_41-1 shm_open_5-1 shm_open_8-1
-shm_unlink_1-1 shm_unlink_10-1 shm_unlink_11-1 shm_unlink_2-1 shm_unlink_3-1 shm_unlink_5-1 shm_unlink_6-1 shm_unlink_8-1
-shmat01 shmat02 shmat03 shmat04 shmctl01 shmctl03 shmctl08 shmdt01 shmdt02 shmget04 shutdown02 sigaction01 sigaction02
+raise_10000-1 raise_2-1 raise_4-1 raise_6-1 raise_7-1 read01 read02 read03 read04 readdir01 readlink01 readlinkat01 readv01
+readv02 recv01 recvfrom01 recvmsg01 recvmsg02 removexattr01 removexattr02 rename01 rename03 rename04 rename05 rename06
+rename07 rename08 rename09 rename10 rename12 rename13 rename14 rename15 renameat201 renameat202 rmdir01 rmdir03
+rt_sigaction01 rt_sigaction02 rt_sigaction03 rt_sigprocmask01 rt_sigprocmask02 rt_sigqueueinfo01 rt_sigqueueinfo02
+rt_sigsuspend01 rt_sigtimedwait01 sbrk02 sched_get_priority_max01 sched_get_priority_max02 sched_get_priority_max_1-1
+sched_get_priority_max_1-2 sched_get_priority_max_1-4 sched_get_priority_max_2-1 sched_get_priority_min01
+sched_get_priority_min02 sched_get_priority_min_1-1 sched_get_priority_min_1-2 sched_get_priority_min_1-4
+sched_get_priority_min_2-1 sched_getaffinity01 sched_getattr02 sched_getparam01 sched_getparam03 sched_getscheduler02
+sched_getscheduler_5-1 sched_rr_get_interval_speculative_5-1 sched_setaffinity01 sched_setattr02 sched_setparam01
+sched_setparam04 sched_setparam05 sched_setparam_20-1 sched_setparam_21-1 sched_setparam_21-2 sched_setscheduler01
+sched_setscheduler02 sched_setscheduler03 sched_setscheduler_15-2 sched_setscheduler_22-1 sched_setscheduler_22-2
+sched_yield01 sched_yield_2-1 seccomp01 select01 select03 select04 sem_close_1-1 sem_close_2-1 sem_close_3-1 sem_close_3-2
+sem_destroy_3-1 sem_destroy_4-1 sem_getvalue_1-1 sem_getvalue_2-1 sem_getvalue_2-2 sem_getvalue_4-1 sem_getvalue_5-1
+sem_init_1-1 sem_init_2-1 sem_init_2-2 sem_init_3-1 sem_init_3-2 sem_init_3-3 sem_init_5-1 sem_init_5-2 sem_init_6-1
+sem_open_1-1 sem_open_1-2 sem_open_1-3 sem_open_1-4 sem_open_10-1 sem_open_15-1 sem_open_2-1 sem_open_2-2 sem_open_3-1
+sem_open_4-1 sem_open_5-1 sem_open_6-1 sem_post_1-1 sem_post_1-2 sem_post_2-1 sem_post_4-1 sem_post_5-1 sem_post_6-1
+sem_timedwait_1-1 sem_timedwait_10-1 sem_timedwait_11-1 sem_timedwait_2-1 sem_timedwait_2-2 sem_timedwait_3-1
+sem_timedwait_4-1 sem_timedwait_6-1 sem_timedwait_6-2 sem_timedwait_7-1 sem_timedwait_9-1 sem_unlink_1-1 sem_unlink_2-1
+sem_unlink_2-2 sem_unlink_4-2 sem_unlink_6-1 sem_unlink_7-1 sem_unlink_9-1 sem_wait_1-1 sem_wait_1-2 sem_wait_11-1
+sem_wait_12-1 sem_wait_13-1 sem_wait_3-1 sem_wait_5-1 sem_wait_7-1 semctl01 semctl02 semctl03 semctl04 semctl05 semctl06
+semctl07 semctl09 semget01 semget02 semop01 semop02 semop03 semop04 semop05 send01 sendfile02 sendfile05 sendfile06
+sendfile08 sendfile09 sendmmsg01 sendmmsg02 sendmsg02 sendto01 set_robust_list01 set_tid_address01 setdomainname01
+setdomainname02 setdomainname03 setegid01 setegid02 setfsgid01 setfsgid02 setfsgid03 setfsuid01 setfsuid02 setfsuid03
+setfsuid04 setgid01 setgid02 setgid03 setgroups01 setgroups02 sethostname01 sethostname02 sethostname03 setitimer01
+setitimer02 setpgid01 setpgid02 setpgid03 setpgrp01 setpgrp02 setpriority01 setregid01 setregid02 setregid03 setregid04
+setresgid01 setresgid02 setresgid03 setresgid04 setresuid01 setresuid02 setresuid03 setresuid04 setresuid05 setreuid01
+setreuid02 setreuid03 setreuid04 setreuid05 setreuid06 setreuid07 setrlimit01 setrlimit02 setrlimit03 setrlimit04
+setrlimit05 setrlimit06 setsid01 setsockopt01 setsockopt03 setuid01 setuid03 setuid04 setxattr01 shm_open_1-1 shm_open_11-1
+shm_open_13-1 shm_open_14-2 shm_open_15-1 shm_open_16-1 shm_open_17-1 shm_open_18-1 shm_open_20-1 shm_open_20-2
+shm_open_20-3 shm_open_21-1 shm_open_22-1 shm_open_25-1 shm_open_26-1 shm_open_26-2 shm_open_28-1 shm_open_28-2
+shm_open_28-3 shm_open_32-1 shm_open_34-1 shm_open_38-1 shm_open_39-1 shm_open_41-1 shm_open_5-1 shm_open_8-1 shm_unlink_1-1
+shm_unlink_10-1 shm_unlink_11-1 shm_unlink_2-1 shm_unlink_3-1 shm_unlink_5-1 shm_unlink_6-1 shm_unlink_8-1 shmat01 shmat02
+shmat03 shmat04 shmctl01 shmctl03 shmctl08 shmdt01 shmdt02 shmget04 shutdown01 shutdown02 sigaction01 sigaction02
 sigaction_1-1 sigaction_1-10 sigaction_1-11 sigaction_1-12 sigaction_1-13 sigaction_1-14 sigaction_1-15 sigaction_1-16
 sigaction_1-17 sigaction_1-18 sigaction_1-19 sigaction_1-2 sigaction_1-20 sigaction_1-21 sigaction_1-22 sigaction_1-23
 sigaction_1-24 sigaction_1-25 sigaction_1-26 sigaction_1-3 sigaction_1-4 sigaction_1-5 sigaction_1-6 sigaction_1-7
@@ -263,19 +269,20 @@ sigwait_3-1 sigwait_4-1 sigwait_6-1 sigwait_6-2 sigwait_7-1 sigwait_8-1 sigwaiti
 sigwaitinfo_5-1 sigwaitinfo_7-1 sigwaitinfo_8-1 sigwaitinfo_9-1 socket01 socket02 socketpair02 sockioctl01 splice01 splice02
 splice04 splice05 stat01 stat02 stat03 stat04 statfs01 statfs02 statfs03 statvfs01 statvfs02 statx02 statx03 strchr_1-1
 strcpy_1-1 strftime_1-1 strftime_2-1 strftime_3-1 string01 strlen_1-1 strncpy_1-1 strncpy_2-1 symlink02 symlink03 symlink04
-symlinkat01 sync_file_range01 syscall01 syscall02 sysconf01 sysinfo01 sysinfo02 syslog11 syslog12 tee02 time01 time_1-1
-timer_create02 timer_create_1-1 timer_create_10-1 timer_create_11-1 timer_create_16-1 timer_create_3-1 timer_create_7-1
-timer_create_9-1 timer_create_speculative_15-1 timer_create_speculative_2-1 timer_create_speculative_5-1 timer_delete01
-timer_delete02 timer_delete_1-1 timer_delete_1-2 timer_delete_speculative_5-1 timer_delete_speculative_5-2
+symlinkat01 sync_file_range01 syscall01 syscall02 sysconf01 sysinfo01 sysinfo02 syslog11 syslog12 tee02 tgkill02 time01
+time_1-1 timer_create02 timer_create_1-1 timer_create_10-1 timer_create_11-1 timer_create_16-1 timer_create_3-1
+timer_create_7-1 timer_create_9-1 timer_create_speculative_15-1 timer_create_speculative_2-1 timer_create_speculative_5-1
+timer_delete01 timer_delete02 timer_delete_1-1 timer_delete_1-2 timer_delete_speculative_5-1 timer_delete_speculative_5-2
 timer_getoverrun01 timer_getoverrun_1-1 timer_getoverrun_2-1 timer_getoverrun_2-3 timer_getoverrun_speculative_6-1
 timer_getoverrun_speculative_6-2 timer_getoverrun_speculative_6-3 timer_gettime_1-1 timer_gettime_1-2 timer_gettime_1-4
 timer_gettime_2-1 timer_gettime_2-2 timer_gettime_3-1 timer_gettime_speculative_6-1 timer_gettime_speculative_6-2
-timer_gettime_speculative_6-3 timer_settime_1-1 timer_settime_1-2 timer_settime_2-1 timer_settime_3-1 timer_settime_3-2
-timer_settime_3-3 timer_settime_5-1 timer_settime_5-2 timer_settime_6-1 timer_settime_8-1 timer_settime_8-2
-timer_settime_8-3 timer_settime_8-4 timer_settime_9-1 timer_settime_9-2 timer_settime_speculative_12-1
-timer_settime_speculative_12-2 timer_settime_speculative_12-3 timerfd02 timerfd_gettime01 timerfd_settime01
-timerfd_settime02 times01 times03 tkill01 tkill02 truncate02 truncate03 umask01 umount01 umount03 uname01 uname02 uname04
-unlink05 unlink07 unlink08 unlink10 unlinkat01 utime01 utime02 utime03 utime04 utime05 utime06 utime07 utimensat01 vfork01
-vfork02 vhangup01 vhangup02 vmsplice01 vmsplice02 vmsplice03 vmsplice04 wait01 wait02 wait401 wait402 wait403 waitid01
-waitid02 waitid03 waitid05 waitid06 waitid09 waitid10 waitid11 waitpid01 waitpid03 waitpid04 write01 write02 write03 write04
-write05 write06 writev02 writev03 writev05 writev06
+timer_gettime_speculative_6-3 timer_settime01 timer_settime03 timer_settime_1-1 timer_settime_1-2 timer_settime_13-1
+timer_settime_2-1 timer_settime_3-1 timer_settime_3-2 timer_settime_3-3 timer_settime_5-1 timer_settime_5-2
+timer_settime_6-1 timer_settime_8-1 timer_settime_8-2 timer_settime_8-3 timer_settime_8-4 timer_settime_9-1
+timer_settime_9-2 timer_settime_speculative_12-1 timer_settime_speculative_12-2 timer_settime_speculative_12-3 timerfd01
+timerfd02 timerfd_create01 timerfd_gettime01 timerfd_settime01 timerfd_settime02 times01 times03 tkill01 tkill02 truncate02
+truncate03 umask01 umount01 umount03 uname01 uname02 uname04 unlink05 unlink07 unlink08 unlink10 unlinkat01 utime01 utime02
+utime03 utime04 utime05 utime06 utime07 utimensat01 vfork01 vfork02 vhangup01 vhangup02 vmsplice01 vmsplice02 vmsplice03
+vmsplice04 wait01 wait02 wait401 wait402 wait403 waitid01 waitid02 waitid03 waitid04 waitid05 waitid06 waitid07 waitid08
+waitid09 waitid10 waitid11 waitpid01 waitpid03 waitpid04 waitpid06 waitpid07 waitpid08 waitpid09 waitpid10 waitpid11
+waitpid12 waitpid13 write01 write02 write03 write04 write05 write06 writev01 writev02 writev03 writev05 writev06

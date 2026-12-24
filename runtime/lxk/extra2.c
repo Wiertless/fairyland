@@ -60,7 +60,7 @@ static long pidfd_open_(int pid, long flags) {
 // ---- splice ----
 static int is_pipe(int g) {
 	struct stat st;
-	return !fstat(lx_fd_host(g), &st) && S_ISFIFO(st.st_mode);
+	return lx_fd_tty(g) != LX_DEV_EPOLL && !fstat(lx_fd_host(g), &st) && S_ISFIFO(st.st_mode);  // (a kqueue says it is one)
 }
 
 // Waits until fd g is ready for ev. nb: do not wait. -> 0, -EAGAIN, -EINTR
