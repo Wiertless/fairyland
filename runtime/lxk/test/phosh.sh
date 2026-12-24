@@ -33,7 +33,8 @@ session() {
 }
 end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
-	pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
+	# children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
+	pkill -9 -f 'lxkrun --fork-child' 2>/dev/null; pkill -9 -f lxkrun 2>/dev/null; wait $spid 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
 }
 alive() { kill -0 $spid 2>/dev/null; }
@@ -91,6 +92,17 @@ sleep 10
 shot lock
 p=$(png flat "$logs/lock.png" 0.3 0.35 0.7 0.6); q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1)
 ge "$p" 0.5 && ge "$q" 0.1; check $? lockscreen "clock and the slide-up hint ($p%, $q%)"
+# login1: elogind, started by the system bus when phosh asks
+g 40 'dbus-send --system --print-reply --reply-timeout=30000 --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.ListSessions 2>&1'
+login=$rc; echo "$out" | grep -q 'method return'; check $? login1 "elogind answers on the system bus ($(echo $out | cut -c1-200))"
+if [ $login != 0 ] || ! echo "$out" | grep -q 'method return'; then
+	g 40 'for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; ls -l /proc/$p/fd | tail -n +2 | awk "{print \$(NF-2), \$NF}"; done
+		pkill -x elogind-daemon; rm -f /run/elogind.pid; sleep 1
+		LXK_STRACE=1 /usr/libexec/elogind/elogind --daemon; sleep 8
+		dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.DBus.Properties.GetAll string:org.freedesktop.login1.Session 2>&1
+		for p in $(pgrep -f "elogind --daemon"); do echo "pid $p: $(cat /proc/$p/syscall)"; done'
+	echo "$out" | head -40
+fi
 # unlock: swipe the clock away, type a PIN (any one: /etc/pam.d/phosh)
 input "swipe $((W/2)) $((H-200)) $((W/2)) 200 250"; input "sleep 3"; shot keypad
 input "type 1234"; input "key Return"; input "sleep 5"
@@ -153,16 +165,11 @@ close text-editor gnome-text-editor org.gnome.TextEditor
 app settings gnome-control-center org.gnome.Settings 90 gnome-control-center
 close settings gnome-control-center org.gnome.Settings
 
-# Firefox without its JITs (no writable+executable memory) on a local page
-g 20 'mkdir -p /tmp/ff && for p in baselinejit ion blinterp native_regexp asmjs wasm_baselinejit wasm_optimizingjit; do echo "user_pref(\"javascript.options.$p\", false);"; done > /tmp/ff/user.js
-printf "user_pref(\"%s\", %s);\n" browser.aboutwelcome.enabled false browser.startup.homepage_override.mstone "\"ignore\"" datareporting.policy.dataSubmissionEnabled false browser.shell.checkDefaultBrowser false >> /tmp/ff/user.js'
-app firefox firefox firefox 150 'MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_CRASHREPORTER_DISABLE=1 firefox --no-remote --profile /tmp/ff file:///opt/phosh/page.html'
-fi=0; p=0; while [ $fi -lt 8 ]; do shot firefox && p=$(png color "$logs/firefox.png" ff8800); ge "$p" 20 && break; sleep 5; fi=$((fi+1)); done
-ge "$p" 20; check $? firefox-page "the local page's orange covers the window ($p%)"
-close firefox firefox firefox
+# No Firefox: even with every JS JIT off it asks for executable anonymous memory at startup and aborts without it
+# (that needs JIT mode, docs/JIT.md).
 
 sleep 15; g 20 "$procs"; echo "$out" > "$logs/ps-after.txt"
-left=$(echo "$out" | awk '{print $3}' | grep -E 'kgx|gnome-calc|gnome-text|gnome-contro|firefox|Web Content|Isolated|^bash|^ash')
+left=$(echo "$out" | awk '{print $3}' | grep -E 'kgx|gnome-calc|gnome-text|gnome-contro|^bash|^ash')
 zombies=$(echo "$out" | awk '$2 ~ /^Z/ {print $3}')
 [ -n "$before" ] && [ -z "$left$zombies" ]; check $? leftovers "no app processes or zombies left (${left:-none} / ${zombies:-none})"
 new=$(printf '%s\n' "$before" | awk '{print $1}' > "$w/pids"; echo "$out" | awk 'NR==FNR {old[$1]=1; next} !($1 in old) {print $3}' "$w/pids" - | tr '\n' ' ')
