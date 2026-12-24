@@ -83,7 +83,9 @@ for r in pixman gles2; do
 done
 
 # --- the Phosh session
-session phosh 'PHOSH_AUTOSTART=/opt/phosh/agent.sh exec /usr/local/bin/startphosh'
+# the system bus and what it starts (elogind, upowerd, polkitd) with their syscalls logged
+session phosh 'mkdir -p /run/dbus; dbus-uuidgen --ensure=/etc/machine-id; LXK_STRACE=1 dbus-daemon --system --fork
+	PHOSH_AUTOSTART=/opt/phosh/agent.sh exec /usr/local/bin/startphosh'
 g 30 'echo ready; env | grep -E "^(WAYLAND|DBUS|XDG)"'
 g 90 'i=0; until pgrep -x phosh >/dev/null && pgrep -x squeekboard >/dev/null; do sleep 1; i=$((i+1)); [ $i -lt 80 ] || break; done; pgrep -lx "phoc|phosh|squeekboard"'
 echo "$out" | grep -q ' phosh$' && echo "$out" | grep -q ' squeekboard$'; check $? processes "phosh and squeekboard run: $(echo $out)"
