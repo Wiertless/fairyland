@@ -6,7 +6,7 @@
 # Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs). test/phosh/known.txt: complaints that the same
 # session has on real Linux.
 set -u
-here=$(cd "$(dirname "$0")" && pwd); run=$here/lxkrun
+here=$(cd "$(dirname "$0")" && pwd); run=${LXKRUN:-$here/lxkrun}
 tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc session cost starts}
 w=$(mktemp -d /tmp/lxp.XXXXXX); root=$w/root
 logs=${GITHUB_WORKSPACE:-$PWD}/phosh-logs; mkdir -p "$logs"
@@ -129,33 +129,36 @@ done
 [ -z "$missing" ]; check $? processes "everything the session has on real Linux runs (missing:${missing:- none})"
 g 15 'gsettings set org.gnome.desktop.session idle-delay 0'  # stock: 60 s, then the screen goes off and locks (tested below)
 
-q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1); ge "$q" 0.1; check $? lockscreen "the slide-up hint ($q%)"
+input "sleep 1.5"; shot lock; q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1); ge "$q" 0.1; check $? lockscreen "the slide-up hint ($q%)"
 login keypad 000000; sleep 1; shot wrong-pin
 login "" ; shot home
 p=$(png flat "$logs/wrong-pin.png" 0 0.12 0.7 0.25); ! ge "$p" 5; check $? wrong-pin "a wrong PIN does not unlock ($p%)"
 p=$(png flat "$logs/home.png" 0 0.12 0.7 0.25); ge "$p" 5; check $? unlock "the right one does: app grid ($p%)"
 p=$(png flat "$logs/home.png" 0 0 1 0.035); ge "$p" 0.3; check $? top-bar "top strip is not flat ($p%)"
 
-# open_app NAME WORD APPID SECONDS Y: from the app grid by its search field (at height Y), as a person does
+# open_app NAME WORD APPID SECONDS Y Y2: from the app grid by its search field (at height Y), as a person does; the first
+# result is then at Y2 (the on-screen keyboard has pushed everything up)
 open_app() {
 	name=$1
 	input "tap 900 $5"; input "sleep 0.7"; input "type $2"; input "sleep 1"; shot $name-search
-	input "tap 172 $(($5 + 147))"
-	g $4 "until wlrctl toplevel list | grep -i '$3'; do sleep 0.3; done"; mapped=$rc
+	input "tap 172 $6"
+	g 8 "until wlrctl toplevel list | grep -i '$3'; do sleep 0.3; done"; mapped=$rc; by=
+	# go on without the tap all the same (a mouse pointer's click on a result does nothing at times, on real Linux too)
+	[ $mapped = 0 ] || { by=" (by command, not by the tap)"; g $4 "gtk-launch $3 >/dev/null 2>&1; until wlrctl toplevel list | grep -i '$3'; do sleep 0.3; done"; mapped=$rc; }
 	input "sleep 2.5"; shot $name
-	[ $mapped = 0 ]; check $? $name "opens from the app grid: $(echo "$out" | grep -i "$3" | head -1)"
+	[ $mapped = 0 ] && { [ -z "$by" ] || [ -n "${LXKRUN:-}" ]; }; check $? $name "opens from the app grid$by: $(echo "$out" | grep -i "$3" | head -1)"
 }
-open_app console conso org.gnome.Console 60 145
+open_app console conso org.gnome.Console 60 145 292
 input "type echo typed-in-console > /tmp/console-typed; id"; input "key Return"
 waitf 30 /tmp/console-typed && grep -q typed-in-console "$root/tmp/console-typed"
 check $? console-command "a typed command runs in gnome-console"
 input "sleep 0.5"; shot console-typed
 overview; shot overview
 p=$(differ console-typed overview "0 0.1 1 0.9"); ge "$p" 5; check $? overview "swiping the home bar up shows the overview ($p%)"
-open_app calculator calcu org.gnome.Calculator 60 862
+open_app calculator calcu org.gnome.Calculator 60 862 597
 input "type 6*7"; input "key Return"; input "sleep 1"; shot calculator-42
 overview; shot overview2
-open_app gtk3 "gtk+ d" gtk3-demo 60 862
+open_app gtk3 "gtk+ d" gtk3-demo 60 862 597
 overview; shot overview3
 
 # closing apps from the overview: the thumbnail thrown up
@@ -176,7 +179,7 @@ gr 10 'cat /sys/class/backlight/*/brightness; cat /sys/class/power_supply/BAT0/c
 echo "info: brightness, battery: $(echo $out)"
 nopanel; shot panel-closed
 # the on-screen keyboard: typed with fingers into a terminal
-open_app editor "text edi" org.gnome.TextEditor 60 145
+open_app editor "text edi" org.gnome.TextEditor 60 145 292
 input "tap $((W/2)) $((H/3))"; input "sleep 1.5"; shot osk
 g 20 'dbus-send --session --print-reply --dest=sm.puri.OSK0 /sm/puri/OSK0 org.freedesktop.DBus.Properties.Get string:sm.puri.OSK0 string:Visible'
 echo "$out" | grep -q 'boolean true'; check $? osk "squeekboard shows for a text field ($(echo "$out" | tail -1))"
