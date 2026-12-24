@@ -760,6 +760,7 @@ uint64_t lx_signal_pending(void);
 void lx_signal_discard(uint64_t sigs);
 void lx_signal_retarget(struct lx_thread *t, uint64_t sigs);
 void lx_signal_thread_gone(struct lx_thread *t);
+void lx_signal_thread_drop(struct lx_thread *t, int gone);
 void lx_signal_move(struct lx_thread *from, struct lx_thread *to);
 void lx_timer_taken(int id, int overrun);  // misc.c: a timer's signal was delivered
 void lx_signalfd_wake(int sig);

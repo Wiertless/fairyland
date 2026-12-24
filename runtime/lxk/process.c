@@ -514,7 +514,7 @@ static void vfork_finish(struct lx_thread *t, int pid, int died, int ws) {
 	p->sp = (uint64_t)top;
 	if (t->pt) p->x[0] = (uint64_t)lx_pt_leave(t, p, pid);
 	t->vfork_done = s;  // freed at the next vfork: lxk_resume_q still reads it
-	lx_signal_thread_gone(t);  // the child's
+	lx_signal_thread_drop(t, 0);  // the child's
 	lx_signal_move(&s->hold, t);
 	uint64_t sp = p->sp;
 	p->sp += lx_stub_push(p);

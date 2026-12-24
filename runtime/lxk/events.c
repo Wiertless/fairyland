@@ -942,7 +942,7 @@ long lx_signalfd_read(int host, void *buf, size_t n) {
 #define NCHILDFD 4096     // files in watched directories with a descriptor; the rest report changes at their close
 #define NOTE_ALL (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_LINK)
 static struct ino_inst { int id, w, nextwd, over; } inos[NINO];
-struct child { ino_t ino; int dir, fd, seen; off_t size; struct timespec mt; char name[256]; };
+struct child { ino_t ino; int dir, fifo, fd, seen; off_t size; struct timespec mt; char name[256]; };
 struct watch {
 	int inst, wd, dir, fd; uint32_t mask; dev_t dev; ino_t ino; struct timespec mt;
 	struct child *c; int nc;
@@ -986,8 +986,8 @@ static int in_watch_fd(int fd, int wi) {
 
 static void child_open(struct watch *w, int wi, struct child *c) {  // caller holds lock
 	c->fd = -1;
-	if (c->dir || !(w->mask & (IN_MODIFY | IN_ATTRIB)) || nchildfd >= NCHILDFD) return;
-	int fd = openat(w->fd, c->name, O_EVTONLY | O_CLOEXEC | O_SYMLINK);
+	if (c->dir || c->fifo || !(w->mask & (IN_MODIFY | IN_ATTRIB)) || nchildfd >= NCHILDFD) return;  // (a FIFO would have a reader)
+	int fd = openat(w->fd, c->name, O_EVTONLY | O_NONBLOCK | O_CLOEXEC | O_SYMLINK);
 	if (fd < 0) return;
 	if (in_watch_fd(fd, wi)) { close(fd); return; }
 	c->fd = fd;
@@ -1025,7 +1025,7 @@ static int scan(int dirfd, struct child **out) {
 	while ((de = readdir(d))) {
 		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
 		if (n == cap) c = realloc(c, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *c);
-		c[n] = (struct child){.ino = de->d_ino, .dir = de->d_type == DT_DIR, .fd = -1};
+		c[n] = (struct child){.ino = de->d_ino, .dir = de->d_type == DT_DIR, .fifo = de->d_type == DT_FIFO, .fd = -1};
 		snprintf(c[n++].name, sizeof c->name, "%s", de->d_name);
 	}
 	closedir(d);
@@ -1293,7 +1293,7 @@ static long inotify_new(int *fd_out) {  // caller holds lock
 static long inotify_add_(int id, const char *hp, uint32_t mask) {  // caller holds lock
 	int in = inst_of(id), free_ = -1;
 	if (in < 0) return -22;
-	int fd = open(hp, O_EVTONLY | O_CLOEXEC | (mask & IN_DONT_FOLLOW ? O_SYMLINK : 0));
+	int fd = open(hp, O_EVTONLY | O_NONBLOCK | O_CLOEXEC | (mask & IN_DONT_FOLLOW ? O_SYMLINK : 0));  // (nonblocking: FIFOs)
 	if (fd < 0) return lx_err(errno);
 	struct stat st;
 	if (fstat(fd, &st)) { close(fd); return -5; }

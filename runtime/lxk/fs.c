@@ -683,6 +683,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 				h = open_file(hp, fl & ~(long)0300 /* O_CREAT | O_EXCL */, 0);
 			}
 		}
+		if (h < 0 && errno == EOPNOTSUPP) return -6;  // a socket: ENXIO. shortcut: with O_PATH too
 		long fd = lx_fd_install(h, 0, -1, cx, 0);
 		if (fd >= 0 && !(fl & 3)) lx_files[fd].reg = 0;
 		return fd;
