@@ -24,6 +24,7 @@ static clockid_t clock_of(long id) {
 	}
 }
 
+static uint64_t sec_ns(uint64_t s) { return (s < 4000000000u ? s : 4000000000u) * 1000000000u; }  // "never" must not wrap
 static void ts_put(uint64_t *ts, uint64_t ns) { ts[0] = ns / 1000000000u; ts[1] = ns % 1000000000u; }
 
 // ---- relative timeouts ----
@@ -320,14 +321,14 @@ void lx_cpu_limit(void) {
 }
 
 static void tv_put(uint64_t *tv, uint64_t ns) { tv[0] = ns / 1000000000u; tv[1] = ns % 1000000000u / 1000; }
-static uint64_t tv_get(const uint64_t *tv) { return tv[0] * 1000000000u + tv[1] * 1000; }
+static uint64_t tv_get(const uint64_t *tv) { return sec_ns(tv[0]) + tv[1] * 1000; }
 
 // struct itimerval: {interval, value}, each a timeval {sec, usec} of 8-byte fields
 static long itimer(int which, const uint64_t *nv, uint64_t *old) {
 	if (which < 0 || which > 2) return -22;
 	uint64_t n[4] = {0}, o[4];  // the guest's memory is not touched with the lock held
 	if (nv) memcpy(n, nv, sizeof n);
-	if (n[1] >= 1000000 || n[3] >= 1000000) return -22;
+	if (n[1] >= 1000000 || n[3] >= 1000000 || (int64_t)n[0] < 0 || (int64_t)n[2] < 0) return -22;
 	pthread_mutex_lock(&itl);
 	// VIRT: this process's user time (the clock id of pid 0, type VIRT)
 	tm[which].clk = which == T_REAL ? CLK_MONO : which == T_VIRT ? (long)(int)((~0u << 3) | 1) : 2;
@@ -386,13 +387,13 @@ static long posix_timer(long nr, const uint64_t *a) {
 	else if (nr == 109) r = overrun[i];
 	else if (nr == 111) { tm[i] = (struct ptimer){0}; pthread_cond_signal(&itc); }
 	else {  // 110: timer_settime(id, flags, new, old)
-		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u) r = -22;
+		if (nv[1] >= 1000000000u || nv[3] >= 1000000000u || (int64_t)nv[0] < 0 || (int64_t)nv[2] < 0) r = -22;
 		else {
 			ts_put(o, tm[i].every); ts_put(o + 2, left(i));
-			uint64_t v = nv[2] * 1000000000u + nv[3];
+			uint64_t v = sec_ns(nv[2]) + nv[3];
 			if (tm[i].clk == CLK_MONO || tm[i].clk == CLK_WALL) tm[i].clk = tm[i].rt && (a[1] & 1) ? CLK_WALL : CLK_MONO;
 			if (v && !(a[1] & 1)) v += timer_now(tm[i].clk);  // TIMER_ABSTIME is on the timer's own clock already
-			arm(i, v, nv[0] * 1000000000u + nv[1]);
+			arm(i, v, sec_ns(nv[0]) + nv[1]);
 		}
 	}
 	pthread_mutex_unlock(&itl);
@@ -775,6 +776,8 @@ long sys_misc(long nr, struct lx_regs *r, int *handled) {
 		int absolute = nr == 115 && (a[1] & 1);
 		struct timespec t = *(const struct timespec *)a[nr == 101 ? 0 : 2];
 		long clk = nr == 115 ? (long)(int)a[0] : 1;
+		if (clk >= 4 && clk <= 6) return -95;  // MONOTONIC_RAW, the COARSE ones: not to sleep on
+		if (clk == 10 || clk > 11) return -22;
 		if (is_cpu_clock(clk)) {  // until the clock gets there; shortcut: looks every 1-10 ms
 			uint64_t now, end;
 			if (clk == 3) return -22;

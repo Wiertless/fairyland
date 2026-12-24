@@ -18,6 +18,8 @@
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <signal.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); exit(1); } } while (0)
@@ -196,6 +198,20 @@ int main(int argc, char **argv) {
 		CHECK(z[pg] == (i ? 7 : 0) && !munmap(z, 2 * pg));
 	}
 	CHECK(mmap(NULL, pg, PROT_READ, MAP_PRIVATE, nf, 0) == MAP_FAILED && errno == ENODEV);
+	int pp[2], rf = open("/", O_RDONLY);
+	CHECK(!pipe(pp) && mmap(NULL, pg, PROT_READ, MAP_SHARED, pp[0], 0) == MAP_FAILED && (errno == ENODEV || errno == EACCES /* SELinux */));
+	CHECK(mmap(NULL, pg, PROT_READ, MAP_SHARED, rf, 0) == MAP_FAILED && (errno == ENODEV || errno == EACCES));
+	close(pp[0]), close(pp[1]), close(rf);
+	// times that are none: EINVAL; those that never come do not wrap around
+	struct itimerspec neg = {{0, 0}, {-1, 0}}, never = {{0, 0}, {INT64_MAX, 0}}, left;
+	struct itimerval nv = {{0, 0}, {-1, 0}};
+	timer_t tid;
+	struct sigevent quiet = {.sigev_notify = SIGEV_NONE};
+	CHECK(!timer_create(CLOCK_MONOTONIC, &quiet, &tid) && timer_settime(tid, 0, &neg, NULL) == -1 && errno == EINVAL);
+	CHECK(!timer_settime(tid, 0, &never, NULL) && !timer_gettime(tid, &left) && left.it_value.tv_sec > 1000000000 && !timer_delete(tid));
+	CHECK(syscall(SYS_setitimer, ITIMER_VIRTUAL, &nv, NULL) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_clock_nanosleep, 9999, 0, &(struct timespec){0, 1}, NULL) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC_RAW, 0, &(struct timespec){0, 1}, NULL) == -1 && errno == EOPNOTSUPP);
 	// neither can be synced; a directory fd that is none
 	struct stat sb;
 	CHECK(fsync(nf) == -1 && errno == EINVAL && fdatasync(zf) == -1 && errno == EINVAL);
