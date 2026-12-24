@@ -2,12 +2,12 @@
 # The stock Phosh session on lxk (macOS arm64), used as a person would: greetd logs a normal user in (PAM, elogind),
 # phosh-session runs phoc, gnome-session, gnome-settings-daemon, phosh and squeekboard; lxkrun injects touches and keys
 # and takes screenshots. The rootfs is a converted Alpine with test/phosh/packages. Usage: sh test/phosh.sh ROOT.tar
-# [PART...]   (parts: phoc login session cost starts; default all). Coordinates are display pixels at 2388x1668, scale 2.
+# [PART...]   (parts: phoc login session starts, and on demand cost: idle CPU, memory, frame rates). Coordinates are display pixels at 2388x1668, scale 2.
 # Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs). test/phosh/known.txt: complaints that the same
 # session has on real Linux.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=${LXKRUN:-$here/lxkrun}
-tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc login session cost starts}
+tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc login session starts}
 w=$(mktemp -d /tmp/lxp.XXXXXX); root=$w/root
 logs=${GITHUB_WORKSPACE:-$PWD}/phosh-logs; mkdir -p "$logs"
 if [ "$(uname)" = Darwin ] && hdiutil create -quiet -size 16g -type SPARSE -fs "Case-sensitive APFS" -volname lxphosh "$w/disk" &&
@@ -120,7 +120,7 @@ if part login; then
 	if ! echo "$out" | grep -q '^Active=yes'; then  # once more with every syscall logged
 		echo "$out" | head -20; tail -25 "$logs/messages.txt" | cut -c1-250; grep -vE 'Controller|sd-device|Registering bus' "$logs/login.elogind.txt" | tail -40 | cut -c1-250
 		session login-trace 'TRACE="env LXK_STRACE=1" sh /opt/phosh/login.sh > /tmp/login.all 2>&1; sleep 60'; waitf 60 /tmp/login.elogind; sleep 25; end_session
-		for f in login.elogind login.greetd; do cp "$root/tmp/$f" "$logs/$f.trace.txt" 2>/dev/null; done
+		parts=; echo "the parts after it need a login: not run"
 	fi
 fi
 
