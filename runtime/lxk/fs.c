@@ -1077,6 +1077,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (f & O_APPEND) l |= 02000;
 			if (f & O_NONBLOCK) l |= 04000;
 			if (lx_aio_on(g)) l |= 020000;  // O_ASYNC
+			if (lx_fd_tty(g) == LX_DEV_PIDFD_NB) l |= 04000;
 			return l;
 		}
 		case 4:

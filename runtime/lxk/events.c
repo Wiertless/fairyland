@@ -1714,7 +1714,7 @@ static long sys_mq(long nr, struct lx_regs *r) {
 			memcpy(&in.sig, ev + 8, 4);
 			memcpy(&notify, ev + 12, 4);
 			if (notify != 0 && notify != 1) return -22;  // SIGEV_SIGNAL, NONE
-			if (notify == 0 && (in.sig < 1 || in.sig > 64)) return -22;
+			if (notify == 0 && (in.sig < 0 || in.sig > 64)) return -22;  // 0: registered, but nothing is sent
 			if (notify == 1) in.sig = 0;
 		}
 		struct lx_ipc q = {.op = EV_MQNOTIFY, .id = id_of(h, TAG_MQ), .c = ev != NULL};

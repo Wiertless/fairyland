@@ -114,7 +114,8 @@ static long enqueue(struct lx_thread *t, int sig, const struct lk_sinfo *si) {
 		struct sq *e = *pp;
 		// an expiration of a timer whose signal still waits counts as an overrun
 		if (si->code == SI_TIMER_ && e->t == t && e->sig == sig && e->si.code == SI_TIMER_ && (uint32_t)e->si.a == (uint32_t)si->a) {
-			e->si.a += ((si->a >> 32) + 1) << 32;
+			uint64_t n = (e->si.a >> 32) + (si->a >> 32) + 1;
+			e->si.a = (uint32_t)e->si.a | (n > 0x7fffffff ? 0x7fffffff : n) << 32;
 			return 0;
 		}
 	}

@@ -113,4 +113,9 @@ there and not here, by call. Linux there has 4 KiB pages, lxk 16 KiB. Tests that
   on a Linux machine with docker or podman. LTP itself (GPL-2.0) is fetched by `ltp/build.sh` and not kept here.
 - `ltp/expected`: tests that must pass; the run fails when one no longer does.
 - `ltp/known`: tests that differ and stay so, by reason. `ltp/skip` and `ltp/nobuild`: what is not run or built, and why.
-- The build of lxkrun there has `EXTRA=-DLX_LOCKCHECK` (lxk.h): it tells when a call ends with a lock held.
+- The build of lxkrun there has `EXTRA=-DLX_LOCKCHECK` (lxk.h): it tells when a call ends with a lock held. A few guest
+  tests run with it too (`ltp/guest.sh`).
+
+Found by it and left: writes of 513 to 4096 bytes to a pipe may mix with those of others (Darwin keeps 512 together; asking
+for the file's type before each write costs it 40-110 %). A wake on a futex that processes share is lost if it comes just as
+the sleep ends for a signal or its time slice, unless the futex's value changed, as it does in every lock.

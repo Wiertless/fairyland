@@ -100,6 +100,7 @@ static long put_all(int g, const uint8_t *b, size_t n, uint64_t *off) {
 static long splice_(int in, uint64_t *oin, int out, uint64_t *oout, size_t len, unsigned flags) {
 	if (lx_fd_host(in) < 0 || lx_fd_host(out) < 0) return -9;
 	if (flags & ~15u) return -22;
+	if ((fcntl(lx_fd_host(in), F_GETFL) & O_ACCMODE) == O_WRONLY || (fcntl(lx_fd_host(out), F_GETFL) & O_ACCMODE) == O_RDONLY) return -9;
 	int pin = is_pipe(in), pout = is_pipe(out);
 	if (!pin && !pout) return -22;
 	if ((pin && oin) || (pout && oout)) return -29;  // ESPIPE

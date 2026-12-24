@@ -233,7 +233,16 @@ int main(int argc, char **argv) {
 	CHECK(!syscall(SYS_gettimeofday, tv, NULL) && tv[0] > 1700000000 && tv[1] >= 0 && tv[1] < 1000000);
 	CHECK(!pipe(pi) && !readv(pi[0], NULL, 0) && !writev(pi[1], NULL, 0) && !syscall(SYS_fstatfs, pi[0], &fs) && fs.type == 0x50495045);
 	CHECK(syscall(SYS_dup3, pi[0], 50, -1) == -1 && errno == EINVAL && timerfd_create(12345, 0) == -1 && errno == EINVAL);
-	close(pi[0]), close(pi[1]);
+	// splice looks at how both ends are open; a pidfd keeps O_NONBLOCK; O_TRUNC through /proc on a file without a name
+	int sf = open("/proc/self/exe", O_RDONLY), pf = syscall(SYS_pidfd_open, getpid(), O_NONBLOCK), mf = memfd_create("t", 0);
+	CHECK(splice(sf, NULL, pi[0], NULL, 1, 0) == -1 && errno == EBADF && splice(pi[1], NULL, sf, NULL, 1, 0) == -1 && errno == EBADF);
+	CHECK(pf >= 0 && fcntl(pf, F_GETFL) & O_NONBLOCK);
+	char mp[32];
+	struct stat mst;
+	snprintf(mp, sizeof mp, "/proc/self/fd/%d", mf);
+	int mf2 = write(mf, "abc", 3) == 3 ? open(mp, O_RDWR | O_TRUNC) : -1;
+	CHECK(mf2 >= 0 && !fstat(mf, &mst) && mst.st_size == 0);
+	close(sf), close(pf), close(mf), close(mf2), close(pi[0]), close(pi[1]);
 	// a signal for a thread's number is one for its process
 	pthread_t th;
 	volatile pid_t tid2 = 0;
