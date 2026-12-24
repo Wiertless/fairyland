@@ -182,7 +182,7 @@ static void unregister(struct lx_thread *t) {
 // WAKE takes); shortcut: O(waiters) per wake, fine until profiles say otherwise.
 // Shared (non-FUTEX_PRIVATE) waits sleep in the host kernel instead (futex_wait_shared) and are listed only so
 // lx_futex_kick and a private wake of the same address reach them (os: 1).
-struct waiter { uint64_t addr; pthread_cond_t cv; int woken, os; struct waiter *next; };
+struct waiter { uint64_t addr; pthread_cond_t cv; int woken, os, pi; uint32_t bits; struct waiter *next; };
 static pthread_mutex_t fx = PTHREAD_MUTEX_INITIALIZER;
 static struct waiter *waiters;
 
@@ -202,12 +202,15 @@ static long os_wake(uint64_t a, long n) {
 	return k;
 }
 
-static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt) {
+enum { ANY = 0xffffffff };  // FUTEX_BITSET_MATCH_ANY
+static atomic_int npi;  // waits for priority-inheritance futexes
+
+static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt, uint32_t bits, int pi) {
 	(void)atomic_load_explicit((_Atomic uint32_t *)a, memory_order_relaxed);  // EFAULT before the lock is held
 	pthread_mutex_lock(&fx);
 	if (atomic_load((_Atomic uint32_t *)a) != val) { pthread_mutex_unlock(&fx); return -11; }  // EAGAIN
 	struct lx_thread *self = lx_self();
-	struct waiter w = {.addr = (uint64_t)a, .woken = 0, .next = waiters};
+	struct waiter w = {.addr = (uint64_t)a, .bits = bits, .pi = pi, .next = waiters};
 	pthread_cond_init(&w.cv, NULL);
 	waiters = &w;
 	int rc = 0;
@@ -223,18 +226,19 @@ static long futex_wait(uint32_t *a, uint32_t val, const struct timespec *abs_rt)
 // Wakes up to n waiters on a; then moves up to n2 of the rest to a2 (requeue). Returns the number woken (+moved).
 // shared (or a host-kernel waiter on a): also wakes host-kernel waiters; those are never requeued but woken
 // (a spurious wakeup, which futex callers handle).
-static long futex_wake(uint64_t a, long n, uint64_t a2, long n2, int shared) {
+static long futex_wake(uint64_t a, long n, uint64_t a2, long n2, int shared, uint32_t bits) {
 	long woke = 0, moved = 0;
 	int os = 0;
 	pthread_mutex_lock(&fx);
 	for (struct waiter *w = waiters; w; w = w->next) {
-		if (w->addr != a || w->woken) continue;
+		if (w->addr != a || w->woken || !(w->bits & bits)) continue;
 		if (w->os) { os = 1; continue; }
 		if (woke < n) { w->woken = 1; pthread_cond_signal(&w->cv); woke++; }
 		else if (a2 && moved < n2) { w->addr = a2; moved++; }
 	}
 	pthread_mutex_unlock(&fx);
-	if (shared || os) woke += os_wake(a, a2 && os ? LONG_MAX : n - woke);
+	// the host does not know the bits: all of them look then
+	if (shared || os) woke += os_wake(a, (a2 && os) || bits != ANY ? LONG_MAX : n - woke);
 	return woke + moved;
 }
 
@@ -255,6 +259,7 @@ static struct timespec *to_abs(const struct timespec *t, int absolute, int realt
 	struct timespec now, rt;
 	clock_gettime(CLOCK_REALTIME, &rt);
 	if (absolute && realtime) { *out = *t; return out; }
+	if (t->tv_sec > 4000000000) return NULL;  // for ever, and no overflow
 	long long ns;
 	if (absolute) { clock_gettime(CLOCK_MONOTONIC, &now); ns = (t->tv_sec - now.tv_sec) * 1000000000LL + (t->tv_nsec - now.tv_nsec); }
 	else ns = t->tv_sec * 1000000000LL + t->tv_nsec;
@@ -268,7 +273,7 @@ static struct timespec *to_abs(const struct timespec *t, int absolute, int realt
 // Fallback before iOS 17.4 / macOS 14.4 (no shared wait-on-address): the wake never reaches this process's waiter
 // list, so wait in slices, 1 ms growing to 20 ms; futex_wait rechecks the value each time (EAGAIN once it changed).
 // shortcut: polling, up to 20 ms late for a cross-process wake; only where os_sync_wait_on_address is missing
-static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl) {
+static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl, uint32_t bits, int pi) {
 	for (long ms = 1;; ms = ms < 20 ? ms * 2 : 20) {
 		struct timespec sl;
 		clock_gettime(CLOCK_REALTIME, &sl);
@@ -276,7 +281,7 @@ static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl
 		sl.tv_sec += ns / 1000000000LL;
 		sl.tv_nsec = ns % 1000000000LL;
 		int last = dl && (dl->tv_sec < sl.tv_sec || (dl->tv_sec == sl.tv_sec && dl->tv_nsec <= sl.tv_nsec));
-		long v = futex_wait(a, val, last ? dl : &sl);
+		long v = futex_wait(a, val, last ? dl : &sl, bits, pi);
 		if (v != -110 || last) return v;
 	}
 }
@@ -286,13 +291,13 @@ static long futex_wait_poll(uint32_t *a, uint32_t val, const struct timespec *dl
 // shared wait-on-address keys on the memory, not the address, so a wake from any process reaches it [VERIFY on iOS:
 // two extension processes mapping one file MAP_SHARED; proven on macOS CI by the semaphore ping-pong test].
 // Sleeps in slices so a signal sent between the check and the wait (lx_futex_kick's wake missed) costs <= 50 ms.
-static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl) {
-	if (!os_sync_ok()) return futex_wait_poll(a, val, dl);
+static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *dl, uint32_t bits, int pi) {
+	if (!os_sync_ok()) return futex_wait_poll(a, val, dl, bits, pi);
 	struct lx_thread *self = lx_self();
 	(void)atomic_load_explicit((_Atomic uint32_t *)a, memory_order_relaxed);
 	pthread_mutex_lock(&fx);
 	if (atomic_load((_Atomic uint32_t *)a) != val) { pthread_mutex_unlock(&fx); return -11; }  // EAGAIN
-	struct waiter w = {.addr = (uint64_t)a, .os = 1, .next = waiters};
+	struct waiter w = {.addr = (uint64_t)a, .os = 1, .bits = bits, .pi = pi, .next = waiters};
 	waiters = &w;
 	pthread_mutex_unlock(&fx);
 	long rc;
@@ -319,29 +324,116 @@ static long futex_wait_shared(uint32_t *a, uint32_t val, const struct timespec *
 	return rc;
 }
 
+// Priority-inheritance futexes: the word is the owner's tid, with FUTEX_WAITERS if its unlock has to come here and
+// FUTEX_OWNER_DIED. shortcut: nobody's priority is raised, and an unlock wakes one to compete for it (Linux hands it over)
+enum { PI_TID = 0x3fffffff, PI_DIED = 0x40000000 };
+#define PI_WAITERS 0x80000000u
+
+static uint32_t own_tid(void) { struct lx_thread *t = lx_self(); return (uint32_t)(t->vfork ? lx_getpid() : t->tid); }
+
+static long pi_lock(uint32_t *g, const struct timespec *dl, int try, int shared) {
+	_Atomic uint32_t *a = (_Atomic uint32_t *)g;
+	uint32_t me = own_tid(), waited = 0, v = atomic_load(a);
+	for (;;) {
+		if (!(v & PI_TID)) {
+			// who has waited cannot know whether others still do: its unlock has to look
+			if (atomic_compare_exchange_weak(a, &v, me | (v & ~(uint32_t)PI_TID) | waited)) return 0;
+			continue;
+		}
+		if ((v & PI_TID) == me) return -35;  // EDEADLK
+		// shortcut: a dead owner in another process goes unnoticed, unless the futex is robust
+		if (!shared && !lx_find_thread((int)(v & PI_TID))) {
+			uint32_t was = v;
+			if ((v = atomic_load(a)) == was) return -3;  // ESRCH
+			continue;
+		}
+		if (try) return -11;
+		if (!(v & PI_WAITERS) && !atomic_compare_exchange_weak(a, &v, v | PI_WAITERS)) continue;
+		atomic_fetch_add(&npi, 1);
+		long r = (shared ? futex_wait_shared : futex_wait)(g, v | PI_WAITERS, dl, ANY, 1);
+		atomic_fetch_sub(&npi, 1);
+		if (r == -110 || r == -4) return r;
+		waited = PI_WAITERS;
+		v = atomic_load(a);
+	}
+}
+
+static long pi_unlock(uint32_t *g, int shared) {
+	_Atomic uint32_t *a = (_Atomic uint32_t *)g;
+	uint32_t me = own_tid(), v = atomic_load(a);
+	do if ((v & PI_TID) != me) return -1;
+	while (!atomic_compare_exchange_weak(a, &v, 0));
+	if (v & PI_WAITERS) futex_wake((uint64_t)g, 1, 0, 0, shared, ANY);
+	return 0;
+}
+
+// Thread tid ends and holds some that others in this process wait for: the next owner finds FUTEX_OWNER_DIED
+static void pi_orphans(int tid) {
+	while (atomic_load(&npi)) {
+		uint64_t a = 0;
+		uint32_t v = 0;
+		pthread_mutex_lock(&fx);
+		for (struct waiter *w = waiters; w && !a; w = w->next)
+			if (w->pi && !w->woken && lx_vm_prot(w->addr) > 0 && lx_vm_prot(w->addr) & 2 &&
+			    ((v = atomic_load((_Atomic uint32_t *)w->addr)) & PI_TID) == (uint32_t)tid) a = w->addr;
+		pthread_mutex_unlock(&fx);
+		if (!a) return;
+		if (atomic_compare_exchange_strong((_Atomic uint32_t *)a, &v, (v & PI_WAITERS) | PI_DIED)) futex_wake(a, 1, 0, 0, 1, ANY);
+	}
+}
+
+// FUTEX_WAKE_OP: *b changes as `how` says; wakes n waiters of a, and n2 of b if b's old value compares true
+static long wake_op(uint64_t a, long n, long n2, uint32_t *b, uint32_t how, int shared) {
+	int op = how >> 28 & 7, cmp = how >> 24 & 15, arg = (int32_t)(how << 8) >> 20, with = (int32_t)(how << 20) >> 20;
+	if (how >> 31) arg = (int)(1u << (arg & 31));
+	uint32_t old = atomic_load((_Atomic uint32_t *)b), v = (uint32_t)arg, new;
+	if (op > 4 || cmp > 5) return -38;
+	do new = op == 0 ? v : op == 1 ? old + v : op == 2 ? old | v : op == 3 ? old & ~v : old ^ v;
+	while (!atomic_compare_exchange_weak((_Atomic uint32_t *)b, &old, new));
+	int o = (int)old, yes = cmp == 0 ? o == with : cmp == 1 ? o != with : cmp == 2 ? o < with : cmp == 3 ? o <= with : cmp == 4 ? o > with : o >= with;
+	long r = futex_wake(a, n, 0, 0, shared, ANY);
+	return yes ? r + futex_wake((uint64_t)b, n2, 0, 0, shared, ANY) : r;
+}
+
 static long sys_futex(struct lx_regs *r) {
-	uint32_t *a = (uint32_t *)r->x[0];
-	int op = (int)r->x[1] & 127, rt = (int)r->x[1] & 256, shared = !((int)r->x[1] & 128);
+	uint32_t *a = (uint32_t *)r->x[0], *b = (uint32_t *)r->x[4], val = (uint32_t)r->x[2], v3 = (uint32_t)r->x[5];
+	int op = (int)r->x[1] & 127, rt = ((int)r->x[1] & 256) || op == 6, shared = !((int)r->x[1] & 128);
+	long n = (int)val > 0 ? (int)val : 1, n2 = (int)r->x[3];  // to wake: at least one
+	int timed = op == 0 || op == 6 || op == 9 || op == 11 || op == 13, two = op == 3 || op == 4 || op == 5 || op == 11 || op == 12;
 	struct timespec ts;
+	const struct timespec *dl = timed ? (const struct timespec *)r->x[3] : NULL;
+	if ((uint64_t)a & 3 || (two && (uint64_t)b & 3)) return -22;
+	if (dl && (dl->tv_sec < 0 || (uint64_t)dl->tv_nsec >= 1000000000)) return -22;
+	dl = to_abs(dl, op != 0, rt, &ts);
 	switch (op) {
-	case 0: case 9: {
-		const struct timespec *dl = to_abs((const struct timespec *)r->x[3], op == 9, op == 9 && rt, &ts);
+	case 0: case 9:
+		if (op == 0) v3 = ANY;
+		if (!v3) return -22;
 		if (op == 0 && dl) {  // relative: a restart after a stop keeps the deadline
 			struct lx_thread *t = lx_self();
 			if (t->restarted == 98) ts = t->deadline;
 			else t->deadline = ts;
 		}
-		return shared ? futex_wait_shared(a, (uint32_t)r->x[2], dl) : futex_wait(a, (uint32_t)r->x[2], dl);
+		return (shared ? futex_wait_shared : futex_wait)(a, val, dl, v3, 0);
+	case 1: return futex_wake((uint64_t)a, n, 0, 0, shared, ANY);
+	case 10: return v3 ? futex_wake((uint64_t)a, n, 0, 0, shared, v3) : -22;
+	case 4: if (atomic_load((_Atomic uint32_t *)a) != v3) return -11;  // CMP_REQUEUE
+	/* fall through */
+	case 3: return futex_wake((uint64_t)a, (int)val, (uint64_t)b, n2, shared, ANY);  // REQUEUE
+	case 5: return wake_op((uint64_t)a, n, n2, b, v3, shared);
+	case 6: case 13: return pi_lock(a, dl, 0, shared);
+	case 7: return pi_unlock(a, shared);
+	case 8: return pi_lock(a, NULL, 1, shared);
+	case 11: {  // WAIT_REQUEUE_PI: until CMP_REQUEUE_PI wakes it, then b is taken
+		if (a == b) return -22;
+		long v = (shared ? futex_wait_shared : futex_wait)(a, val, dl, ANY, 0);
+		if (!v && (v = pi_lock(b, dl, 0, shared)) == -4) v = -11;  // cannot be made again
+		return v;
 	}
-	case 1: case 10: return futex_wake((uint64_t)a, (long)(int)r->x[2], 0, 0, shared);
-	case 3: return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3], shared);  // REQUEUE
-	case 4:                                                                          // CMP_REQUEUE
-		if (atomic_load((_Atomic uint32_t *)a) != (uint32_t)r->x[5]) return -11;
-		return futex_wake((uint64_t)a, (long)(int)r->x[2], r->x[4], (long)r->x[3], shared);
-	// shortcut: priority-inheritance futexes (LOCK_PI, UNLOCK_PI, TRYLOCK_PI, WAIT_REQUEUE_PI, CMP_REQUEUE_PI,
-	// LOCK_PI2) answer EOPNOTSUPP, as a kernel built without PI support: musl's pthread_mutexattr_setprotocol then
-	// reports ENOTSUP and callers fall back (libpulse asserts r == 0 || r == ENOTSUP; ENOSYS aborted phosh)
-	case 6: case 7: case 8: case 11: case 12: case 13: return -95;
+	case 12:  // CMP_REQUEUE_PI. shortcut: all are woken and queue up for b themselves
+		if (a == b || val != 1 || n2 < 0) return -22;
+		if (atomic_load((_Atomic uint32_t *)a) != v3) return -11;
+		return futex_wake((uint64_t)a, 1 + n2, 0, 0, shared, ANY);
 	}
 	return -38;
 }
@@ -354,12 +446,13 @@ static void robust_one(uint64_t a, int tid) {
 	uint32_t v = atomic_load(f);
 	while ((v & 0x3fffffff) == (uint32_t)tid)
 		if (atomic_compare_exchange_weak(f, &v, (v & 0x80000000u) | 0x40000000u)) {
-			if (v & 0x80000000u) futex_wake(a, 1, 0, 0, 1);
+			if (v & 0x80000000u) futex_wake(a, 1, 0, 0, 1, ANY);
 			break;
 		}
 }
 
 void lx_robust_release(struct lx_thread *t) {
+	pi_orphans(t->tid);
 	uint64_t head = t->robust;
 	t->robust = 0;
 	if (!head || head & 7 || lx_vm_prot(head) < 0 || lx_vm_prot(head + 16) < 0) return;
@@ -378,7 +471,7 @@ void lx_robust_release(struct lx_thread *t) {
 static void clear_tid(struct lx_thread *t) {
 	if (!t->clear_child_tid || !(lx_vm_prot(t->clear_child_tid) > 0 && lx_vm_prot(t->clear_child_tid) & 2)) return;
 	atomic_store((_Atomic int32_t *)t->clear_child_tid, 0);
-	futex_wake(t->clear_child_tid, 1, 0, 0, 0);
+	futex_wake(t->clear_child_tid, 1, 0, 0, 0, ANY);
 }
 
 // ---- thread names: the main thread's is the process's (proc.c), others keep their own ----
@@ -579,6 +672,7 @@ int lx_threads_join(int rounds) {
 void lx_threads_stop(void) {
 	atomic_store(&lx_exiting, 1);
 	lx_threads_join(60);
+	lx_robust_release(lx_main_thread);
 }
 
 // Every syscall checks this first: after exit_group or execve on another thread, threads leave as they come in.
@@ -637,7 +731,7 @@ long sys_thread(long nr, struct lx_regs *r, int *handled) {
 	case 98: return sys_futex(r);
 	case 220: return sys_clone(r);
 	case 435: return sys_clone3(r);
-	case 178: return t->vfork ? lx_getpid() : t->tid;
+	case 178: return own_tid();
 	case 96: t->clear_child_tid = r->x[0]; return t->tid;
 	case 99:  // set_robust_list(head, len)
 		if (r->x[1] != 24) return -22;

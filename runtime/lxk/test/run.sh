@@ -34,6 +34,7 @@ t '^a b c$'                /bin/sh -c 'echo a > /tmp/x/f; echo b >> /tmp/x/f; ec
 t '^f$'                    /bin/ls /tmp/x
 # no fork/exec yet (later M2 step): pipelines and external commands from sh are not tested
 t '^threads ok 160000 rounds 1000 timedwait ETIMEDOUT$' /opt/lxtest/threads
+t '^pifutex ok$'           /opt/lxtest/pifutex
 t '^signals ok$'           /opt/lxtest/signals
 t '^mem ok$'             /opt/lxtest/mem
 t '^signals2 ok$'          /opt/lxtest/signals2

@@ -59,6 +59,8 @@ int lx_sock_shut(int h) {
 // the end, POLLRDHUP, and still writes). Also drops the news of a unix datagram peer's end, which Linux has not.
 // kind: lx_file.tty
 short lx_poll_fix(int h, int kind, short events, short re) {
+	// Darwin cannot watch /dev/null and its like; what has no poll call of its own is always ready on Linux
+	if (re & POLLNVAL && fcntl(h, F_GETFL) >= 0) return (short)(events & (POLLIN | POLLOUT | POLLRDNORM));
 	int ty = 0;
 	socklen_t tl = sizeof ty;
 	if (!(re & POLLHUP)) {

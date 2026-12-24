@@ -431,9 +431,8 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	socklen_t bl = sizeof buf;
 	if (getsockopt(h, SOL_SOCKET, SO_SNDBUF, &buf, &bl)) return lx_err(errno);
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
-	struct pollfd p = {.fd = h, .events = POLLOUT};
+	// (one up to SEQ_LOWAT goes in whole or not at all, though the socket may not be "writable" any more: sosendcheck)
 	int now = (lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK);
-	if (now && poll(&p, 1, 0) == 0) return -11;
 	long e = seq_take(h, 1, lflags);
 	if (e) return e;
 	size_t need = sizeof hd + total + m->msg_controllen;
@@ -930,11 +929,17 @@ static int passcred_set(int h, int on) {
 	return r;
 }
 
+static int has_name(int h) {  // connected through a listener: either end knows its path
+	struct sockaddr_un a = {0}, b = {0};
+	socklen_t al = sizeof a, bl = sizeof b;
+	return (!getsockname(h, (struct sockaddr *)&a, &al) && a.sun_path[0]) || (!getpeername(h, (struct sockaddr *)&b, &bl) && b.sun_path[0]);
+}
 static void peercred_of(int h, int32_t cred[3]) {
 	pid_t hp = 0;
 	socklen_t pl = sizeof hp;
 	cred[0] = cred[1] = cred[2] = 0;
-	uint64_t peer = sock_id(h, 1);
+	// (a socketpair was never registered: its id could only match that of a socket that is gone)
+	uint64_t peer = has_name(h) ? sock_id(h, 1) : 0;
 	long sp = peer ? lk_sockpid(peer) : 0;
 	if (sp > 0) cred[0] = (int32_t)sp;
 	else if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)

@@ -188,12 +188,15 @@ void lx_signal_retarget(struct lx_thread *t, uint64_t sigs) {
 		if (u && u != t) lx_kick_thread(u);
 	}
 }
-void lx_signal_thread_gone(struct lx_thread *t) {  // past unregistering
+void lx_signal_thread_drop(struct lx_thread *t, int gone) {  // what was sent to t alone; gone: and all that will be
 	pthread_mutex_lock(&ql);
 	drop(t, 0, ~0ull);
 	atomic_store(&t->pending, 0);
-	t->gone = 1;
+	t->gone = (uint8_t)gone;
 	pthread_mutex_unlock(&ql);
+}
+void lx_signal_thread_gone(struct lx_thread *t) {  // past unregistering
+	lx_signal_thread_drop(t, 1);
 	lx_signal_retarget(t, ~t->blocked);
 }
 void lx_signal_move(struct lx_thread *from, struct lx_thread *to) {  // execve from another thread keeps its signals
@@ -491,6 +494,11 @@ static int sock_timeout(uint64_t gfd, int opt) {
 // starts again). ppoll and pselect6 wait for what they wrote back as left (misc.c), sleeps, epoll and futex waits
 // until their old deadline (t->deadline).
 enum { HANDLER, STOPPED, NOTHING };
+// Linux makes these again whatever the handler's flags (ERESTARTNOINTR): futex LOCK_PI, WAIT_REQUEUE_PI, LOCK_PI2
+static int nointr(const struct lx_thread *t) {
+	int op = (int)t->sc[2] & 127;
+	return t->sc[0] == 98 && (op == 6 || op == 11 || op == 13);
+}
 static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int why) {
 	const uint64_t *a = &t->sc[1];
 	switch (t->sc[0]) {
@@ -501,7 +509,7 @@ static uint64_t restart_pc(struct lx_thread *t, const struct lx_regs *r, int why
 	case 25: if (a[1] != 7 && a[1] != 38) return 0; break;                          // fcntl: F_SETLKW, F_OFD_SETLKW
 	case 203: if (why != NOTHING && sock_timeout(a[0], SO_SNDTIMEO)) return 0; break;  // connect (net.c waits on)
 	case 71: if (!a[2]) return 0; break;  // sendfile: without an offset, input already read may be gone
-	case 98: if (((a[1] & 127) != 0 && (a[1] & 127) != 9) || (a[3] && why == HANDLER)) return 0; break;  // futex WAIT, WAIT_BITSET
+	case 98: if (!nointr(t) && (((a[1] & 127) != 0 && (a[1] & 127) != 9) || (a[3] && why == HANDLER))) return 0; break;  // futex WAIT, WAIT_BITSET
 	case 63: case 65: case 202: case 242: case 207: case 212: case 243:  // read, readv, accept, accept4, recvfrom, recv(m)msg
 		if (why != NOTHING && sock_timeout(a[0], SO_RCVTIMEO)) return 0;
 		break;
@@ -553,7 +561,7 @@ void lx_on_syscall_return(struct lx_thread *t, struct lx_regs *r, long v) {
 			pthread_mutex_lock(&act_lock);
 			uint64_t fl = acts_of(t)[sig].flags;
 			pthread_mutex_unlock(&act_lock);
-			syscall_state(t, r, v, fl & L_SA_RESTART ? again : 0, &in);
+			syscall_state(t, r, v, fl & L_SA_RESTART || nointr(t) ? again : 0, &in);
 		}
 		if (setup_frame(t, sig, ran ? &out : &in, &si, &out)) ran = 1;
 	}
