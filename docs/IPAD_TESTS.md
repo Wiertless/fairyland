@@ -37,6 +37,7 @@ Single steps: `sh spikes/app/devloop.sh <spikes> [wait-s]`, then the lxk guest s
 | 26 | Firefox's own sandbox | rootfs `MOZ_FAKE_NO_SANDBOX` | `unset MOZ_FAKE_NO_SANDBOX; firefox`: about:support shows "Seccomp-BPF: true", pages load, speed as before? If so, drop the variable from profile.d and startphosh | |
 | 27 | What survives when iOS suspends the app | `suspend.c`, `spikes/app/suspend.sh` | `sh suspend.sh 120`, `sh suspend.sh --lock 300`; the same with `--keep` first (the app plays silence). Look for: "DEAD" lines (iOS takes sockets from suspended apps: which kinds?), "frozen for", whether the extension processes are still there, whether the desktop is usable afterwards | |
 | 28 | Files, terminals and sockets where Darwin differs | `darwin.c`, `ttymodes.c`, `backlog.c` | guest tests `darwin`, `ttymodes`, `backlog`; `cp` of a sparse file is identical (`apk add coreutils; truncate -s 20M s; echo end >> s; cp s t; cmp s t`); type ahead two commands while `sleep 5` runs | |
+| 29 | The stock Phosh session | `startphosh`, `docs/PHOSH.md` §3 | `startphosh` as root: lock screen, any PIN, app grid; after a minute without a touch the screen goes black and a touch brings the lock screen back (`display.m` cover layer, KEY_WAKEUP); log out: the greeter; how long until the first frame; guest tests `drm`, `input`, `net`, `extra2`, `cgroup` | |
 
 Known open: cgroup cpu.stat omits exited processes, no memory.max limit files; `connect` is not restarted after a signal (EINTR);
 SEQPACKET EOF gets a zero credential (Linux sends none).

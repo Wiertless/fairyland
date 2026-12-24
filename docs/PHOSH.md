@@ -8,8 +8,18 @@ Next desktop target after labwc: **Phosh**, GNOME's mobile shell. It has three p
 GNOME apps (GTK4 and libadwaita) run on top of it. Alpine aarch64 only, from the release pinned in `rootfs/mkroot.sh`
 (3.25). GNOME Shell mobile is a later option.
 
-Status 2026-12-17: off-device groundwork only. Nothing in this file has run on the iPad yet. Every statement about
-runtime behavior is an assumption until the user tries the steps in §5.
+Status 2026-12-24: the stock session runs on lxk on macOS 26 (CI: `phosh.yml`, `runtime/lxk/test/phosh.sh`, screenshots in
+its artifact): greetd, PAM, an elogind session, phoc on libseat's logind backend, gnome-session with all gsd-* daemons, phosh,
+squeekboard, the phrog greeter after a logout. **Nothing in this file has run on the iPad yet**: what only a device can
+show is marked [VERIFY] and listed in `docs/IPAD_TESTS.md`.
+
+The suite also runs on real Linux (`LXKRUN=` a stand-in that drives a container with the same packages): what it expects
+and `test/phosh/known.txt`, the complaints that are normal, come from there. `test/phosh/gaps.txt` lists those that are lxk's:
+no FUSE (xdg-document-portal), no Xwayland by our `phoc.ini` (gsd-xsettings ends), no sandbox for glycin.
+
+Two things that are Phosh's own behaviour and look like faults: after 60 s without input the screen goes off and locks
+(Settings > Power, or `gsettings set org.gnome.desktop.session idle-delay 0`; a touch wakes it: lxk reports KEY_WAKEUP, as
+phoc ignores touches then), and the app grid hides apps not made for phones until "Show All Apps" is tapped.
 
 ## 1. Packages (Alpine v3.25 aarch64 APKINDEX, 2026-12-15)
 
@@ -98,33 +108,25 @@ phoc uses exactly this: `WLR_BACKENDS=drm,libinput` (phosh-session's default) wi
 **libudev:** both `libudev-zero` and `eudev-libs` provide `so:libudev.so.1`. Neither declares `replaces`, so both
 cannot be installed at once.
 - apk takes the provider that is in the world file. That is how `apk add labwc libudev-zero` works today.
-- So keep **libudev-zero** in the same `apk add`. With eudev's libudev and no udevd, libinput sees uninitialized
-  devices and ignores them.
+- For labwc keep **libudev-zero** in the same `apk add` (as tested there). eudev's libudev works too since lxk writes the
+  entries of the input devices and card0 to `/run/udev/data`: the Phosh suite uses it.
 - phosh's deps also pull the `eudev` daemon package through libwacom's `udev` dependency. It is installed but never
   started; it does not depend on eudev-libs by name.
 - [VERIFY] which package owns `/usr/lib/libudev.so.1` after the install (§5 step 3).
 
 ## 3. Startup sequence (`startphosh`, in the rootfs overlay)
-1. Environment, as for labwc, plus the session variables:
-   - `XDG_SESSION_TYPE=wayland`
-   - `XDG_CURRENT_DESKTOP=Phosh:GNOME`
-   - `GDK_BACKEND=wayland`
-   - `NO_AT_BRIDGE=1 GTK_A11Y=none`: no at-spi bus to wait for.
-2. `dbus-uuidgen --ensure=/etc/machine-id`.
-3. System bus, best effort: `dbus-daemon --system --fork`.
-   - The stock `system.conf` switches to user `messagebus`. lxk's setuid is a no-op that succeeds, so this is fine.
-   - [VERIFY] the messagebus user exists (the dbus pre-install script makes it when apk runs scripts in the guest).
-   - Skip with `NO_SYSTEM_BUS=1`.
-4. `dbus-run-session -- phoc -v -S -C /etc/phosh/phoc.ini -E "startphosh --session"`.
-   - `/etc/phosh/phoc.ini` (overlay): `xwayland=false`, `[output:eDP-1] scale = 2`.
-   - Note: phosh-session prefers `/etc/phosh/phoc.ini` as well.
-5. Inside the session (`--session`):
-   - `gsettings set org.gnome.desktop.screensaver lock-enabled false`. Unlocking needs PAM and a password.
-   - `gsettings set org.gnome.desktop.a11y.applications screen-keyboard-enabled true`.
-   - squeekboard in the background (after 2 s).
-   - `exec /usr/libexec/phosh`.
-6. Later, once the basics work: gnome-session (`phosh-session` does `gnome-session --session=phosh` with all the gsd
-   RequiredComponents), a login1 stub, upower.
+As on a phone with Alpine, except that nobody has to run OpenRC first:
+1. A normal user: the one named on the command line, else the first with uid >= 1000, else `user` is created (no password:
+   `passwd user`). Phosh does not run as root any more: nautilus and others refuse root, and root's session is none of logind's.
+2. The system bus, if none answers. elogind, polkit and upower are started by the bus on demand.
+3. `greetd` with `vt = "none"` (lxk has no virtual terminals): it logs the user in (PAM: `pam_elogind` makes the session and
+   `/run/user/UID`) and runs the stock `phosh-session`: `dbus-run-session phoc -E "gnome-session --session=phosh"`.
+4. After a logout greetd starts phrog, Phosh's greeter.
+
+`/etc/pam.d/phosh` and `/etc/pam.d/greetd` (overlay) accept any PIN, because the iPad's own lock guards the device. Delete them
+for stock behaviour: then the user's password counts. libseat uses logind: elogind opens `/dev/dri/card0` and `/dev/input/event*`
+and sends them to phoc. Settings for a session go into `~/.phoshdebug`, which phosh-session reads.
+No sound server is started yet: stock Alpine does that with OpenRC user services (`rc-update --user`).
 
 ## 4. Gaps (lxk / rootfs / app), prioritized
 
@@ -145,7 +147,7 @@ What already exists, checked in `runtime/lxk`:
 | 2 | **logind** (org.freedesktop.login1) | phosh: session proxy (`/org/freedesktop/login1/session/auto`), lock/idle hints, suspend/power menu; polkit; gnome-session 48 | First try without it (phosh warns). If phosh misbehaves: a small stub on the system bus: Manager `GetSession`/`GetSessionByPID` → one session object with `Active=true`, `LockedHint`, `SetLockedHint`, `Lock`/`Unlock` signals, `Seat=seat0`, `Type=wayland`, `Class=user`. Python + py3-gobject3, or C with GDBus. Do not run real elogind: it needs cgroupfs, /run/systemd, and owning seats/VTs | M |
 | 3 | `/proc/self/mountinfo` | GLib GUnixMounts via libmount (nautilus, gvfs, GtkFileChooser "Other Locations"), udisks | Generate it next to `/proc/mounts` (proc.c), same entries in mountinfo format | S |
 | 4 | SCM_CREDENTIALS on recvmsg when SO_PASSCRED is set | GDBus as the *server* of a peer-to-peer connection (`g_unix_connection_receive_credentials` expects one cmsg). dbus-daemon itself uses SO_PEERCRED: not affected | net.c: remember SO_PASSCRED per socket; on recvmsg add a `struct ucred {pid, 0, 0}` cmsg (pid from LOCAL_PEERPID like SO_PEERCRED). Only if a p2p server fails | S |
-| 5 | GTK4 `ngl` on our EGL | gnome-console, text editor, nautilus, phosh-mobile-settings | [VERIFY] on the iPad; if it fails, `GSK_RENDERER=cairo` while fixing the thunk (likely missing EGL extensions: `EGL_KHR_surfaceless_context`, `EGL_KHR_no_config_context`, `EGL_EXT_buffer_age` / swap-with-damage queries) | ? |
+| 5 | GTK4 `ngl` on our EGL | gnome-console, text editor, nautilus, phosh-mobile-settings | works on macOS (suite), [VERIFY] on the iPad; if it fails, `GSK_RENDERER=cairo` while fixing the thunk (likely missing EGL extensions: `EGL_KHR_surfaceless_context`, `EGL_KHR_no_config_context`, `EGL_EXT_buffer_age` / swap-with-damage queries) | ? |
 | 6 | `pidfd_open` / `pidfd_send_signal` (ENOSYS) | GLib child watches (falls back to SIGCHLD), systemd-style code | Leave; GLib's fallback is fine | — |
 | 7 | Battery | upower → phosh battery icon | sysfs `/sys/class/power_supply/BAT0` fed from `UIDevice.batteryLevel/State` (host), like the input sysfs | S-M |
 | 8 | Rotation | phosh/phoc auto-rotate (iio-sensor-proxy over IIO sysfs) | Easier on the host: change the DRM mode/size on rotation (connector hotplug event) instead of faking IIO | M |
@@ -210,17 +212,13 @@ in by hand. The app needs a rebuild for the touchscreen.
 1. Build and install the app from this branch: `xtool dev run`, as usual.
 2. In the guest terminal, install the packages. This is the long step; watch free space, it needs about 1 GiB:
    ```
-   apk add phosh squeekboard libudev-zero font-dejavu gnome-console elogind
+   apk add phosh squeekboard elogind greetd greetd-phrog font-dejavu adwaita-icon-theme gnome-console
    ```
-3. Check that libudev-zero won the library name:
-   ```
-   ls -l /usr/lib/libudev.so.1
-   apk info --who-owns /usr/lib/libudev.so.1
-   ```
-   It must be owned by libudev-zero. If apk refuses the install with a file conflict on that path, report the apk
-   message.
-4. Start it from the guest terminal: `startphosh`. That gives the pixman renderer. For the GPU renderer run
-   `WLR_RENDERER=gles2 startphosh` instead.
+3. `apk add` takes eudev's libudev, which works as well: lxk provides udev's database (`/run/udev/data`). With it no change
+   events arrive while no udevd runs (the battery level updates at UPower's next poll); `libudev-zero` in the same `apk add`
+   gives them.
+4. Start it from the guest's root terminal: `startphosh`. It renders on the GPU; for the CPU put
+   `export WLR_RENDERER=pixman` into the user's `~/.phoshdebug`.
 5. What to report:
    - whether the shell appears (top bar, home bar);
    - whether the app grid opens by tapping or dragging the home bar up;
@@ -228,8 +226,8 @@ in by hand. The app needs a rebuild for the touchscreen.
    - whether squeekboard shows when tapping a text field;
    - whether gnome-console opens from the app grid.
 6. Logs: `/tmp/phosh.log` has phoc, phosh and squeekboard (stderr) in one file. Get it with `sh spikes/app/devssh.sh cat /tmp/phosh.log`, or pull the app log with devloop.
-7. If phosh exits at once, retry with the system bus off: `NO_SYSTEM_BUS=1 startphosh`. If GTK4 apps crash or draw
-   black, retry with `GSK_RENDERER=cairo`.
+7. If no session comes up: `loginctl`, and `syslogd -O /tmp/messages` before `startphosh` shows what PAM and elogind say. If
+   GTK4 apps crash or draw black, `export GSK_RENDERER=cairo` in `~/.phoshdebug`.
 8. Sound: `apk add pipewire pipewire-pulse wireplumber` and start `pipewire`, `wireplumber` and `pipewire-pulse` in the
    session (`startphosh` does not yet). The volume slider and `paplay` should work; report whether they do
    (libudev-zero finds the card through `/sys/dev/char`).
