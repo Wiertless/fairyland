@@ -21,6 +21,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/ucontext.h>
@@ -422,6 +423,11 @@ static int setup_frame(struct lx_thread *t, int sig, const struct l_sigcontext *
 	int on_alt = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
 	if ((a.flags & L_SA_ONSTACK) && t->ss_size && !on_alt && !(t->ss_flags & 2)) sp = t->ss_sp + t->ss_size;
 	struct l_rt_sigframe *f = (struct l_rt_sigframe *)((sp - sizeof *f) & ~15ull);
+	// a stack that is full, or none. shortcut: Linux would give a SIGSEGV handler on another stack a chance
+	if (lx_copy(f, "", 1) || lx_copy((char *)(f + 1) - 1, "", 1)) {
+		LOG("[lxk] tid %d: no stack at %p for the handler of signal %d", t->tid, (void *)f, sig);
+		lx_exit_group(-1000 - 11);
+	}
 	fill_info(&f->info, sig, si);
 	f->uc.uc_flags = 0;
 	f->uc.uc_link = 0;
@@ -716,6 +722,18 @@ static int linux_sig(int host) {
 	}
 }
 
+// What Linux makes of a fault: Darwin says SIGBUS whenever something is mapped there, Linux only behind the end of a
+// mapped file and for a misaligned access; a forbidden one is SIGSEGV, SEGV_ACCERR (write barriers, guard pages)
+static int fault_sig(int hs, const ucontext_t *uc, uint64_t addr, int *code) {
+	int sig = linux_sig(hs);
+	*code = 1;  // SEGV_MAPERR, BUS_ADRALN, ILL_ILLOPC, TRAP_BRKPT
+	uint32_t esr = uc->uc_mcontext->__es.__esr, ec = esr >> 26;
+	if (hs != SIGBUS || (esr & 0x3f) == 0x21 || ec == 0x22 || ec == 0x26) return sig;  // alignment: access, pc, sp
+	int prot = lx_vm_prot(addr), need = ec == 0x20 ? PROT_EXEC : esr & 0x40 ? PROT_WRITE : PROT_READ;
+	if (prot >= 0) *code = 2;  // SEGV_ACCERR, BUS_ADRERR
+	return prot >= 0 && prot & need ? sig : 11;
+}
+
 static struct sigaction old[6];
 static const int hosts[6] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2};
 
@@ -859,10 +877,10 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		uc->uc_mcontext->__ss.__pc = (uint64_t)lxk_efault;
 		return;
 	}
-	int sig = linux_sig(hs);
+	struct lk_sinfo fault = {.a = (uint64_t)si->si_addr};
+	int sig = t && in_guest_code(t, pc) ? fault_sig(hs, uc, fault.a, &fault.code) : linux_sig(hs);
 	if (t && sig && t->pt && in_guest_code(t, pc)) {  // a fault's signal-delivery stop; suppressed: it faults again
 		from_darwin(uc, t, &in);
-		struct lk_sinfo fault = {.code = 1, .a = (uint64_t)si->si_addr};
 		if (!(sig = lx_pt_signal(t, sig, &fault, in.regs, in.fp.v))) return;
 	}
 	if (t && sig && in_guest_code(t, pc)) {
@@ -882,8 +900,8 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 			             (unsigned long long)(pc - pcv->start + (uint64_t)pcv->off), (unsigned long long)uc->uc_mcontext->__ss.__lr,
 			             (unsigned long long)uc->uc_mcontext->__ss.__x[14], (unsigned long long)uc->uc_mcontext->__ss.__x[12]);
 			from_darwin(uc, t, &in);
-			in.fault_address = (uint64_t)si->si_addr;
-			struct lk_sinfo fault = {.code = 1 /* SEGV_MAPERR etc. */, .a = (uint64_t)si->si_addr};
+			in.fault_address = fault.a;
+			memcpy(in.reserved + sizeof in.fp, (uint64_t[]){0x45535201ull | 16ull << 32, uc->uc_mcontext->__es.__esr}, 16);  // esr_context
 			setup_frame(t, sig, &in, &fault, &out);
 			to_darwin(uc, &out);
 			return;
@@ -939,9 +957,12 @@ void lx_signal_init(void) {
 	sigaltstack(&as, NULL);
 	// No host SA_RESTART: KICK must interrupt blocking host calls (EINTR) so the guest sees its signal; the guest's
 	// SA_RESTART is restart_pc's.
-	struct sigaction sa = {.sa_sigaction = on_host_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+	struct sigaction sa = {.sa_sigaction = on_host_signal};
 	sigemptyset(&sa.sa_mask);
-	for (int i = 0; i < 6; i++) sigaction(hosts[i], &sa, &old[i]);
+	for (int i = 0; i < 6; i++) {  // NODEFER: lx_copy in the handler; Darwin repeats a fault whose signal is blocked for ever
+		sa.sa_flags = SA_SIGINFO | SA_ONSTACK | (hosts[i] == KICK ? 0 : SA_NODEFER);
+		sigaction(hosts[i], &sa, &old[i]);
+	}
 	signal(SIGPIPE, SIG_IGN);  // EPIPE comes back from the host call; lxk raises the guest's SIGPIPE itself
 }
 
