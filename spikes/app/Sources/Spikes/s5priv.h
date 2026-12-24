@@ -17,9 +17,9 @@
 // S6: the extension hands the host an IOSurface it renders into with Metal.
 - (void)surface:(IOSurface *)surface reply:(void (^)(void))reply;
 @optional
-// lxk's host processes (lxproc.m): the socket of the one started with this id, and that it has arrived
-- (void)lxFetch:(int)id reply:(void (^)(NSFileHandle *sock))reply;
-- (void)lxGot:(int)id;
+// lxk's host processes (lxproc.m): the socket of the nth one started, and that it has arrived
+- (void)lxFetch:(int)n reply:(void (^)(NSFileHandle *sock))reply;
+- (void)lxGot:(int)n;
 @end
 
 @interface S5HostService : NSObject <S5Host, NSXPCListenerDelegate>

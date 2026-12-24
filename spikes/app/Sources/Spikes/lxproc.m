@@ -23,21 +23,21 @@ static dispatch_queue_t launchq;
 // Sockets of extensions on their way. The app's copy must go once the extension has it (lxGot:): the kernel server
 // takes the end of the connection for the end of the process.
 static NSMutableDictionary<NSNumber *, NSFileHandle *> *socks;
-static void drop(int id) { @synchronized (socks) { [socks removeObjectForKey:@(id)]; } }
+static void drop(int n) { @synchronized (socks) { [socks removeObjectForKey:@(n)]; } }
 
 @implementation LXHostService
 - (void)hello:(int)idx reply:(void (^)(NSFileHandle *))reply { reply(nil); }
 - (void)surface:(IOSurface *)surface reply:(void (^)(void))reply { reply(); }
-- (void)lxFetch:(int)id reply:(void (^)(NSFileHandle *))reply {
+- (void)lxFetch:(int)n reply:(void (^)(NSFileHandle *))reply {
 	NSFileHandle *h;
-	@synchronized (socks) { h = socks[@(id)]; }
+	@synchronized (socks) { h = socks[@(n)]; }
 	reply(h);
 }
-- (void)lxGot:(int)id { drop(id); }
+- (void)lxGot:(int)n { drop(n); }
 @end
 
-// Starts one extension process, which will ask for socket `id`. -> its pid. Call on launchq.
-static int start_ext(int id) {
+// Starts one extension process, which will ask for socket n. -> its pid. Call on launchq.
+static int start_ext(int n) {
 	__block int pid = -38;
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -46,7 +46,7 @@ static int start_ext(int id) {
 		if (!ext) { spike_note([NSString stringWithFormat:@"[lxproc] extension: %@", e].UTF8String); dispatch_semaphore_signal(done); return; }
 		ext.preferredLanguages = @[];
 		NSExtensionItem *item = [NSExtensionItem new];
-		item.userInfo = @{@"lxhost": @(id), @"lib": lib_bookmark ?: NSData.data, @"libPath": lib_path,
+		item.userInfo = @{@"lxhost": @(n), @"lib": lib_bookmark ?: NSData.data, @"libPath": lib_path,
 		                  @"docs": docs_bookmark ?: NSData.data, @"docsPath": docs_path,
 		                  @"appExecutable": NSBundle.mainBundle.executablePath};
 		static NSMutableArray *keep;  // shortcut: NSExtension objects are kept forever (one per process started)
@@ -69,17 +69,17 @@ int lxproc_start(const struct lxk_config *cfg, int sock) {
 	(void)cfg;
 	static int next;
 	if (!ext_id) return -38;
-	int d = fcntl(sock, F_DUPFD_CLOEXEC, 3), id;
+	int d = fcntl(sock, F_DUPFD_CLOEXEC, 3), n;
 	if (d < 0) return -24;
-	@synchronized (socks) { socks[@(id = ++next)] = [[NSFileHandle alloc] initWithFileDescriptor:d closeOnDealloc:YES]; }
+	@synchronized (socks) { socks[@(n = ++next)] = [[NSFileHandle alloc] initWithFileDescriptor:d closeOnDealloc:YES]; }
 	dispatch_async(launchq, ^{  // one start at a time: concurrent starts shared one process (S5 run 6)
-		int pid = start_ext(id);
+		int pid = start_ext(n);
 		if (pid > 0) {  // one that never asks for its socket has failed too
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ drop(id); });
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ drop(n); });
 			return;
 		}
-		spike_note([NSString stringWithFormat:@"[lxproc] host process %d: launch failed (%d)", id, pid].UTF8String);
-		drop(id);
+		spike_note([NSString stringWithFormat:@"[lxproc] host process %d: launch failed (%d)", n, pid].UTF8String);
+		drop(n);
 	});
 	return 0;
 }
@@ -105,9 +105,9 @@ void lxproc_host_init(const char *lib, const char *docs) {
 }
 
 // ---- the extension ----
-// Its socket `id`. Retries: the app attaches its service to our auxiliary connection only once the request has started,
+// Its socket, number n. Retries: the app attaches its service to our auxiliary connection only once the request has started,
 // and a message that arrives before that is never answered.
-int lxproc_ext_sock(void *context, int id) {
+int lxproc_ext_sock(void *context, int n) {
 	NSXPCConnection *aux = nil;
 	for (int i = 0; i < 500 && !(aux = [(__bridge NSExtensionContext *)context _auxiliaryConnection]); i++)
 		usleep(10000);  // [VERIFY] seen missing at first under quick successive starts (11th spawn of a burst)
@@ -118,12 +118,12 @@ int lxproc_ext_sock(void *context, int id) {
 	for (int tries = 0; tries < 50; tries++) {
 		__block int fd = -2;
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
-		[app lxFetch:id reply:^(NSFileHandle *h) {
+		[app lxFetch:n reply:^(NSFileHandle *h) {
 			fd = h ? fcntl(h.fileDescriptor, F_DUPFD_CLOEXEC, 3) : -1;
 			dispatch_semaphore_signal(done);
 		}];
 		if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC))) continue;
-		if (fd >= 0) [app lxGot:id];
+		if (fd >= 0) [app lxGot:n];
 		return fd;
 	}
 	return -5;  // no reply at all

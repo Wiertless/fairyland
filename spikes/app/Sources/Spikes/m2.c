@@ -29,7 +29,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 int lxproc_start(const struct lxk_config *cfg, int sock);
 #define LXSPARES 3  // host processes kept waiting: starting one takes about 0.1 s [VERIFY: how much memory each costs]
 void lxproc_host_init(const char *lib, const char *docs);
-int lxproc_ext_sock(void *context, int id);
+int lxproc_ext_sock(void *context, int n);
 
 // Guest GL/EGL thunks (gfx/thunk) get ANGLE's functions by name through eglGetProcAddress (S9: in an extension a
 // direct gl* import binds to the other embedded libGLESv2 copy); core EGL functions also via dlsym if ANGLE omits them.
@@ -271,9 +271,9 @@ void spike_bench(spike_log_fn log, const struct spike_signer *ss, const char *do
 
 static struct { int sock; char lib[1024]; } host;
 
-int spike_lxchild_prepare(void *context, int id, const char *lib) {
+int spike_lxchild_prepare(void *context, int n, const char *lib) {
 	snprintf(host.lib, sizeof host.lib, "%s", lib);
-	return (host.sock = lxproc_ext_sock(context, id)) < 0 ? host.sock : 0;
+	return (host.sock = lxproc_ext_sock(context, n)) < 0 ? host.sock : 0;
 }
 
 static void *host_main(void *cfg) {

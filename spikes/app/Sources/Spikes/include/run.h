@@ -25,7 +25,7 @@ void spike_term_input(const char *b, size_t n);
 size_t spike_term_output(const char *in, size_t n, char *out, size_t cap);
 void spike_term_resize(int rows, int cols);
 // An lxk host process (extension side): gets its socket from the app; then run(SPIKE_LXCHILD) until it is not needed.
-int spike_lxchild_prepare(void *context, int id, const char *lib);
+int spike_lxchild_prepare(void *context, int n, const char *lib);
 // display.m: lxk_config.present for the app (kernel server), and the DRM mode from the window size.
 struct lxk_config;
 // lxk's sound card on the iPad's audio (audio.m): cfg->audio_start / audio_stop
