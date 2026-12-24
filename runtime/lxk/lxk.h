@@ -34,7 +34,6 @@ struct lx_thread {
 	uint64_t saved_mask;
 	volatile int in_sys;        // inside lxk_syscall: async signals wait for the syscall's return. 1: doing what the
 	                            // call asks for (a bad guest address then is its EFAULT, signal.c); 2: past that
-	void *held;                 // pthread_mutex_t held while touching guest memory: released if that faults
 	void *host;                 // pthread_t
 	struct lx_thread *next;     // registry (thread.c)
 	struct lx_pt *pt;           // traced (ptrace.c), NULL: not
@@ -254,6 +253,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_DGRAM 119      // an AF_UNIX SOCK_DGRAM socket (net.c)
 #define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
+long lx_send_unconnected(int h);
 int lx_msg_next(int host, int kind);  // FIONREAD: the next message's size
 void lx_dgram_reset(int host);  // a receive on a LX_DEV_DGRAM socket gave ECONNRESET
 int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing
@@ -799,5 +799,25 @@ void lxk_resume_q(const struct lx_regs *r) __attribute__((noreturn));  // also q
 void lx_restore(const void *linux_sigcontext) __attribute__((noreturn));
 #define LX_FRAME 784  // what lxk_entry puts on the lxk stack: struct lx_regs and q0-q31
 void lxk_efault(void);  // where a syscall that touched a bad guest address goes on (sp: its frame)
+// Copies from or to guest memory: 0, or -14 (EFAULT) if not all of it is there. For code that holds something then: a lock,
+// an fd, memory of its own. All other code reads and writes guest memory as it is, and a bad address ends the call right
+// there with EFAULT (signal.c), whatever it held.
+long lx_copy(void *dst, const void *src, size_t n);
+extern char lx_copy_end[];
+#ifdef LX_LOCKCHECK  // test builds: says when a call ended that way, or returned, with a mutex locked
+#include <pthread.h>
+struct lx_locks { int n; const char *at; } *lx_locks(void);  // the thread's (thread.c)
+static inline int lx_lock_(pthread_mutex_t *m, const char *at, int try_) {
+	int e = try_ ? pthread_mutex_trylock(m) : pthread_mutex_lock(m);
+	if (!e) lx_locks()->n++, lx_locks()->at = at;
+	return e;
+}
+static inline int lx_unlock_(pthread_mutex_t *m) { lx_locks()->n--; return pthread_mutex_unlock(m); }
+#define LX_STR_(x) #x
+#define LX_STR(x) LX_STR_(x)
+#define pthread_mutex_lock(m) lx_lock_(m, __FILE__ ":" LX_STR(__LINE__), 0)
+#define pthread_mutex_trylock(m) lx_lock_(m, __FILE__ ":" LX_STR(__LINE__), 1)
+#define pthread_mutex_unlock(m) lx_unlock_(m)
+#endif
 extern char lx_asm_begin[], lx_asm_end[], lx_restore_x18[], lx_restore_x18_end[];
 #endif

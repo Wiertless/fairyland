@@ -164,7 +164,7 @@ static long set_filter(uint32_t flags, const struct fprog *p) {
 	struct lx_filter *n = malloc(sizeof *n + p->len * sizeof *n->f);
 	if (!n) return -12;
 	n->len = p->len;
-	memcpy(n->f, p->f, p->len * sizeof *n->f);
+	if (lx_copy(n->f, p->f, n->len * sizeof *n->f)) { free(n); return -14; }
 	if (!valid(n->f, n->len)) { free(n); return -22; }
 	pthread_mutex_lock(&lock);
 	struct lx_filter *old = atomic_load(&t->filter);

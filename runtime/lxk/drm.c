@@ -154,8 +154,8 @@ static long show(uint32_t id) {  // caller holds lock
 	return lk_drm_present(f->fd, geo);
 }
 
-static void put_ids(uint64_t ptr, uint32_t count, const uint32_t *ids, uint32_t n) {
-	if (ptr && count >= n) memcpy((void *)ptr, ids, n * 4);
+static long put_ids(uint64_t ptr, uint32_t count, const uint32_t *ids, uint32_t n) {
+	return ptr && count >= n ? lx_copy((void *)ptr, ids, n * 4) : 0;
 }
 
 // Property ids/values of an object (for drmModeObjectGetProperties): planes have "type" (primary),
@@ -171,7 +171,17 @@ static uint32_t props_of(uint32_t obj, uint32_t type, uint32_t *ids, uint64_t *v
 	return 0;
 }
 
-long lx_drm_ioctl(int host, unsigned long req, void *arg) {
+static long card_ioctl(int host, unsigned long req, void *arg);
+long lx_drm_ioctl(int host, unsigned long req, void *garg) {  // on a copy of the argument, as Linux
+	uint64_t arg[32];
+	size_t n = req >> 16 & 0x3fff;
+	if (n > sizeof arg) return -22;
+	if (n && lx_copy(arg, garg, n)) return -14;
+	long r = card_ioctl(host, req, arg);
+	return n && lx_copy(garg, arg, n) ? -14 : r;
+}
+
+static long card_ioctl(int host, unsigned long req, void *arg) {
 	uint32_t *u = arg;
 	long r = 0;
 	pthread_mutex_lock(&lock);
@@ -186,7 +196,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		char *bufs[3] = {v->name, v->date, v->desc};
 		for (int i = 0; i < 3; i++) {
 			size_t n = strlen(s[i]);
-			if (bufs[i] && *lens[i]) memcpy(bufs[i], s[i], n < *lens[i] ? n : *lens[i]);
+			if (bufs[i] && *lens[i] && lx_copy(bufs[i], s[i], n < *lens[i] ? n : *lens[i])) r = -14;
 			*lens[i] = n;
 		}
 		break;
@@ -234,10 +244,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		uint32_t ids_fb[NFB], nf = 0;
 		for (uint32_t i = 0; i < NFB; i++) if (fbs[i].handle) ids_fb[nf++] = i + 1;
 		uint32_t crtc = CRTC_ID, conn = CONN_ID, enc = ENC_ID;
-		put_ids(p[0], n[0], ids_fb, nf);
-		put_ids(p[1], n[1], &crtc, 1);
-		put_ids(p[2], n[2], &conn, 1);
-		put_ids(p[3], n[3], &enc, 1);
+		r = put_ids(p[0], n[0], ids_fb, nf) | put_ids(p[1], n[1], &crtc, 1) | put_ids(p[2], n[2], &conn, 1) | put_ids(p[3], n[3], &enc, 1);
 		n[0] = nf; n[1] = n[2] = n[3] = 1;
 		n[4] = 1; n[5] = 8192; n[6] = 1; n[7] = 8192;  // min/max width, min/max height
 		break;
@@ -266,13 +273,13 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		                      // connection, mm_width, mm_height, subpixel
 		if (n[4] != CONN_ID) { r = -2; break; }
 		struct modeinfo m = mode();
-		if (p[1] && n[0] >= 1) memcpy((void *)p[1], &m, sizeof m);
+		if (p[1] && n[0] >= 1) r = lx_copy((void *)p[1], &m, sizeof m);
 		uint32_t enc = ENC_ID;
-		put_ids(p[0], n[2], &enc, 1);
+		r |= put_ids(p[0], n[2], &enc, 1);
 		uint32_t pid[4];
 		uint64_t pv[4];
 		uint32_t np = props_of(CONN_ID, OBJ_CONNECTOR, pid, pv);
-		if (n[1] >= np) { put_ids(p[2], n[1], pid, np); if (p[3]) memcpy((void *)p[3], pv, np * 8); }
+		if (n[1] >= np) r |= put_ids(p[2], n[1], pid, np) | (p[3] ? lx_copy((void *)p[3], pv, np * 8) : 0);
 		n[0] = 1; n[1] = np; n[2] = 1; n[3] = ENC_ID;
 		n[5] = 14; n[6] = 1;  // DRM_MODE_CONNECTOR_eDP
 		n[7] = 1;             // connected
@@ -313,14 +320,14 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		uint32_t pid[4];
 		uint64_t pv[4];
 		uint32_t np = props_of(u[5], u[6], pid, pv);
-		if (u[4] >= np && np) { put_ids(p[0], u[4], pid, np); if (p[1]) memcpy((void *)p[1], pv, np * 8); }
+		if (u[4] >= np && np) r = put_ids(p[0], u[4], pid, np) | (p[1] ? lx_copy((void *)p[1], pv, np * 8) : 0);
 		u[4] = np;
 		break;
 	}
 	case 0xC01064B5: {  // MODE_GETPLANERESOURCES
 		uint64_t *p = arg;
 		uint32_t pl = PLANE_ID;
-		put_ids(p[0], u[2], &pl, 1);
+		r = put_ids(p[0], u[2], &pl, 1);
 		u[2] = 1;
 		break;
 	}
@@ -328,7 +335,7 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		if (u[0] != PLANE_ID) { r = -2; break; }
 		uint64_t *fmt_ptr = (uint64_t *)(u + 6);
 		uint32_t nfmt = sizeof formats / 4;
-		if (*fmt_ptr && u[5] >= nfmt) memcpy((void *)*fmt_ptr, formats, sizeof formats);
+		if (*fmt_ptr && u[5] >= nfmt) r = lx_copy((void *)*fmt_ptr, formats, sizeof formats);
 		u[1] = cur_fb ? CRTC_ID : 0; u[2] = cur_fb; u[3] = 1; u[4] = 0; u[5] = nfmt;
 		break;
 	}
