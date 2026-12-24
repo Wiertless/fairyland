@@ -38,7 +38,7 @@ static void nofollow_probe(void) {
 	nofollow_any = 0;
 	if (!lxk_cfg->cache || !realpath(lxk_cfg->cache, c)) return;
 	snprintf(l, sizeof l, "%s/.nofollow", c);
-	if (symlink(".", l) && errno != EEXIST) return;
+	if (lstat(l, &st) && symlink(".", l) && errno != EEXIST) return;  // (making one may wait for the file system)
 	snprintf(l, sizeof l, "%s/.nofollow/.nofollow", c);  // through a link
 	nofollow_any = fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
 	               fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) && errno == ELOOP;
@@ -80,6 +80,9 @@ void lx_fs_init(void) {
 	while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
 	if (nofollow_any < 0) nofollow_probe();
 	lx_mnt_forget();
+	lx_fs_reset();
+}
+void lx_fs_reset(void) {  // a new guest process
 	strcpy(gcwd_, "/");
 	gjail_[0] = 0;
 	ctty = 0;
@@ -199,6 +202,22 @@ static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap
 	return !rc && slash && !stat(host, &st) && !S_ISDIR(st.st_mode) ? -20 : rc;  // (one that is not there: the caller's)
 }
 
+// path_at for calls on the file itself: a /proc link (/proc/self/fd/N: how libcs and systemd change what an O_PATH fd
+// names) leads to what it stands for. shortcut: by its path, so not to a file that has none any more
+static int file_at(long dirfd, const char *g, int follow, char *host, size_t cap) {
+	int rc = path_at(dirfd, g, follow, host, cap);
+	const char *p = rc || !follow ? NULL : lx_guest_of_host(host);
+	if (!p || strncmp(p, "/proc/", 6)) return rc;
+	char t[1200] = "";
+	long n = lx_proc_readlink(p, t, sizeof t - 1);
+	if (n < 1 || *t != '/') return rc;  // no link
+	t[n] = 0;
+	lx_perm_off(1);  // no walk along that path
+	rc = path_at(-100, t, 1, host, cap);
+	lx_perm_off(0);
+	return rc;
+}
+
 // The last component of a path: 1 ".", 2 "..", else 0
 static int dots(const char *g) {
 	size_t n = strlen(g), e;
@@ -224,6 +243,7 @@ int lx_fs_set_cwd(const char *g) {
 }
 
 int lx_path(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 1, host, cap); }
+int lx_path_file(long dirfd, const char *guest, char *host, size_t cap) { return file_at(dirfd, guest, 1, host, cap); }
 int lx_path_nofollow(long dirfd, const char *guest, char *host, size_t cap) { return path_at(dirfd, guest, 0, host, cap); }
 
 const char *lx_guest_of_host(const char *hp) {
@@ -311,6 +331,8 @@ static int fd_pts(int g) { int t = lx_fd_tty(g); return t > 1 && t < LX_DEV_DRM 
 #define RET(e) do { long _v = (long)(e); return _v < 0 ? lx_err(errno) : _v; } while (0)
 
 #define L_O_PATH 010000000
+// (Darwin reads through O_EVTONLY.) shortcut: known where it was opened and to its dups, not after exec or SCM_RIGHTS
+#define O_PATH_FD(i) (A(i) < LX_MAXFD && lx_files[A(i)].path)
 // What the mount an open file is on makes of its stat. That there is nothing to change (on the root mount, or no
 // guest path at all: pipes, sockets) is remembered for the descriptor, as F_GETPATH costs more than the rest of fstat; as on Linux, a later mount does not move an open file
 static void fd_mnt_stat(int g, struct stat *st) {
@@ -426,6 +448,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	if (ty == LX_DEV_SEQPACKET || ty == LX_DEV_DGRAM) return lx_sock_rw(nr, r, H(0), ty);
 	switch (nr) {
 	case 63:
+		if (O_PATH_FD(0)) return -9;
 		if (ty) {
 			if (LX_IS_SND(ty)) return lx_snd_rw(H(0), ty, (void *)A(1), A(2), 0);
 			if (ty == LX_DEV_TIMERFD || ty == LX_DEV_EVENTFD) return lx_counter_read(H(0), (void *)A(1), A(2));
@@ -452,7 +475,8 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			RET(write(H(0), (const void *)A(1), n));
 		}
 		RET(write(H(0), (const void *)A(1), A(2)));
-	case 65: if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
+	case 65: if (O_PATH_FD(0)) return -9;
+		if (lx_fd_tty((int)A(0)) == LX_DEV_CGROUP) {  // musl's stdio reads with readv
 			const struct iovec *iv = (const struct iovec *)A(1);
 			long tot = 0;
 			for (int i = 0; i < (int)A(2); i++) {
@@ -536,7 +560,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (lx_fd_is_tty((int)A(0))) { long j = lx_tty_write_check(lx_fd_tty((int)A(0)) - 1); if (j) return j; }
 		if (lx_write_limited((int)A(0))) return lx_writev_checked((int)A(0), (const struct iovec *)A(1), (int)A(2), -1);
 		RET(writev(H(0), (const struct iovec *)A(1), (int)A(2)));
-	case 67: RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
+	case 67: if (O_PATH_FD(0)) return -9; RET(pread(H(0), (void *)A(1), A(2), (off_t)A(3)));
 	case 68: {
 		size_t n = A(2);
 		if (lx_write_limited((int)A(0)) && (int64_t)A(3) >= 0) {
@@ -601,7 +625,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			if (!lx_fd_guest_path((int)A(0), gbuf, sizeof gbuf) && gbuf[0] == '/') g = gbuf;
 		} else {
 			char hp[PATH_MAX];
-			long e = lx_path(-100, S(0), hp, sizeof hp);
+			long e = lx_path_file(-100, S(0), hp, sizeof hp);
 			if (e < 0) return e;
 			if (statfs(hp, &d)) return lx_err(errno);
 			g = lx_guest_of_host(hp);
@@ -689,6 +713,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (h < 0 && errno == EOPNOTSUPP) return -6;  // a socket: ENXIO. shortcut: with O_PATH too
 		long fd = lx_fd_install(h, 0, -1, cx, 0);
 		if (fd >= 0 && !(fl & 3)) lx_files[fd].reg = 0;
+		if (fd >= 0 && fl & L_O_PATH) lx_files[fd].path = 1;
 		return fd;
 	}
 	case 80: {
@@ -757,7 +782,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			int h = lx_fd_host((int)A(0));
 			if (h < 0 || fstat(h, &st)) e = -9;
 			else if (!lx_privileged()) lx_meta_apply(&st, h, NULL, 0);
-		} else if (!(e = path_at((long)A(0), name, !(fl & 0x100), hp, sizeof hp))) {
+		} else if (!(e = file_at((long)A(0), name, !(fl & 0x100), hp, sizeof hp))) {
 			const char *g = lx_guest_of_host(hp);
 			long pv = g ? lx_proc_stat(g, !(fl & 0x100), &st) : 1;  // test -r /dev/stdin, -x /proc/self/exe
 			if (pv < 0) e = pv;
@@ -789,7 +814,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	}
 	case 49: {  // chdir
 		struct stat st;
-		if ((rc = path_at(-100, S(0), 1, hp, sizeof hp))) return rc;
+		if ((rc = file_at(-100, S(0), 1, hp, sizeof hp))) return rc;
 		if (stat(hp, &st)) return lx_err(errno);
 		if (!S_ISDIR(st.st_mode)) return -20;
 		long e = lx_may_path(hp, 1);
@@ -881,7 +906,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (A(4) & 0x1000 && !*S(1)) {
 			if (H(0) < 0) return -9;
 			if (fcntl(H(0), F_GETPATH, hp)) return lx_err(errno);
-		} else if ((rc = path_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp))) return rc;
+		} else if ((rc = file_at((long)A(0), S(1), (A(4) & 0x400) != 0, hp, sizeof hp))) return rc;
 		if ((rc = path_at((long)A(2), S(3), 0, hp2, sizeof hp2))) return rc;
 		long e = cross_mount(hp, hp2) ? -18 : lx_may_change(-1, hp2);
 		if (e || (e = lx_may_link(hp)) || (e = lx_may_create(hp2))) return e;
@@ -898,13 +923,13 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 53:
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;  // ptmx
-		if ((rc = path_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
+		if ((rc = file_at((long)A(0), S(1), 1, hp, sizeof hp))) return rc;
 		return lx_chmod(-1, hp, (mode_t)A(2));
 	case 452: {  // fchmodat2: AT_SYMLINK_NOFOLLOW (symlinks have no mode on Linux: EOPNOTSUPP), AT_EMPTY_PATH
 		if ((A(3) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chmod(H(0), NULL, (mode_t)A(2));
 		if (pty_path(S(1)) >= 0) return lx_pty_chmod(pty_path(S(1)), (mode_t)A(2));
 		if (pty_path(S(1)) != -1) return 0;
-		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		if ((rc = file_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
 		struct stat st;
 		if ((A(3) & 0x100) && !lstat(hp, &st) && S_ISLNK(st.st_mode)) return -95;
 		return lx_chmod(-1, hp, (mode_t)A(2));
@@ -917,7 +942,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if ((A(4) & 0x1000) && !*S(1)) return lx_fd_tty((int)A(0)) ? 0 : lx_chown(H(0), NULL, 0, (uint32_t)A(2), (uint32_t)A(3));
 		if (pty_path(S(1)) >= 0) return lx_pty_chown(pty_path(S(1)), (uint32_t)A(2), (uint32_t)A(3));
 		if (pty_path(S(1)) != -1) return 0;
-		if ((rc = path_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
+		if ((rc = file_at((long)A(0), S(1), !(A(4) & 0x100), hp, sizeof hp))) return rc;
 		return lx_chown(-1, hp, (A(4) & 0x100) != 0, (uint32_t)A(2), (uint32_t)A(3));
 	case 55: if (fd_pts((int)A(0)) >= 0) return lx_pty_chown(fd_pts((int)A(0)), (uint32_t)A(1), (uint32_t)A(2));
 		if (lx_fd_tty((int)A(0))) return 0;
@@ -955,7 +980,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 			RET(futimens(H(0), tp));
 		}
 		if (pty_path(S(1)) != -1) return 0;
-		if ((rc = path_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
+		if ((rc = file_at((long)A(0), S(1), !(A(3) & 0x100), hp, sizeof hp))) return rc;
 		if (lx_may_change(-1, hp) && !lstat(hp, &st)) return -30;
 		if (!lx_privileged() && !((A(3) & 0x100) ? lstat(hp, &st) : stat(hp, &st))) {
 			lx_meta_apply(&st, -1, hp, (A(3) & 0x100) != 0);

@@ -67,6 +67,13 @@ static pthread_mutex_t tlock = PTHREAD_MUTEX_INITIALIZER;  // all ttys' line sta
 // shortcut: only the process that set it (not its fork children), and only TIOCPKT_DATA, no flush/stop notices
 static _Atomic char packet[NTTY];
 
+#define LX_PTY_TAG 9000000  // lx_tty_kind
+static void tag(int fd, int id, int master) {
+	// a send timeout of months, which no write gets to: it goes wherever the socket goes
+	struct timeval tv = {.tv_sec = LX_PTY_TAG + 2 * id + master};
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
 static int okid(int id) { return id >= 0 && id < NTTY; }
 
 static void defaults(struct tty *T) {
@@ -91,6 +98,7 @@ int lxk_tty_create(int *guest_fd) {
 	defaults(con);
 	con->used = 1;
 	con->guest_fd = sv[0];
+	tag(sv[0], 0, 0);
 	con->ui_fd = sv[1];
 	*guest_fd = sv[0];
 	return sv[1];
@@ -304,6 +312,10 @@ static void *pump(void *arg) {
 			if (k > 0) tty_input(T, b[id], (size_t)k);
 		}
 		if (!on && !held && !ended && p[1].revents & ~POLLOUT) {
+			pthread_mutex_lock(&tlock);
+			held = (T->stopped || T->tco) && !T->hup;  // tcflow, since we began to wait
+			pthread_mutex_unlock(&tlock);
+			if (held) continue;
 			ssize_t k = recv(T->ui_fd, b[id], sizeof b[id], MSG_DONTWAIT);
 			if (k > 0) {
 				pthread_mutex_lock(&tlock);
@@ -395,6 +407,15 @@ long lx_tty_check_local(int id, int caller, int op, int shielded) {
 	return lx_kproc_tty_check(caller, sid, fg, op ? 22 : 21, shielded);
 }
 
+// lx_file.tty of a terminal received over a socket (sshd's privileged process and tmux's client hand theirs over), or 0
+int lx_tty_kind(int host) {
+	struct timeval tv = {0};
+	socklen_t n = sizeof tv;
+	if (getsockopt(host, SOL_SOCKET, SO_SNDTIMEO, &tv, &n) || tv.tv_usec || tv.tv_sec < LX_PTY_TAG || tv.tv_sec >= LX_PTY_TAG + 2 * NTTY) return 0;
+	int id = (int)(tv.tv_sec - LX_PTY_TAG) / 2;
+	return tv.tv_sec & 1 ? -(id + 1) : id + 1;
+}
+
 // K_PTY (server). op 0: new pty -> its id, *fd_out = the master end. op 1: open pty `id`'s slave -> *fd_out.
 long lx_pty_local(int op, int id, int *fd_out) {
 	*fd_out = -1;
@@ -420,6 +441,7 @@ long lx_pty_local(int op, int id, int *fd_out) {
 		close(sv[0]); close(sv[1]); close(mv[0]); close(mv[1]);
 		return -28;  // ENOSPC (Linux: pty limit)
 	}
+	tag(sv[0], got, 0), tag(mv[0], got, 1);
 	struct tty *T = &ttys[got];
 	defaults(T);
 	T->used = 1;

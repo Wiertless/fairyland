@@ -181,7 +181,8 @@ static void limits(void) {
 			CHECK(mmap(NULL, 1 << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOMEM);
 			CHECK(mremap(a, 1 << 20, 1 << 30, MREMAP_MAYMOVE) == MAP_FAILED && errno == ENOMEM);
 			errno = 0;
-			void *volatile m = malloc(1 << 30);
+			void *(*volatile alloc)(size_t) = malloc;  // (clang knows malloc, and that it leaves errno alone)
+			void *volatile m = alloc(1 << 30);
 			CHECK(m == NULL && errno == ENOMEM);
 			// reservations without write access are not data
 			void *r = mmap(NULL, 1 << 30, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

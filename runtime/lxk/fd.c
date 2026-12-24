@@ -104,10 +104,10 @@ long lx_fd_dup(int g, int min, int at, int cloexec) {
 	int h = lx_fd_host(g);
 	if (h < 0) return -9;
 	if (at == g) return g;
-	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz, reg = lx_files[g].reg;
+	int aio = lx_files[g].aio, pipesz = lx_files[g].pipesz, reg = lx_files[g].reg, path = lx_files[g].path;
 	uint32_t ofd = lx_files[g].ofd;  // the open file's, so the new fd's too
 	long n = lx_fd_install(fcntl(h, F_DUPFD_CLOEXEC, 3), min, at, cloexec, lx_files[g].tty);
-	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz, lx_files[n].ofd = ofd, lx_files[n].reg = reg;
+	if (n >= 0) lx_files[n].aio = aio, lx_files[n].pipesz = pipesz, lx_files[n].ofd = ofd, lx_files[n].reg = reg, lx_files[n].path = path;
 	return n;
 }
 
@@ -130,6 +130,16 @@ void lx_fd_vfork_copy(struct lx_file *out) {
 		                       : (struct lx_file){.host = fcntl(f[i].host, F_DUPFD_CLOEXEC, 3), .cloexec = f[i].cloexec, .tty = f[i].tty, .aio = f[i].aio,
 		                                     .anon = f[i].anon, .pipesz = f[i].pipesz, .ofd = f[i].ofd};
 	pthread_mutex_unlock(&lock);
+}
+
+// The host fds as they are now (-1: none), for a fork child. -> 1: they are dups, the caller's to close, because another
+// thread may close its own meanwhile
+int lx_fd_fork(int out[LX_MAXFD]) {
+	int others = !lx_vview() && lx_thread_others();
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < LX_MAXFD; i++) out[i] = others && lx_files[i].host >= 0 ? fcntl(lx_files[i].host, F_DUPFD_CLOEXEC, 3) : lx_files[i].host;
+	pthread_mutex_unlock(&lock);
+	return others;
 }
 
 void lx_fd_vfork_drop(struct lx_file *in) {

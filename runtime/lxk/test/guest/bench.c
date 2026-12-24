@@ -1,7 +1,8 @@
 // Micro/compute benchmark, built twice from this file: as a Linux guest (/opt/lxtest/bench, run under lxk) and
 // as native iOS code in the spike app (BENCH_NATIVE, entry bench_main). Same source, same compiler (clang -O2),
 // same device: the difference is what Fairyland costs. Lines: "bench <name> <value> <unit>". Arguments pick the
-// groups: sys, proc (both in CI's run), fs, ipc, cmd (all portable: also a native build for comparison).
+// groups: sys, thr, fs, ipc, mem, cmd, proc (all portable: also a native build for comparison).
+// bench run NAME N CMD ARGS...: starts CMD N times (output to /dev/null) and prints the median time (test/perf).
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,7 +26,10 @@
 #include <sys/wait.h>
 extern char **environ;
 #ifdef __linux__
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
+#else
+#include <sys/event.h>
 #endif
 #endif
 
@@ -217,6 +221,17 @@ static void *pong(void *a) {
 	pthread_mutex_unlock(&mu);
 	return a;
 }
+#define CROWD 200000
+static pthread_mutex_t busy = PTHREAD_MUTEX_INITIALIZER;
+static void *crowd(void *a) {  // everybody wants the same lock, with a little to do inside and outside
+	for (int i = 0; i < CROWD; i++) {
+		pthread_mutex_lock(&busy);
+		sink++;
+		pthread_mutex_unlock(&busy);
+		for (volatile int k = 0; k < 20; k++) {}
+	}
+	return a;
+}
 static void b_thr(void) {
 	const int n = 2000;
 	double t = now();
@@ -241,6 +256,11 @@ static void b_thr(void) {
 	t = now() - t;
 	pthread_join(th, NULL);
 	out("thread-pingpong", t / r * 1e6, "us/rt");
+	pthread_t c[4];
+	t = now();
+	for (int i = 0; i < 4; i++) pthread_create(&c[i], NULL, crowd, NULL);
+	for (int i = 0; i < 4; i++) pthread_join(c[i], NULL);
+	out("mutex-4-threads", (now() - t) / (4.0 * CROWD) * 1e9, "ns");
 }
 
 #ifndef BENCH_NATIVE
@@ -284,6 +304,12 @@ static void b_proc(void) {
 		if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) == 0) waitpid(pid, NULL, 0);
 	}
 	out("spawn /bin/true", (now() - t) / n * 1e3, "ms");
+	big = 500 << 20;
+	h = malloc(big);
+	memset(h, 1, big);
+	sink = (uint64_t)(uintptr_t)h;
+	out("fork-500M-heap", forks(3), "ms");
+	free(h);
 	size_t sp = 1ull << 30;  // last (freeing its images may slow what follows); a big reservation with one touched page per MiB (sparse heap, thread stacks)
 	char *s = mmap(NULL, sp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (s != MAP_FAILED) {
@@ -464,6 +490,80 @@ static void b_ipc(void) {
 	unlink(sa.sun_path);
 }
 
+// ---- memory: page faults, mappings of files, and a stream between two processes ----
+static void stream(const char *name, int rd, int wr) {  // MB/s of 64 KiB writes from a child
+	static char b[65536];
+	fflush(stdout);
+	const long total = 512l << 20;
+	double t = now();
+	pid_t pid = fork();
+	if (!pid) {
+		close(rd);
+		for (long n = 0; n < total;) { ssize_t k = write(wr, b, sizeof b); if (k <= 0) break; n += k; }
+		_exit(0);
+	}
+	close(wr);
+	long got = 0;
+	for (ssize_t k; (k = read(rd, b, sizeof b)) > 0;) got += k;
+	t = now() - t;
+	close(rd);
+	waitpid(pid, NULL, 0);
+	out(name, (double)got / t / 1e6, "MB/s");
+}
+static void b_memory(void) {
+	const size_t n = 256 << 20, pg = 16384;
+	T("fault-anon", 4, "ns/page", 1e9 / (double)(n / pg), {
+		char *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED) break;
+		for (size_t o = 0; o < n; o += pg) p[o] = 1;
+		munmap(p, n);
+	});
+	fs_setup();
+	put_file(FS "/big", 32 << 20);
+	int fd = open(FS "/big", O_RDONLY);
+	T("mmap-file-32M", 8, "us", 1e6, {
+		char *p = mmap(NULL, 32 << 20, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED) break;
+		for (size_t o = 0; o < 32 << 20; o += pg) sink += (uint64_t)p[o];
+		munmap(p, 32 << 20);
+	});
+	close(fd);
+	T("mprotect-16K", 50000, "us", 1e6, { static char *p; if (!p) p = mmap(NULL, pg, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(p, pg, i & 1 ? 3 : 1); });
+	int p[2], sv[2];
+	if (!pipe(p)) stream("pipe-stream", p[0], p[1]);
+	if (!socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) stream("socket-stream", sv[0], sv[1]);
+	// an event loop with many fds, of which a few are ready each time (native macOS: its kqueue)
+	enum { NP = 200, HOT = 8 };
+	static int ps[NP][2];
+	int made = 0;
+	while (made < NP && !pipe(ps[made])) made++;
+#ifdef __linux__
+	int ep = epoll_create1(0);
+	for (int i = 0; i < made; i++) { struct epoll_event e = {.events = EPOLLIN, .data.u32 = (uint32_t)i}; epoll_ctl(ep, EPOLL_CTL_ADD, ps[i][0], &e); }
+	struct epoll_event ev[64];
+#else
+	int ep = kqueue();
+	for (int i = 0; i < made; i++) { struct kevent e; EV_SET(&e, ps[i][0], EVFILT_READ, EV_ADD, 0, 0, (void *)(intptr_t)i); kevent(ep, &e, 1, NULL, 0, NULL); }
+	struct kevent ev[64];
+#endif
+	T("event-loop-200", 20000, "us", 1e6, {
+		char c = 0;
+		for (int k = 0; k < HOT; k++) if (write(ps[(i * 7 + k * 25) % made][1], &c, 1) != 1) break;
+		for (int left = HOT; left > 0;) {
+#ifdef __linux__
+			int r = epoll_wait(ep, ev, 64, -1);
+			for (int k = 0; k < r; k++) sink += (uint64_t)read(ps[ev[k].data.u32][0], &c, 1);
+#else
+			int r = kevent(ep, NULL, 0, ev, 64, NULL);
+			for (int k = 0; k < r; k++) sink += (uint64_t)read((int)ev[k].ident, &c, 1);
+#endif
+			left -= r;
+		}
+	});
+	close(ep);
+	while (made--) close(ps[made][0]), close(ps[made][1]);
+}
+
 // ---- whole commands ----
 static double run(char *const argv[], int n) {  // ms each
 	double t = now();
@@ -509,10 +609,11 @@ int bench_main(void (*e)(const char *)) {
 		b_sort();
 	}
 	if (want("sys")) b_sys();
-	if (!only) b_thr();
+	if (want("thr")) b_thr();
 #ifndef BENCH_NATIVE
 	if (want("fs")) b_fs();
 	if (want("ipc")) b_ipc();
+	if (want("mem")) b_memory();
 	if (want("cmd")) b_cmd();
 	if (want("proc")) b_proc();
 #endif
@@ -521,8 +622,28 @@ int bench_main(void (*e)(const char *)) {
 
 #ifndef BENCH_NATIVE
 static void put(const char *s) { puts(s); fflush(stdout); }
+static int by_value(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static int run_cmd(const char *name, int n, char **av) {
+	double v[1000];
+	if (n < 1 || n > 1000) return 2;
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+	for (int i = 0; i < n; i++) {
+		pid_t pid;
+		int ws = 0;
+		double t = now();
+		int e = posix_spawnp(&pid, av[0], &fa, NULL, av, environ);
+		if (e || waitpid(pid, &ws, 0) != pid || ws) { fprintf(stderr, "bench: %s: %s, status %#x\n", name, e ? strerror(e) : av[0], ws); return 1; }
+		v[i] = (now() - t) * 1e3;
+	}
+	qsort(v, (size_t)n, sizeof *v, by_value);
+	out(name, v[n / 2], "ms");
+	return 0;
+}
 int main(int argc, char **argv) {
 	static char groups[128];
+	if (argc > 4 && !strcmp(argv[1], "run")) { emit = put; return run_cmd(argv[2], atoi(argv[3]), argv + 4); }
 	for (int i = 1; i < argc; i++) {
 		strncat(groups, argv[i], sizeof groups - strlen(groups) - 2);
 		strcat(groups, " ");

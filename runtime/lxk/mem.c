@@ -80,8 +80,9 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 			close(f);
 			return a;
 		}
-		long a = lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
-		                   sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
+		long a = prot == PROT_READ && !sh && !(fl & L_MAP_ANON) && !fixed && !addr && !off ? lx_map_head(fd, len, prot) : -1;
+		if (a > 0) return a;
+		a = lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed, sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
 		struct stat st, z;
 		if (a < 0 && !(fl & L_MAP_ANON) && !fstat(fd, &st) && !S_ISREG(st.st_mode)) {
 			if (S_ISCHR(st.st_mode) && !stat("/dev/zero", &z) && st.st_rdev == z.st_rdev) {

@@ -725,6 +725,12 @@ static long srv_open(int which, int flags, int *fd_out) {
 	init_once();
 	if (lxk_cfg) host_cfg = *lxk_cfg;
 	int pcm = which == LX_SND_PLAYBACK || which == LX_SND_CAPTURE, append = (flags & 02000) != 0;
+	// one that was closed right before this open: its EOF may not have been seen yet (eof_main). Without it a program
+	// that opens the device again with other settings finds it busy
+	for (struct file *o = pcm && pcms[which].refs ? files : NULL, *nx; o; o = nx) {
+		nx = o->next;
+		if (o->which == which && lx_sock_shut(o->w) & 1) release(o);
+	}
 	if (pcm && append && !pcms[which].refs) return -77;  // EBADFD: dmix then opens as the first
 	if (pcm && !append && pcms[which].refs) return -11;
 	struct file *f = calloc(1, sizeof *f);

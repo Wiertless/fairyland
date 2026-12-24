@@ -189,7 +189,7 @@ void lx_signal_retarget(struct lx_thread *t, uint64_t sigs) {
 		if (u && u != t) lx_kick_thread(u);
 	}
 }
-void lx_signal_thread_drop(struct lx_thread *t, int gone) {  // its own pending ones; gone: it takes no more
+void lx_signal_thread_drop(struct lx_thread *t, int gone) {  // what was sent to t alone; gone: and all that will be
 	pthread_mutex_lock(&ql);
 	drop(t, 0, ~0ull);
 	atomic_store(&t->pending, 0);
@@ -488,7 +488,8 @@ static void to_darwin_full(ucontext_t *uc, const struct l_sigcontext *sc) {
 static int sock_timeout(uint64_t gfd, int opt) {
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
-	int h = lx_fd_host((int)gfd);
+	int h = lx_fd_host((int)gfd), kind = lx_fd_tty((int)gfd);
+	if (kind && kind < LX_DEV_DRM) return 0;  // (a terminal's is no timeout, lx_tty_kind)
 	return h >= 0 && !getsockopt(h, SOL_SOCKET, opt, &tv, &n) && (tv.tv_sec || tv.tv_usec);
 }
 
@@ -590,6 +591,7 @@ static long sys_rt_sigreturn(struct lx_thread *t, struct lx_regs *r) {
 	t->in_sys = 2;
 	t->blocked = f->uc.uc_sigmask & ~UNBLOCKABLE;
 	t->x18 = f->uc.uc_mcontext.regs[18];
+	if (t->pt) lx_pt_leave(t, r, (long)f->uc.uc_mcontext.regs[0]);  // (a tracer counts entries and exits)
 	static __thread struct l_sigcontext out;
 	const struct l_sigcontext *cur = &f->uc.uc_mcontext;
 	int sig;

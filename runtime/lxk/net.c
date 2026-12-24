@@ -265,6 +265,22 @@ static int msg_in(long f) {
 }
 // libwayland sends with MSG_DONTWAIT on blocking sockets: a compositor would hang on one client that does not read
 static int send_in(long f) { return msg_in(f) | (f & 0x40 ? LX_SEND_NOW : 0); }
+static int is_unix(int h);
+// sendmsg on a stream. Darwin says EMSGSIZE when the control data do not fit now (a unix socket's limit shrinks as its
+// peer's queue fills): Linux waits for room, or says EAGAIN
+static ssize_t stream_sendmsg(int h, const struct msghdr *m, int flags) {
+	for (;;) {
+		ssize_t v = sendmsg(h, m, flags);
+		int full = 0;
+		socklen_t l = sizeof full;
+		if (v >= 0 || errno != EMSGSIZE || !m->msg_controllen) return v;
+		if (!is_unix(h) || getsockopt(h, SOL_SOCKET, SO_SNDBUF, &full, &l) || m->msg_controllen > (socklen_t)full) return errno = EMSGSIZE, -1;  // (tells the whole size)
+		if (flags & MSG_DONTWAIT || fcntl(h, F_GETFL) & O_NONBLOCK) return errno = EAGAIN, -1;
+		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return errno = EINTR, -1;
+		struct pollfd p = {.fd = h, .events = POLLOUT};
+		poll(&p, 1, 100);
+	}
+}
 static int msg_out(int f) {
 	int o = f & 7;
 	if (f & MSG_TRUNC) o |= 0x20;
@@ -476,9 +492,8 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	socklen_t bl = sizeof buf;
 	if (getsockopt(h, SOL_SOCKET, SO_SNDBUF, &buf, &bl)) return lx_err(errno);
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
-	struct pollfd p = {.fd = h, .events = POLLOUT};
+	// (one up to SEQ_LOWAT goes in whole or not at all, though the socket may not be "writable" any more: sosendcheck)
 	int now = (lflags & 0x40) || (fcntl(h, F_GETFL) & O_NONBLOCK);
-	if (now && poll(&p, 1, 0) == 0) return -11;
 	long e = seq_take(h, 1, lflags);
 	if (e) return e;
 	size_t need = sizeof hd + total + m->msg_controllen;
@@ -491,7 +506,7 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	v[0] = (struct iovec){&hd, sizeof hd};
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
-	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
+	ssize_t k = stream_sendmsg(h, &o, now ? LX_SEND_NOW : 0);
 	if (k < 0) e = lx_err(errno);
 	else {
 		iov_skip(&vp, &cnt, (size_t)k);
@@ -975,11 +990,17 @@ static int passcred_set(int h, int on) {
 	return r;
 }
 
+static int has_name(int h) {  // connected through a listener: either end knows its path
+	struct sockaddr_un a = {0}, b = {0};
+	socklen_t al = sizeof a, bl = sizeof b;
+	return (!getsockname(h, (struct sockaddr *)&a, &al) && a.sun_path[0]) || (!getpeername(h, (struct sockaddr *)&b, &bl) && b.sun_path[0]);
+}
 static void peercred_of(int h, int32_t cred[3]) {
 	pid_t hp = 0;
 	socklen_t pl = sizeof hp;
 	cred[0] = cred[1] = cred[2] = 0;
-	uint64_t peer = sock_id(h, 1);
+	// (a socketpair was never registered: its id could only match that of a socket that is gone)
+	uint64_t peer = has_name(h) ? sock_id(h, 1) : 0;
 	long sp = peer ? lk_sockpid(peer) : 0;
 	if (sp > 0) cred[0] = (int32_t)sp;
 	else if (!getsockopt(h, SOL_LOCAL, LOCAL_PEERPID, &hp, &pl) && hp > 0)
@@ -1238,7 +1259,7 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 		r = dgram_send(h, &m, lflags);
 		if (r == -2 && m.msg_name && a.abs) r = -111;  // a name nobody has bound yet: refused, not ENOENT
 	} else {
-		ssize_t v = sendmsg(h, &m, send_in(lflags));
+		ssize_t v = stream_sendmsg(h, &m, send_in(lflags));
 		if (v < 0 && errno == EISCONN && m.msg_name) v = send_elsewhere(h, &m, send_in(lflags));
 		r = v < 0 ? lx_err(errno) : v;
 		r = pipe_check(r == -107 ? lx_send_unconnected(h) : r, lflags);
@@ -1669,4 +1690,11 @@ void lx_net_resolv_conf(void) {
 	}
 	if (!got) { LOG("[lxk] dns: host resolver lists no usable servers"); return; }
 	if ((f = fopen(p, "w"))) { fputs(out, f); fclose(f); }
+}
+
+void lx_net_recycle(void) {  // no socket of the last guest's is left
+	memset(seq_busy, 0, sizeof seq_busy), memset(seq_raised, 0, sizeof seq_raised);
+	memset(kept, 0, sizeof kept);
+	memset(passcred_ids, 0, sizeof passcred_ids), passcred_n = 0;
+	for (int i = 0; i < 8; i++) atomic_store(&refused[i], 0);
 }

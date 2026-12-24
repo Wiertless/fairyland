@@ -1,0 +1,28 @@
+# The rootfs for the iPad: guest tests, the packages of the apps suite, Phosh. spikes/app/ipad.sh fetches the newest.
+# Start: git push -f origin HEAD:ipad-root
+name: ipad-root
+on:
+  push:
+    branches: [ipad-root]
+concurrency: {group: ipad-root, cancel-in-progress: true}
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm  # package scripts run aarch64 code (apps.yml)
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake pkg-config clang lld
+      - name: capstone 5
+        run: |
+          git clone --depth 1 --branch 5.0.6 https://github.com/capstone-engine/capstone /tmp/capstone
+          cmake -S /tmp/capstone -B /tmp/capstone/build -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_BUILD_SHARED=ON \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_ARM64_SUPPORT=ON -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/capstone/build -j4 && sudo cmake --install /tmp/capstone/build && sudo ldconfig
+      - run: |
+          python3 gfx/thunkgen/thunkgen.py --selftest && make -C tools/lxconv lxconv
+          FAIRY_WORK=/tmp/fw FAIRY_TESTS=1 FAIRY_SCRIPTS=1 \
+            FAIRY_PKGS="$(cat runtime/lxk/test/apps/packages runtime/lxk/test/phosh/packages | tr '\n' ' ') dropbear labwc luajit wayland-libs-egl firefox" \
+            sh rootfs/mkroot.sh root-ipad.tar
+          ls -l root-ipad.tar && xz -T0 -2 root-ipad.tar && ls -l root-ipad.tar.xz
+      - uses: actions/upload-artifact@v4
+        with: {name: root-ipad, path: root-ipad.tar.xz, retention-days: 30, compression-level: 0}

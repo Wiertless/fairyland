@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs SCRIPT (quick.yml: .github/quick.sh) with a converted rootfs ready. Usage: sh test/quick.sh ROOT.tar SCRIPT LOGS
 # The script (sh, sourced; it may also run host commands) has:
-#   g SECONDS CMD...      a guest command: its output, stderr and exit code in the log
+#   g SECONDS CMD...      a guest command (by its full path): its output, stderr and exit code in the log
 #   gt SECONDS CMD...     the same with every syscall logged, to LOGS/N.trace (the log says which)
 #   tests NAME...         guest tests (runtime/lxk/test/guest): PASS or FAIL each
 #   again N CMD...        N times (g, tests, ...), to catch what fails now and then
@@ -32,7 +32,7 @@ g() {
   n=$((n+1)); s=$1; shift
   echo "== $n: $*" | cut -c1-300
   t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
-  limited "$s" "$run" "$root" "$cache" "$@"
+  limited "$s" "$run" ${TRACE:-} "$root" "$cache" "$@"
   t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
   cp "$w/out" "$LOGS/$n.out"; cp "$w/err" "$LOGS/$n.err"
   tail -n "${LINES_OUT:-200}" "$w/out" | cut -c1-400
@@ -40,7 +40,7 @@ g() {
   echo "== $n: rc $rc, $(echo "$t1 $t0" | awk '{printf "%.2f", $1 - $2}') s$([ $rc = 124 ] && echo ", did not end: $n.sample")"
   return $rc
 }
-gt() { export LXK_STRACE=1; LINES_ERR=0 g "$@"; r=$?; unset LXK_STRACE; mv "$LOGS/$n.err" "$LOGS/$n.trace"; echo "== $n: calls in $n.trace"; return $r; }
+gt() { TRACE=-s; LINES_ERR=0 g "$@"; r=$?; TRACE=; mv "$LOGS/$n.err" "$LOGS/$n.trace"; echo "== $n: calls in $n.trace"; return $r; }
 tests() {
   for i in "$@"; do
     n=$((n+1)); limited 60 "$run" "$root" "$cache" "/opt/lxtest/$i"

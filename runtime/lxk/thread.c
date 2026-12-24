@@ -674,6 +674,7 @@ int lx_threads_join(int rounds) {
 void lx_threads_stop(void) {
 	atomic_store(&lx_exiting, 1);
 	lx_threads_join(60);
+	lx_robust_release(lx_main_thread);
 }
 
 // Every syscall checks this first: after exit_group or execve on another thread, threads leave as they come in.

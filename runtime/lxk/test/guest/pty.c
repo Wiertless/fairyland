@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // ptys: openpty names a /dev/pts node that stats as a char device; a session child on the slave reads a line
 // (echo + ONLCR seen on the master), ^C kills its foreground group with SIGINT, ^D ends a read with 0.
 #include <errno.h>
@@ -5,9 +6,11 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -58,8 +61,41 @@ static pid_t child_on(int s, int m, int mode) {
 	_exit(0);
 }
 
+// both ends made by another process and sent over a socket (sshd's privileged part, tmux's client) are a terminal still
+static int passed(void) {
+	int sv[2], st = 0, m, s;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) FAIL("socketpair");
+	union { struct cmsghdr h; char b[CMSG_SPACE(2 * sizeof(int))]; } u = {0};
+	char c = 'x', name[64], *n;
+	struct iovec v = {&c, 1};
+	struct msghdr h = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof u.b};
+	pid_t p = fork();
+	if (!p) {
+		int fds[2];
+		if (openpty(&fds[0], &fds[1], NULL, NULL, NULL)) _exit(1);
+		u.h.cmsg_level = SOL_SOCKET, u.h.cmsg_type = SCM_RIGHTS, u.h.cmsg_len = CMSG_LEN(sizeof fds);
+		memcpy(CMSG_DATA(&u.h), fds, sizeof fds);
+		_exit(sendmsg(sv[1], &h, 0) != 1 || read(sv[1], &c, 1) != 1);
+	}
+	if (recvmsg(sv[0], &h, 0) != 1 || u.h.cmsg_len != CMSG_LEN(2 * sizeof(int))) FAIL("recvmsg");
+	memcpy(&m, CMSG_DATA(&u.h), sizeof m), memcpy(&s, CMSG_DATA(&u.h) + sizeof m, sizeof s);
+	struct winsize w = {.ws_row = 33, .ws_col = 77}, r = {0};
+	if (!isatty(m) || !isatty(s) || ptsname_r(m, name, sizeof name) || !(n = ttyname(s)) || strcmp(n, name)) FAIL("passed: no terminal");
+	if (ioctl(m, TIOCSWINSZ, &w) || ioctl(s, TIOCGWINSZ, &r) || r.ws_col != 77) FAIL("passed: size");
+	if (write(sv[0], "x", 1) != 1 || waitpid(p, &st, 0) != p || st) FAIL("passed: status %#x", st);
+	ngot = 0, memset(got, 0, sizeof got);
+	pid_t k = child_on(s, m, 0);
+	close(s);
+	if (write(m, "hey\n", 4) != 4 || expect(m, "got:hey")) FAIL("passed: no line [%s]", got);
+	if (write(m, "\x03", 1) != 1 || waitpid(k, &st, 0) != k || !WIFSIGNALED(st) || WTERMSIG(st) != SIGINT) FAIL("passed: ^C %#x", st);
+	close(m), close(sv[0]), close(sv[1]);
+	ngot = 0, memset(got, 0, sizeof got);
+	return 0;
+}
+
 int main(void) {
 	alarm(30);
+	if (passed()) return 1;
 	if (epoll_create1(EPOLL_CLOEXEC) < 0) FAIL("epoll");  // open while forking (labwc): a kqueue on Darwin
 	pid_t me = getpid(), vc = vfork();  // busybox timeout: the vfork child's getppid() is the pid it later kills
 	if (vc == 0) _exit(getppid() == me ? 0 : 1);

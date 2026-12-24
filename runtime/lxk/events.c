@@ -63,6 +63,8 @@ short lx_poll_fix(int h, int kind, short events, short re) {
 	if (re & POLLNVAL && fcntl(h, F_GETFL) >= 0) return (short)(events & (POLLIN | POLLOUT | POLLRDNORM));
 	int ty = 0;
 	socklen_t tl = sizeof ty;
+	// Darwin gives it for any data in a pipe and at any end; on Linux it is a socket's urgent byte
+	if (re & POLLPRI && (re & POLLHUP || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl))) re &= ~POLLPRI;
 	if (!(re & POLLHUP)) {
 		int n = 0, err = 0;
 		if (kind != LX_DEV_DGRAM || !(re & (POLLIN | POLLERR)) || ioctl(h, FIONREAD, &n) || n ||
@@ -296,8 +298,8 @@ static int left_until(const struct timespec *end, struct timespec *left) {
 
 static long epoll_wait_(int epg, struct l_epoll_event *gout, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
-	struct l_epoll_event out[256];  // the guest's is filled when nothing is locked any more
-	if (max > 256) max = 256;
+	struct l_epoll_event out[LX_MAXFD];  // the guest's is filled when nothing is locked any more
+	if (max > LX_MAXFD) max = LX_MAXFD;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
@@ -399,7 +401,8 @@ static int id_of(int host, int magic) { int id; return tag_of(host, &id) == magi
 int lx_events_kind(int host) {  // lx_file.tty of an fd received over a socket
 	static const int ty[] = {LX_DEV_EVENTFD, LX_DEV_TIMERFD, LX_DEV_INOTIFY, LX_DEV_SIGNALFD, LX_DEV_MQ + 2};
 	int id, m = tag_of(host, &id);
-	return m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
+	int k = m ? ty[m - TAG_EVENT] : lx_snd_kind(host);
+	return k ? k : lx_tty_kind(host);
 }
 
 // ---- eventfd and timerfd: the server side ----
@@ -875,6 +878,11 @@ void lx_signalfd_restore(const struct lx_sfsave *in, int n, const int16_t *fdfl)
 		fcntl((int)h, F_SETFL, fl & O_NONBLOCK);
 		lx_fd_install((int)h, 0, in[i].fd, fdfl[in[i].fd] & 1, LX_DEV_SIGNALFD);
 	}
+}
+
+void lx_signalfd_recycle(void) {  // the last guest's
+	for (int i = 0; i < NSIGFD; i++) if (sigfds[i].w > 0) close(sigfds[i].w), sigfds[i].w = 0;
+	atomic_store(&watched, 0);
 }
 
 // read(signalfd): pending signals of the mask, a struct signalfd_siginfo each, taken from the reading thread
