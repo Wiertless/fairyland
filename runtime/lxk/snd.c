@@ -1223,7 +1223,7 @@ long lx_snd_open(int which, long flags) {
 	lx_snd_stat(&st, which);
 	long want = (flags & 3) == 0 ? 4 : (flags & 3) == 1 ? 2 : 6, e = lx_may(&st, (int)want);
 	if (e) return e;
-	for (;;) {
+	for (int tries = 0;; tries++) {
 		struct lx_ipc q = {.op = SND_OPEN, .a = which, .b = flags};
 		int fd = -1;
 		long r = lk_snd(&q, -1, &fd);
@@ -1234,7 +1234,10 @@ long lx_snd_open(int which, long flags) {
 			return lx_fd_install(fd, 0, -1, (flags & 02000000) != 0, LX_DEV_SND + which);
 		}
 		if (r != -11) return r;
-		if (flags & 04000) return -16;  // busy; a blocking open waits for the substream
+		// Busy; a blocking open waits for the substream. Its last fd may be closed and the server not see it for another
+		// 0.2-0.5 ms (measured after a fork and SCM_RIGHTS; who still has it then is not known), so not at the first no
+		if (flags & 04000 && tries >= 10) return -16;
+		if (flags & 04000) { lx_nap(&(struct timespec){0, 1000000}, NULL); continue; }
 		if (atomic_load(&lx_exiting) || lx_signal_deliverable(lx_self())) return -4;
 		usleep(20000);
 	}

@@ -47,3 +47,8 @@ thread that had vforked as gone, and it lost its signals. Only the macOS run sho
   `su` and `sudo` cannot work with them.
 - Known gaps by priority: `docs/SYSCALLS.md`. Phosh: `docs/PHOSH.md` 4b.
 - Moving `spikes/app/` to `app/` waits for the iPad tests.
+
+### The sound suite on the shared Macs (Dec 24)
+`sound` in apps fails now and then (5 of 10 runs in 51527583438, with and without `lx_nap`): one tone, mostly one through
+dmix, has the wrong peak (about double) or, once, the wrong length. Likely, not proven: the player is held up for longer
+than dmix's ring lasts, and what it adds late lies over the next round. The iPad has to show whether it happens there.
