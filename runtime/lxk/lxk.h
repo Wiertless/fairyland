@@ -492,6 +492,8 @@ long sys_events(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_MQ 121  // .. 126: a message queue: + access mode (0-2) + 3 if O_NONBLOCK
 long lx_counter_read(int host, void *buf, size_t n);  // eventfd, timerfd
 long lx_eventfd_write(int host, const void *buf, size_t n);
+int lx_peer_gone(int s);         // the other end of this datagram socketpair is closed
+void lx_dev_tag(int host, int kind);  // lx_file.tty for whoever gets this socket
 int lx_events_kind(int host);  // lx_file.tty of an event fd received over a socket, 0: not one
 long lx_inotify_read(int host, void *buf, size_t n);
 long lx_signalfd_read(int host, void *buf, size_t n);

@@ -10,8 +10,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,6 +38,28 @@ static int flip(int fd, uint32_t crtc, uint32_t fb, uint64_t user, struct ev *e)
 	struct pollfd p = {fd, POLLIN, 0};
 	if (poll(&p, 1, 2000) != 1) return -2;
 	return read(fd, e, sizeof *e) == (ssize_t)sizeof *e ? 0 : -3;
+}
+
+// as logind does for a compositor: another process opens the device and sends it
+static int sent(const char *path) {
+	int sv[2], fd = -1;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return -1;
+	union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } c = {0};
+	char x = 0;
+	struct iovec io = {&x, 1};
+	struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &c, .msg_controllen = sizeof c};
+	pid_t p = fork();
+	if (!p) {
+		fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		c.h.cmsg_level = SOL_SOCKET; c.h.cmsg_type = SCM_RIGHTS; c.h.cmsg_len = CMSG_LEN(sizeof fd);
+		memcpy(CMSG_DATA(&c.h), &fd, sizeof fd);
+		_exit(fd < 0 || sendmsg(sv[0], &m, 0) != 1);
+	}
+	close(sv[0]);
+	if (recvmsg(sv[1], &m, 0) == 1 && m.msg_controllen >= CMSG_LEN(sizeof fd)) memcpy(&fd, CMSG_DATA(&c.h), sizeof fd);
+	close(sv[1]);
+	waitpid(p, 0, 0);
+	return fd;
 }
 
 // sysfs as libudev-zero and libdrm walk it: /sys/dev/char/226:0 -> card0 (uevent, subsystem drm, device on the
@@ -151,6 +175,22 @@ int main(void) {
 	// three completions on three distinct 60 Hz ticks: at least two periods, however late each event is read
 	if (rc || e3.seq <= e2.seq) FAIL("flip 3 (%d)", rc);
 	if (dt < 0.030 || dt > 0.5) FAIL("flip pacing %.3f s for 3 flips", dt);
+
+	int fd2 = sent("/dev/dri/card0");
+	if (fd2 < 0) FAIL("card from another process");
+	if (fstat(fd2, &st) || !S_ISCHR(st.st_mode) || major(st.st_rdev) != 226) FAIL("fstat of a received card");
+	memset(name, 0, sizeof name);
+	ver.nl = sizeof name - 1;
+	if (IO(fd2, 0xC0406400, &ver) || strcmp(name, "lxkdrm")) FAIL("version of a received card [%s]", name);
+	rc = flip(fd2, crtc_id, f.id, 0xdef0, &e1);
+	if (rc || e1.user != 0xdef0) FAIL("flip on a received card (%d)", rc);
+	struct pollfd none = {fd, POLLIN, 0};
+	if (poll(&none, 1, 30)) FAIL("its event came to another open card");
+	for (int i = 0; i < 20; i++) {  // every open is a new one, closing it frees everything
+		int o = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+		if (o < 0) FAIL("open %d", i);
+		close(o);
+	}
 
 	uint32_t id = f.id;
 	if (IO(fd, 0xC00464AF, &id)) FAIL("rmfb");

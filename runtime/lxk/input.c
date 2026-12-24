@@ -64,10 +64,12 @@ long lx_input_local(int n, int *fd_out) {
 	fcntl(sv[1], F_SETFL, O_NONBLOCK);
 	pthread_mutex_lock(&lock);
 	int i = 0;
-	while (i < NSUB && subs[n][i] > 0) i++;
+	while (i < NSUB && subs[n][i] > 0 && !lx_peer_gone(subs[n][i])) i++;
+	if (i < NSUB && subs[n][i] > 0) close(subs[n][i]);  // its reader has closed it
 	if (i == NSUB) { pthread_mutex_unlock(&lock); close(sv[0]); close(sv[1]); return -24; }
 	subs[n][i] = sv[1];
 	pthread_mutex_unlock(&lock);
+	lx_dev_tag(sv[0], LX_DEV_INPUT + n);
 	*fd_out = sv[0];
 	return 0;
 }

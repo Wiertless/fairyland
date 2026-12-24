@@ -4,8 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // <linux/input.h> values (the test sysroot has no kernel headers)
@@ -41,6 +43,28 @@ struct input_event { long sec, usec; unsigned short type, code; int value; };
 
 #define FAIL(...) do { printf("input FAIL: " __VA_ARGS__); printf("\n"); return 1; } while (0)
 #define TEST(b, n) ((b)[(n) / 8] >> ((n) % 8) & 1)
+
+// as logind does for a compositor: another process opens the device and sends it
+static int sent(const char *path) {
+	int sv[2], fd = -1;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return -1;
+	union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } c = {0};
+	char x = 0;
+	struct iovec io = {&x, 1};
+	struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &c, .msg_controllen = sizeof c};
+	pid_t p = fork();
+	if (!p) {
+		fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		c.h.cmsg_level = SOL_SOCKET; c.h.cmsg_type = SCM_RIGHTS; c.h.cmsg_len = CMSG_LEN(sizeof fd);
+		memcpy(CMSG_DATA(&c.h), &fd, sizeof fd);
+		_exit(fd < 0 || sendmsg(sv[0], &m, 0) != 1);
+	}
+	close(sv[0]);
+	if (recvmsg(sv[1], &m, 0) == 1 && m.msg_controllen >= CMSG_LEN(sizeof fd)) memcpy(&fd, CMSG_DATA(&c.h), sizeof fd);
+	close(sv[1]);
+	waitpid(p, 0, 0);
+	return fd;
+}
 
 int main(void) {
 	int k = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -97,6 +121,16 @@ int main(void) {
 	if (!f || !fgets(buf, sizeof buf, f)) FAIL("sysfs props");
 	fclose(f);
 	if (strcmp(buf, "2\n")) FAIL("sysfs props [%s]", buf);
+	int rk = sent("/dev/input/event0");
+	char rn[64] = "";
+	struct stat rs;
+	if (rk < 0 || fstat(rk, &rs) || !S_ISCHR(rs.st_mode) || major(rs.st_rdev) != 13) FAIL("a keyboard from another process");
+	if (ioctl(rk, EVIOCGNAME(sizeof rn), rn) < 0 || strcmp(rn, "Fairyland Keyboard")) FAIL("its name [%s]", rn);
+	for (int i = 0; i < 20; i++) {  // closed ones do not use up the readers
+		int o = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (o < 0) FAIL("open %d", i);
+		close(o);
+	}
 	printf("input ok\n");
 	return 0;
 }

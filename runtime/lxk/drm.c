@@ -54,11 +54,10 @@ static struct modeinfo mode(void) {
 static struct gem { int fd; uint64_t size; uint32_t w, h, pitch, refs; } gems[NGEM];  // handle = index + 1; fd -1 = free
 // fd: the fb's own dup of the buffer file (Linux fbs hold a BO reference: wlroots GEM_CLOSEs right after ADDFB2)
 static struct fb { uint32_t handle, w, h, pitch, format, offset; int fd; } fbs[NFB];   // fb id = index + 1; handle 0 = free
-static struct card { ino_t ino; int evw; } cards[8];                            // event write end per open card
 static uint32_t cur_fb;                                                         // scanned out (this process's view)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static struct flip { int evw; uint64_t user, due_ns; } flips[16];
+static struct flip { int fd; uint64_t user, due_ns; } flips[16];  // fd: a dup of the card's
 static int nflips;
 static uint32_t seq;
 static int inited;
@@ -91,7 +90,8 @@ static void *ticker(void *arg) {
 		    .tv_sec = (uint32_t)(t / 1000000000ull), .tv_usec = (uint32_t)(t % 1000000000ull / 1000),
 		    .sequence = ++seq, .crtc_id = CRTC_ID};
 		pthread_mutex_unlock(&lock);
-		(void)!write(f.evw, &ev, sizeof ev);
+		(void)!send(f.fd, &ev, sizeof ev, MSG_DONTWAIT);
+		close(f.fd);
 		pthread_mutex_lock(&lock);
 	}
 	return NULL;
@@ -109,31 +109,18 @@ static void init_once(void) {  // caller holds lock
 	pthread_attr_destroy(&at);
 }
 
-// open("/dev/dri/card0"): a socket whose other end carries the DRM events. Returns a host fd or -errno.
+// open("/dev/dri/card0"): a socket connected to itself, so that whichever process has it can put the DRM events of
+// its own flips there (logind opens the card, the compositor uses it). Returns a host fd or -errno.
 long lx_drm_open(void) {
-	int sv[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return lx_err(errno);
-	fcntl(sv[1], F_SETFD, FD_CLOEXEC);
-	shutdown(sv[0], SHUT_WR);  // the guest's end only reads events
-	struct stat st;
-	fstat(sv[0], &st);
+	int fd = lx_self_dgram();
+	if (fd < 0) return fd;
+	lx_dev_tag(fd, LX_DEV_DRM);
 	long sz = lk_drm_size();  // the display lives in the server process (the app's window)
 	pthread_mutex_lock(&lock);
 	if (sz > 0) lx_drm_set_size((uint32_t)(sz >> 16), (uint32_t)(sz & 0xffff));
 	init_once();
-	int i = 0;
-	while (i < 8 && cards[i].evw > 0) i++;
-	if (i == 8) { pthread_mutex_unlock(&lock); close(sv[0]); close(sv[1]); return -24; }
-	cards[i] = (struct card){st.st_ino, sv[1]};
 	pthread_mutex_unlock(&lock);
-	return sv[0];
-}
-
-static int evw_of(int host) {  // caller holds lock
-	struct stat st;
-	if (fstat(host, &st)) return -1;
-	for (int i = 0; i < 8; i++) if (cards[i].evw > 0 && cards[i].ino == st.st_ino) return cards[i].evw;
-	return -1;
+	return fd;
 }
 
 static struct gem *gem(uint32_t h) { return h && h <= NGEM && gems[h - 1].fd >= 0 ? &gems[h - 1] : NULL; }
@@ -369,12 +356,12 @@ long lx_drm_ioctl(int host, unsigned long req, void *arg) {
 		if (nflips == 16) { r = -16; break; }  // EBUSY
 		r = show(u[1]);
 		if (r || !(u[2] & 1)) break;  // DRM_MODE_PAGE_FLIP_EVENT
-		int evw = evw_of(host);
-		if (evw < 0) break;
+		int fd = fcntl(host, F_DUPFD_CLOEXEC, 3);
+		if (fd < 0) break;
 		uint64_t t = now_ns(), tick = 1000000000ull / 60;
 		uint64_t due = (t / tick + 1) * tick;
 		if (nflips && flips[nflips - 1].due_ns >= due) due = flips[nflips - 1].due_ns + tick;
-		flips[nflips++] = (struct flip){evw, *(uint64_t *)(u + 4), due};
+		flips[nflips++] = (struct flip){fd, *(uint64_t *)(u + 4), due};
 		pthread_cond_signal(&cv);
 		break;
 	}
