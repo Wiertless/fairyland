@@ -442,8 +442,8 @@ static long job_give(struct job *j, struct host *h) {
 
 // Process pid starts from this image and these descriptors, which are taken over
 static long srv_spawn(int pid, int exec, int xsig, void *data, size_t len, int *fds, int nfd) {
-	struct job *j = malloc(sizeof *j);
-	if (!j) { while (nfd) close(fds[--nfd]); free(fds), free(data); return -12; }
+	struct job *j = lxk_cfg->start ? malloc(sizeof *j) : NULL;
+	if (!j) { while (nfd) close(fds[--nfd]); free(fds), free(data); return lxk_cfg->start ? -12 : -38; }
 	*j = (struct job){pid, 0, nfd, fds, data, len};
 	pthread_mutex_lock(&sl);
 	struct kproc *p = find(pid);
@@ -457,8 +457,8 @@ static long srv_spawn(int pid, int exec, int xsig, void *data, size_t len, int *
 // The file through which a fork's memory goes to process pid's host. One for all its guests: making a file costs more
 // than filling this one, and may wait for the file system
 static long srv_image(int pid, int *fd_out) {
-	struct host *h = host_take(pid, 0);
-	if (!h) return -11;
+	struct host *h = lxk_cfg->start ? host_take(pid, 0) : NULL;
+	if (!h) return lxk_cfg->start ? -11 : -38;
 	if (h->img < 0 && (h->img = lx_proc_tmp()) < 0) return h->img;
 	return (*fd_out = fcntl(h->img, F_DUPFD_CLOEXEC, 3)) < 0 ? lx_err(errno) : 0;
 }
@@ -1351,7 +1351,7 @@ static uint8_t *file_data(int fd, size_t *n) {  // all of a file
 // What host process h says about itself
 static void host_says(struct host *h, const struct kmsg *m) {
 	struct job *j = NULL;
-	int pid = (int)m->a, quit = 0, n = 0;
+	int pid = (int)m->a, quit = 0, n = 0, big = -1;
 	pthread_mutex_lock(&sl);
 	switch (m->type) {
 	case K_HOST:
@@ -1375,7 +1375,7 @@ static void host_says(struct host *h, const struct kmsg *m) {
 		if (h->state < H_LEAVING) h->state = m->a ? H_READY : H_LEAVING;
 		for (int i = 0; i < nhosts; i++) n += free_host(hosts[i]);
 		if (free_host(h) && n > 4 * lxk_cfg->spares) h->state = H_LEAVING, quit = 1;
-		else if (!h->pid && h->img >= 0 && !fstat(h->img, &st) && st.st_size > 8 << 20) ftruncate(h->img, 0);
+		else if (!h->pid && h->img >= 0 && !fstat(h->img, &st) && st.st_size > 8 << 20) big = h->img, h->img = -1;
 		break;
 	}
 	case K_NOFIT:  // the guest's memory cannot lie where it has to there: another one, and the file goes with it
@@ -1385,6 +1385,7 @@ static void host_says(struct host *h, const struct kmsg *m) {
 		break;
 	}
 	pthread_mutex_unlock(&sl);
+	if (big >= 0) close(big);
 	uint64_t cpu[3];
 	memcpy(cpu, m->d + 8, sizeof cpu);
 	if (m->type == K_EXITED) proc_die(pid, (int)m->b, cpu), srv_gone(h->slot);  // and vfork children on it

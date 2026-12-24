@@ -240,6 +240,8 @@ static void shm_sync(void) {  // without lock (it makes a request to the kernel 
 	}
 }
 
+void lx_vm_lock(int on) { if (on) pthread_mutex_lock(&lock); else pthread_mutex_unlock(&lock); }
+
 int lx_vm_has_shm(void) {
 	pthread_mutex_lock(&lock);
 	int r = 0;

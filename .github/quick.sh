@@ -4,15 +4,15 @@ sudo mdutil -a -i off > "$LOGS/mdutil.txt" 2>&1; touch "$w/mnt/.metadata_never_i
 repo=$PWD; mkdir -p "$w/v/1/runtime/lxk/test"
 ( git fetch -q --depth 1 origin $(cat .github/old) && git worktree add -q --detach "$w/v/0" $(cat .github/old) ) > "$LOGS/worktrees.txt" 2>&1
 cp "$run" "$w/v/1/runtime/lxk/test/lxkrun"
+cd "$here"
+cc -O2 -Wall -o "$w/fc" forkcost.c && codesign -s - -f "$w/fc" 2>/dev/null; echo "== forkcost"; limited 120 "$w/fc"; cat "$w/out" "$w/err"
 echo "== sanity"
-LINES_ERR=30 g 20 /bin/true
-export LXK_TIMING=1
-LINES_ERR=60 g 30 /bin/sh -c 'export LXK_TIMING=1; i=0; while [ $i -lt 6 ]; do /bin/true; x=$(echo $i); i=$((i+1)); done; echo ok $x'
-unset LXK_TIMING
+for i in 1 2 3 4; do LINES_ERR=30 g 20 /bin/true; done
+LINES_ERR=60 g 30 /usr/bin/env LXK_TIMING=1 /bin/sh -c 'i=0; while [ $i -lt 6 ]; do /bin/true; x=$(echo $i); i=$((i+1)); done; echo ok $x'
 LINES_ERR=30 g 30 /bin/sh -c 'ls / | sort | tail -3 | tr "\n" " "; (exit 7); echo $?; sh -c "kill -9 \$\$"; echo $?; sleep 1 & wait; echo waited'
 echo "== guest tests"
 ( cd "$repo" && sh runtime/lxk/test/run.sh "$tar" ) > "$LOGS/run.txt" 2>&1; echo "run.sh rc $?"; grep -c '^PASS' "$LOGS/run.txt"; grep -A12 -E '^(FAIL|TIMEOUT)' "$LOGS/run.txt" | cut -c1-300 | head -150
-cc -O2 -w -o "$w/bench-mac" guest/bench.c
+cc -O2 -w -o "$w/bench-mac" "$here/guest/bench.c"
 (cd "$w/v/0" && make -C runtime/lxk test/lxkrun > "$LOGS/make0.txt" 2>&1 || echo "build of the old one failed")
 echo "== old (v0) and new (v1)"
 for round in 1 2 3 4; do for k in 0 1; do

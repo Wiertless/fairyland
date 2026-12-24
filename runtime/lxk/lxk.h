@@ -209,6 +209,7 @@ int lx_vm_overlaps(uint64_t s, uint64_t e);  // any record (code, dead code too)
 long lx_vm_remap(uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int id);  // System V segment id
 int lx_vm_has_shm(void);
+void lx_vm_lock(int on);  // the records stay as they are (a fork reads them); no other lx_vm_ call meanwhile
 void lx_vm_set_nowrite(uint64_t addr);  // the record mapped at addr may not become writable
 int lx_vm_shared_writable(uint64_t dev, uint64_t ino);  // is that file mapped shared through a writable fd?
 long lx_vm_shmdt(uint64_t addr);
@@ -616,6 +617,7 @@ void lx_fd_exec(void);
 void lx_fd_fini(void);
 void lx_fd_vfork_copy(struct lx_file *out);  // out: dups of the calling thread's table (a vfork child's own)
 void lx_fd_vfork_drop(struct lx_file *in);   // closes a vfork child's table
+int lx_fd_fork(int out[LX_MAXFD]);
 void lx_signal_process(int sig);
 int lx_nice_get(void);  // misc.c: the guest nice value; fork carries it, the kernel server knows everyone's
 void lx_nice_set(int v);

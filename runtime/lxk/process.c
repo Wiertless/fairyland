@@ -190,7 +190,6 @@ static long wait4_(int pid, int32_t *wstatus, int options, void *rusage, uint32_
 // Returns the child's pid or -errno.
 static long spawn_image(struct lx_regs *r, int mem, const char *path, const char *execfn, char *const argv[], char *const envp[],
                         int gpid, const struct lx_clone *c) {
-	if (!lxk_cfg->start) return -38;
 	uint64_t t0 = lx_now();
 	struct lx_thread *t = lx_self();
 	struct lx_file *f = lx_files;
@@ -198,7 +197,6 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 	if (!h) return -12;
 	struct buf b = {0}, runs = {0};
 	put(&b, h, sizeof *h, 16);
-	int nv = r ? lx_nvma : 0;
 	uint64_t flags = c ? c->flags : 0;
 	h->magic = MAGIC;
 	h->exec = !r;
@@ -243,16 +241,16 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 			cr->sp = (uint64_t)top;
 		}
 	}
-	int hfd[LX_MAXFD], out[LX_MAXFD + 1], nout = 0, eps = 0, sfds = 0, aio = 0;
+	int hfd[LX_MAXFD], own[LX_MAXFD], out[LX_MAXFD + 1], nout = 0, eps = 0, sfds = 0, aio = 0, dups = lx_fd_fork(own);
 	for (int i = 0; i < LX_MAXFD; i++) {
 		hfd[i] = -1;
-		if (f[i].host < 0 || (!r && f[i].cloexec)) continue;
+		if (own[i] < 0 || (!r && f[i].cloexec)) continue;
 		h->fdfl[i] = (int16_t)(f[i].tty * 2 + (f[i].cloexec ? 1 : 0));
 		// epoll fds are kqueues, which XNU will not pass to another process: a fork child makes them again from eps
 		// (dbus-daemon --fork polls the epoll fd it made before forking)
 		if (f[i].tty == LX_DEV_EPOLL) { eps = r != NULL; continue; }
 		sfds |= f[i].tty == LX_DEV_SIGNALFD, aio |= f[i].aio;
-		hfd[i] = f[i].host;
+		hfd[i] = own[i];
 	}
 	if (eps) {
 		struct lx_epsave *e = calloc(NEPS, sizeof *e);
@@ -265,11 +263,14 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 	struct { dev_t dev; ino_t ino; int acc, slot; } sh[256];
 	int nsh = 0, slot = 0, e = 0, from = 0;
 	uint64_t end = 0;
-	struct img_vma *v = calloc((size_t)nv + 1, sizeof *v);
-	for (int k = 0, i = nv = 0; v && k < (r ? lx_nvma : 0); k++, i = nv) {
+	long rc = -12;
+	if (r) lx_vm_lock(1);
+	struct img_vma *v = calloc((size_t)(r ? lx_nvma : 0) + 1, sizeof *v);
+	int nv = 0;
+	for (int k = 0, i; v && k < (r ? lx_nvma : 0); k++) {
 		const struct lx_vma *m = &lx_vmas[k];
 		if (m->kind == LX_VMA_DEAD) continue;  // former code is unusable only where it was
-		nv++;
+		i = nv++;
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
 		                        .prot = m->prot, .kind = m->kind, .shm = m->shm, .nowrite = m->nowrite, .wipe = m->wipe};
 		if (m->path) v[i].path = put(&b, m->path, strlen(m->path) + 1, 1);
@@ -277,17 +278,18 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 		if (m->kind != LX_VMA_SHARED) continue;
 		struct stat st;
 		int acc = fcntl(m->fd, F_GETFL) & O_ACCMODE, q = 0;
-		if (fstat(m->fd, &st)) goto toomany;
+		if (fstat(m->fd, &st)) { b.bad = 1; break; }
 		while (q < nsh && (sh[q].dev != st.st_dev || sh[q].ino != st.st_ino || sh[q].acc != acc)) q++;
 		if (q == nsh) {
-			while (slot < LX_MAXFD && f[slot].host >= 0) slot++;
-			if (slot == LX_MAXFD || nsh == 256) goto toomany;
+			while (slot < LX_MAXFD && own[slot] >= 0) slot++;
+			if (slot == LX_MAXFD || nsh == 256) { LOG("[lxk] fork: too many shared mappings and fds"); b.bad = 1; break; }
 			hfd[slot] = m->fd;
 			sh[nsh].dev = st.st_dev; sh[nsh].ino = st.st_ino; sh[nsh].acc = acc; sh[nsh++].slot = slot++;
 		}
 		v[i].slot = sh[q].slot;
 	}
-	if (!v || runs.bad) b.bad = 1;
+	if (r) lx_vm_lock(0);
+	if (!v || runs.bad || b.bad) b.bad = 1;
 	else if (r) {
 		h->vmas = (struct part){put(&b, v, sizeof *v * (size_t)nv, 8), (uint64_t)nv};
 		h->runs = (struct part){put(&b, runs.p ? runs.p : (void *)v, runs.n, 8), runs.n / sizeof(struct lx_run)};
@@ -313,17 +315,14 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 	h->timing = lx_timing;
 	h->t_fork = t0;
 	uint64_t t1 = h->t_image = lx_now();
-	long rc = b.bad ? -12 : e ? -28 : 0;  // ENOSPC
+	rc = b.bad ? -12 : e ? -28 : 0;  // ENOSPC
 	if (!rc) memcpy(b.p, h, sizeof *h), rc = lk_spawn(gpid, h->exec, h->xsig, b.p, b.n, out, nout);
 	if (lx_timing)
 		LOG("[lxk t] parent of %d (%s): image %u us (%zu KiB, %llu KiB of memory in %zu runs), spawn %u us", gpid, r ? "fork" : "exec",
 		    lx_us(t0, t1), b.n >> 10, (unsigned long long)end >> 10, runs.n / sizeof(struct lx_run), lx_us(t1, lx_now()));
+	for (int i = 0; dups && i < LX_MAXFD; i++) if (own[i] >= 0) close(own[i]);
 	free(h), free(v), free(b.p), free(runs.p);
 	return rc ? rc : gpid;
-toomany:
-	LOG("[lxk] fork: too many shared mappings and fds");
-	free(h), free(v), free(b.p), free(runs.p);
-	return -12;
 }
 
 // The pidfd of a process being made (CLONE_PIDFD), installed for the parent only. -> 0 / -errno
@@ -344,7 +343,6 @@ long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 	int32_t none = -1, g;
 	if (flags & 0x1000 && lx_copy((void *)c->pidfd, &none, sizeof none)) return -14;
 	if (flags & 0x1000 && !lx_fd_room(1)) return -24;  // CLONE_PIDFD
-	if (!lxk_cfg->start) return -38;
 	int mem = -1, pid = lk_alloc_fork((flags & 0x8000) != 0, &mem), ph = -1;
 	if (pid < 0) return pid;
 	long e = 0;
