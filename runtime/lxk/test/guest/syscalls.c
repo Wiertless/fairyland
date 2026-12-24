@@ -177,6 +177,15 @@ int main(int argc, char **argv) {
 	shm[5] = 1;
 	CHECK(!madvise(shm, pg, MADV_REMOVE) && !shm[5] && madvise(mem, pg, MADV_REMOVE) == -1 && errno == EINVAL);
 	CHECK(mmap(NULL, pg, PROT_READ, MAP_SHARED_VALIDATE | MAP_ANONYMOUS | 1 << 10, -1, 0) == MAP_FAILED);
+	// oom_score_adj keeps what is written, and children start with it
+	const char *oom = "/proc/self/oom_score_adj";
+	int adj = 0, was = 0, of = open(oom, O_WRONLY);
+	CHECK((f = fopen(oom, "r")) && fscanf(f, "%d", &was) == 1 && !fclose(f));
+	CHECK(of >= 0 && dprintf(of, "%d", was + 50) > 0 && write(of, "2000", 4) == -1 && errno == EINVAL && !close(of));
+	if (!(kid = fork())) { f = fopen(oom, "r"); _exit(!(f && fscanf(f, "%d", &adj) == 1 && adj == was + 50)); }
+	waitpid(kid, &ws, 0);
+	CHECK(!ws && (f = fopen(oom, "w")) && fprintf(f, "%d", was + 20) > 0 && !fclose(f));
+	CHECK((f = fopen(oom, "r")) && fscanf(f, "%d", &adj) == 1 && adj == was + 20 && !fclose(f));
 	// /dev/zero maps as zeros, shared and private; /dev/null does not
 	int zf = open("/dev/zero", O_RDWR), nf = open("/dev/null", O_RDWR);
 	for (int i = 0; i < 2; i++) {

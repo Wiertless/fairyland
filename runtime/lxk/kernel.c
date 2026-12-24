@@ -1051,7 +1051,7 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return srv_ptrace(caller, (int)m->a, (int)m->b, arg, fd_in, fd_out);
 	}
 	case K_NICE: return srv_nice(caller, (int)m->a, (int)m->b, m->d[0], (int8_t)m->d[1], m->d[2]);
-	case K_OOM: return srv_oom((int)m->a, (int)m->c, (int)m->b, m->d[0]);
+	case K_OOM: return srv_oom((int)m->a, m->d[1], (int)m->b, m->d[0]);
 	case K_PRCTL: return srv_prctl(caller, (int)m->a, (int)m->b);
 	case K_RLIMIT: return srv_rlimit(caller, (int)m->a, (int)m->b, (uint64_t *)(void *)m->d);
 	case K_RLIMITS: {
@@ -1475,7 +1475,7 @@ long lk_nice(int which, int who, int set, int nice) {
 	return request(&m, NULL);
 }
 long lk_oom(int pid, int set, int v) {
-	struct kmsg m = {.type = K_OOM, .a = pid, .b = v, .c = set, .d = {lx_capable(CAP_SYS_RESOURCE)}};
+	struct kmsg m = {.type = K_OOM, .a = pid, .b = v, .d = {lx_capable(CAP_SYS_RESOURCE), set != 0}};  // (.c is request's)
 	return request(&m, NULL);
 }
 long lk_prctl(int op, int arg) { struct kmsg m = {.type = K_PRCTL, .a = op, .b = arg}; return request(&m, NULL); }
