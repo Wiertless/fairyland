@@ -292,8 +292,10 @@ static int left_until(const struct timespec *end, struct timespec *left) {
 	return 1;
 }
 
-static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struct timespec *ts) {
+static long epoll_wait_(int epg, struct l_epoll_event *gout, int max, const struct timespec *ts) {
 	if (max <= 0) return -22;
+	struct l_epoll_event out[256];  // the guest's is filled when nothing is locked any more
+	if (max > 256) max = 256;
 	int kq = lx_fd_host(epg);
 	uint32_t ep = lx_files[epg].ofd;
 	static const struct timespec zero;
@@ -328,7 +330,6 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			return lx_err(errno);
 		}
 		pthread_mutex_lock(&eplock);
-		th->held = &eplock;  // out is the guest's
 		for (int i = 0; i < n; i++) {
 			int fd = (int)kev[i].ident;
 			struct reg *g = find_reg(ep, fd);
@@ -356,7 +357,6 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 			}
 		}
 		if (m == max && max <= 8) other_half(ep, out, m);
-		th->held = NULL;
 		pthread_mutex_unlock(&eplock);
 		// full, or everything there was: kqueue hands level-triggered events out again and again, so a batch without a
 		// new fd (64 of them are ready) is the end as well
@@ -374,7 +374,7 @@ static long epoll_wait_(int epg, struct l_epoll_event *out, int max, const struc
 		}
 	}
 	for (int j = 0; j < m; j++) out[j].pad = 0;
-	return m;
+	return m && lx_copy(gout, out, (size_t)m * sizeof *out) ? -14 : m;
 }
 
 // ---- what a socket stands for ----
@@ -1603,7 +1603,7 @@ static int mq_fd(int g, int *acc, int *nb) {  // -> host fd, or -EBADF
 static long mq_call(struct lx_ipc *q, const void *data, size_t n, int *fd_out) {
 	int fd = lx_proc_tmp();
 	if (fd < 0) return fd;
-	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : -28;
+	long e = !n || pwrite(fd, data, n, 0) == (ssize_t)n ? lk_events(q, fd, fd_out) : errno == EFAULT ? -14 : -28;
 	close(fd);
 	return e;
 }

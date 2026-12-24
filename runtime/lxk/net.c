@@ -220,8 +220,11 @@ static void own_socket(const struct haddr *a) {
 }
 
 // Host sockaddr -> guest buffer; *glen in: capacity, out: full Linux length (truncating like Linux).
-static void sa_out(const struct sockaddr *h, socklen_t hl, uint8_t *g, uint32_t *glen) {
-	if (!g || !glen) return;
+// The guest's buffer g of *glen bytes gets the address, *glen its length: 0, -14 or -22
+static long sa_out(const struct sockaddr *h, socklen_t hl, uint8_t *g, uint32_t *glen) {
+	uint32_t room;
+	if (lx_copy(&room, glen, sizeof room)) return -14;
+	if ((int32_t)room < 0) return -22;
 	uint8_t tmp[112] = {0};  // a Linux sockaddr_un is 110 bytes
 	uint32_t n = 2;
 	uint16_t fam = 0;
@@ -247,8 +250,7 @@ static void sa_out(const struct sockaddr *h, socklen_t hl, uint8_t *g, uint32_t 
 	default: fam = h->sa_family; break;
 	}
 	memcpy(tmp, &fam, 2);
-	memcpy(g, tmp, *glen < n ? *glen : n);
-	*glen = n;
+	return lx_copy(g, tmp, room < n ? room : n) || lx_copy(glen, &n, sizeof n) ? -14 : 0;
 }
 
 // ---- flags ----
@@ -405,6 +407,18 @@ static void iov_skip(struct iovec **v, int *cnt, size_t n) {
 	if (*cnt) (*v)->iov_base = (char *)(*v)->iov_base + n, (*v)->iov_len -= n;
 }
 
+// Is the guest's memory there (w: to write)? A framed message must not end halfway. shortcut: another thread may still
+// unmap it meanwhile
+static int iov_touch(const struct iovec *v, int cnt, int w) {
+	for (int i = 0; i < cnt; i++)
+		for (uint64_t a = (uint64_t)v[i].iov_base, e = a + v[i].iov_len; a < e; a = (a | 16383) + 1) {
+			char c;
+			int prot = w ? lx_vm_prot(a) : -1;
+			if (lx_copy(&c, (void *)a, 1) || (prot >= 0 && !(prot & 2))) return 1;
+		}
+	return 0;
+}
+
 // Moves the rest of a message that has been started: signals wait, only the guest's end stops it (or one that is it)
 static long seq_rest(int h, struct iovec *v, int cnt, int out) {
 	while (cnt) {
@@ -426,8 +440,11 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 	if (cred) hd.pid = cred[0], hd.uid = cred[1], hd.gid = cred[2];
 	size_t total = 0;
 	int cnt = (int)m->msg_iovlen, buf = 0;
+	struct iovec v[1024], *vp = v;
 	if (cnt < 0 || cnt > 1023) return -90;
-	for (int i = 0; i < cnt; i++) total += m->msg_iov[i].iov_len;
+	if (lx_copy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v)) return -14;
+	for (int i = 1; i <= cnt; i++) total += v[i].iov_len;
+	if (iov_touch(v + 1, cnt, 0)) return -14;
 	socklen_t bl = sizeof buf;
 	if (getsockopt(h, SOL_SOCKET, SO_SNDBUF, &buf, &bl)) return lx_err(errno);
 	if (total + 32 > (size_t)buf) return -90;  // EMSGSIZE
@@ -442,10 +459,8 @@ static long seq_send(int h, struct msghdr *m, long lflags, const uint32_t *cred)
 		seq_give(h, 1);
 		return -11;
 	}
-	struct iovec v[1024], *vp = v;
 	hd.len = (uint32_t)total;
 	v[0] = (struct iovec){&hd, sizeof hd};
-	memcpy(v + 1, m->msg_iov, (size_t)cnt * sizeof *v);
 	cnt++;
 	struct msghdr o = {.msg_iov = vp, .msg_iovlen = cnt, .msg_control = m->msg_control, .msg_controllen = m->msg_controllen};
 	ssize_t k = sendmsg(h, &o, now ? LX_SEND_NOW : 0);
@@ -467,6 +482,9 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 	socklen_t cl = m->msg_controllen;
 	m->msg_controllen = 0;
 	m->msg_flags = 0;
+	struct iovec g[1024], v[1024];
+	int gn = m->msg_iovlen < 0 || m->msg_iovlen > 1024 ? 1024 : (int)m->msg_iovlen;
+	if (lx_copy(g, m->msg_iov, (size_t)gn * sizeof *g) || iov_touch(g, gn, 1)) return -14;
 	for (;;) {
 		ssize_t k = recv(h, &hd, sizeof hd, MSG_PEEK | (lflags & 0x40 ? MSG_DONTWAIT : 0));
 		if (k < 0) return lx_err(errno);
@@ -487,10 +505,9 @@ static long seq_recv(int h, struct msghdr *m, long lflags, uint32_t cred[3]) {
 	}
 	cred[0] = hd.pid, cred[1] = hd.uid, cred[2] = hd.gid;
 	size_t room = 0;
-	for (int i = 0; i < (int)m->msg_iovlen; i++) room += m->msg_iov[i].iov_len;
+	for (int i = 0; i < gn; i++) room += g[i].iov_len;
 	size_t want = hd.len < room ? hd.len : room;
-	struct iovec v[1024];
-	int cnt = iov_copy(v, m->msg_iov, (int)m->msg_iovlen < 1024 ? (int)m->msg_iovlen : 1024, want);
+	int cnt = iov_copy(v, g, gn, want);
 	uint8_t *t = NULL;
 	if (lflags & 2) {  // the whole message has to be there to look past the header. shortcut: PEEK passes no fds
 		size_t all = sizeof hd + hd.len;
@@ -1230,15 +1247,18 @@ static uint64_t put_cmsg(struct l_msghdr *lm, uint64_t used, uint64_t cap, const
 	if (cap < used + sizeof(struct l_cmsg)) { *fl |= 0x8; return used; }
 	if (cap < used + sizeof(struct l_cmsg) + n) *fl |= 0x8, n = cap - used - sizeof(struct l_cmsg);
 	struct l_cmsg lc = {sizeof lc + n, level, type};
-	memcpy((uint8_t *)lm->control + used, &lc, sizeof lc);
-	memcpy((uint8_t *)lm->control + used + sizeof lc, d, n);
+	lx_copy((uint8_t *)lm->control + used, &lc, sizeof lc);
+	lx_copy((uint8_t *)lm->control + used + sizeof lc, d, n);
 	used += L_CMSG_ALIGN(lc.len);
 	return used < cap ? used : cap;
 }
 
-static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
+static long recvmsg_(int h, int kind, struct l_msghdr *glm, long lflags) {
 	union hsa ss;
 	struct msghdr m = {0};
+	struct l_msghdr lmk, *lm = &lmk;
+	if (lx_copy(lm, glm, sizeof *lm)) return -14;
+	if (lm->name && (int32_t)lm->namelen < 0) return -22;
 	if (lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
 	m.msg_iov = lm->iov;
 	m.msg_iovlen = (int)lm->iovlen;
@@ -1283,11 +1303,12 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 			v -= (ssize_t)hl;
 		}
 	}
+	long e = 0;
 	if (lm->name) {  // a unix sender without a name: length 0, not just the family
 		struct sockaddr_un *u = (struct sockaddr_un *)&ss;
 		if (!m.msg_namelen || (u->sun_family == AF_UNIX && (m.msg_namelen <= offsetof(struct sockaddr_un, sun_path) || !u->sun_path[0])))
 			lm->namelen = 0;
-		else sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
+		else e = sa_out((struct sockaddr *)&ss, m.msg_namelen, lm->name, &lm->namelen);
 	}
 	int fl = msg_out(m.msg_flags);  // carries MSG_CTRUNC from the host cbuf
 	uint64_t used = 0;
@@ -1306,8 +1327,8 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 		if (room < need) fl |= 0x8;  // MSG_CTRUNC, with as much of it as fits
 		if (room >= sizeof(struct l_cmsg)) {
 			struct l_cmsg lc = {room < need ? room : need, L_SOL_SOCKET, 2};
-			memcpy(lm->control, &lc, sizeof lc);
-			memcpy((uint8_t *)lm->control + sizeof lc, cred, lc.len - sizeof lc);
+			lx_copy(lm->control, &lc, sizeof lc);  // (a bad address for these: Linux says nothing either)
+			lx_copy((uint8_t *)lm->control + sizeof lc, cred, lc.len - sizeof lc);
 			used = L_CMSG_ALIGN(need) < room ? L_CMSG_ALIGN(need) : room;
 		}
 	}
@@ -1336,18 +1357,18 @@ static long recvmsg_(int h, int kind, struct l_msghdr *lm, long lflags) {
 				long g = lx_fd_install(hf, 0, -1, !!(lflags & L_MSG_CMSG_CLOEXEC), sock_kind(hf));
 				if (g < 0) { fit = i; fl |= 0x8; continue; }  // RLIMIT_NOFILE: the rest is dropped
 				int32_t gi = (int32_t)g;
-				memcpy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4);
+				if (lx_copy(out + sizeof(struct l_cmsg) + i * 4, &gi, 4)) { lx_fd_close(gi); fit = i; fl |= 0x8; }
 			}
 			if (fit) {
 				struct l_cmsg lc = {sizeof(struct l_cmsg) + fit * 4, L_SOL_SOCKET, 1};
-				memcpy(out, &lc, sizeof lc);
+				lx_copy(out, &lc, sizeof lc);
 				used += L_CMSG_ALIGN(lc.len);
 			}
 		}
 	}
 	lm->controllen = used;
 	lm->flags = fl;
-	return v;
+	return e ? e : lx_copy(glm, lm, sizeof *lm) ? -14 : v;
 }
 
 // recvmmsg / sendmmsg: one recvmsg / sendmsg per element (through sys_net: netlink sockets too)
@@ -1475,9 +1496,10 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (a < 0) { close(sv[1]); return a; }
 		long b = install(sv[1], (long)A(1), k1);
 		if (b < 0) { lx_fd_close((int)a); return b; }
-		((int32_t *)A(3))[0] = (int32_t)a;
-		((int32_t *)A(3))[1] = (int32_t)b;
-		return 0;
+		int32_t two[2] = {(int32_t)a, (int32_t)b};
+		if (!lx_copy((void *)A(3), two, sizeof two)) return 0;
+		lx_fd_close(two[0]), lx_fd_close(two[1]);
+		return -14;
 	}
 	case 200: case 203: {  // bind, connect
 		struct haddr a;
@@ -1541,7 +1563,8 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		if (c < 0) return lx_err(errno);
 		if (fcntl(c, F_GETFL) & O_NONBLOCK) fcntl(c, F_SETFL, 0);  // Darwin hands the listener's on, Linux does not
 		if (ss.ss.ss_family == AF_UNIX) sock_register(c);
-		if (A(1)) sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
+		long ae = A(1) ? sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2)) : 0;
+		if (ae) { close(c); return ae; }  // as Linux: the connection is lost
 		if (ty == LX_DEV_SEQPACKET) seq_setup(c);
 		return install(c, nr == 242 ? (long)A(3) : 0, ty == LX_DEV_SEQPACKET ? ty : 0);
 	}
@@ -1549,8 +1572,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		union hsa ss;
 		socklen_t sl = sizeof ss;
 		if ((nr == 204 ? getsockname : getpeername)(h, (struct sockaddr *)&ss, &sl)) return lx_err(errno);
-		sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
-		return 0;
+		return sa_out((struct sockaddr *)&ss, sl, (uint8_t *)A(1), (uint32_t *)A(2));
 	}
 	case 206: {  // sendto(fd, buf, len, flags, addr, alen)
 		struct iovec iov = {(void *)A(1), A(2)};
@@ -1561,6 +1583,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled) {
 		struct iovec iov = {(void *)A(1), A(2)};
 		struct l_msghdr lm = {.name = (void *)A(4), .namelen = A(5) ? *(uint32_t *)A(5) : 0, .iov = &iov, .iovlen = 1};
 		if (!A(5)) lm.name = NULL;
+		if (lm.name && (int32_t)lm.namelen < 0) return -22;
 		long v = recvmsg_(h, ty, &lm, (long)A(3));
 		if (v >= 0 && A(5)) *(uint32_t *)A(5) = lm.namelen;
 		return v;

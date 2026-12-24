@@ -985,8 +985,9 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		long g1 = lx_fd_install(p[1], 0, -1, cx, 0);
 		if (g1 < 0) { lx_fd_close((int)g0); return g1; }
 		g[0] = (int)g0; g[1] = (int)g1;
-		memcpy((void *)A(0), g, sizeof g);
-		return 0;
+		if (!lx_copy((void *)A(0), g, sizeof g)) return 0;
+		lx_fd_close(g[0]), lx_fd_close(g[1]);
+		return -14;
 	}
 	case 25: {  // fcntl
 		int g = (int)A(0), fd = H(0);

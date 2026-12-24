@@ -35,6 +35,9 @@ static _Atomic int leaving;   // threads past unregister that still touch guest 
 static _Atomic int last_exit; // exit(2) status of the last thread that called it: the process's, if all exit so
 
 struct lx_thread *lx_self(void) { return pthread_getspecific(LX_IOS_TSD_SLOT); }
+#ifdef LX_LOCKCHECK
+struct lx_locks *lx_locks(void) { static __thread struct lx_locks l; return &l; }
+#endif
 
 // Registry of live threads (for tgkill). Main thread is first.
 static pthread_mutex_t reg = PTHREAD_MUTEX_INITIALIZER;
@@ -460,15 +463,14 @@ static long do_clone(struct lx_regs *r, const struct lx_clone *c) {
 	if (parent == lx_main_thread) snprintf(t->comm, sizeof t->comm, "%s", lx_proc_comm());
 	else memcpy(t->comm, parent->comm, sizeof t->comm);
 	if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
-	if (flags & CLONE_PARENT_SETTID) *(int32_t *)ptid = t->tid;
-	if (flags & CLONE_CHILD_SETTID) *(int32_t *)ctid = t->tid;
+	if (flags & CLONE_PARENT_SETTID) lx_copy((void *)ptid, &t->tid, 4);  // (Linux, too, does not mind a bad address)
+	if (flags & CLONE_CHILD_SETTID) lx_copy((void *)ctid, &t->tid, 4);
 	// Child: same registers, x0 = 0, sp = newsp. The stub pops guest x16/x30 from [sp] first, so push them where
 	// the stub does (lx_stub_push below): Go's runtime·clone keeps m/g/fn at newsp-8..-32 across the child's svc.
 	s->regs = *r;
 	s->regs.x[0] = 0;
 	uint64_t *top = (uint64_t *)(newsp - lx_stub_push(r));
-	top[0] = r->x[16];
-	top[1] = r->x[30];
+	if (lx_copy(top, (uint64_t[]){r->x[16], r->x[30]}, 16)) { free(s); free(t); return -14; }
 	s->regs.sp = (uint64_t)top;
 	s->thr = t;
 	pthread_t th;

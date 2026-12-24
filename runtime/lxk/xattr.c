@@ -28,7 +28,7 @@ static long list(const struct target *t, char *out, size_t cap) {
 		if (strncmp(all + i, PRE, pl)) continue;
 		if (cap) {
 			if (got + l - pl > cap) { free(all); return -34; }  // ERANGE
-			memcpy(out + got, all + i + pl, l - pl);
+			if (lx_copy(out + got, all + i + pl, l - pl)) { free(all); return -14; }
 		}
 		got += l - pl;
 	}

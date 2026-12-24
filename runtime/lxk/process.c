@@ -365,12 +365,16 @@ static long give_pidfd(int pid, uint64_t at) {
 	if (e) return e;
 	long g = lx_fd_install(h, 0, -1, 1, LX_DEV_PIDFD);
 	if (g < 0) return g;
-	*(int32_t *)at = (int32_t)g;
-	return 0;
+	int32_t n = (int32_t)g;
+	if (!lx_copy((void *)at, &n, sizeof n)) return 0;
+	lx_fd_close(n);
+	return -14;
 }
 
 long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 	uint64_t flags = c->flags;
+	int32_t none = -1, g;
+	if (flags & 0x1000 && lx_copy((void *)c->pidfd, &none, sizeof none)) return -14;
 	if (flags & 0x1000 && !lx_fd_room(1)) return -24;  // CLONE_PIDFD
 	int pid = lk_alloc_pid(0, (flags & 0x8000) != 0), ph = -1;
 	if (pid < 0) return pid;
@@ -391,8 +395,8 @@ long lx_fork(struct lx_regs *r, const struct lx_clone *c) {
 		lk_exit(pid);
 		return e;
 	}
-	if (ph >= 0) *(int32_t *)c->pidfd = (int32_t)lx_fd_install(ph, 0, -1, 1, LX_DEV_PIDFD);
-	if (flags & 0x100000) *(int32_t *)c->ptid = pid;  // CLONE_PARENT_SETTID: after the copy, the parent's only
+	if (ph >= 0) g = (int32_t)lx_fd_install(ph, 0, -1, 1, LX_DEV_PIDFD), lx_copy((void *)c->pidfd, &g, sizeof g);
+	if (flags & 0x100000) lx_copy((void *)c->ptid, &pid, 4);  // CLONE_PARENT_SETTID: after the copy, the parent's only
 	if (followed) lx_pt_forked(t, r, ev, pid);
 	return e;
 }
@@ -457,7 +461,7 @@ long lx_vfork(struct lx_regs *r, const struct lx_clone *cl) {
 		long e = give_pidfd(s->pid, cl->pidfd);
 		if (e) { lx_fd_vfork_drop(s->v.files); lk_exit(s->pid); free(s); return e; }
 	}
-	if (flags & 0x100000) *(int32_t *)cl->ptid = s->pid;
+	if (flags & 0x100000) lx_copy((void *)cl->ptid, &s->pid, 4);  // (Linux, too, does not mind a bad address here)
 	struct lx_pt *cp = NULL;
 	if (t->pt) {  // the parent's event stop comes before the child runs
 		cp = lx_pt_child(t, s->pid, 2);

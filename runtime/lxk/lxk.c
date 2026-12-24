@@ -139,6 +139,14 @@ __asm__(
 	"  ldp x24, x25, [x18, #200]\n  ldp x26, x27, [x18, #216]\n  ldp x28, x29, [x18, #232]\n  ldr x30, [x18, #248]\n"
 	"  ldr x18, [x18, #264]\n  br x18\n"
 	".globl _lx_restore_x18_end\n_lx_restore_x18_end:\n"
+	// lx_copy(dst, src, n): a leaf without a frame, so that the fault handler can return from it
+	".globl _lx_copy\n_lx_copy:\n  subs x2, x2, #32\n  b.lo 2f\n"
+	"1:\n  ldp q0, q1, [x1], #32\n  stp q0, q1, [x0], #32\n  subs x2, x2, #32\n  b.hs 1b\n"
+	"2:\n  adds x2, x2, #24\n  b.mi 4f\n"
+	"3:\n  ldr x3, [x1], #8\n  str x3, [x0], #8\n  subs x2, x2, #8\n  b.pl 3b\n"
+	"4:\n  adds x2, x2, #8\n  b.eq 6f\n"
+	"5:\n  ldrb w3, [x1], #1\n  strb w3, [x0], #1\n  subs x2, x2, #1\n  b.ne 5b\n"
+	"6:\n  mov x0, #0\n  ret\n.globl _lx_copy_end\n_lx_copy_end:\n"
 	".globl _lx_asm_end\n_lx_asm_end:\n");
 _Static_assert(sizeof(struct lx_regs) + 512 == LX_FRAME && LX_FRAME == 784, "FRAME");
 
@@ -168,6 +176,10 @@ long lxk_syscall(struct lx_regs *r) {
 	memcpy(&t->sc[1], r->x, 6 * sizeof *r->x);
 	t->sc[7] = r->sp;
 	t->sc[8] = r->pad;  // shortcut: the svc stub's return address, not the guest pc after the svc; fine for wchan-style debugging, upgrade if a tool needs the exact pc
+#ifdef LX_LOCKCHECK
+	if (lx_locks()->n) LOG("[lxk] BUG: syscall %ld starts with %d locked (%s)", nr, lx_locks()->n, lx_locks()->at);
+	lx_locks()->n = 0;
+#endif
 	t->in_sys = 1;
 	lx_check_exiting(t);
 	// calls that may block: also log the entry, so a thread stuck inside one shows what it waits on
@@ -202,8 +214,6 @@ long lxk_syscall(struct lx_regs *r) {
 // signal.c: the call read or wrote guest memory that is not there
 long lxk_efault_return(struct lx_regs *r) {
 	struct lx_thread *t = lx_self();
-	if (t->held) pthread_mutex_unlock(t->held);
-	t->held = NULL;
 	lx_perm_real_ids(0), lx_perm_off(0);
 	if (t->saved_mask_valid) { t->blocked = t->saved_mask; t->saved_mask_valid = 0; }  // epoll_pwait, ppoll
 	return finish(t, r, (long)r->x[8], -14, 1);

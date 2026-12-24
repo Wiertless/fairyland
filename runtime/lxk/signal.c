@@ -834,11 +834,19 @@ static void on_host_signal(int hs, siginfo_t *si, void *ucv) {
 		uc->uc_mcontext->__ss.__pc = pc + 4;
 		return;
 	}
+	if ((hs == SIGSEGV || hs == SIGBUS) && pc >= (uint64_t)lx_copy && pc < (uint64_t)lx_copy_end) {
+		uc->uc_mcontext->__ss.__x[0] = (uint64_t)-14;
+		uc->uc_mcontext->__ss.__pc = uc->uc_mcontext->__ss.__lr;
+		return;
+	}
 	// lxk itself touched guest memory for a syscall, and there is none: the call fails with EFAULT, as on Linux. It goes
-	// on in lxk_efault. shortcut: what the call had allocated by then (memory, a host fd) is lost, locks are not (held)
+	// on in lxk_efault; what the call held by then would stay so (hence lx_copy)
 	if ((hs == SIGSEGV || hs == SIGBUS) && t && t->in_sys == 1 && !(pc >= (uint64_t)lx_asm_begin && pc < (uint64_t)lx_asm_end)) {
 		LOG("[lxk %d/%d] syscall %lld: bad address %p (pc lxk_syscall%+lld)", lx_getpid(), t->tid, (long long)t->sc[0],
 		    si->si_addr, (long long)(pc - (uint64_t)lxk_syscall));
+#ifdef LX_LOCKCHECK
+		if (lx_locks()->n) LOG("[lxk] BUG: syscall %lld: a bad address with %d locked (%s)", (long long)t->sc[0], lx_locks()->n, lx_locks()->at);
+#endif
 		uc->uc_mcontext->__ss.__sp = t->pad[0] - LX_FRAME;
 		uc->uc_mcontext->__ss.__pc = (uint64_t)lxk_efault;
 		return;
