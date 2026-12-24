@@ -185,7 +185,7 @@ static int code_find(int fd, uint64_t len, struct code *c) {
 		for (int i = 0; i < 32; i++) n += snprintf(c->path + n, 3, "%02x", p->sha[i]);
 		strcpy(c->path + n, ".lxw");
 		c->sigoff = (LXW_ELF_OFFSET + k.size + PG - 1) & ~(PG - 1);
-		c->at = p->addr;
+		c->at = lx_jit_on ? 0 : p->addr;  // (a JIT asks for memory near its program: beside the window, at the arena's top)
 		return 0;
 	}
 	// ENOEXEC: musl's ld.so then says "Error loading shared library X: Exec format error"
@@ -195,7 +195,7 @@ static int code_find(int fd, uint64_t len, struct code *c) {
 	if ((c->w = wrapper_fd(fd, c->path, &c->sigoff)) < 0) return c->w;
 	const char *name = strrchr(c->path, '/') + 1;
 	for (int i = 0; i < 32; i++) sscanf(name + 2 * i, "%2hhx", &k.sha[i]);
-	if (p && len) c->at = lk_place(&k);
+	if (p && len && !lx_jit_on) c->at = lk_place(&k);
 	return 0;
 }
 
@@ -254,7 +254,7 @@ long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed) {
 long lx_map_head(int fd, uint64_t len, int prot) {
 	struct lx_place k;
 	struct code c;
-	if (!lx_places || place_key(fd, (len + PG - 1) & ~(PG - 1), &k)) return -1;
+	if (!lx_places || lx_jit_on || place_key(fd, (len + PG - 1) & ~(PG - 1), &k)) return -1;
 	const struct lx_place *p = lx_place_find(&k);
 	if (!p) return -1;
 	if (!p->addr) {
