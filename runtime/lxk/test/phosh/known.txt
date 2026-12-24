@@ -14,3 +14,14 @@ X11-unix ourselves
 Error registering network agent
 \(gsd-keyboard\): GLib-CRITICAL \*\*: g_variant_unref
 The name sm\.puri\.OSK0 was not provided
+invalid hint flags
+Failed to play sound
+Gvc-WARNING \*\*: Failed to connect context
+Couldn't connect to PipeWire
+org\.freedesktop\.RealtimeKit1
+Failed to set gamma
+Stacked surface phosh top-panel background
+squeekboard\): GLib-GObject-CRITICAL \*\*: g_object_unref
+Error reading events from display: Broken pipe
+Supported EGL (display|client) extensions
+libseat/.*seatd

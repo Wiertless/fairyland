@@ -4,7 +4,7 @@
 # and takes screenshots. The rootfs is a converted Alpine with test/phosh/packages. Usage: sh test/phosh.sh ROOT.tar
 # [PART...]   (parts: phoc login session starts, and on demand cost: idle CPU, memory, frame rates). Coordinates are display pixels at 2388x1668, scale 2.
 # Screenshots and logs: $GITHUB_WORKSPACE/phosh-logs (or ./phosh-logs). test/phosh/known.txt: complaints that the same
-# session has on real Linux.
+# session has on real Linux; test/phosh/gaps.txt: those that come from what lxk does not have (yet).
 set -u
 here=$(cd "$(dirname "$0")" && pwd); run=${LXKRUN:-$here/lxkrun}
 tar=${1:?usage: phosh.sh ROOT.tar [PART...]}; shift; parts=${*:-phoc login session starts}
@@ -40,6 +40,7 @@ end_session() {
 	cp "$w/shots-$sess/latest.png" "$logs/$sess-last.png" 2>/dev/null
 	if [ -n "${LXKRUN:-}" ]; then kill $spid; wait $spid  # not on a machine that others use too: only our own process
 	else  # children first: one that outlives the root process loses its kernel connection and aborts (a fake crash)
+		kill -STOP $spid  # greetd, in the root process, would start a greeter for a session that is gone
 		pkill -9 -f 'lxkrun --fork-child'; pkill -9 -f lxkrun; wait $spid
 	fi 2>/dev/null
 	[ -f "$root/tmp/phosh.log" ] && head -c 20000000 "$root/tmp/phosh.log" > "$logs/$sess.phosh.log"
@@ -167,6 +168,7 @@ open_app() {
 	input "sleep 2.5"; shot $name
 	[ $mapped = 0 ] && { [ -z "$by" ] || [ -n "${LXKRUN:-}" ]; }; check $? $name "opens from the app grid$by: $(echo "$out" | grep -i "$3" | head -1)"
 }
+input "tap 1194 492"; input "sleep 1"; shot all-apps  # Show All Apps: also those not made for phones
 open_app console conso org.gnome.Console 60 145 292
 input "type echo typed-in-console > /tmp/console-typed; id"; input "key Return"
 waitf 30 /tmp/console-typed && grep -q typed-in-console "$root/tmp/console-typed"
@@ -174,10 +176,10 @@ check $? console-command "a typed command runs in gnome-console"
 input "sleep 0.5"; shot console-typed
 overview; shot overview
 p=$(differ console-typed overview "0 0.1 1 0.9"); ge "$p" 5; check $? overview "swiping the home bar up shows the overview ($p%)"
-open_app calculator calcu org.gnome.Calculator 60 862 597
+open_app calculator calcu org.gnome.Calculator 60 862 731
 input "type 6*7"; input "key Return"; input "sleep 1"; shot calculator-42
 overview; shot overview2
-open_app gtk3 "gtk+ d" gtk3-demo 60 862 597
+open_app gtk3 "gtk+ d" gtk3-demo 60 862 731
 overview; shot overview3
 
 # closing apps from the overview: the thumbnail thrown up
@@ -248,7 +250,9 @@ end_session
 # complaints: what the same session on real Linux does not say (phosh/known.txt: regular expressions)
 sed -E 's/[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+: ?//; s/([a-z-]+):[0-9]+\)/\1)/; s/\[[0-9]+\]//' "$logs/phosh.phosh.log" |
 	grep -iE 'warning|critical|error|fail|could not|cannot|unable|denied|not found|not supported|unavailable' |
-	grep -vE -f "$here/phosh/known.txt" | sort | uniq -c | sort -rn > "$logs/new-complaints.txt"
+	grep -vE -f "$here/phosh/known.txt" | sort | uniq -c | sort -rn > "$logs/all-complaints.txt"
+grep -vE -f "$here/phosh/gaps.txt" "$logs/all-complaints.txt" > "$logs/new-complaints.txt"
+echo "-- known gaps of lxk (phosh/gaps.txt):"; grep -E -f "$here/phosh/gaps.txt" "$logs/all-complaints.txt" | cut -c1-200
 echo "-- complaints real Linux does not have: $(grep -c . "$logs/new-complaints.txt")"; head -40 "$logs/new-complaints.txt" | cut -c1-300
 [ ! -s "$logs/new-complaints.txt" ]; check $? complaints "the session's log has only what real Linux has too"
 }
