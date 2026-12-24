@@ -488,7 +488,8 @@ static void to_darwin_full(ucontext_t *uc, const struct l_sigcontext *sc) {
 static int sock_timeout(uint64_t gfd, int opt) {
 	struct timeval tv = {0};
 	socklen_t n = sizeof tv;
-	int h = lx_fd_host((int)gfd);
+	int h = lx_fd_host((int)gfd), kind = lx_fd_tty((int)gfd);
+	if (kind && kind < LX_DEV_DRM) return 0;  // (a terminal's is no timeout, lx_tty_kind)
 	return h >= 0 && !getsockopt(h, SOL_SOCKET, opt, &tv, &n) && (tv.tv_sec || tv.tv_usec);
 }
 

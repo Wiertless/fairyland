@@ -59,7 +59,12 @@ long lx_sys_xattr(long nr, struct lx_regs *r) {
 		if (e) return e;
 	}
 	struct stat st;
-	if (t.fd >= 0 ? fstat(t.fd, &st) : how ? lstat(t.path, &st) : stat(t.path, &st)) return lx_err(errno);
+	if (t.fd >= 0 ? fstat(t.fd, &st) : how ? lstat(t.path, &st) : stat(t.path, &st)) {
+		int e = errno;
+		const char *g = t.fd >= 0 ? NULL : lx_guest_of_host(t.path);
+		if (!g || (strncmp(g, "/proc/", 6) && strncmp(g, "/dev/", 5))) return lx_err(e);
+		st.st_mode = S_IFCHR;  // made up by lxk: no attributes (ls -l asks). shortcut: also for names that are not there
+	}
 	if (op == LIST) {
 		if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
 		return list(&t, (char *)r->x[1], r->x[2] > SIZE_MAX_ ? SIZE_MAX_ : r->x[2]);

@@ -588,6 +588,7 @@ struct lx_file *lx_ftab(void);    // the calling thread's fd table
 #define lx_files (lx_ftab())
 void lx_fd_init(const int stdio[3], int tty_mask);
 int lx_fd_host(int g);  // host fd, or -1
+int lx_tty_kind(int host);
 int lx_fd_is_tty(int g);
 int lx_fd_tty(int g);  // lx_file.tty of guest fd g (0: none)
 long lx_fd_install(int host, int min, int at, int cloexec, int tty);  // takes ownership; -> guest fd / -errno
