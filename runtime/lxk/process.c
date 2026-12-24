@@ -266,24 +266,26 @@ static long spawn_image(struct lx_regs *r, int mem, const char *path, const char
 	int nsh = 0, slot = 0, e = 0, from = 0;
 	uint64_t end = 0;
 	struct img_vma *v = calloc((size_t)nv + 1, sizeof *v);
-	for (int i = 0; v && i < nv; i++) {
-		const struct lx_vma *m = &lx_vmas[i];
+	for (int k = 0, i = nv = 0; v && k < (r ? lx_nvma : 0); k++, i = nv) {
+		const struct lx_vma *m = &lx_vmas[k];
+		if (m->kind == LX_VMA_DEAD) continue;  // former code is unusable only where it was
+		nv++;
 		v[i] = (struct img_vma){.start = m->start, .end = m->end, .off = (uint64_t)m->off, .sigoff = m->sigoff,
 		                        .prot = m->prot, .kind = m->kind, .shm = m->shm, .nowrite = m->nowrite, .wipe = m->wipe};
 		if (m->path) v[i].path = put(&b, m->path, strlen(m->path) + 1, 1);
 		if (m->kind == LX_VMA_ANON && (m->prot & PROT_READ) && !m->wipe) collect(&runs, m, &end, &from);
 		if (m->kind != LX_VMA_SHARED) continue;
 		struct stat st;
-		int acc = fcntl(m->fd, F_GETFL) & O_ACCMODE, k = 0;
+		int acc = fcntl(m->fd, F_GETFL) & O_ACCMODE, q = 0;
 		if (fstat(m->fd, &st)) goto toomany;
-		while (k < nsh && (sh[k].dev != st.st_dev || sh[k].ino != st.st_ino || sh[k].acc != acc)) k++;
-		if (k == nsh) {
+		while (q < nsh && (sh[q].dev != st.st_dev || sh[q].ino != st.st_ino || sh[q].acc != acc)) q++;
+		if (q == nsh) {
 			while (slot < LX_MAXFD && f[slot].host >= 0) slot++;
 			if (slot == LX_MAXFD || nsh == 256) goto toomany;
 			hfd[slot] = m->fd;
 			sh[nsh].dev = st.st_dev; sh[nsh].ino = st.st_ino; sh[nsh].acc = acc; sh[nsh++].slot = slot++;
 		}
-		v[i].slot = sh[k].slot;
+		v[i].slot = sh[q].slot;
 	}
 	if (!v || runs.bad) b.bad = 1;
 	else if (r) {
@@ -575,7 +577,6 @@ static int fork_restore(const struct img_hdr *h, int *gfd, int mem, struct lx_th
 			if (a < 0) e = -1; else ((struct lx_vma *)lx_vm_find((uint64_t)a))->sigoff = v[i].sigoff;
 			break;
 		}
-		case LX_VMA_DEAD: lx_vm_add_dead(v[i].start, v[i].end); break;
 		case LX_VMA_SHARED:
 			a = v[i].slot >= LX_MAXFD || gfd[v[i].slot] < 0  // never anonymous memory in its place
 			        ? -9 : lx_vm_map(v[i].start, len, v[i].prot, 1, gfd[v[i].slot], (int64_t)v[i].off, 1, LX_VMA_SHARED, NULL);
@@ -639,7 +640,7 @@ int lx_image_fits(const struct lx_job *j) {
 	const struct img_vma *v = (const void *)((const uint8_t *)j->data + h->vmas.off);
 	int ok = 1;
 	for (size_t i = 0; ok && i < h->vmas.n; i++)
-		if (v[i].kind != LX_VMA_DEAD) ok = lx_vm_fits(v[i].start, v[i].end, v[i].kind, (const char *)j->data + v[i].path, (int64_t)v[i].off);
+		ok = lx_vm_fits(v[i].start, v[i].end, v[i].kind, (const char *)j->data + v[i].path, (int64_t)v[i].off);
 	return ok;
 }
 

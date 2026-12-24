@@ -363,6 +363,7 @@ static uint64_t vdso_at;  // this process's mapping; 0 in a fork child until loo
 
 // Where a handler without SA_RESTORER returns to: the vDSO's sigreturn stub, found by content in a fork child
 // (it inherits the guest's vDSO mapping but not lxk's variables).
+void lx_vdso_forget(void) { vdso_at = 0; }  // a new guest process
 uint64_t lx_vdso_sigreturn(void) {
 	if (!vdso_at)
 		for (int i = 0; i < lx_nvma && !vdso_at; i++) {

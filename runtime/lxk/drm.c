@@ -97,7 +97,9 @@ static void *ticker(void *arg) {
 	return NULL;
 }
 
+int lx_drm_used;
 static void init_once(void) {  // caller holds lock
+	lx_drm_used = 1;
 	if (inited) return;
 	inited = 1;
 	for (int i = 0; i < NGEM; i++) gems[i].fd = -1;

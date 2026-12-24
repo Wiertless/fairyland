@@ -551,12 +551,6 @@ void lx_vm_reset(uint64_t keep_lo, uint64_t keep_hi) {
 	shm_sync();  // execve detaches
 }
 
-void lx_vm_add_dead(uint64_t s, uint64_t e) {
-	pthread_mutex_lock(&lock);
-	if (!carve(s, e)) kill_exec(s, e);
-	pthread_mutex_unlock(&lock);
-}
-
 // madvise(MADV_DONTNEED): a private anonymous page reads as zero afterwards (Go's heap scavenger relies on it;
 // Darwin's MADV_DONTNEED keeps the data). Fresh anonymous memory replaces it, which also gives the RAM back.
 long lx_vm_dontneed(uint64_t addr, uint64_t len) {

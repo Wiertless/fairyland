@@ -177,10 +177,7 @@ int lx_proc_tmp(void) {
 	return fd;
 }
 
-// This process's last exec (for the server; pushed again after connecting, lx_proc_push) and its name
-static uint8_t *execinfo;
-static size_t execlen;
-static char comm[16];
+static char comm[16];  // this process's name
 
 static size_t vec(char *const v[], uint8_t *out) {  // NUL-separated strings; out NULL: their size
 	size_t n = 0;
@@ -205,20 +202,19 @@ void lx_proc_exec(const char *exe, const char *execfn, char *const argv[], char 
 	len[0] = (uint32_t)strlen(comm);
 	size_t total = sizeof len + len[0];
 	for (int k = 0; k < 4; k++) total += len[k + 1] = (uint32_t)vec(v[k], NULL);
-	uint8_t *info = realloc(execinfo, total), *o;
+	uint8_t *info = malloc(total), *o = info;
 	if (!info) return;
-	execinfo = info;
-	execlen = total;
-	memcpy(info, len, sizeof len);
-	memcpy(info + sizeof len, comm, len[0]);
-	o = info + sizeof len + len[0];
+	memcpy(o, len, sizeof len), o += sizeof len;
+	memcpy(o, comm, len[0]), o += len[0];
 	for (int k = 0; k < 4; k++) o += vec(v[k], o);
-	lx_proc_push();
+	lk_setinfo(LK_INFO_EXEC, info, total);
+	free(info);
 }
 
-void lx_proc_forget(void) { comm[0] = 0; }
-
-void lx_proc_push(void) { if (execlen) lk_setinfo(LK_INFO_EXEC, execinfo, execlen); }
+void lx_proc_forget(void) {
+	comm[0] = 0;
+	memset(vmnames, 0, sizeof vmnames);
+}
 
 void lx_proc_set_comm(const char *name) {
 	snprintf(comm, sizeof comm, "%s", name);  // 15 characters, as Linux's TASK_COMM_LEN

@@ -226,7 +226,6 @@ uint64_t lx_vm_data(void);
 int lx_thread_count(void);
 struct lx_tsnap { int tid, in_sys; uint64_t sc[9]; };
 int lx_thread_snap(struct lx_tsnap *out, int max);  // this process's threads (registry order, main first)
-void lx_vm_add_dead(uint64_t start, uint64_t end);
 // jit.c: JIT window (lx_jit_on only after lx_jit_init succeeded)
 extern int lx_jit_on;
 int lx_jit_init(int mib);
@@ -303,7 +302,12 @@ int lx_thread_set_comm(int tid, const char *name);
 extern _Atomic int lx_exiting;  // the guest is ending (exit_group seen) or LX_EXECING; reset by the next guest
 extern _Atomic int lx_main_leaving;  // the main thread is past lxk_exit_main (tearing the process down)
 void lx_tty_recycle(void);
-void lx_signal_recycle(void);  // conv.c: convert an unconverted aarch64 ELF in place
+void lx_signal_recycle(void);
+void lx_signalfd_recycle(void);
+void lx_net_recycle(void);
+extern int lx_gl_used, lx_drm_used;  // this process has state of theirs that is not taken down
+void lx_vdso_forget(void);
+void lx_fs_reset(void);
 // What clone or clone3 asked for. stack: the child's sp (0: the parent's). pidfd, ptid: guest addresses.
 struct lx_clone { uint64_t flags, stack, ptid, ctid, tls, pidfd; int xsig; };
 long lx_fork(struct lx_regs *r, const struct lx_clone *c);   // fork-type clone
@@ -691,8 +695,7 @@ int lx_proc_tmp(void);  // an unlinked temp file (in cfg->cache), or -errno
 // Process info /proc shows for other processes, held by the kernel server: a process pushes it at exec (also as
 // the first thing after connecting, for an exec image), chdir and PR_SET_NAME; fork copies the parent's.
 void lx_proc_exec(const char *exe, const char *execfn, char *const argv[], char *const envp[]);
-void lx_proc_forget(void);  // forked child: drop the last guest's name (reused host process)
-void lx_proc_push(void);  // the last exec's info again (exec image: lx_load ran before the connection)
+void lx_proc_forget(void);  // a new guest process: drop the last one's name
 void lx_proc_set_comm(const char *name);
 const char *lx_proc_comm(void);
 void lx_proc_cwd_changed(void);
@@ -726,7 +729,7 @@ _Static_assert(LX_DEV_SND > LX_DEV_NLMON && LX_DEV_SND + 4 <= LX_DEV_DGRAM && LX
                "lx_file.tty: 100..126 name kinds of fds, each its own");
 int lx_pidfd_pid(int g);     // extra2.c: guest pid a pidfd refers to, or -EBADF
 long lx_clock_gettime(long id, void *ts);    // Linux clock id -> 0 / -errno
-void lx_cpu_start(void);                     // a guest process starts here: its CPU times and children's from 0
+const uint64_t *lx_cpu_start(void);          // a guest process starts here: its CPU times and children's from 0. -> the host process's, ns
 void lx_cpu_total(uint64_t *us);             // ns user, system: self + reaped children; largest rss, KiB (reported at exit)
 void lx_cpu_reaped(const uint64_t *us);      // wait reaped a child that used this much (its lx_cpu_total)
 void lx_rusage_put(uint64_t *o, const uint64_t *us, const void *host_rusage);  // Linux struct rusage, 144 bytes
