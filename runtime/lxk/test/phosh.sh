@@ -77,6 +77,8 @@ draws() {
 		sleep 1
 	done
 }
+# locked NAME SECONDS: waits for the lock screen: the clock and, at the bottom, the hint (phoc's start spinner has only a middle)
+locked() { draws $1 $2 0.3 0.85 0.7 1 && ge "$(png flat "$logs/$1.png" 0.3 0.35 0.7 0.6)" 0.5; }
 differ() { png diff "$logs/$1.png" "$logs/$2.png" $3; }  # differ A B "x0 y0 x1 y1": % of the region
 at() { grep -oE "$1.* at [0-9.]+ s" "$logs/$sess.lxkrun.log" | head -1 | grep -oE '[0-9.]+ s$' | cut -d' ' -f1; }
 # marks NAME: seconds and frames between the marks NAME-a and NAME-b -> $secs $frames $fps
@@ -127,7 +129,7 @@ fi
 # --- the stock session
 stock_session() {
 session phosh 'exec sh /opt/phosh/root.sh'
-draws lock 90 0.3 0.35 0.7 0.6; check $? phosh-draws "first frame at $(at 'present #1 ') s, a clock on the lock screen after $(($(date +%s) - start)) s"
+locked lock 90; check $? phosh-draws "first frame at $(at 'present #1 ') s, a clock on the lock screen after $(($(date +%s) - start)) s"
 g 60 'echo up; env | grep -E "^(XDG|WAYLAND|DBUS|DESKTOP|DISPLAY)" | sort'; env=$out
 check $rc session-up "gnome-session has started the autostart programs"
 if [ $rc != 0 ]; then
@@ -146,7 +148,7 @@ done
 [ -z "$missing" ]; check $? processes "everything the session has on real Linux runs (missing:${missing:- none})"
 g 15 'gsettings set org.gnome.desktop.session idle-delay 0'  # stock: 60 s, then the screen goes off and locks (tested below)
 
-input "sleep 1.5"; shot lock; q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1); ge "$q" 0.1; check $? lockscreen "the slide-up hint ($q%)"
+q=$(png flat "$logs/lock.png" 0.3 0.85 0.7 1); ge "$q" 0.1; check $? lockscreen "the slide-up hint ($q%)"
 login keypad 000000; sleep 1; shot wrong-pin
 login "" ; shot home
 p=$(png flat "$logs/wrong-pin.png" 0 0.12 0.7 0.25); ! ge "$p" 5; check $? wrong-pin "a wrong PIN does not unlock ($p%)"
@@ -256,7 +258,7 @@ part session && stock_session
 if part cost; then for r in gles2 pixman; do
 	echo "export WLR_RENDERER=$r" > "$root/opt/phosh/phoshdebug"
 	session cost-$r 'exec sh /opt/phosh/root.sh'
-	draws cost-lock-$r 90 0.3 0.35 0.7 0.6; g 60 'gsettings set org.gnome.desktop.session idle-delay 0; echo up'
+	locked cost-lock-$r 90; g 60 'gsettings set org.gnome.desktop.session idle-delay 0; echo up'
 	[ $rc = 0 ] || { fail cost-$r "no session"; end_session; continue; }
 	login; shot cost-home-$r; sleep 5
 	gr 45 'sh /opt/phosh/cpu.sh 20'; echo "cost $r: idle, ms of CPU per second:"; echo "$out" | head -12
@@ -288,7 +290,7 @@ if part starts; then
 	ok=0; : > "$w/times"
 	for k in 1 2 3 4 5 6 7 8 9 10; do
 		session start$k 'exec sh /opt/phosh/root.sh'
-		draws start$k 60 0.3 0.35 0.7 0.6; d=$?
+		locked start$k 60; d=$?
 		g 40 'echo up; pgrep -c gsd-'
 		[ $d = 0 ] && [ $rc = 0 ] && ok=$((ok+1)) || { echo "start $k: draws $d, agent $rc"; grep -v ' arena ' "$logs/start$k.lxkrun.log" | tail -5 | cut -c1-200; }
 		input "mark up$k-a"; input "mark up$k-b"; marks up$k

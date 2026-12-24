@@ -1,8 +1,9 @@
 # First process of the stock session (as root): a normal user as somebody would have made one, the two agents of
 # phosh.sh, then startphosh. PIN: the password.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-if ! id user >/dev/null 2>&1; then
-	adduser -D -s /bin/ash user; echo user:147147 | chpasswd
+if [ ! -f /home/user/.config/autostart/agent.desktop ]; then
+	id user >/dev/null 2>&1 || adduser -D -s /bin/ash user  # login.sh makes one too
+	echo user:147147 | chpasswd
 	for g in wheel video audio input netdev plugdev feedbackd; do addgroup user $g 2>/dev/null; done
 	mkdir -p /home/user/.config/autostart
 	printf '[Desktop Entry]\nType=Application\nName=agent\nExec=sh /opt/phosh/agent.sh /tmp/agent\n' > /home/user/.config/autostart/agent.desktop
