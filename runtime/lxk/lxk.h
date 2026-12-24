@@ -152,8 +152,22 @@ long sys_mem(long nr, struct lx_regs *r, int *handled);
 // Maps a converted ELF's executable segment from its signed wrapper (signs + caches on first use).
 // Returns the mapped address or -errno.
 long lx_map_exec(int fd, uint64_t addr, size_t len, uint64_t off, int fixed);
-int lx_exec_open(const char *wrapper_path, char *own_path);  // the wrapper's copy in exec_cache (made if missing)
-int lx_wrapper_register(int w, const char *path, uint64_t sig_off);
+long lx_map_head(int fd, uint64_t len, int prot);  // a library's first mapping when it is not code. -1: it is none
+int lx_wrapper_open(const char *path, char *own, uint64_t sigoff);  // of any cache; own: where it is in this process's
+
+// Each program and library has one address in every process: then a fork child finds the place of its code free, or
+// taken by that very code, whatever its host process has run before, and code that an earlier guest left mapped there
+// is taken over without a file, a signature or a mapping (vm.c adopt). The table is in memory all processes share; only
+// the server writes to it. A file that has no entry, or whose place is taken, is mapped wherever there is room.
+struct lx_place {
+	uint64_t dev, ino, size, mtime, len;  // which file, and how much address space it takes
+	uint8_t sha[32];                      // its wrapper's name
+	_Atomic uint64_t addr;                // 0: a free entry. Written last
+};
+#define LX_NPLACE 16384
+extern const struct lx_place *lx_places;  // NULL: no table
+const struct lx_place *lx_place_find(const struct lx_place *k);  // len 0: whatever it is. The free entry if there is none, NULL: full
+uint64_t lk_place(const struct lx_place *k);  // the file gets one. -> its address, or 0
 // execfn: the name execve was given (AT_EXECFN, comm), guest_path: the ELF to load (a script's interpreter)
 int lx_load(const char *guest_path, const char *execfn, char *const argv[], char *const envp[], uint64_t *entry,
             uint64_t *sp);
@@ -179,7 +193,7 @@ extern struct lx_run *lx_img_runs;  // what of the LX_SPARSE_IMG ranges came fro
 extern int lx_img_nruns;
 void lx_vm_set_runs(struct lx_run *r, int n);  // takes r over
 long lx_vm_map_image(uint64_t addr, uint64_t len, int prot, int fd, const struct lx_run *r, int n);
-int lx_vm_adopts(uint64_t s, uint64_t e, const char *path, int64_t off);
+long lx_vm_map_at(uint64_t at, uint64_t len, int prot, int fd, const char *wrapper);  // a library's place. -1: taken
 extern uint64_t lx_arena_lo, lx_arena_hi;
 extern struct lx_vma *lx_vmas;
 extern int lx_nvma;

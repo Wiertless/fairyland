@@ -568,12 +568,14 @@ static int fork_restore(const struct img_hdr *h, int *gfd, int mem, struct lx_th
 		long a;
 		switch (v[i].kind) {
 		case LX_VMA_EXEC: {
-			char own[1200];
-			int w = -1;
-			if (lx_vm_adopts(v[i].start, v[i].end, path, (int64_t)v[i].off)) snprintf(own, sizeof own, "%s", path);
-			else if ((w = lx_exec_open(path, own)) < 0 || (w = lx_wrapper_register(w, own, v[i].sigoff)) < 0) { LOG("[lxk] fork child: %s", path); e = -1; break; }
-			a = lx_vm_map(v[i].start, len, v[i].prot, 0, w, (int64_t)v[i].off, 1, LX_VMA_EXEC, own);
-			if (w >= 0) close(w);
+			a = lx_vm_map(v[i].start, len, v[i].prot, 0, -1, (int64_t)v[i].off, 1, LX_VMA_EXEC, path);
+			if (a == -11) {  // not there from an earlier guest
+				char own[1200];
+				int w = lx_wrapper_open(path, own, v[i].sigoff);
+				a = w < 0 ? w : lx_vm_map(v[i].start, len, v[i].prot, 0, w, (int64_t)v[i].off, 1, LX_VMA_EXEC, own);
+				if (w >= 0) close(w);
+			}
+			if (a < 0) LOG("[lxk] fork child: %s: %ld", path, a);
 			if (a < 0) e = -1; else ((struct lx_vma *)lx_vm_find((uint64_t)a))->sigoff = v[i].sigoff;
 			break;
 		}

@@ -147,21 +147,20 @@ static int same_wrapper(const char *a, const char *b) {  // it is named by its c
 	const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
 	return !strcmp(x ? x + 1 : a, y ? y + 1 : b);
 }
-// Returns 1 if [s,e) is entirely such a match.
+// What code is in [s, e), when wrapper path is to be mapped there from offset off on? 2: all of that already, 1: that or
+// nothing, 0: something else
 static int adopt(uint64_t s, uint64_t e, const char *path, int64_t off) {  // caller holds lock
-	for (uint64_t at = s; at < e;) {
-		int hit = 0;
-		for (int i = 0; i < lx_nvma && !hit; i++) {
-			const struct lx_vma *v = &lx_vmas[i];
-			if (v->kind != LX_VMA_DEAD || !v->path || v->start > at || v->end <= at) continue;
-			if (!same_wrapper(v->path, path) || v->off + (int64_t)(at - v->start) != off + (int64_t)(at - s))
-				return 0;
-			at = v->end;
-			hit = 1;
-		}
-		if (!hit) return 0;
+	uint64_t at = s;  // up to here it is there
+	int all = 1;
+	for (int i = 0; i < lx_nvma && lx_vmas[i].start < e; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if (v->end <= s) continue;
+		if (v->kind != LX_VMA_EXEC && v->kind != LX_VMA_DEAD) { all = 0; continue; }
+		if (!v->path || !same_wrapper(v->path, path) || v->off - (int64_t)v->start != off - (int64_t)s) return 0;
+		all &= v->start <= at;
+		at = v->end;
 	}
-	return 1;
+	return all && at >= e ? 2 : 1;
 }
 
 static int has_exec(uint64_t s, uint64_t e) {
@@ -181,7 +180,7 @@ static int unmap_range(uint64_t s, uint64_t e) {
 		if ((v->kind != LX_VMA_EXEC && v->kind != LX_VMA_DEAD) || v->end <= s || v->start >= e) continue;
 		uint64_t a = v->start > s ? v->start : s;
 		dead[nd] = (struct lx_vma){.start = a, .end = v->end < e ? v->end : e, .kind = LX_VMA_DEAD, .fd = -1,
-		                           .off = v->off + (int64_t)(a - v->start),
+		                           .off = v->off + (int64_t)(a - v->start), .sigoff = v->sigoff,
 		                           .path = v->path ? strdup(v->path) : NULL};
 		if (v->kind == LX_VMA_EXEC) mprotect((void *)dead[nd].start, dead[nd].end - dead[nd].start, PROT_NONE);
 		nd++;
@@ -262,6 +261,24 @@ long lx_vm_shmdt(uint64_t addr) {  // every piece of the segment attached at add
 	}
 }
 
+// mmap of [s, e) but for the code that is there already, which only gets prot
+static int map_around(uint64_t s, uint64_t e, int prot, int flags, int fd, int64_t off) {  // caller holds lock
+	for (uint64_t at = s; at < e;) {
+		uint64_t cs = e, ce = e;  // the next piece of code
+		int same = 0;
+		for (int i = 0; i < lx_nvma && lx_vmas[i].start < e; i++)
+			if ((lx_vmas[i].kind == LX_VMA_EXEC || lx_vmas[i].kind == LX_VMA_DEAD) && lx_vmas[i].end > at) {
+				cs = lx_vmas[i].start > at ? lx_vmas[i].start : at, ce = lx_vmas[i].end < e ? lx_vmas[i].end : e;
+				same = lx_vmas[i].kind == LX_VMA_DEAD && !prot;
+				break;
+			}
+		if (cs > at && mmap((void *)at, cs - at, prot, flags, fd, fd < 0 ? 0 : (off_t)off + (off_t)(at - s)) == MAP_FAILED) return -1;
+		if (ce > cs && !same && mprotect((void *)cs, ce - cs, prot)) return -1;
+		at = ce;
+	}
+	return 0;
+}
+
 static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64_t off, int fixed, int kind,
                 const char *path, int shm) {
 	if (!len) return -22;
@@ -276,20 +293,16 @@ static long map(uint64_t addr, uint64_t len, int prot, int shared, int fd, int64
 		pthread_mutex_unlock(&lock);
 		return -12;  // shortcut: guest mappings only inside the arena (MAP_FIXED outside it is refused)
 	}
-	int adopted = 0;
-	if (has_exec(addr, addr + len)) {  // see unmap_range
-		if (!(fixed && kind == LX_VMA_EXEC && path && adopt(addr, addr + len, path, off))) {
-			LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
-			pthread_mutex_unlock(&lock);
-			return -12;
-		}
-		adopted = !mprotect((void *)addr, len, prot);
+	int code = kind == LX_VMA_EXEC && path ? adopt(addr, addr + len, path, off) : !has_exec(addr, addr + len);  // see unmap_range
+	if (!code) LOG("[lxk] vm: MAP_FIXED over code at %#llx refused", (unsigned long long)addr);
+	if (!code || (kind == LX_VMA_EXEC && fd < 0 && code < 2)) {  // (no file given: come again with it)
+		pthread_mutex_unlock(&lock);
+		return code ? -11 : -12;
 	}
 	int keep = -1;  // shared memory: its file, for mremap and for fork children to map
 	if (kind == LX_VMA_SHARED && fd >= 0 && (keep = fcntl(fd, F_DUPFD_CLOEXEC, 3)) < 0) { pthread_mutex_unlock(&lock); return -12; }
 	int flags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANON : 0);
-	void *p = adopted ? (void *)addr : mmap((void *)addr, len, prot, flags, fd, (off_t)off);
-	if (p == MAP_FAILED) {
+	if (map_around(addr, addr + len, prot, flags, fd, off)) {
 		int e = errno;
 		LOG("[lxk] vm: mmap %#llx+%#llx prot %d fd %d: %s", (unsigned long long)addr, (unsigned long long)len, prot, fd,
 		    strerror(e));
@@ -339,19 +352,37 @@ long lx_vm_shmat(uint64_t addr, uint64_t len, int prot, int fd, int fixed, int i
 	return r;
 }
 
-// Is [s, e) former code that lx_vm_map(s, e - s, ..., fixed, LX_VMA_EXEC, path) would take over? Then it needs no file.
-int lx_vm_adopts(uint64_t s, uint64_t e, const char *path, int64_t off) {
+// Maps [at, at + len), the place that a library has in every process, for its other segments to go over: its first
+// segment (fd), or nothing yet. Its code, where an earlier guest left that, is the guest's again (with prot).
+long lx_vm_map_at(uint64_t at, uint64_t len, int prot, int fd, const char *wrapper) {
+	uint64_t e = at + ROUND(len);
 	pthread_mutex_lock(&lock);
-	int r = has_exec(s, e) && adopt(s, e, path, off);
+	int ok = at >= lx_arena_lo && e <= lx_arena_hi && e > at;
+	for (int i = 0; ok && i < lx_nvma; i++) {
+		const struct lx_vma *v = &lx_vmas[i];
+		if (v->end > at && v->start < e) ok = v->kind == LX_VMA_DEAD && v->path && same_wrapper(v->path, wrapper);
+	}
+	if (ok) ok = !map_around(at, e, prot, MAP_FIXED | MAP_PRIVATE | (fd < 0 ? MAP_ANON : 0), fd, 0);
+	for (uint64_t s = at; ok && s < e;) {  // the records: what lies between the pieces of code, and those
+		int i = 0;
+		while (i < lx_nvma && lx_vmas[i].end <= s) i++;
+		struct lx_vma *v = i < lx_nvma && lx_vmas[i].start < e ? &lx_vmas[i] : NULL;
+		if (v && v->start <= s) { v->kind = LX_VMA_EXEC, v->prot = prot, s = v->end; continue; }
+		uint64_t to = v ? v->start : e;
+		ok = !insert(&(struct lx_vma){.start = s, .end = to, .prot = prot, .kind = LX_VMA_ANON, .off = fd < 0 ? 0 : (int64_t)(s - at), .fd = -1,
+		                              .sparse = fd < 0 ? LX_SPARSE_ZERO : 0});
+		s = to;
+	}
+	note('m', at, e - at, prot, ok ? (long)at : -1);
 	pthread_mutex_unlock(&lock);
-	return r;
+	return ok ? (long)at : -1;
 }
 
 // Could lx_vm_map(s, e - s, ..., fixed, kind, path) succeed here (code ranges)?
 int lx_vm_fits(uint64_t s, uint64_t e, int kind, const char *path, int64_t off) {
 	if (s < lx_arena_lo || e > lx_arena_hi) return 0;
 	pthread_mutex_lock(&lock);
-	int ok = !has_exec(s, e) || (kind == LX_VMA_EXEC && path && adopt(s, e, path, off));
+	int ok = kind == LX_VMA_EXEC && path ? adopt(s, e, path, off) : !has_exec(s, e);
 	pthread_mutex_unlock(&lock);
 	return ok;
 }

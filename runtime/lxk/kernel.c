@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,7 +35,7 @@ enum { K_REPLY = 1, K_SIGNAL, K_ALLOC, K_HELLO, K_SETPGID, K_GETPGID, K_SETSID, 
        K_MOUNT, K_UMOUNT, K_MNTINFO, K_CG, K_PIDFD, K_UEVENT, K_SYSV, K_EVENTS, K_SETGROUPS, K_WAIT, K_REAP,
        K_DIE, K_PRCTL, K_STOPPED, K_TTYCHK, K_UTS, K_NLKICK, K_PLK, K_RLIMIT, K_RLIMITS, K_RLSET, K_PTRACE, K_PTON, K_PTOFF, K_PTINTR, K_SND, K_NICE, K_OOM,
        K_REPLYSOCK, K_GOTSOCK, K_HOLD, K_UNHOLD,  // sockets on their way, below
-       K_PTYGONE,
+       K_PTYGONE, K_PLACE,
        K_SPAWN, K_FDS, K_HOST, K_EXITED, K_IDLE, K_NOFIT, K_GONE,  // host processes, below
        K_CHLD, K_PPID, K_ROMNT, K_NICED, K_WELCOME, K_JOB, K_QUIT };  // the last seven, like K_SIGNAL, go from the server to a process
 struct kmsg { uint32_t type, id; int64_t a, b, c; uint8_t d[256]; };  // d: tty ioctl data, a sockaddr
@@ -300,6 +301,35 @@ static int kpush(int conn, const struct kmsg *m, int fd) {  // under sl
 	return conn >= 0 && hosts[conn] ? hsend(hosts[conn], m, &fd, fd >= 0, 1) : -1;
 }
 
+// ---- places (struct lx_place) ----
+// Code goes into the lower half of the arena from the bottom up, everything else from its top down.
+static struct lx_place *places;
+static int place_fd = -1;
+static uint64_t place_top;
+
+static void places_init(void) {  // once: the arena, too, is the same for every guest of this process
+	size_t len = LX_NPLACE * sizeof *places;
+	if (places || (place_fd = lx_proc_tmp()) < 0) return;
+	void *p = ftruncate(place_fd, (off_t)len) ? MAP_FAILED : mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, place_fd, 0);
+	if (p == MAP_FAILED) { LOG("[lxk] server: no table of places: %s", strerror(errno)); return; }
+	lx_places = places = p;
+	place_top = (lx_arena_lo + 0x1ffff) & ~0xffffull;
+}
+
+static long srv_place(const struct lx_place *k) {
+	pthread_mutex_lock(&sl);
+	struct lx_place *p = (struct lx_place *)lx_place_find(k);
+	uint64_t at = p ? atomic_load(&p->addr) : 0, room = lx_arena_lo + (lx_arena_hi - lx_arena_lo) / 2 - place_top;
+	if (p && !at && k->len && k->len <= room) {
+		at = place_top;
+		place_top += (k->len + 0xffff) & ~0xffffull;  // ELF's segments may want 64 KiB alignment
+		memcpy(p, k, offsetof(struct lx_place, addr));
+		atomic_store_explicit(&p->addr, at, memory_order_release);
+	}
+	pthread_mutex_unlock(&sl);
+	return (long)at;
+}
+
 static void *serve(void *arg);
 
 // Starts a host process for guest pid (0: to wait for one). NULL: the system will not have another. Without sl.
@@ -330,7 +360,8 @@ static struct host *host_start(int pid) {
 	pthread_attr_t at;
 	pthread_attr_init(&at);
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-	e = e < 0 || hsend(h, &m, &h->peer, 1, 1000) || pthread_create(&th, &at, serve, h);
+	int with[2] = {h->peer, place_fd};
+	e = e < 0 || hsend(h, &m, with, place_fd < 0 ? 1 : 2, 1000) || pthread_create(&th, &at, serve, h);
 	pthread_attr_destroy(&at);
 	pthread_mutex_lock(&sl);
 	if (e) hosts[h->slot] = NULL;
@@ -1297,6 +1328,11 @@ static long srv_handle(struct kmsg *m, int conn, int fd_in, int *fd_out) {
 		return v ? lx_err(errno) : 0;
 	}
 	case K_MOUNT: return lx_mnt_op(0, (uint64_t)m->a, (const char *)m->d, fd_out);
+	case K_PLACE: {
+		struct lx_place k;
+		memcpy(&k, m->d, sizeof k);
+		return srv_place(&k);
+	}
 	case K_UMOUNT: return lx_mnt_op(1, (uint64_t)m->a, (const char *)m->d, fd_out);
 	case K_MNTINFO: return lx_mnt_op(2, (uint64_t)m->a, NULL, fd_out);
 	case K_CG: return lx_cg_op((int)m->a, caller, (int)m->b, (char *)m->d, fd_out);
@@ -1460,6 +1496,7 @@ void lx_kernel_server_init(void) {
 		rl.rlim_cur = rl.rlim_max < 10240 ? rl.rlim_max : 10240;
 		setrlimit(RLIMIT_NOFILE, &rl);
 	}
+	places_init();
 	if (lxk_cfg->start && lxk_cfg->spares) more_hosts();
 	lx_ppid = 1;
 	lx_pid = srv_alloc(1, 0, -1, 0);
@@ -1602,8 +1639,11 @@ int lk_connect(int sock) {
 	int in[KFDS], n = 0, room = KQUEUE;
 	is_server = 0;
 	fcntl(sock, F_SETFD, FD_CLOEXEC);
-	if (krecv(sock, &m, in, &n, NULL, NULL) || m.type != K_WELCOME || n != 1) return -1;
+	if (krecv(sock, &m, in, &n, NULL, NULL) || m.type != K_WELCOME || n < 1) return -1;
 	kfd = in[0];
+	void *t = n > 1 ? mmap(NULL, LX_NPLACE * sizeof *lx_places, PROT_READ, MAP_SHARED, in[1], 0) : MAP_FAILED;
+	if (t != MAP_FAILED) lx_places = t;
+	if (n > 1) close(in[1]);
 	setsockopt(kfd, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
 	atomic_store(&heard, 1);
 	if (lx_vm_init((uint64_t)m.a, (uint64_t)(m.b - m.a))) {
@@ -1645,6 +1685,13 @@ void lk_hello(int pid, const uint64_t used[2]) {  // from here on guest pid take
 	lx_signal_cont_gen(h.contgen);
 }
 int lk_traced(uint32_t *opts) { *opts = hello_opts; return hello_pt; }
+
+uint64_t lk_place(const struct lx_place *k) {
+	struct kmsg m = {.type = K_PLACE};
+	memcpy(m.d, k, sizeof *k);
+	long r = request(&m, NULL);
+	return r > 0 ? (uint64_t)r : 0;
+}
 
 void lk_exited(int pid, int ws, int xsig, const uint64_t cpu[3]) {
 	struct kmsg m = {.type = K_EXITED, .a = pid, .b = ws};
