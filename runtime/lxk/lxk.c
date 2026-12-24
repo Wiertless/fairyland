@@ -234,6 +234,7 @@ static long finish(struct lx_thread *t, struct lx_regs *r, long nr, long v, int 
 		    h ? "" : " (unimplemented)");
 	}
 	if (!v && (nr == 49 || nr == 50) && !t->vfork) lx_proc_cwd_changed();  // chdir, fchdir: /proc/PID/cwd for other processes (a vfork child's is its own)
+	if (v == -107 && (nr == 64 || nr == 66)) v = lx_send_unconnected(lx_fd_host((int)r->x[0]));
 	if (v == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 75 || nr == 76)) {  // EPIPE also raises SIGPIPE
 		int out = (int)r->x[nr == 76 ? 2 : 0], ty = lx_fd_tty(out);
 		if (lx_fd_is_tty(out)) v = -5;  // a terminal that has been hung up: EIO and no signal

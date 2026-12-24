@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define PG 0x4000ull
@@ -81,6 +82,12 @@ long sys_mem(long nr, struct lx_regs *r, int *handled) {
 		}
 		long a = lx_vm_map(addr, len, prot, sh, fl & L_MAP_ANON ? -1 : fd, (int64_t)off, fixed,
 		                   sh ? LX_VMA_SHARED : LX_VMA_ANON, NULL);
+		struct stat st, z;
+		if (a == -19 && !(fl & L_MAP_ANON) && !fstat(fd, &st) && !stat("/dev/zero", &z) && st.st_rdev == z.st_rdev) {
+			struct lx_regs q = *r;  // Darwin does not map /dev/zero: that is anonymous memory
+			q.x[3] |= L_MAP_ANON;
+			return sys_mem(222, &q, handled);
+		}
 		if (a >= 0 && sealed) lx_vm_set_nowrite((uint64_t)a);
 		return a;
 	}

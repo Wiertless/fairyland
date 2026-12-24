@@ -190,7 +190,10 @@ static int path_at(long dirfd, const char *g, int follow, char *host, size_t cap
 	int slash = g[n - 1] == '/';  // then it names a directory, through a symlink too
 	if (g[0] == '/' || (int)dirfd == -100) snprintf(base, sizeof base, "%s", cwdp());
 	else if (lx_fd_tty((int)dirfd) == LX_DEV_PROCDIR) { if (lx_proc_dirpath(lx_fd_host((int)dirfd), base, sizeof base)) return -9; }
-	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) return -9;  // EBADF / outside root
+	else if (fd_guest_dir(lx_fd_host((int)dirfd), base, sizeof base)) {
+		struct stat st;  // a pipe, /dev/null; a directory that is gone
+		return fstat(lx_fd_host((int)dirfd), &st) ? -9 : S_ISDIR(st.st_mode) ? -2 : -20;
+	}
 	int rc = resolve(base, g, follow || slash, host, cap);
 	struct stat st;
 	return !rc && slash && !stat(host, &st) && !S_ISDIR(st.st_mode) ? -20 : rc;  // (one that is not there: the caller's)
@@ -703,6 +706,7 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 	case 79: {  // newfstatat
 		struct stat st;
 		long fl = (long)A(3);
+		if (fl & ~0x7900L) return -22;
 		int pty = (fl & 0x1000) && !S(1)[0] ? -1 : !strcmp(S(1), "/dev/dri/card0") ? -3 : !strcmp(S(1), "/dev/tty") ? -4
 		          : lx_input_path(S(1)) >= 0 ? -10 - lx_input_path(S(1)) : pty_path(S(1));
 		if ((fl & 0x1000) && !S(1)[0]) {  // AT_EMPTY_PATH
@@ -965,9 +969,12 @@ long sys_fs(long nr, struct lx_regs *r, int *handled) {
 		if (e) return e;
 		RET(ftruncate(H(0), (off_t)A(1)));
 	}
-	case 82: case 83:  // fsync, fdatasync; no pipes or sockets (Darwin: ENOTSUP)
-		if (!fsync(H(0))) return 0;
+	case 82: case 83: {  // fsync, fdatasync; no pipes or sockets (Darwin: ENOTSUP), no /dev/null (Darwin: 0)
+		struct stat st;
+		int h = H(0);
+		if (!fsync(h)) return !fstat(h, &st) && S_ISCHR(st.st_mode) ? -22 : 0;
 		return errno == ENOTSUP ? -22 : lx_err(errno);
+	}
 	case 81: sync(); return 0;
 	case 166: return (long)umask((mode_t)A(0));
 	case 23: return lx_fd_dup((int)A(0), 0, -1, 0);

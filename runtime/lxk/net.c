@@ -149,7 +149,7 @@ static long unix_connect(int h, const struct haddr *a) {
 
 static long sa_in(const uint8_t *g, uint32_t glen, struct haddr *h, int for_bind) {
 	memset(h, 0, sizeof *h);
-	if (!g || glen < 2) return -22;
+	if (!g || glen < 2 || glen > 128) return -22;
 	uint16_t fam;
 	memcpy(&fam, g, 2);
 	switch (fam) {
@@ -271,6 +271,34 @@ static int msg_out(int f) {
 	if (f & MSG_CTRUNC) o |= 0x8;
 	if (f & MSG_EOR) o |= 0x80;
 	return o;
+}
+
+// A send refused with ENOTCONN. A TCP socket on Linux: EAGAIN while a connect is under way (shortcut: a blocking socket gets it
+// too, when another thread connects it), else a broken pipe
+long lx_send_unconnected(int h) {
+	struct tcp_connection_info ti;
+	socklen_t l = sizeof ti;
+	if (getsockopt(h, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &l)) return -107;
+	return ti.tcpi_state == 2 || ti.tcpi_state == 3 ? -11 : -32;  // TCPS_SYN_SENT, SYN_RECEIVED
+}
+
+// A send with an address on a connected socket (EISCONN). On Linux TCP does not look at it and UDP goes there. shortcut: for a
+// moment the UDP socket is connected to that one, and what its own peer sends just then is lost
+static ssize_t send_elsewhere(int h, struct msghdr *m, int flags) {
+	union hsa was;
+	socklen_t wl = sizeof was, tl = sizeof(int);
+	int ty = 0;
+	struct sockaddr *to = m->msg_name;
+	socklen_t tol = m->msg_namelen;
+	if (getpeername(h, (struct sockaddr *)&was, &wl) || getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &tl) || was.ss.ss_family == AF_UNIX) { errno = EISCONN; return -1; }
+	m->msg_name = NULL, m->msg_namelen = 0;
+	int same = ty == SOCK_STREAM || (wl == tol && !memcmp(&was, to, wl));
+	if (!same && connect(h, to, tol)) return -1;
+	ssize_t v = sendmsg(h, m, flags);
+	int e = errno;
+	if (!same) connect(h, (struct sockaddr *)&was, wl);
+	errno = e;
+	return v;
 }
 
 static long pipe_check(long v, long linux_flags) {  // send on a broken stream raises SIGPIPE unless MSG_NOSIGNAL
@@ -1211,7 +1239,9 @@ static long sendmsg_(int h, int kind, const struct l_msghdr *lm, long lflags) {
 		if (r == -2 && m.msg_name && a.abs) r = -111;  // a name nobody has bound yet: refused, not ENOENT
 	} else {
 		ssize_t v = sendmsg(h, &m, send_in(lflags));
-		r = pipe_check(v < 0 ? lx_err(errno) : v, lflags);
+		if (v < 0 && errno == EISCONN && m.msg_name) v = send_elsewhere(h, &m, send_in(lflags));
+		r = v < 0 ? lx_err(errno) : v;
+		r = pipe_check(r == -107 ? lx_send_unconnected(h) : r, lflags);
 	}
 	while (r < 0 && nheld) lk_unhold(held[--nheld]);
 	return r;

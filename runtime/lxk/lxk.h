@@ -252,6 +252,7 @@ long sys_net(long nr, struct lx_regs *r, int *handled);
 #define LX_DEV_DGRAM 119      // an AF_UNIX SOCK_DGRAM socket (net.c)
 #define LX_DEV_SEQPACKET 120  // an AF_UNIX SOCK_SEQPACKET socket (net.c frames a stream)
 long lx_sock_rw(long nr, struct lx_regs *r, int h, int kind);
+long lx_send_unconnected(int h);
 int lx_msg_next(int host, int kind);  // FIONREAD: the next message's size
 void lx_dgram_reset(int host);  // a receive on a LX_DEV_DGRAM socket gave ECONNRESET
 int lx_sock_shut(int host);                              // events.c: 1 reading is over, 2 writing

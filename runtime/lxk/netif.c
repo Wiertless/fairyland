@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <stddef.h>
@@ -253,8 +254,17 @@ long lx_if_ioctl(int h, unsigned long req, void *arg) {
 	switch (req) {
 	case 0x890b: case 0x890c:                                                   // SIOCADDRT DELRT
 	case 0x8914: case 0x8916: case 0x8918: case 0x891a: case 0x891c: case 0x891e:  // SIFFLAGS ADDR DSTADDR BRDADDR NETMASK METRIC
-	case 0x8922: case 0x8923: case 0x8924: case 0x8936: case 0x8937: case 0x8943:  // SIFMTU NAME HWADDR DIFADDR HWBROADCAST TXQLEN
-		return -1;  // EPERM
+	case 0x8922: case 0x8923: case 0x8924: case 0x8936: case 0x8937: case 0x8943: {  // SIFMTU NAME HWADDR DIFADDR HWBROADCAST TXQLEN
+		struct l_ifreq q;
+		return lx_copy(&q, arg, sizeof q) ? -14 : -1;  // EPERM
+	}
+	case 0x8905: {  // SIOCATMARK
+		int v, ty = 0;
+		socklen_t l = sizeof ty;
+		if (getsockopt(h, SOL_SOCKET, SO_TYPE, &ty, &l) || ty != SOCK_STREAM) return -25;
+		if (ioctl(h, SIOCATMARK, &v)) return lx_err(errno);
+		return lx_copy(arg, &v, sizeof v);
+	}
 	case 0x8912: return if_conf(arg);
 	case 0x8910: case 0x8913: case 0x8915: case 0x8917: case 0x8919: case 0x891b: case 0x8921: case 0x8927:
 	case 0x8933: case 0x8942: break;
